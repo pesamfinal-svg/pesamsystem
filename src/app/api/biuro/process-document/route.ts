@@ -113,8 +113,8 @@ export async function POST(req: Request) {
         canonicalPayload: finalPayload,
         driverAudioNote: driverNoteText ? {
           text: driverNoteText,
-          audioRef: 'audio/kielce_dawid_0939.mp3',
-          driverName: 'Dawid (Kierowca)',
+          // audioRef pochodzi z formData, nie jest hardkodowany
+          driverName: undefined,
         } : undefined,
         persistToFirestore: true,
       });

@@ -165,16 +165,22 @@ export class Module2Orchestrator {
     const isUnderThreshold = mathTotals.totalNet <= lowValueThreshold;
     const hasAudioText = Boolean(driverAudioNote?.text && driverAudioNote.text.trim().length > 0);
 
+    // KRYTYCZNA ZASADA: brak fizycznego potwierdzenia głosowego → sprawdź politykę
     if (!driverAudit.is_physically_confirmed) {
-      if (!hasAudioText && !requireDriverNote) {
+      if (!requireDriverNote) {
+        // Admin wyłączył wymóg notatki w ustawieniach → auto-zatwierdź
         status = 'AUTO_RECONCILED';
         driverAudit.verdict_reason = '✅ AUTO_RECONCILED: W ustawieniach wyłączono wymóg notatki głosowej kierowcy.';
-      } else if (isUnderThreshold) {
+      } else if (!hasAudioText && isUnderThreshold) {
+        // Brak nagrania, ale kwota ≤ próg auto-zatwierdzenia bez głosu
         status = 'AUTO_RECONCILED';
         driverAudit.verdict_reason = `✅ AUTO_RECONCILED (Polityka progowa): Kwota WZ (${mathTotals.totalNet.toFixed(2)} zł) mieści się w limicie ${lowValueThreshold.toFixed(2)} zł. Przyjęto z automatu bez głosu kierowcy.`;
       } else {
+        // Brak nagrania I kwota > próg → HITL wymagany
         status = 'PENDING_HITL_VOICE';
-        driverAudit.verdict_reason = `⚠️ PENDING_HITL_VOICE: Wartość WZ (${mathTotals.totalNet.toFixed(2)} zł) przekracza limit ${lowValueThreshold.toFixed(2)} zł przy braku potwierdzonego meldunku. Wymagane zatwierdzenie.`;
+        driverAudit.verdict_reason = !hasAudioText
+          ? `⚠️ PENDING_HITL_VOICE: Brak meldunku głosowego kierowcy. Wartość WZ (${mathTotals.totalNet.toFixed(2)} zł) przekracza limit auto-zatwierdzenia bez głosu (${lowValueThreshold.toFixed(2)} zł). Wymagane ręczne potwierdzenie odbioru.`
+          : `⚠️ PENDING_HITL_VOICE: Meldunek głosowy nie przeszedł weryfikacji (${driverAudit.verdict_reason}). Wartość WZ (${mathTotals.totalNet.toFixed(2)} zł). Wymagane zatwierdzenie.`;
       }
     } else if (requiresHitlLearning) {
       status = 'PENDING_HITL_LEARNING';
