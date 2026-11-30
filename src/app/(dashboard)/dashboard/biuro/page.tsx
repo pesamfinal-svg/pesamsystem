@@ -6,12 +6,13 @@ import { collection, getDocs, query, orderBy } from 'firebase/firestore';
 import { db } from '@/lib/firebase/config';
 import AgentObservabilityConsole from '@/components/biuro/AgentObservabilityConsole';
 import BiuroSettingsPanel from '@/components/biuro/BiuroSettingsPanel';
+import BiuroLogsPanel from '@/components/biuro/BiuroLogsPanel';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { sanitizePolishErpArtifacts } from '@/lib/pdf/pdf-fast-extractor';
 
-type MainTab = 'ingest_lab' | 'saved_wz' | 'vendors' | 'materials_catalog' | 'settings' | 'architecture';
+type MainTab = 'ingest_lab' | 'saved_wz' | 'vendors' | 'materials_catalog' | 'settings' | 'architecture' | 'logs';
 
 interface SiteOption {
   id: string;
@@ -114,13 +115,17 @@ export default function BiuroPage() {
     setUploadError(null);
     setSelectedFileName(fileName);
 
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), 65000);
+
     try {
       const formData = new FormData();
       formData.append('file', fileBlob, fileName);
 
       const res = await fetch('/api/biuro/process-document', {
         method: 'POST',
-        body: formData
+        body: formData,
+        signal: controller.signal,
       });
 
       const responseText = await res.text();
@@ -154,8 +159,13 @@ export default function BiuroPage() {
       // Odśwież dane z Firestore (zapisane WZ oraz nowo nauczone reguły dostawców)
       await loadAppData();
     } catch (err: any) {
-      setUploadError(err.message || 'Wystąpił błąd podczas analizy pliku.');
+      if (err?.name === 'AbortError') {
+        setUploadError('Przekroczono czas oczekiwania (65s) na odpowiedź serwera A2A. Sprawdź szczegóły w zakładce „Logi A2A”.');
+      } else {
+        setUploadError(err.message || 'Wystąpił błąd podczas analizy pliku.');
+      }
     } finally {
+      clearTimeout(timeoutId);
       setIsProcessing(false);
     }
   };
@@ -378,6 +388,18 @@ export default function BiuroPage() {
         >
           <span>📐</span>
           <span>Architektura A2A</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('logs')}
+          className={`px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer ${
+            activeTab === 'logs'
+              ? 'bg-slate-900 text-white shadow-sm'
+              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
+          }`}
+        >
+          <span>📜</span>
+          <span>Logi A2A</span>
         </button>
       </div>
 
@@ -967,6 +989,11 @@ export default function BiuroPage() {
             </div>
           </div>
         </div>
+      )}
+
+      {/* ── WIDOK 7: LOGI SYSTEMOWE A2A ── */}
+      {activeTab === 'logs' && (
+        <BiuroLogsPanel />
       )}
 
       {/* ── MODAL WKLEJANIA JSON ── */}

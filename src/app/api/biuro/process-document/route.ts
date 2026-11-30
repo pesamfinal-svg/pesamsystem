@@ -24,11 +24,16 @@ import { GatekeeperAgent } from '@/lib/biuro/ingestion/gatekeeper.agent';
 import { Module2Orchestrator } from '@/lib/biuro/normalization/module2-orchestrator';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
+import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
 
 export async function POST(req: Request) {
+  const runId = `RUN-${Date.now().toString(36).toUpperCase()}`;
+  const runStart = performance.now();
+  let fileNameForLog = 'nieznany_plik';
+
   try {
     let finalPayload: CanonicalIngestPayload;
     let driverNoteText = '';
@@ -42,11 +47,19 @@ export async function POST(req: Request) {
       const jsonBody = await req.json();
       finalPayload = jsonBody.canonicalPayload || jsonBody;
       if (jsonBody.driverText) driverNoteText = jsonBody.driverText;
+      fileNameForLog = finalPayload.document?.number || 'json_payload';
       routeDecision = {
         targetAgent: finalPayload.meta?.processed_by_agent || 'Agent-KSeF',
         sourceType: finalPayload.meta?.source_type || 'KSEF_JSON',
         reason: 'Bezpośredni import strumienia JSON / KSeF'
       };
+      await BiuroLogger.log({
+        run_id: runId,
+        file_name: fileNameForLog,
+        step: 'ROUTER',
+        level: 'INFO',
+        message: `Bezpośredni import JSON → ${routeDecision.targetAgent}`,
+      });
       gatekeeperVerdict = GatekeeperAgent.validate(finalPayload);
     } else {
       // Obsługa multipart FormData (upload pliku)
@@ -63,14 +76,32 @@ export async function POST(req: Request) {
       }
 
       const fileName = file.name || 'dokument.bin';
+      fileNameForLog = fileName;
       const mimeType = file.type || '';
       const arrayBuffer = await file.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
 
+      await BiuroLogger.log({
+        run_id: runId,
+        file_name: fileName,
+        step: 'START',
+        level: 'INFO',
+        message: `Rozpoczęto przetwarzanie pliku (${(buffer.length / 1024).toFixed(1)} KB, MIME: ${mimeType || 'brak'})`,
+      });
+
       // ── KROK 1: Dyspozytor (Ingestion Router Agent) ──────────────────────────
       routeDecision = IngestionRouterAgent.inspect(buffer, fileName, mimeType);
+      await BiuroLogger.log({
+        run_id: runId,
+        file_name: fileName,
+        step: 'ROUTER',
+        level: 'INFO',
+        message: `Wybrano: ${routeDecision.targetAgent} (${routeDecision.sourceType})`,
+        details: routeDecision.reason,
+      });
 
       // ── KROK 2: Uruchomienie wyznaczonego Agenta Roboczego ──────────────────
+      const workerStart = performance.now();
       switch (routeDecision.targetAgent) {
         case 'Agent-KSeF':
           finalPayload = await KsefWorkerAgent.process(buffer, fileName);
@@ -90,11 +121,30 @@ export async function POST(req: Request) {
           break;
       }
 
+      await BiuroLogger.log({
+        run_id: runId,
+        file_name: fileName,
+        step: 'WORKER',
+        level: 'INFO',
+        duration_ms: Math.round(performance.now() - workerStart),
+        message: `${routeDecision.targetAgent} wyekstrahował ${finalPayload.items?.length || 0} pozycji (Nr: ${finalPayload.document?.number || 'brak'})`,
+      });
+
       // ── KROK 3: Walidacja Syntaktyczna (Gatekeeper Agent) ────────────────────
       gatekeeperVerdict = GatekeeperAgent.validate(finalPayload);
+      await BiuroLogger.log({
+        run_id: runId,
+        file_name: fileName,
+        step: 'GATEKEEPER',
+        level: gatekeeperVerdict.isValid ? 'INFO' : 'WARN',
+        message: gatekeeperVerdict.isValid
+          ? 'Walidacja Gatekeeper: OK'
+          : `Walidacja Gatekeeper: ${gatekeeperVerdict.reason}`,
+      });
 
       // ── KROK 4: A2A Handshake Fallback (Siatka bezpieczeństwa) ───────────────
       if (!gatekeeperVerdict.isValid && gatekeeperVerdict.requiresFallback && routeDecision.targetAgent === 'Agent-FastPath') {
+        const fbStart = performance.now();
         const fallbackPayload = await VisionWorkerAgent.process(buffer, fileName, mimeType, {
           fallbackFrom: 'Agent-FastPath',
           fallbackReason: gatekeeperVerdict.reason
@@ -102,28 +152,55 @@ export async function POST(req: Request) {
         const fallbackVerdict = GatekeeperAgent.validate(fallbackPayload);
         finalPayload = fallbackPayload;
         gatekeeperVerdict = fallbackVerdict;
+
+        await BiuroLogger.log({
+          run_id: runId,
+          file_name: fileName,
+          step: 'FALLBACK_VISION',
+          level: fallbackVerdict.isValid ? 'WARN' : 'ERROR',
+          duration_ms: Math.round(performance.now() - fbStart),
+          message: `Przełączono FastPath → Vision. Wynik: ${fallbackVerdict.isValid ? 'OK' : fallbackVerdict.reason}`,
+        });
       }
     }
 
     // ── KROK 5-10: NATYCHMIASTOWA AUTOMATYCZNA ORKIESTRACJA MODUŁU 2 ─────────
-    // System nie wymaga ręcznego przechodzenia do Modułu 2 – wszystko dzieje się automatycznie w jednym potoku!
     let reconciledDelivery: ReconciledDelivery | null = null;
+    const m2Start = performance.now();
     try {
       reconciledDelivery = await Module2Orchestrator.process({
         canonicalPayload: finalPayload,
         driverAudioNote: driverNoteText ? {
           text: driverNoteText,
-          // audioRef pochodzi z formData, nie jest hardkodowany
           driverName: undefined,
         } : undefined,
         persistToFirestore: true,
       });
-    } catch (m2Error) {
+
+      await BiuroLogger.log({
+        run_id: runId,
+        file_name: fileNameForLog,
+        step: 'MODULE2',
+        level: 'SUCCESS',
+        duration_ms: Math.round(performance.now() - m2Start),
+        message: `Zakończono (${reconciledDelivery.metadata.status}), budowa: ${reconciledDelivery.parties.target_site}, ID: ${reconciledDelivery.reconciliation_id}`,
+        details: reconciledDelivery.driver_audit?.verdict_reason,
+      });
+    } catch (m2Error: any) {
       console.warn('[Process-Document] Module 2 Orchestrator non-fatal warning:', m2Error);
+      await BiuroLogger.log({
+        run_id: runId,
+        file_name: fileNameForLog,
+        step: 'MODULE2',
+        level: 'WARN',
+        duration_ms: Math.round(performance.now() - m2Start),
+        message: `Ostrzeżenie Modułu 2: ${m2Error?.message || String(m2Error)}`,
+      });
     }
 
     return NextResponse.json({
       success: true,
+      run_id: runId,
       data: finalPayload,
       reconciled_delivery: reconciledDelivery,
       a2a_meta: {
@@ -136,10 +213,20 @@ export async function POST(req: Request) {
 
   } catch (error: any) {
     console.error('[Ingestion-Gateway-A2A] Błąd orkiestracji:', error);
+    await BiuroLogger.log({
+      run_id: runId,
+      file_name: fileNameForLog,
+      step: 'ERROR',
+      level: 'ERROR',
+      duration_ms: Math.round(performance.now() - runStart),
+      message: error?.message || String(error),
+      details: error?.stack?.slice(0, 800),
+    });
     return NextResponse.json(
       {
         error: 'Błąd podczas przetwarzania dokumentu w bramie ingestji A2A.',
-        details: error?.message || String(error)
+        details: error?.message || String(error),
+        run_id: runId,
       },
       { status: 500 }
     );

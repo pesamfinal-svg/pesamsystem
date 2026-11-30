@@ -10,8 +10,7 @@
 // 6. Zapis w kolekcji Firestore `reconciled_deliveries`
 // Zgodny ze specyfikacją biuro-ai.md §Część 1/3 i §5
 
-import { db } from '@/lib/firebase/config';
-import { doc, getDoc, setDoc, collection, getDocs } from 'firebase/firestore';
+import { adminDb } from '@/lib/firebase/admin';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import { ReconciledDelivery, ReconciledItem, ReconciledStatus, FinancialSummary } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
@@ -44,8 +43,8 @@ export class Module2Orchestrator {
     let policy = params.policy;
     if (!policy) {
       try {
-        const policySnap = await getDoc(doc(db, 'settings', 'biuro_matching_policy'));
-        if (policySnap.exists()) {
+        const policySnap = await adminDb.doc('settings/biuro_matching_policy').get();
+        if (policySnap.exists) {
           policy = policySnap.data() as BiuroMatchingPolicy;
         }
       } catch {
@@ -65,7 +64,7 @@ export class Module2Orchestrator {
     let matchedSiteName: string = rawSiteHint || 'Nie przypisano';
 
     try {
-      const sitesSnap = await getDocs(collection(db, 'sites'));
+      const sitesSnap = await adminDb.collection('sites').get();
       const activeSites = sitesSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
       const hintTokens = rawSiteHint.toUpperCase().split(/[\s,/-]+/).filter(t => t.length > 2);
 
@@ -230,8 +229,7 @@ export class Module2Orchestrator {
     // ── 5. ZAPIS W FIRESTORE (reconciled_deliveries) ──
     if (persistToFirestore) {
       try {
-        const deliveryDocRef = doc(db, 'reconciled_deliveries', reconciliationId);
-        await setDoc(deliveryDocRef, result, { merge: true });
+        await adminDb.collection('reconciled_deliveries').doc(reconciliationId).set(result, { merge: true });
       } catch (err) {
         console.warn('[Module2Orchestrator] Firestore delivery persistence warning:', err);
       }

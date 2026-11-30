@@ -4,17 +4,8 @@
 // Pamięć Firestore: vendor_catalogs/{nip}/items/{item_hash}
 // Czysta baza: przechowuje wyłącznie rzeczywiste reguły z Firestore (bez sztucznych danych).
 
-import { db } from '@/lib/firebase/config';
-import {
-  doc,
-  getDoc,
-  setDoc,
-  updateDoc,
-  deleteDoc,
-  collection,
-  getDocs,
-  increment,
-} from 'firebase/firestore';
+import { adminDb } from '@/lib/firebase/admin';
+import { FieldValue } from 'firebase-admin/firestore';
 import { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 
 export class VendorMemoryAgent {
@@ -65,13 +56,13 @@ export class VendorMemoryAgent {
     // 2. Sprawdzenie kolekcji Firestore: vendor_catalogs/{nip}/items/{cleanLookupKey}
     try {
       if (sanitizedNip) {
-        const itemDocRef = doc(db, 'vendor_catalogs', sanitizedNip, 'items', cleanLookupKey);
-        const snapshot = await getDoc(itemDocRef);
-        if (snapshot.exists()) {
+        const itemDocRef = adminDb.doc(`vendor_catalogs/${sanitizedNip}/items/${cleanLookupKey}`);
+        const snapshot = await itemDocRef.get();
+        if (snapshot.exists) {
           const data = snapshot.data() as VendorCatalogItem;
           this.localCache.set(cacheKey, data);
-          updateDoc(itemDocRef, {
-            usage_count: increment(1),
+          itemDocRef.update({
+            usage_count: FieldValue.increment(1),
             last_used_at: new Date().toISOString()
           }).catch(() => {});
           return data;
@@ -107,15 +98,15 @@ export class VendorMemoryAgent {
     try {
       if (sanitizedNip) {
         // Upewnij się, że dokument nadrzędny dostawcy istnieje (do listowania dostawców)
-        const vendorDocRef = doc(db, 'vendor_catalogs', sanitizedNip);
-        await setDoc(vendorDocRef, {
+        const vendorDocRef = adminDb.doc(`vendor_catalogs/${sanitizedNip}`);
+        await vendorDocRef.set({
           nip: sanitizedNip,
           ...(vendorName ? { name: vendorName } : {}),
           updated_at: new Date().toISOString(),
         }, { merge: true });
 
-        const itemDocRef = doc(db, 'vendor_catalogs', sanitizedNip, 'items', cleanLookupKey);
-        await setDoc(itemDocRef, enrichedItem, { merge: true });
+        const itemDocRef = adminDb.doc(`vendor_catalogs/${sanitizedNip}/items/${cleanLookupKey}`);
+        await itemDocRef.set(enrichedItem, { merge: true });
       }
     } catch (err) {
       console.warn('[VendorMemoryAgent] Failed to persist learned rule in Firestore:', err);
@@ -134,14 +125,14 @@ export class VendorMemoryAgent {
     const rules: VendorCatalogItem[] = [];
 
     try {
-      const vendorsSnap = await getDocs(collection(db, 'vendor_catalogs'));
+      const vendorsSnap = await adminDb.collection('vendor_catalogs').get();
       for (const vDoc of vendorsSnap.docs) {
         const vData = vDoc.data();
         const nip = vDoc.id;
         vendors.push({ nip, name: vData.name });
 
         if (!sanitizedFilterNip || nip === sanitizedFilterNip) {
-          const itemsSnap = await getDocs(collection(db, 'vendor_catalogs', nip, 'items'));
+          const itemsSnap = await adminDb.collection(`vendor_catalogs/${nip}/items`).get();
           for (const iDoc of itemsSnap.docs) {
             const rule = iDoc.data() as VendorCatalogItem;
             rules.push(rule);
@@ -165,13 +156,13 @@ export class VendorMemoryAgent {
     this.localCache.delete(cacheKey);
 
     if (sanitizedNip && cleanLookupKey) {
-      const itemDocRef = doc(db, 'vendor_catalogs', sanitizedNip, 'items', cleanLookupKey);
-      await deleteDoc(itemDocRef);
+      const itemDocRef = adminDb.doc(`vendor_catalogs/${sanitizedNip}/items/${cleanLookupKey}`);
+      await itemDocRef.delete();
 
       // Jeśli dostawca nie ma już żadnych pozycji, usuń też dokument nadrzędny
-      const remaining = await getDocs(collection(db, 'vendor_catalogs', sanitizedNip, 'items'));
+      const remaining = await adminDb.collection(`vendor_catalogs/${sanitizedNip}/items`).get();
       if (remaining.empty) {
-        await deleteDoc(doc(db, 'vendor_catalogs', sanitizedNip));
+        await adminDb.doc(`vendor_catalogs/${sanitizedNip}`).delete();
       }
     }
   }
