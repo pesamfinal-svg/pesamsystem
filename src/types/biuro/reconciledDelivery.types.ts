@@ -148,7 +148,10 @@ export interface KSeFMatchResult {
     | 'PRICE_DISCREPANCY'
     | 'MISSING_WZ_ITEMS'
     | 'DIRECT_INVOICE_VOICE_CONFIRMED'
-    | 'DIRECT_INVOICE_APPROVED';
+    | 'DIRECT_INVOICE_APPROVED'
+    | 'SUBCONTRACTOR_SERVICE_PENDING'
+    | 'SUBCONTRACTOR_SERVICE_APPROVED';
+  invoice_category?: 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE' | 'UNKNOWN';
   matched_driver_note?: {
     note_id: string;
     driver_name: string;

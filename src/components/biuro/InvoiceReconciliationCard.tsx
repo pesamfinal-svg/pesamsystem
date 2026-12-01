@@ -24,11 +24,13 @@ export default function InvoiceReconciliationCard({ result, sites = [] }: Props)
 
   const currentStatus = statusOverride || result.overall_status;
 
-  const handleApproveDirectInvoice = async () => {
+  const handleApproveDirectInvoice = async (isSubcontractor = false) => {
     setIsApproving(true);
     setApproveError(null);
     const chosenSite = sites.find(s => s.id === selectedSiteId);
-    const siteName = chosenSite ? chosenSite.name : 'Zakup bezpośredni (Biuro)';
+    const siteName = chosenSite
+      ? chosenSite.name
+      : result.target_site || (isSubcontractor ? 'Usługa Podwykonawcy (Biuro)' : 'Zakup bezpośredni (Biuro)');
 
     try {
       const res = await fetch('/api/biuro/reconciled-invoices', {
@@ -36,7 +38,9 @@ export default function InvoiceReconciliationCard({ result, sites = [] }: Props)
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           invoice_number: result.invoice_number,
-          approve_direct_invoice: true,
+          ...(isSubcontractor
+            ? { approve_subcontractor_invoice: true }
+            : { approve_direct_invoice: true }),
           target_site_id: selectedSiteId || null,
           target_site: siteName,
         }),
@@ -45,7 +49,7 @@ export default function InvoiceReconciliationCard({ result, sites = [] }: Props)
       if (!res.ok || !json.success) {
         throw new Error(json.error || 'Nie udało się zatwierdzić faktury.');
       }
-      setStatusOverride('DIRECT_INVOICE_APPROVED');
+      setStatusOverride(isSubcontractor ? 'SUBCONTRACTOR_SERVICE_APPROVED' : 'DIRECT_INVOICE_APPROVED');
       setApprovedSiteName(siteName);
     } catch (err: any) {
       setApproveError(err?.message || 'Błąd połączenia z serwerem.');
@@ -74,6 +78,18 @@ export default function InvoiceReconciliationCard({ result, sites = [] }: Props)
           bannerClass: 'bg-emerald-50 border-emerald-300 text-emerald-900',
           badgeClass: 'bg-emerald-600 text-white',
         };
+      case 'SUBCONTRACTOR_SERVICE_PENDING':
+        return {
+          label: '👷 Faktura Podwykonawcy (Usługa — nie wymaga dokumentu WZ)',
+          bannerClass: 'bg-indigo-50 border-indigo-300 text-indigo-950',
+          badgeClass: 'bg-indigo-600 text-white',
+        };
+      case 'SUBCONTRACTOR_SERVICE_APPROVED':
+        return {
+          label: '👷✅ Faktura Podwykonawcy zatwierdzona na budowę (bez WZ)',
+          bannerClass: 'bg-emerald-50 border-emerald-300 text-emerald-900',
+          badgeClass: 'bg-emerald-600 text-white',
+        };
       case 'PARTIAL_MATCH':
         return {
           label: '⚠️ Częściowe pokrycie WZ — brakuje części dostaw',
@@ -94,6 +110,11 @@ export default function InvoiceReconciliationCard({ result, sites = [] }: Props)
         };
     }
   })();
+
+  const isSubcontractor =
+    currentStatus === 'SUBCONTRACTOR_SERVICE_PENDING' ||
+    currentStatus === 'SUBCONTRACTOR_SERVICE_APPROVED' ||
+    result.invoice_category === 'SUBCONTRACTOR_SERVICE';
 
   const hasExplicitWzRefs = (result.referenced_wz_numbers?.length || 0) > 0;
 
@@ -146,15 +167,19 @@ export default function InvoiceReconciliationCard({ result, sites = [] }: Props)
         </div>
       )}
 
-      {/* Panel decyzji HITL: gdy brak WZ i brak meldunku kierowcy */}
-      {currentStatus === 'MISSING_WZ_ITEMS' && (
+      {/* Panel decyzji HITL: dla zakupu bezpośredniego bez WZ LUB faktury podwykonawcy */}
+      {(currentStatus === 'MISSING_WZ_ITEMS' || currentStatus === 'SUBCONTRACTOR_SERVICE_PENDING') && (
         <div className="p-4 bg-amber-50 border-b border-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="space-y-1">
             <div className="text-xs font-black text-amber-950">
-              ⚠️ Czy to zakup bezpośredni na fakturę (bez WZ)?
+              {isSubcontractor
+                ? '👷 Faktura usługowa podwykonawcy — przypisz budowę i zatwierdź koszt'
+                : '⚠️ Czy to zakup bezpośredni na fakturę (bez WZ)?'}
             </div>
             <p className="text-[11px] text-amber-900">
-              W bazie nie ma WZ ani meldunku kierowcy dla tej faktury. Jeśli towar został kupiony od razu na fakturę, wybierz budowę i zatwierdź poniżej.
+              {isSubcontractor
+                ? 'System rozpoznał usługę budowlaną / najem / transport. Nie wymaga ona dokumentu WZ.'
+                : 'W bazie nie ma WZ ani meldunku kierowcy dla tej faktury. Jeśli towar został kupiony od razu na fakturę, wybierz budowę i zatwierdź poniżej.'}
             </p>
             {approveError && <p className="text-xs font-bold text-rose-700">❌ {approveError}</p>}
           </div>
@@ -175,18 +200,23 @@ export default function InvoiceReconciliationCard({ result, sites = [] }: Props)
 
             <button
               type="button"
-              onClick={handleApproveDirectInvoice}
+              onClick={() => handleApproveDirectInvoice(isSubcontractor)}
               disabled={isApproving}
               className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs rounded-xl shadow transition cursor-pointer"
             >
-              {isApproving ? 'Zatwierdzanie...' : '✅ Zatwierdź jako zakup bezpośredni (bez WZ)'}
+              {isApproving
+                ? 'Zatwierdzanie...'
+                : isSubcontractor
+                ? '✅ Zatwierdź fakturę usługową'
+                : '✅ Zatwierdź jako zakup bezpośredni (bez WZ)'}
             </button>
           </div>
         </div>
       )}
 
-      {/* Sekcja referencji WZ z faktury */}
-      <div className="p-5 border-b border-slate-100 bg-slate-50/70 space-y-2">
+      {/* Sekcja referencji WZ z faktury (ukryta dla usług podwykonawców) */}
+      {!isSubcontractor && (
+        <div className="p-5 border-b border-slate-100 bg-slate-50/70 space-y-2">
         <div className="text-xs font-extrabold text-slate-700 uppercase tracking-wide">
           {hasExplicitWzRefs
             ? '📋 Lista dokumentów WZ wskazanych na fakturze'
@@ -217,7 +247,8 @@ export default function InvoiceReconciliationCard({ result, sites = [] }: Props)
             System automatycznie sprawdził otwarte dokumenty WZ dostawcy w oknie czasowym oraz meldunki głosowe kierowców („faktura na KSeF”).
           </p>
         )}
-      </div>
+        </div>
+      )}
 
       {/* Tabela pozycji faktury i pokrycia ilościowego */}
       <div className="overflow-x-auto">

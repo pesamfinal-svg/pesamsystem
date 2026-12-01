@@ -1,6 +1,6 @@
 // src/app/api/biuro/reconciled-invoices/route.ts
 //
-// Endpoint do zatwierdzania faktur bezpośrednich (bez WZ) w kolekcji `reconciled_invoices`
+// Endpoint do odczytu, zatwierdzania (bez WZ / podwykonawcy) i usuwania faktur z `reconciled_invoices`
 
 import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
@@ -8,12 +8,38 @@ import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 
 export const runtime = 'nodejs';
 
+export async function GET() {
+  try {
+    const snap = await adminDb
+      .collection('reconciled_invoices')
+      .orderBy('updated_at', 'desc')
+      .limit(100)
+      .get();
+
+    const data = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    return NextResponse.json({ success: true, count: data.length, data });
+  } catch (err: any) {
+    console.error('[API /api/biuro/reconciled-invoices GET] Error:', err);
+    return NextResponse.json(
+      { success: false, count: 0, data: [], error: err?.message || 'Błąd odczytu faktur.' },
+      { status: 500 }
+    );
+  }
+}
+
 export async function PATCH(req: Request) {
   try {
     const body = await req.json();
-    const { invoice_number, approve_direct_invoice, target_site_id, target_site } = body as {
+    const {
+      invoice_number,
+      approve_direct_invoice,
+      approve_subcontractor_invoice,
+      target_site_id,
+      target_site,
+    } = body as {
       invoice_number: string;
       approve_direct_invoice?: boolean;
+      approve_subcontractor_invoice?: boolean;
       target_site_id?: string | null;
       target_site?: string | null;
     };
@@ -27,7 +53,13 @@ export async function PATCH(req: Request) {
       updated_at: new Date().toISOString(),
     };
 
-    if (approve_direct_invoice) {
+    if (approve_subcontractor_invoice) {
+      updates.overall_status = 'SUBCONTRACTOR_SERVICE_APPROVED';
+      updates.invoice_category = 'SUBCONTRACTOR_SERVICE';
+      updates.target_site_id = target_site_id ?? null;
+      updates.target_site = target_site ?? 'Nie przypisano';
+      updates.approved_at = new Date().toISOString();
+    } else if (approve_direct_invoice) {
       updates.overall_status = 'DIRECT_INVOICE_APPROVED';
       updates.approved_as_direct_invoice = true;
       updates.target_site_id = target_site_id ?? null;
@@ -40,21 +72,37 @@ export async function PATCH(req: Request) {
     await BiuroLogger.log({
       run_id: `INV-${cleanInvId}`,
       file_name: invoice_number,
-      step: 'DIRECT_INVOICE_APPROVED',
+      step: approve_subcontractor_invoice ? 'SUBCONTRACTOR_APPROVED' : 'DIRECT_INVOICE_APPROVED',
       level: 'SUCCESS',
-      message: `Zatwierdzono fakturę ${invoice_number} jako zakup bezpośredni (bez WZ) na budowę: ${target_site || 'Nie przypisano'}`,
+      message: approve_subcontractor_invoice
+        ? `Zatwierdzono fakturę usługową podwykonawcy ${invoice_number} na budowę: ${target_site || 'Nie przypisano'}`
+        : `Zatwierdzono fakturę ${invoice_number} jako zakup bezpośredni (bez WZ) na budowę: ${target_site || 'Nie przypisano'}`,
     });
 
     return NextResponse.json({
       success: true,
-      overall_status: 'DIRECT_INVOICE_APPROVED',
+      overall_status: updates.overall_status,
       target_site: updates.target_site,
     });
   } catch (err: any) {
     console.error('[API /api/biuro/reconciled-invoices PATCH] Error:', err);
     return NextResponse.json(
-      { error: err?.message || 'Błąd zatwierdzania faktury bezpośredniej.' },
+      { error: err?.message || 'Błąd zatwierdzania faktury.' },
       { status: 500 }
     );
+  }
+}
+
+export async function DELETE(req: Request) {
+  try {
+    const { searchParams } = new URL(req.url);
+    const id = searchParams.get('id');
+    if (!id) {
+      return NextResponse.json({ error: 'Wymagany parametr: id' }, { status: 400 });
+    }
+    await adminDb.collection('reconciled_invoices').doc(id).delete();
+    return NextResponse.json({ success: true });
+  } catch (err: any) {
+    return NextResponse.json({ error: err?.message || 'Błąd usuwania faktury.' }, { status: 500 });
   }
 }

@@ -35,6 +35,7 @@ export interface CanonicalIngestPayload {
     target_site_hint: string | null; // np. "Kielce Przychodnia" (z nagłówka lub głosu)
     ksef_id?: string | null;         // Numer KSeF faktury (jeśli widnieje)
     referenced_wz_numbers?: string[]; // Numery WZ wskazane na fakturze (np. Lista dokumentów WZ)
+    invoice_category?: 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE' | 'UNKNOWN';
   };
 
   // Surowe pozycje (przed normalizacją w Module 2)

@@ -40,6 +40,7 @@ WAŻNE ZASADY PARSOWANIA TABELI:
 - Liczby: separator dziesiętny to kropka.
 - target_site_hint: szukaj w polach "Opis", "Budowa", "Miejsce dostawy", "Plac budowy" (np. "Kielce Przychodnia").
 - Jeśli dokument jest FAKTURĄ:
+  * invoice_category: sklasyfikuj jako "MATERIAL_PURCHASE" (zakup materiałów/towarów budowlanych, np. płyty, profile, papa, wkręty, beton) LUB "SUBCONTRACTOR_SERVICE" (usługa podwykonawcy, robocizna, montaż, instalacje, prace ziemne, najem sprzętu/rusztowań, transport — bez WZ).
   * ksef_id: wyciągnij "Numer KSeF" jeśli jest w tekście (np. "8722410651-20261117-663B2940000B-1A").
   * referenced_wz_numbers: wyciągnij WSZYSTKIE numery dokumentów WZ wskazane na fakturze (np. z sekcji "Lista dokumentów WZ:", "Dotyczy WZ", np. ["WZT/330/11/2026/DE", "WZT/678/11/2026/DE", "WZT/822/11/2026/DE"]). Jeśli brak, zwróć pustą tablicę [].
 
@@ -77,6 +78,10 @@ ${fullText.slice(0, 15000)}
               required: ['name', 'nip']
             },
             target_site_hint: { type: Type.STRING },
+            invoice_category: {
+              type: Type.STRING,
+              description: 'Dla faktury: MATERIAL_PURCHASE (zakup materiałów) lub SUBCONTRACTOR_SERVICE (usługa podwykonawcy/robocizna/najem)'
+            },
             ksef_id: { type: Type.STRING },
             referenced_wz_numbers: {
               type: Type.ARRAY,
@@ -149,6 +154,7 @@ ${fullText.slice(0, 15000)}
           nip: rawJson.buyer?.nip?.replace(/\D/g, '') || null
         },
         target_site_hint: rawJson.target_site_hint || null,
+        invoice_category: rawJson.invoice_category || 'MATERIAL_PURCHASE',
         ksef_id: rawJson.ksef_id || null,
         referenced_wz_numbers: Array.isArray(rawJson.referenced_wz_numbers)
           ? rawJson.referenced_wz_numbers.map((s: any) => String(s).trim()).filter(Boolean)

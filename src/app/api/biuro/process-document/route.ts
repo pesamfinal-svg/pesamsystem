@@ -175,105 +175,179 @@ export async function POST(req: Request) {
       const invStart = performance.now();
       const sanitizedNip = (finalPayload.document.seller?.nip || '').replace(/\D/g, '');
       const invoiceNumber = finalPayload.document.number || `FV-${Date.now()}`;
+      const cleanInvId = invoiceNumber.replace(/[^A-Za-z0-9]/g, '_');
+      const invoiceCategory = finalPayload.document.invoice_category || 'MATERIAL_PURCHASE';
 
-      let policy = DEFAULT_BIURO_MATCHING_POLICY;
-      try {
-        const policySnap = await adminDb.doc('settings/biuro_matching_policy').get();
-        if (policySnap.exists) policy = policySnap.data() as BiuroMatchingPolicy;
-      } catch {
-        // fallback to default
-      }
+      if (invoiceCategory === 'SUBCONTRACTOR_SERVICE') {
+        // Faktura usługowa podwykonawcy — nie wymaga WZ
+        let matchedSiteId: string | null = null;
+        let matchedSiteName: string | null = finalPayload.document.target_site_hint || null;
+        if (matchedSiteName) {
+          try {
+            const sitesSnap = await adminDb.collection('sites').get();
+            const hintTokens = matchedSiteName.toUpperCase().split(/[\s,/-]+/).filter(t => t.length > 2);
+            let bestScore = 0;
+            for (const sDoc of sitesSnap.docs) {
+              const sData = sDoc.data() as any;
+              const siteText = `${sData.name || ''} ${sData.location || ''}`.toUpperCase();
+              const score = hintTokens.filter(t => siteText.includes(t)).length;
+              if (score > bestScore) {
+                bestScore = score;
+                matchedSiteId = sDoc.id;
+                matchedSiteName = sData.name || sData.location;
+              }
+            }
+          } catch {
+            // ignore
+          }
+        }
 
-      let openDeliveries: ReconciledDelivery[] = [];
-      if (sanitizedNip) {
-        const delSnap = await adminDb
-          .collection('reconciled_deliveries')
-          .where('parties.vendor.nip', '==', sanitizedNip)
-          .limit(100)
-          .get();
-        openDeliveries = delSnap.docs.map(d => d.data() as ReconciledDelivery);
-      }
-
-      let driverNotes: DriverNoteCandidate[] = [];
-      try {
-        const notesSnap = await adminDb.collection('driver_wz_notes').limit(50).get();
-        driverNotes = notesSnap.docs.map(d => ({
-          id: d.id,
-          ...(d.data() as Omit<DriverNoteCandidate, 'id'>),
-        }));
-      } catch {
-        // ignore
-      }
-
-      invoiceReconciliation = KSeFReconciler.reconcileInvoice({
-        ksefInvoice: {
+        invoiceReconciliation = {
           invoice_number: invoiceNumber,
           invoice_date: finalPayload.document.issue_date || new Date().toISOString().slice(0, 10),
           vendor_nip: sanitizedNip,
           vendor_name: finalPayload.document.seller?.name || undefined,
           ksef_id: finalPayload.document.ksef_id || null,
-          referenced_wz_numbers: finalPayload.document.referenced_wz_numbers || [],
-          items: finalPayload.items.map(it => ({
-            name: it.raw_name,
-            quantity: it.quantity,
-            unit: it.raw_unit,
-            unit_price_net: it.unit_price_net ?? 0,
-            total_net: it.total_net ?? 0,
-            vat_rate: it.vat_rate ?? undefined,
+          invoice_category: 'SUBCONTRACTOR_SERVICE',
+          item_matches: finalPayload.items.map(it => ({
+            ksef_item_name: it.raw_name,
+            ksef_quantity: it.quantity,
+            ksef_unit: it.raw_unit,
+            ksef_price_net: it.unit_price_net ?? 0,
+            ksef_total_net: it.total_net ?? 0,
+            matched_quantity_total: it.quantity,
+            missing_quantity: 0,
+            matched_deliveries: [],
+            match_track: 'RAW',
+            wz_price_net: null,
+            variance_pct: null,
+            variance_amount: null,
+            status: 'AUTO_APPROVED',
+            alert_reason: 'Usługa podwykonawcy — nie wymaga dokumentu WZ.',
           })),
-          total_net: finalPayload.totals?.total_net ?? 0,
-        },
-        deliveries: openDeliveries,
-        driverNotes,
-        policy,
-      });
+          total_net_ksef: finalPayload.totals?.total_net ?? 0,
+          total_net_wz_matched: 0,
+          overall_status: 'SUBCONTRACTOR_SERVICE_PENDING',
+          target_site: matchedSiteName,
+          target_site_id: matchedSiteId,
+        };
 
-      const cleanInvId = invoiceNumber.replace(/[^A-Za-z0-9]/g, '_');
-      await adminDb.collection('reconciled_invoices').doc(cleanInvId).set(
-        {
-          ...invoiceReconciliation,
-          updated_at: new Date().toISOString(),
-        },
-        { merge: true }
-      );
-
-      if (
-        invoiceReconciliation.overall_status === 'FULLY_MATCHED' ||
-        invoiceReconciliation.overall_status === 'PRICE_DISCREPANCY'
-      ) {
-        const matchedIds = new Set<string>();
-        for (const item of invoiceReconciliation.item_matches) {
-          for (const ref of item.matched_deliveries || []) {
-            matchedIds.add(ref.reconciliation_id);
-          }
-        }
-        await Promise.all(
-          Array.from(matchedIds).map(id =>
-            adminDb.collection('reconciled_deliveries').doc(id).update({
-              'financial_summary.ksef_matched_invoice_no': invoiceNumber,
-            })
-          )
+        await adminDb.collection('reconciled_invoices').doc(cleanInvId).set(
+          {
+            ...invoiceReconciliation,
+            updated_at: new Date().toISOString(),
+          },
+          { merge: true }
         );
-      }
 
-      await BiuroLogger.log({
-        run_id: runId,
-        file_name: fileNameForLog,
-        step: 'INVOICE_RECONCILE',
-        level: invoiceReconciliation.overall_status === 'FULLY_MATCHED' ? 'SUCCESS' : 'WARN',
-        duration_ms: Math.round(performance.now() - invStart),
-        message: `Rozliczono fakturę ${invoiceNumber}: ${invoiceReconciliation.overall_status} (otwartych WZ dostawcy: ${openDeliveries.length})`,
-        details: [
-          invoiceReconciliation.referenced_wz_numbers?.length
-            ? `Wskazane WZ na fakturze: ${invoiceReconciliation.referenced_wz_numbers.join(', ')}`
-            : 'Brak jawnych numerów WZ na fakturze — użyto agregacji ilościowej FIFO.',
-          invoiceReconciliation.missing_wz_numbers?.length
-            ? `Brakujące WZ w bazie: ${invoiceReconciliation.missing_wz_numbers.join(', ')}`
-            : '',
-        ]
-          .filter(Boolean)
-          .join('\n'),
-      });
+        await BiuroLogger.log({
+          run_id: runId,
+          file_name: fileNameForLog,
+          step: 'SUBCONTRACTOR_INVOICE',
+          level: 'INFO',
+          duration_ms: Math.round(performance.now() - invStart),
+          message: `Rozpoznano fakturę usługową podwykonawcy ${invoiceNumber} (nie wymaga WZ). Budowa: ${matchedSiteName || 'Do przypisania'}`,
+        });
+      } else {
+        let policy = DEFAULT_BIURO_MATCHING_POLICY;
+        try {
+          const policySnap = await adminDb.doc('settings/biuro_matching_policy').get();
+          if (policySnap.exists) policy = policySnap.data() as BiuroMatchingPolicy;
+        } catch {
+          // fallback to default
+        }
+
+        let openDeliveries: ReconciledDelivery[] = [];
+        if (sanitizedNip) {
+          const delSnap = await adminDb
+            .collection('reconciled_deliveries')
+            .where('parties.vendor.nip', '==', sanitizedNip)
+            .limit(100)
+            .get();
+          openDeliveries = delSnap.docs.map(d => d.data() as ReconciledDelivery);
+        }
+
+        let driverNotes: DriverNoteCandidate[] = [];
+        try {
+          const notesSnap = await adminDb.collection('driver_wz_notes').limit(50).get();
+          driverNotes = notesSnap.docs.map(d => ({
+            id: d.id,
+            ...(d.data() as Omit<DriverNoteCandidate, 'id'>),
+          }));
+        } catch {
+          // ignore
+        }
+
+        invoiceReconciliation = KSeFReconciler.reconcileInvoice({
+          ksefInvoice: {
+            invoice_number: invoiceNumber,
+            invoice_date: finalPayload.document.issue_date || new Date().toISOString().slice(0, 10),
+            vendor_nip: sanitizedNip,
+            vendor_name: finalPayload.document.seller?.name || undefined,
+            ksef_id: finalPayload.document.ksef_id || null,
+            referenced_wz_numbers: finalPayload.document.referenced_wz_numbers || [],
+            items: finalPayload.items.map(it => ({
+              name: it.raw_name,
+              quantity: it.quantity,
+              unit: it.raw_unit,
+              unit_price_net: it.unit_price_net ?? 0,
+              total_net: it.total_net ?? 0,
+              vat_rate: it.vat_rate ?? undefined,
+            })),
+            total_net: finalPayload.totals?.total_net ?? 0,
+          },
+          deliveries: openDeliveries,
+          driverNotes,
+          policy,
+        });
+        invoiceReconciliation.invoice_category = 'MATERIAL_PURCHASE';
+
+        await adminDb.collection('reconciled_invoices').doc(cleanInvId).set(
+          {
+            ...invoiceReconciliation,
+            updated_at: new Date().toISOString(),
+          },
+          { merge: true }
+        );
+
+        if (
+          invoiceReconciliation.overall_status === 'FULLY_MATCHED' ||
+          invoiceReconciliation.overall_status === 'PRICE_DISCREPANCY'
+        ) {
+          const matchedIds = new Set<string>();
+          for (const item of invoiceReconciliation.item_matches) {
+            for (const ref of item.matched_deliveries || []) {
+              matchedIds.add(ref.reconciliation_id);
+            }
+          }
+          await Promise.all(
+            Array.from(matchedIds).map(id =>
+              adminDb.collection('reconciled_deliveries').doc(id).update({
+                'financial_summary.ksef_matched_invoice_no': invoiceNumber,
+              })
+            )
+          );
+        }
+
+        await BiuroLogger.log({
+          run_id: runId,
+          file_name: fileNameForLog,
+          step: 'INVOICE_RECONCILE',
+          level: invoiceReconciliation.overall_status === 'FULLY_MATCHED' || invoiceReconciliation.overall_status === 'DIRECT_INVOICE_VOICE_CONFIRMED' ? 'SUCCESS' : 'WARN',
+          duration_ms: Math.round(performance.now() - invStart),
+          message: `Rozliczono fakturę ${invoiceNumber}: ${invoiceReconciliation.overall_status} (otwartych WZ dostawcy: ${openDeliveries.length})`,
+          details: [
+            invoiceReconciliation.referenced_wz_numbers?.length
+              ? `Wskazane WZ na fakturze: ${invoiceReconciliation.referenced_wz_numbers.join(', ')}`
+              : 'Brak jawnych numerów WZ na fakturze — użyto agregacji ilościowej FIFO / meldunków kierowcy.',
+            invoiceReconciliation.missing_wz_numbers?.length
+              ? `Brakujące WZ w bazie: ${invoiceReconciliation.missing_wz_numbers.join(', ')}`
+              : '',
+          ]
+            .filter(Boolean)
+            .join('\n'),
+        });
+      }
     } else {
       const m2Start = performance.now();
       try {

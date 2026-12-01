@@ -1,7 +1,7 @@
 // src/components/biuro/AgentObservabilityConsole.tsx
 'use client';
 
-import { useState } from 'react';
+import { useState, useEffect } from 'react';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { ReconciledDelivery, ReconciledItem } from '@/types/biuro/reconciledDelivery.types';
 import { DeterministicMathEngine } from '@/lib/biuro/normalization/deterministic-math.engine';
@@ -32,6 +32,13 @@ export default function AgentObservabilityConsole({
   const [isApprovingHitl, setIsApprovingHitl] = useState(false);
   const [hitlApproved, setHitlApproved] = useState(false);
   const [hitlApproveError, setHitlApproveError] = useState<string | null>(null);
+
+  useEffect(() => {
+    setHitlApproved(false);
+    setIsApprovingHitl(false);
+    setHitlApproveError(null);
+    setHitlAction(null);
+  }, [payload.meta.ingest_id, reconciledDelivery?.reconciliation_id]);
 
   const currentStatus = hitlApproved
     ? 'AUTO_RECONCILED'

@@ -8,12 +8,13 @@ import AgentObservabilityConsole from '@/components/biuro/AgentObservabilityCons
 import BiuroSettingsPanel from '@/components/biuro/BiuroSettingsPanel';
 import BiuroLogsPanel from '@/components/biuro/BiuroLogsPanel';
 import InvoiceReconciliationCard from '@/components/biuro/InvoiceReconciliationCard';
+import BiuroInvoicesPanel, { SavedInvoiceRecord } from '@/components/biuro/BiuroInvoicesPanel';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { sanitizePolishErpArtifacts } from '@/lib/pdf/pdf-fast-extractor';
 
-type MainTab = 'ingest_lab' | 'saved_wz' | 'vendors' | 'materials_catalog' | 'settings' | 'architecture' | 'logs';
+type MainTab = 'ingest_lab' | 'saved_wz' | 'invoices' | 'vendors' | 'materials_catalog' | 'settings' | 'architecture' | 'logs';
 
 interface SiteOption {
   id: string;
@@ -40,6 +41,7 @@ export default function BiuroPage() {
 
   // Rzeczywiste dane z Firestore (bez sztucznych baz)
   const [savedDeliveries, setSavedDeliveries] = useState<ReconciledDelivery[]>([]);
+  const [savedInvoices, setSavedInvoices] = useState<SavedInvoiceRecord[]>([]);
   const [expandedWzId, setExpandedWzId] = useState<string | null>(null);
   const [sites, setSites] = useState<SiteOption[]>([]);
   const [vendors, setVendors] = useState<Array<{ nip: string; name?: string }>>([]);
@@ -70,6 +72,20 @@ export default function BiuroPage() {
       }
     } catch {
       setSavedDeliveries([]);
+    }
+
+    // 1b. Zapisane Faktury (z WZ / bez WZ / Podwykonawcy)
+    try {
+      const resInv = await fetch('/api/biuro/reconciled-invoices');
+      const txtInv = await resInv.text();
+      if (txtInv.startsWith('{')) {
+        const jsonInv = JSON.parse(txtInv);
+        if (jsonInv.success && Array.isArray(jsonInv.data)) {
+          setSavedInvoices(jsonInv.data);
+        }
+      }
+    } catch {
+      setSavedInvoices([]);
     }
 
     // 2. Baza Dostawców & Dialektów
@@ -202,6 +218,23 @@ export default function BiuroPage() {
       }
     } catch (err) {
       console.error('Błąd podczas usuwania WZ:', err);
+    }
+  };
+
+  // Szybkie zatwierdzenie WZ w tabeli 2. Zapisane WZ & Dostawy
+  const handleApproveWzQuick = async (reconciliationId: string, e: React.MouseEvent) => {
+    e.stopPropagation();
+    try {
+      const res = await fetch('/api/biuro/reconciled-deliveries', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reconciliation_id: reconciliationId, approve_hitl: true }),
+      });
+      if (res.ok) {
+        await loadAppData();
+      }
+    } catch (err) {
+      console.error('Błąd podczas zatwierdzania WZ:', err);
     }
   };
 
@@ -346,6 +379,18 @@ export default function BiuroPage() {
         </button>
 
         <button
+          onClick={() => setActiveTab('invoices')}
+          className={`px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer ${
+            activeTab === 'invoices'
+              ? 'bg-emerald-600 text-white shadow-sm'
+              : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
+          }`}
+        >
+          <span>🧾</span>
+          <span>Faktury: Z WZ / Bez WZ / Podwykonawcy ({savedInvoices.length})</span>
+        </button>
+
+        <button
           onClick={() => setActiveTab('vendors')}
           className={`px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer ${
             activeTab === 'vendors'
@@ -484,6 +529,7 @@ export default function BiuroPage() {
 
           {currentPayload && !currentInvoiceReconciliation && (
             <AgentObservabilityConsole
+              key={currentPayload.meta.ingest_id}
               payload={currentPayload}
               reconciledDelivery={currentReconciled}
               a2aMeta={a2aMeta}
@@ -604,15 +650,24 @@ export default function BiuroPage() {
                                 <span className="text-slate-400 italic">— Oczekuje na FV</span>
                               )}
                             </td>
-                            <td className="p-3 text-center font-mono">
+                            <td className="p-3 text-center font-mono" onClick={(e) => e.stopPropagation()}>
                               {isSigned ? (
                                 <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded text-[10px] font-bold">
                                   ✍️ Podpisano
                                 </span>
                               ) : (
-                                <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded text-[10px] font-bold">
-                                  ⏳ Brak podpisu
-                                </span>
+                                <div className="flex flex-col items-center gap-1">
+                                  <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded text-[10px] font-bold">
+                                    ⏳ Brak podpisu
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={(e) => handleApproveWzQuick(del.reconciliation_id, e)}
+                                    className="px-2 py-0.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[10px] font-bold cursor-pointer transition"
+                                  >
+                                    ✅ Zatwierdź
+                                  </button>
+                                </div>
                               )}
                             </td>
                             <td className="p-3 text-center">
@@ -695,6 +750,15 @@ export default function BiuroPage() {
             )}
           </div>
         </div>
+      )}
+
+      {/* ── WIDOK 2B: FAKTURY (Z WZ / BEZ WZ / PODWYKONAWCY) ── */}
+      {activeTab === 'invoices' && (
+        <BiuroInvoicesPanel
+          invoices={savedInvoices}
+          sites={sites}
+          onRefresh={loadAppData}
+        />
       )}
 
       {/* ── WIDOK 3: BAZA DOSTAWCÓW & DIALEKTÓW PER NIP (CZYSTA BAZA) ── */}
