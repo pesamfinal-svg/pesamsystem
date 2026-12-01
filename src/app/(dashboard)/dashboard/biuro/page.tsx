@@ -7,8 +7,9 @@ import { db } from '@/lib/firebase/config';
 import AgentObservabilityConsole from '@/components/biuro/AgentObservabilityConsole';
 import BiuroSettingsPanel from '@/components/biuro/BiuroSettingsPanel';
 import BiuroLogsPanel from '@/components/biuro/BiuroLogsPanel';
+import InvoiceReconciliationCard from '@/components/biuro/InvoiceReconciliationCard';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
-import type { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
+import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { sanitizePolishErpArtifacts } from '@/lib/pdf/pdf-fast-extractor';
 
@@ -29,6 +30,7 @@ export default function BiuroPage() {
   const [uploadError, setUploadError] = useState<string | null>(null);
   const [currentPayload, setCurrentPayload] = useState<CanonicalIngestPayload | null>(null);
   const [currentReconciled, setCurrentReconciled] = useState<ReconciledDelivery | null>(null);
+  const [currentInvoiceReconciliation, setCurrentInvoiceReconciliation] = useState<KSeFMatchResult | null>(null);
   const [a2aMeta, setA2aMeta] = useState<any>(null);
   const [selectedFileName, setSelectedFileName] = useState<string | null>(null);
 
@@ -154,6 +156,7 @@ export default function BiuroPage() {
 
       setCurrentPayload(payload);
       setCurrentReconciled(json.reconciled_delivery || null);
+      setCurrentInvoiceReconciliation(json.invoice_reconciliation || null);
       setA2aMeta(json.a2a_meta);
 
       // Odśwież dane z Firestore (zapisane WZ oraz nowo nauczone reguły dostawców)
@@ -475,7 +478,11 @@ export default function BiuroPage() {
             </div>
           </div>
 
-          {currentPayload && (
+          {currentInvoiceReconciliation && (
+            <InvoiceReconciliationCard result={currentInvoiceReconciliation} />
+          )}
+
+          {currentPayload && !currentInvoiceReconciliation && (
             <AgentObservabilityConsole
               payload={currentPayload}
               reconciledDelivery={currentReconciled}

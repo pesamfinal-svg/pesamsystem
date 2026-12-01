@@ -22,8 +22,11 @@ import { VisionWorkerAgent } from '@/lib/biuro/ingestion/workers/vision.agent';
 import { AudioWorkerAgent } from '@/lib/biuro/ingestion/workers/audio.agent';
 import { GatekeeperAgent } from '@/lib/biuro/ingestion/gatekeeper.agent';
 import { Module2Orchestrator } from '@/lib/biuro/normalization/module2-orchestrator';
+import { KSeFReconciler } from '@/lib/biuro/normalization/ksef-reconciler';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
-import { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
+import { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
+import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
+import { adminDb } from '@/lib/firebase/admin';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 
 export const runtime = 'nodejs';
@@ -164,38 +167,133 @@ export async function POST(req: Request) {
       }
     }
 
-    // ── KROK 5-10: NATYCHMIASTOWA AUTOMATYCZNA ORKIESTRACJA MODUŁU 2 ─────────
+    // ── KROK 5-10: ROZLICZENIE FAKTURY (N-do-1) LUB ORKIESTRACJA WZ (MODUŁ 2) ──
     let reconciledDelivery: ReconciledDelivery | null = null;
-    const m2Start = performance.now();
-    try {
-      reconciledDelivery = await Module2Orchestrator.process({
-        canonicalPayload: finalPayload,
-        driverAudioNote: driverNoteText ? {
-          text: driverNoteText,
-          driverName: undefined,
-        } : undefined,
-        persistToFirestore: true,
+    let invoiceReconciliation: KSeFMatchResult | null = null;
+
+    if (finalPayload.document?.type === 'FAKTURA') {
+      const invStart = performance.now();
+      const sanitizedNip = (finalPayload.document.seller?.nip || '').replace(/\D/g, '');
+      const invoiceNumber = finalPayload.document.number || `FV-${Date.now()}`;
+
+      let policy = DEFAULT_BIURO_MATCHING_POLICY;
+      try {
+        const policySnap = await adminDb.doc('settings/biuro_matching_policy').get();
+        if (policySnap.exists) policy = policySnap.data() as BiuroMatchingPolicy;
+      } catch {
+        // fallback to default
+      }
+
+      let openDeliveries: ReconciledDelivery[] = [];
+      if (sanitizedNip) {
+        const delSnap = await adminDb
+          .collection('reconciled_deliveries')
+          .where('parties.vendor.nip', '==', sanitizedNip)
+          .limit(100)
+          .get();
+        openDeliveries = delSnap.docs.map(d => d.data() as ReconciledDelivery);
+      }
+
+      invoiceReconciliation = KSeFReconciler.reconcileInvoice({
+        ksefInvoice: {
+          invoice_number: invoiceNumber,
+          invoice_date: finalPayload.document.issue_date || new Date().toISOString().slice(0, 10),
+          vendor_nip: sanitizedNip,
+          vendor_name: finalPayload.document.seller?.name || undefined,
+          ksef_id: finalPayload.document.ksef_id || null,
+          referenced_wz_numbers: finalPayload.document.referenced_wz_numbers || [],
+          items: finalPayload.items.map(it => ({
+            name: it.raw_name,
+            quantity: it.quantity,
+            unit: it.raw_unit,
+            unit_price_net: it.unit_price_net ?? 0,
+            total_net: it.total_net ?? 0,
+            vat_rate: it.vat_rate ?? undefined,
+          })),
+          total_net: finalPayload.totals?.total_net ?? 0,
+        },
+        deliveries: openDeliveries,
+        policy,
       });
+
+      const cleanInvId = invoiceNumber.replace(/[^A-Za-z0-9]/g, '_');
+      await adminDb.collection('reconciled_invoices').doc(cleanInvId).set(
+        {
+          ...invoiceReconciliation,
+          updated_at: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+
+      if (
+        invoiceReconciliation.overall_status === 'FULLY_MATCHED' ||
+        invoiceReconciliation.overall_status === 'PRICE_DISCREPANCY'
+      ) {
+        const matchedIds = new Set<string>();
+        for (const item of invoiceReconciliation.item_matches) {
+          for (const ref of item.matched_deliveries || []) {
+            matchedIds.add(ref.reconciliation_id);
+          }
+        }
+        await Promise.all(
+          Array.from(matchedIds).map(id =>
+            adminDb.collection('reconciled_deliveries').doc(id).update({
+              'financial_summary.ksef_matched_invoice_no': invoiceNumber,
+            })
+          )
+        );
+      }
 
       await BiuroLogger.log({
         run_id: runId,
         file_name: fileNameForLog,
-        step: 'MODULE2',
-        level: 'SUCCESS',
-        duration_ms: Math.round(performance.now() - m2Start),
-        message: `Zakończono (${reconciledDelivery.metadata.status}), budowa: ${reconciledDelivery.parties.target_site}, ID: ${reconciledDelivery.reconciliation_id}`,
-        details: reconciledDelivery.driver_audit?.verdict_reason,
+        step: 'INVOICE_RECONCILE',
+        level: invoiceReconciliation.overall_status === 'FULLY_MATCHED' ? 'SUCCESS' : 'WARN',
+        duration_ms: Math.round(performance.now() - invStart),
+        message: `Rozliczono fakturę ${invoiceNumber}: ${invoiceReconciliation.overall_status} (otwartych WZ dostawcy: ${openDeliveries.length})`,
+        details: [
+          invoiceReconciliation.referenced_wz_numbers?.length
+            ? `Wskazane WZ na fakturze: ${invoiceReconciliation.referenced_wz_numbers.join(', ')}`
+            : 'Brak jawnych numerów WZ na fakturze — użyto agregacji ilościowej FIFO.',
+          invoiceReconciliation.missing_wz_numbers?.length
+            ? `Brakujące WZ w bazie: ${invoiceReconciliation.missing_wz_numbers.join(', ')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
       });
-    } catch (m2Error: any) {
-      console.warn('[Process-Document] Module 2 Orchestrator non-fatal warning:', m2Error);
-      await BiuroLogger.log({
-        run_id: runId,
-        file_name: fileNameForLog,
-        step: 'MODULE2',
-        level: 'WARN',
-        duration_ms: Math.round(performance.now() - m2Start),
-        message: `Ostrzeżenie Modułu 2: ${m2Error?.message || String(m2Error)}`,
-      });
+    } else {
+      const m2Start = performance.now();
+      try {
+        reconciledDelivery = await Module2Orchestrator.process({
+          canonicalPayload: finalPayload,
+          driverAudioNote: driverNoteText ? {
+            text: driverNoteText,
+            driverName: undefined,
+          } : undefined,
+          persistToFirestore: true,
+        });
+
+        await BiuroLogger.log({
+          run_id: runId,
+          file_name: fileNameForLog,
+          step: 'MODULE2',
+          level: 'SUCCESS',
+          duration_ms: Math.round(performance.now() - m2Start),
+          message: `Zakończono (${reconciledDelivery.metadata.status}), budowa: ${reconciledDelivery.parties.target_site}, ID: ${reconciledDelivery.reconciliation_id}`,
+          details: reconciledDelivery.driver_audit?.verdict_reason,
+        });
+      } catch (m2Error: any) {
+        console.warn('[Process-Document] Module 2 Orchestrator non-fatal warning:', m2Error);
+        await BiuroLogger.log({
+          run_id: runId,
+          file_name: fileNameForLog,
+          step: 'MODULE2',
+          level: 'WARN',
+          duration_ms: Math.round(performance.now() - m2Start),
+          message: `Ostrzeżenie Modułu 2: ${m2Error?.message || String(m2Error)}`,
+        });
+      }
     }
 
     return NextResponse.json({
@@ -203,10 +301,15 @@ export async function POST(req: Request) {
       run_id: runId,
       data: finalPayload,
       reconciled_delivery: reconciledDelivery,
+      invoice_reconciliation: invoiceReconciliation,
       a2a_meta: {
         route_decision: routeDecision,
         gatekeeper_verdict: gatekeeperVerdict,
-        module2_status: reconciledDelivery ? reconciledDelivery.metadata.status : 'SKIPPED',
+        module2_status: invoiceReconciliation
+          ? invoiceReconciliation.overall_status
+          : reconciledDelivery
+          ? reconciledDelivery.metadata.status
+          : 'SKIPPED',
         driver_audit: reconciledDelivery ? reconciledDelivery.driver_audit : null,
       }
     });

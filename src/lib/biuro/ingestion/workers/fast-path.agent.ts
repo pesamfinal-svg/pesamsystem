@@ -39,6 +39,9 @@ WAŻNE ZASADY PARSOWANIA TABELI:
 - NIP: same cyfry bez kresek (np. "8722410651").
 - Liczby: separator dziesiętny to kropka.
 - target_site_hint: szukaj w polach "Opis", "Budowa", "Miejsce dostawy", "Plac budowy" (np. "Kielce Przychodnia").
+- Jeśli dokument jest FAKTURĄ:
+  * ksef_id: wyciągnij "Numer KSeF" jeśli jest w tekście (np. "8722410651-20261117-663B2940000B-1A").
+  * referenced_wz_numbers: wyciągnij WSZYSTKIE numery dokumentów WZ wskazane na fakturze (np. z sekcji "Lista dokumentów WZ:", "Dotyczy WZ", np. ["WZT/330/11/2026/DE", "WZT/678/11/2026/DE", "WZT/822/11/2026/DE"]). Jeśli brak, zwróć pustą tablicę [].
 
 TEKST DOKUMENTU:
 ---
@@ -74,6 +77,12 @@ ${fullText.slice(0, 15000)}
               required: ['name', 'nip']
             },
             target_site_hint: { type: Type.STRING },
+            ksef_id: { type: Type.STRING },
+            referenced_wz_numbers: {
+              type: Type.ARRAY,
+              items: { type: Type.STRING },
+              description: 'Lista numerów WZ powiązanych z fakturą (np. z sekcji Lista dokumentów WZ)'
+            },
             items: {
               type: Type.ARRAY,
               items: {
@@ -139,7 +148,11 @@ ${fullText.slice(0, 15000)}
           name: sanitizePolishErpArtifacts(rawJson.buyer?.name || 'PESAM SPÓŁKA Z O.O. SP. K.'),
           nip: rawJson.buyer?.nip?.replace(/\D/g, '') || null
         },
-        target_site_hint: rawJson.target_site_hint || null
+        target_site_hint: rawJson.target_site_hint || null,
+        ksef_id: rawJson.ksef_id || null,
+        referenced_wz_numbers: Array.isArray(rawJson.referenced_wz_numbers)
+          ? rawJson.referenced_wz_numbers.map((s: any) => String(s).trim()).filter(Boolean)
+          : [],
       },
       items: (rawJson.items || []).map((it: any, idx: number) => ({
         lp: it.lp || idx + 1,

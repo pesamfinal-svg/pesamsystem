@@ -104,10 +104,24 @@ export interface ReconciledDelivery {
   financial_summary: FinancialSummary;
 }
 
+export interface KSeFMatchedDeliveryRef {
+  reconciliation_id: string;
+  wz_number: string;
+  lp: number;
+  quantity: number;
+  unit_price_net: number;
+  match_track: 'RAW' | 'NORMALIZED';
+}
+
 export interface KSeFMatchResult {
   invoice_number: string;
   invoice_date: string;
   vendor_nip: string;
+  vendor_name?: string;
+  ksef_id?: string | null;
+  referenced_wz_numbers?: string[];
+  found_wz_numbers?: string[];
+  missing_wz_numbers?: string[];
   item_matches: Array<{
     ksef_item_name: string;
     ksef_quantity: number;
@@ -116,14 +130,17 @@ export interface KSeFMatchResult {
     ksef_total_net: number;
     matched_reconciled_id?: string;
     matched_lp?: number;
+    matched_quantity_total: number;
+    missing_quantity: number;
+    matched_deliveries: KSeFMatchedDeliveryRef[];
     match_track: 'RAW' | 'NORMALIZED' | 'UNMATCHED';
     wz_price_net: number | null;
     variance_pct: number | null;
     variance_amount: number | null;
-    status: 'AUTO_APPROVED' | 'HITL_PRICE_ALERT' | 'UNMATCHED';
+    status: 'AUTO_APPROVED' | 'PARTIAL_MATCH' | 'HITL_PRICE_ALERT' | 'UNMATCHED';
     alert_reason?: string;
   }>;
   total_net_ksef: number;
   total_net_wz_matched: number;
-  overall_status: 'FULLY_MATCHED' | 'PRICE_DISCREPANCY' | 'MISSING_WZ_ITEMS';
+  overall_status: 'FULLY_MATCHED' | 'PARTIAL_MATCH' | 'PRICE_DISCREPANCY' | 'MISSING_WZ_ITEMS';
 }
