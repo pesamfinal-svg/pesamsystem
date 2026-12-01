@@ -35,6 +35,19 @@ export interface KSeFInvoiceInput {
   total_net: number;
 }
 
+export interface DriverNoteCandidate {
+  id: string;
+  wz_ref?: string;
+  purchase_mode?: 'DIRECT_KSEF' | 'WZ_DELIVERY' | string;
+  raw_text: string;
+  vendor_hint?: string | null;
+  site_hint?: string | null;
+  site_id?: string | null;
+  driver_name?: string;
+  created_at_iso?: string;
+  items?: Array<{ name: string; quantity: number; unit: string }>;
+}
+
 function normalizeDocRef(val: string): string {
   return (val || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
 }
@@ -81,9 +94,10 @@ export class KSeFReconciler {
   static reconcileInvoice(params: {
     ksefInvoice: KSeFInvoiceInput;
     deliveries: ReconciledDelivery[];
+    driverNotes?: DriverNoteCandidate[];
     policy?: BiuroMatchingPolicy;
   }): KSeFMatchResult {
-    const { ksefInvoice, deliveries, policy = DEFAULT_BIURO_MATCHING_POLICY } = params;
+    const { ksefInvoice, deliveries, driverNotes = [], policy = DEFAULT_BIURO_MATCHING_POLICY } = params;
     const maxVariance = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 5.0;
     const autoDiscounts = policy.ksef_reconciliation_rules?.auto_approve_discounts ?? true;
     const dateWindowDays = policy.ksef_reconciliation_rules?.date_window_tolerance_days ?? 35;
@@ -282,8 +296,27 @@ export class KSeFReconciler {
     }
 
     let overallStatus: KSeFMatchResult['overall_status'] = 'FULLY_MATCHED';
+    let matchedDriverNote: KSeFMatchResult['matched_driver_note'];
+    let targetSite: string | null = null;
+    let targetSiteId: string | null = null;
+
     if (matchedItemsCount === 0 && unmatchedItemsCount > 0) {
-      overallStatus = 'MISSING_WZ_ITEMS';
+      // Brak WZ w bazie — sprawdź czy kierowca zostawił meldunek „zakup bezpośredni / faktura na KSeF”
+      const matchedNote = this.findMatchingDriverNote(ksefInvoice, driverNotes, dateWindowDays);
+      if (matchedNote) {
+        overallStatus = 'DIRECT_INVOICE_VOICE_CONFIRMED';
+        matchedDriverNote = {
+          note_id: matchedNote.id,
+          driver_name: matchedNote.driver_name || 'Kierowca',
+          raw_text: matchedNote.raw_text,
+          site_hint: matchedNote.site_hint || null,
+          vendor_hint: matchedNote.vendor_hint || null,
+        };
+        targetSite = matchedNote.site_hint || null;
+        targetSiteId = matchedNote.site_id || null;
+      } else {
+        overallStatus = 'MISSING_WZ_ITEMS';
+      }
     } else if (hasPriceAlert) {
       overallStatus = 'PRICE_DISCREPANCY';
     } else if (hasPartial || unmatchedItemsCount > 0 || missingWzNumbers.length > 0) {
@@ -303,6 +336,45 @@ export class KSeFReconciler {
       total_net_ksef: ksefInvoice.total_net,
       total_net_wz_matched: matchedTotalNet,
       overall_status: overallStatus,
+      matched_driver_note: matchedDriverNote,
+      target_site: targetSite,
+      target_site_id: targetSiteId,
     };
+  }
+
+  /**
+   * Szuka meldunku kierowcy typu „kupiłem w punkcie A na budowę X, faktura na KSeF”
+   */
+  private static findMatchingDriverNote(
+    invoice: KSeFInvoiceInput,
+    driverNotes: DriverNoteCandidate[],
+    dateWindowDays: number
+  ): DriverNoteCandidate | null {
+    if (!driverNotes || driverNotes.length === 0) return null;
+    const vendorUpper = (invoice.vendor_name || '').toUpperCase();
+
+    for (const note of driverNotes) {
+      const isDirectKsef =
+        note.purchase_mode === 'DIRECT_KSEF' ||
+        note.wz_ref === 'DIRECT_KSEF' ||
+        /ksef|na\s+faktur/i.test(note.raw_text || '');
+      if (!isDirectKsef) continue;
+
+      if (!isWithinDateWindow(note.created_at_iso, invoice.invoice_date, dateWindowDays)) continue;
+
+      const vHint = (note.vendor_hint || '').toUpperCase().trim();
+      const vendorMatches =
+        Boolean(vHint && vendorUpper && (vendorUpper.includes(vHint) || vHint.includes(vendorUpper)));
+
+      const itemMatches = (note.items || []).some(ni =>
+        invoice.items.some(ii => isNameMatching(ii.name, ni.name))
+      );
+
+      if (vendorMatches || itemMatches) {
+        return note;
+      }
+    }
+
+    return null;
   }
 }

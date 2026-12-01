@@ -142,5 +142,20 @@ export interface KSeFMatchResult {
   }>;
   total_net_ksef: number;
   total_net_wz_matched: number;
-  overall_status: 'FULLY_MATCHED' | 'PARTIAL_MATCH' | 'PRICE_DISCREPANCY' | 'MISSING_WZ_ITEMS';
+  overall_status:
+    | 'FULLY_MATCHED'
+    | 'PARTIAL_MATCH'
+    | 'PRICE_DISCREPANCY'
+    | 'MISSING_WZ_ITEMS'
+    | 'DIRECT_INVOICE_VOICE_CONFIRMED'
+    | 'DIRECT_INVOICE_APPROVED';
+  matched_driver_note?: {
+    note_id: string;
+    driver_name: string;
+    raw_text: string;
+    site_hint?: string | null;
+    vendor_hint?: string | null;
+  };
+  target_site?: string | null;
+  target_site_id?: string | null;
 }

@@ -3,7 +3,7 @@
 // Endpoint Uzgadniania Faktury KSeF / PDF ze Zbuforowanymi Kwitami WZ (N-do-1)
 
 import { NextResponse } from 'next/server';
-import { KSeFReconciler, KSeFInvoiceInput } from '@/lib/biuro/normalization/ksef-reconciler';
+import { KSeFReconciler, KSeFInvoiceInput, DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
 import { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 import { adminDb } from '@/lib/firebase/admin';
@@ -50,9 +50,21 @@ export async function POST(req: Request) {
       deliveriesToMatch = snapshot.docs.map(d => d.data() as ReconciledDelivery);
     }
 
+    let driverNotes: DriverNoteCandidate[] = [];
+    try {
+      const notesSnap = await adminDb.collection('driver_wz_notes').limit(50).get();
+      driverNotes = notesSnap.docs.map(d => ({
+        id: d.id,
+        ...(d.data() as Omit<DriverNoteCandidate, 'id'>),
+      }));
+    } catch {
+      // ignore
+    }
+
     const matchResult = KSeFReconciler.reconcileInvoice({
       ksefInvoice,
       deliveries: deliveriesToMatch,
+      driverNotes,
       policy,
     });
 

@@ -22,7 +22,7 @@ import { VisionWorkerAgent } from '@/lib/biuro/ingestion/workers/vision.agent';
 import { AudioWorkerAgent } from '@/lib/biuro/ingestion/workers/audio.agent';
 import { GatekeeperAgent } from '@/lib/biuro/ingestion/gatekeeper.agent';
 import { Module2Orchestrator } from '@/lib/biuro/normalization/module2-orchestrator';
-import { KSeFReconciler } from '@/lib/biuro/normalization/ksef-reconciler';
+import { KSeFReconciler, DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
@@ -194,6 +194,17 @@ export async function POST(req: Request) {
         openDeliveries = delSnap.docs.map(d => d.data() as ReconciledDelivery);
       }
 
+      let driverNotes: DriverNoteCandidate[] = [];
+      try {
+        const notesSnap = await adminDb.collection('driver_wz_notes').limit(50).get();
+        driverNotes = notesSnap.docs.map(d => ({
+          id: d.id,
+          ...(d.data() as Omit<DriverNoteCandidate, 'id'>),
+        }));
+      } catch {
+        // ignore
+      }
+
       invoiceReconciliation = KSeFReconciler.reconcileInvoice({
         ksefInvoice: {
           invoice_number: invoiceNumber,
@@ -213,6 +224,7 @@ export async function POST(req: Request) {
           total_net: finalPayload.totals?.total_net ?? 0,
         },
         deliveries: openDeliveries,
+        driverNotes,
         policy,
       });
 

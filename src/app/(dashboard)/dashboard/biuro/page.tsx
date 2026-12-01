@@ -479,7 +479,7 @@ export default function BiuroPage() {
           </div>
 
           {currentInvoiceReconciliation && (
-            <InvoiceReconciliationCard result={currentInvoiceReconciliation} />
+            <InvoiceReconciliationCard result={currentInvoiceReconciliation} sites={sites} />
           )}
 
           {currentPayload && !currentInvoiceReconciliation && (

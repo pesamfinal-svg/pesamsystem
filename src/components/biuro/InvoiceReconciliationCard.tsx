@@ -1,19 +1,76 @@
 // src/components/biuro/InvoiceReconciliationCard.tsx
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
+
+interface SiteOption {
+  id: string;
+  name: string;
+  location?: string;
+}
 
 interface Props {
   result: KSeFMatchResult;
+  sites?: SiteOption[];
 }
 
-export default function InvoiceReconciliationCard({ result }: Props) {
+export default function InvoiceReconciliationCard({ result, sites = [] }: Props) {
+  const [statusOverride, setStatusOverride] = useState<KSeFMatchResult['overall_status'] | null>(null);
+  const [selectedSiteId, setSelectedSiteId] = useState<string>(result.target_site_id || '');
+  const [approvedSiteName, setApprovedSiteName] = useState<string | null>(result.target_site || null);
+  const [isApproving, setIsApproving] = useState(false);
+  const [approveError, setApproveError] = useState<string | null>(null);
+
+  const currentStatus = statusOverride || result.overall_status;
+
+  const handleApproveDirectInvoice = async () => {
+    setIsApproving(true);
+    setApproveError(null);
+    const chosenSite = sites.find(s => s.id === selectedSiteId);
+    const siteName = chosenSite ? chosenSite.name : 'Zakup bezpośredni (Biuro)';
+
+    try {
+      const res = await fetch('/api/biuro/reconciled-invoices', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          invoice_number: result.invoice_number,
+          approve_direct_invoice: true,
+          target_site_id: selectedSiteId || null,
+          target_site: siteName,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się zatwierdzić faktury.');
+      }
+      setStatusOverride('DIRECT_INVOICE_APPROVED');
+      setApprovedSiteName(siteName);
+    } catch (err: any) {
+      setApproveError(err?.message || 'Błąd połączenia z serwerem.');
+    } finally {
+      setIsApproving(false);
+    }
+  };
+
   const statusMeta = (() => {
-    switch (result.overall_status) {
+    switch (currentStatus) {
       case 'FULLY_MATCHED':
         return {
           label: '✅ W pełni rozliczona z dokumentami WZ',
+          bannerClass: 'bg-emerald-50 border-emerald-300 text-emerald-900',
+          badgeClass: 'bg-emerald-600 text-white',
+        };
+      case 'DIRECT_INVOICE_VOICE_CONFIRMED':
+        return {
+          label: '🎙️ Zakup bezpośredni bez WZ — automatycznie potwierdzony meldunkiem kierowcy',
+          bannerClass: 'bg-emerald-50 border-emerald-400 text-emerald-950',
+          badgeClass: 'bg-emerald-700 text-white',
+        };
+      case 'DIRECT_INVOICE_APPROVED':
+        return {
+          label: '✅ Zatwierdzono ręcznie jako zakup bezpośredni na fakturę (bez WZ)',
           bannerClass: 'bg-emerald-50 border-emerald-300 text-emerald-900',
           badgeClass: 'bg-emerald-600 text-white',
         };
@@ -31,7 +88,7 @@ export default function InvoiceReconciliationCard({ result }: Props) {
         };
       default:
         return {
-          label: '❌ Brak pasujących dokumentów WZ w bazie',
+          label: '❌ Brak pasujących WZ i brak meldunku kierowcy w bazie',
           bannerClass: 'bg-rose-50 border-rose-300 text-rose-900',
           badgeClass: 'bg-rose-700 text-white',
         };
@@ -48,10 +105,10 @@ export default function InvoiceReconciliationCard({ result }: Props) {
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xl">🧾</span>
             <h3 className="text-base font-black">
-              Rozliczenie Faktury Zbiorczej: {result.invoice_number}
+              Rozliczenie Faktury: {result.invoice_number}
             </h3>
             <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${statusMeta.badgeClass}`}>
-              {result.overall_status}
+              {currentStatus}
             </span>
           </div>
           <p className="text-xs font-semibold">{statusMeta.label}</p>
@@ -59,6 +116,11 @@ export default function InvoiceReconciliationCard({ result }: Props) {
             <span>Dostawca: {result.vendor_name || result.vendor_nip} (NIP: {result.vendor_nip})</span>
             <span>Data: {result.invoice_date}</span>
             {result.ksef_id && <span>KSeF: {result.ksef_id}</span>}
+            {approvedSiteName && (
+              <span className="px-2 py-0.5 bg-white/80 rounded border border-emerald-300 font-bold text-emerald-900">
+                📍 Budowa: {approvedSiteName}
+              </span>
+            )}
           </div>
         </div>
 
@@ -70,6 +132,58 @@ export default function InvoiceReconciliationCard({ result }: Props) {
           </div>
         </div>
       </div>
+
+      {/* Meldunek kierowcy (gdy potwierdził zakup na KSeF bez WZ) */}
+      {result.matched_driver_note && (
+        <div className="p-4 bg-emerald-50/70 border-b border-emerald-200 text-xs text-emerald-950 space-y-1">
+          <div className="font-extrabold flex items-center gap-2">
+            <span>🎙️</span>
+            <span>Powiązany meldunek kierowcy ({result.matched_driver_note.driver_name}):</span>
+          </div>
+          <p className="italic font-medium bg-white/80 p-2.5 rounded-lg border border-emerald-200">
+            &ldquo;{result.matched_driver_note.raw_text}&rdquo;
+          </p>
+        </div>
+      )}
+
+      {/* Panel decyzji HITL: gdy brak WZ i brak meldunku kierowcy */}
+      {currentStatus === 'MISSING_WZ_ITEMS' && (
+        <div className="p-4 bg-amber-50 border-b border-amber-300 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-1">
+            <div className="text-xs font-black text-amber-950">
+              ⚠️ Czy to zakup bezpośredni na fakturę (bez WZ)?
+            </div>
+            <p className="text-[11px] text-amber-900">
+              W bazie nie ma WZ ani meldunku kierowcy dla tej faktury. Jeśli towar został kupiony od razu na fakturę, wybierz budowę i zatwierdź poniżej.
+            </p>
+            {approveError && <p className="text-xs font-bold text-rose-700">❌ {approveError}</p>}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 shrink-0">
+            <select
+              value={selectedSiteId}
+              onChange={(e) => setSelectedSiteId(e.target.value)}
+              className="px-3 py-2 bg-white border border-amber-300 rounded-xl text-xs font-semibold text-slate-800 cursor-pointer"
+            >
+              <option value="">-- Wybierz budowę (opcjonalnie) --</option>
+              {sites.map(s => (
+                <option key={s.id} value={s.id}>
+                  {s.name} {s.location ? `(${s.location})` : ''}
+                </option>
+              ))}
+            </select>
+
+            <button
+              type="button"
+              onClick={handleApproveDirectInvoice}
+              disabled={isApproving}
+              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs rounded-xl shadow transition cursor-pointer"
+            >
+              {isApproving ? 'Zatwierdzanie...' : '✅ Zatwierdź jako zakup bezpośredni (bez WZ)'}
+            </button>
+          </div>
+        </div>
+      )}
 
       {/* Sekcja referencji WZ z faktury */}
       <div className="p-5 border-b border-slate-100 bg-slate-50/70 space-y-2">
@@ -100,7 +214,7 @@ export default function InvoiceReconciliationCard({ result }: Props) {
           </div>
         ) : (
           <p className="text-xs text-slate-600">
-            System automatycznie zsumował otwarte dokumenty WZ tego dostawcy w oknie czasowym polityki i porównał ilości poszczególnych pozycji z fakturą.
+            System automatycznie sprawdził otwarte dokumenty WZ dostawcy w oknie czasowym oraz meldunki głosowe kierowców („faktura na KSeF”).
           </p>
         )}
       </div>
