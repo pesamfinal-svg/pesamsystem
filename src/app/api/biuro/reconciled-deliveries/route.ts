@@ -3,26 +3,18 @@
 // Czysta baza Firestore: brak sztucznych danych zastępczych.
 
 import { NextResponse } from 'next/server';
-import { db } from '@/lib/firebase/config';
-import {
-  collection,
-  getDocs,
-  query,
-  orderBy,
-  limit,
-  doc,
-  updateDoc,
-  deleteDoc,
-} from 'firebase/firestore';
+import { adminDb } from '@/lib/firebase/admin';
 import { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 
 export const runtime = 'nodejs';
 
 export async function GET() {
   try {
-    const colRef = collection(db, 'reconciled_deliveries');
-    const q = query(colRef, orderBy('metadata.created_at', 'desc'), limit(50));
-    const snapshot = await getDocs(q);
+    const snapshot = await adminDb
+      .collection('reconciled_deliveries')
+      .orderBy('metadata.created_at', 'desc')
+      .limit(50)
+      .get();
 
     const list: ReconciledDelivery[] = snapshot.docs.map(d => d.data() as ReconciledDelivery);
 
@@ -45,25 +37,39 @@ export async function GET() {
 export async function PATCH(req: Request) {
   try {
     const body = await req.json();
-    const { reconciliation_id, target_site_id, target_site } = body as {
+    const { reconciliation_id, target_site_id, target_site, approve_hitl, signed_by } = body as {
       reconciliation_id: string;
-      target_site_id: string | null;
-      target_site: string;
+      target_site_id?: string | null;
+      target_site?: string;
+      approve_hitl?: boolean;
+      signed_by?: string;
     };
 
     if (!reconciliation_id) {
       return NextResponse.json({ error: 'Wymagane pole: reconciliation_id' }, { status: 400 });
     }
 
-    const deliveryRef = doc(db, 'reconciled_deliveries', reconciliation_id);
-    await updateDoc(deliveryRef, {
-      'parties.target_site_id': target_site_id,
-      'parties.target_site': target_site,
-    });
+    const updates: Record<string, any> = {};
+    if (target_site !== undefined) {
+      updates['parties.target_site_id'] = target_site_id ?? null;
+      updates['parties.target_site'] = target_site;
+    }
+    if (approve_hitl) {
+      updates['metadata.status'] = 'AUTO_RECONCILED';
+      updates['manager_signature'] = {
+        is_signed: true,
+        signed_at: new Date().toISOString(),
+        signed_by: signed_by || 'Użytkownik (Biuro HITL)',
+      };
+    }
+
+    await adminDb.collection('reconciled_deliveries').doc(reconciliation_id).update(updates);
 
     return NextResponse.json({
       success: true,
-      message: `Zaktualizowano przypisanie budowy dla ${reconciliation_id}.`,
+      message: approve_hitl
+        ? `Zatwierdzono dokument WZ (${reconciliation_id}).`
+        : `Zaktualizowano przypisanie budowy dla ${reconciliation_id}.`,
     });
   } catch (err: any) {
     console.error('[API /api/biuro/reconciled-deliveries PATCH] Error:', err);
@@ -80,7 +86,7 @@ export async function DELETE(req: Request) {
       return NextResponse.json({ error: 'Wymagany parametr query: id' }, { status: 400 });
     }
 
-    await deleteDoc(doc(db, 'reconciled_deliveries', id));
+    await adminDb.collection('reconciled_deliveries').doc(id).delete();
 
     return NextResponse.json({
       success: true,

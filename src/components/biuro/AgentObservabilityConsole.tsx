@@ -11,12 +11,14 @@ interface Props {
   reconciledDelivery?: ReconciledDelivery | null;
   a2aMeta?: any;
   onDriverTextChange?: (text: string) => void;
+  onApproved?: () => void;
 }
 
 export default function AgentObservabilityConsole({
   payload,
   reconciledDelivery,
   a2aMeta,
+  onApproved,
 }: Props) {
   const [activeView, setActiveView] = useState<'dual_unit' | 'raw_table' | 'voice_audit' | 'math' | 'json'>('dual_unit');
   const [copied, setCopied] = useState(false);
@@ -27,6 +29,41 @@ export default function AgentObservabilityConsole({
   // KSeF simulation state inside console
   const [ksefHikeApplied, setKsefHikeApplied] = useState(false);
   const [hitlAction, setHitlAction] = useState<string | null>(null);
+  const [isApprovingHitl, setIsApprovingHitl] = useState(false);
+  const [hitlApproved, setHitlApproved] = useState(false);
+  const [hitlApproveError, setHitlApproveError] = useState<string | null>(null);
+
+  const currentStatus = hitlApproved
+    ? 'AUTO_RECONCILED'
+    : reconciledDelivery?.metadata.status || 'AUTO_RECONCILED';
+  const isPendingHitl =
+    currentStatus === 'PENDING_HITL_VOICE' || currentStatus === 'PENDING_HITL_LEARNING';
+
+  const handleApproveHitl = async () => {
+    if (!reconciledDelivery?.reconciliation_id) return;
+    setIsApprovingHitl(true);
+    setHitlApproveError(null);
+    try {
+      const res = await fetch('/api/biuro/reconciled-deliveries', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reconciliation_id: reconciledDelivery.reconciliation_id,
+          approve_hitl: true,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Błąd zatwierdzania WZ.');
+      }
+      setHitlApproved(true);
+      onApproved?.();
+    } catch (err: any) {
+      setHitlApproveError(err?.message || 'Nie udało się zatwierdzić WZ.');
+    } finally {
+      setIsApprovingHitl(false);
+    }
+  };
 
   const handleCopyJson = () => {
     const dataToCopy = reconciledDelivery || payload;
@@ -55,7 +92,10 @@ export default function AgentObservabilityConsole({
                 </span>
               </div>
               <p className="text-[11px] font-mono text-slate-400">
-                ID Ingestii: {meta.ingest_id} | Status: <b className="text-emerald-400">{reconciledDelivery?.metadata.status || 'AUTO_RECONCILED'}</b>
+                ID Ingestii: {meta.ingest_id} | Status:{' '}
+                <b className={isPendingHitl ? 'text-amber-400' : 'text-emerald-400'}>
+                  {currentStatus}
+                </b>
               </p>
             </div>
           </div>
@@ -80,10 +120,17 @@ export default function AgentObservabilityConsole({
         <div className="bg-slate-950/80 p-4 rounded-xl border border-slate-800 space-y-2">
           <div className="flex items-center justify-between text-[11px] text-slate-400 uppercase font-bold tracking-wider">
             <span>Przepływ Autonomiczny (A2A 8-Agent Pipeline Flow)</span>
-            <span className="text-emerald-400 flex items-center gap-1">
-              <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
-              Automatycznie przetworzono i uzgodniono
-            </span>
+            {isPendingHitl ? (
+              <span className="text-amber-400 flex items-center gap-1">
+                <span className="w-2 h-2 rounded-full bg-amber-400 animate-pulse" />
+                Oczekuje na potwierdzenie użytkownika (HITL)
+              </span>
+            ) : (
+              <span className="text-emerald-400 flex items-center gap-1">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                Automatycznie przetworzono i uzgodniono
+              </span>
+            )}
           </div>
 
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-2 pt-1 text-xs font-mono">
@@ -192,6 +239,56 @@ export default function AgentObservabilityConsole({
           </div>
         )}
       </div>
+
+      {/* ── MONIT HITL: WYMAGANE POTWIERDZENIE UŻYTKOWNIKA ── */}
+      {isPendingHitl && (
+        <div className="bg-amber-50 border-2 border-amber-400 rounded-2xl p-5 shadow-md flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+          <div className="space-y-1">
+            <div className="flex items-center gap-2">
+              <span className="text-xl">⚠️</span>
+              <h4 className="text-sm font-black text-amber-950 uppercase tracking-wide">
+                Wymagane ręczne potwierdzenie WZ (HITL)
+              </h4>
+              <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-amber-200 text-amber-900">
+                {currentStatus}
+              </span>
+            </div>
+            <p className="text-xs text-amber-900 font-medium">
+              {driverAudit?.verdict_reason ||
+                'Brak potwierdzenia głosowego kierowcy dla dokumentu przekraczającego próg auto-akceptacji. Zweryfikuj pozycje poniżej i zatwierdź przyjęcie towaru.'}
+            </p>
+            {hitlApproveError && (
+              <p className="text-xs font-bold text-rose-700 mt-1">❌ {hitlApproveError}</p>
+            )}
+          </div>
+
+          <button
+            type="button"
+            onClick={handleApproveHitl}
+            disabled={isApprovingHitl}
+            className="shrink-0 px-5 py-2.5 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs rounded-xl shadow-md transition cursor-pointer flex items-center gap-2"
+          >
+            {isApprovingHitl ? (
+              <>
+                <div className="w-3.5 h-3.5 border-2 border-white/30 border-t-white rounded-full animate-spin" />
+                <span>Zatwierdzanie...</span>
+              </>
+            ) : (
+              <>
+                <span>✅</span>
+                <span>Zatwierdź WZ ręcznie</span>
+              </>
+            )}
+          </button>
+        </div>
+      )}
+
+      {hitlApproved && (
+        <div className="bg-emerald-50 border border-emerald-300 rounded-2xl p-4 text-xs font-bold text-emerald-800 flex items-center gap-2">
+          <span>✅</span>
+          <span>Dokument WZ został ręcznie potwierdzony przez użytkownika i zapisany jako zatwierdzony (AUTO_RECONCILED).</span>
+        </div>
+      )}
 
       {/* ── SEKCJA 2: KARTA DOKUMENTU I ZAKŁADKI WIDOKU ── */}
       <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm space-y-4">

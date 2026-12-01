@@ -480,6 +480,7 @@ export default function BiuroPage() {
               payload={currentPayload}
               reconciledDelivery={currentReconciled}
               a2aMeta={a2aMeta}
+              onApproved={() => loadAppData()}
             />
           )}
         </div>
@@ -738,47 +739,77 @@ export default function BiuroPage() {
                 </p>
               </div>
             ) : (
-              <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                <table className="w-full text-left text-xs border-collapse">
-                  <thead>
-                    <tr className="bg-slate-50 text-slate-600 font-bold uppercase text-[10px] border-b border-slate-200">
-                      <th className="p-3">NIP Dostawcy</th>
-                      <th className="p-3">Lokalna Nazwa w Hurtowni</th>
-                      <th className="p-3">Jedn. Fakturowa</th>
-                      <th className="p-3">Kanon PESAM</th>
-                      <th className="p-3">Reguła Przeliczenia</th>
-                      <th className="p-3 text-center">Użycia</th>
-                      <th className="p-3 text-center">Akcje</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {vendorRules.filter(r => !selectedVendorNip || r.vendor_nip === selectedVendorNip).map((r, idx) => (
-                      <tr key={`${r.vendor_nip}-${r.clean_lookup_key}-${idx}`} className="hover:bg-slate-50/80">
-                        <td className="p-3 font-mono text-slate-500 font-bold">{r.vendor_nip}</td>
-                        <td className="p-3 font-semibold text-slate-800">{r.vendor_raw_name}</td>
-                        <td className="p-3 font-mono font-bold text-amber-700">{r.vendor_invoiced_unit}</td>
-                        <td className="p-3 font-semibold text-emerald-800">
-                          {r.canonical_name} ({r.canonical_product_id})
-                        </td>
-                        <td className="p-3 font-mono text-blue-700 font-bold">
-                          {r.conversion_rule.formula}
-                        </td>
-                        <td className="p-3 text-center font-mono font-bold text-slate-800">
-                          {r.usage_count}x
-                        </td>
-                        <td className="p-3 text-center">
-                          <button
-                            type="button"
-                            onClick={() => handleDeleteVendorRule(r.vendor_nip, r.clean_lookup_key)}
-                            className="px-2.5 py-1 bg-rose-50 hover:bg-rose-600 text-rose-600 hover:text-white border border-rose-200 rounded-lg text-[11px] font-bold transition cursor-pointer"
-                          >
-                            🗑️ Usuń
-                          </button>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
+              <div className="space-y-4">
+                {Object.entries(
+                  vendorRules
+                    .filter(r => !selectedVendorNip || r.vendor_nip === selectedVendorNip)
+                    .reduce<Record<string, VendorCatalogItem[]>>((acc, rule) => {
+                      const key = rule.vendor_nip || 'NIEZNANY';
+                      if (!acc[key]) acc[key] = [];
+                      acc[key].push(rule);
+                      return acc;
+                    }, {})
+                ).map(([nip, items]) => {
+                  const vendorInfo = vendors.find(v => v.nip === nip);
+                  return (
+                    <div key={nip} className="border border-slate-200 rounded-xl overflow-hidden">
+                      <div className="bg-slate-100 px-4 py-2.5 border-b border-slate-200 flex items-center justify-between gap-2">
+                        <div className="flex items-center gap-2">
+                          <span>🏢</span>
+                          <span className="font-extrabold text-slate-900 text-xs">
+                            {vendorInfo?.name || 'Hurtownia / Dostawca'}
+                          </span>
+                          <span className="px-2 py-0.5 bg-white border border-slate-300 rounded font-mono text-[11px] font-bold text-slate-600">
+                            NIP: {nip}
+                          </span>
+                        </div>
+                        <span className="px-2.5 py-0.5 bg-emerald-100 text-emerald-800 rounded-full font-mono text-[11px] font-bold">
+                          {items.length} poz.
+                        </span>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full text-left text-xs border-collapse">
+                          <thead>
+                            <tr className="bg-slate-50 text-slate-600 font-bold uppercase text-[10px] border-b border-slate-200">
+                              <th className="p-3">Lokalna Nazwa w Hurtowni</th>
+                              <th className="p-3">Jedn. Fakturowa</th>
+                              <th className="p-3">Kanon PESAM</th>
+                              <th className="p-3">Reguła Przeliczenia</th>
+                              <th className="p-3 text-center">Użycia</th>
+                              <th className="p-3 text-center">Akcje</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {items.map((r, idx) => (
+                              <tr key={`${r.vendor_nip}-${r.clean_lookup_key}-${idx}`} className="hover:bg-slate-50/80">
+                                <td className="p-3 font-semibold text-slate-800">{r.vendor_raw_name}</td>
+                                <td className="p-3 font-mono font-bold text-amber-700">{r.vendor_invoiced_unit}</td>
+                                <td className="p-3 font-semibold text-emerald-800">
+                                  {r.canonical_name} ({r.canonical_product_id})
+                                </td>
+                                <td className="p-3 font-mono text-blue-700 font-bold">
+                                  {r.conversion_rule.formula}
+                                </td>
+                                <td className="p-3 text-center font-mono font-bold text-slate-800">
+                                  {r.usage_count}x
+                                </td>
+                                <td className="p-3 text-center">
+                                  <button
+                                    type="button"
+                                    onClick={() => handleDeleteVendorRule(r.vendor_nip, r.clean_lookup_key)}
+                                    className="px-2.5 py-1 bg-rose-50 hover:bg-rose-600 text-rose-600 hover:text-white border border-rose-200 rounded-lg text-[11px] font-bold transition cursor-pointer"
+                                  >
+                                    🗑️ Usuń
+                                  </button>
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
 
