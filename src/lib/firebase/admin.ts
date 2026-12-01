@@ -16,5 +16,10 @@ const adminApp = getApps().length === 0
     : getApps()[0];
 
 export const adminDb = getFirestore(adminApp);
+try {
+    adminDb.settings({ ignoreUndefinedProperties: true });
+} catch {
+    // settings() może rzucić błąd w Next.js HMR jeśli adminDb było już użyte
+}
 export const adminAuth = getAuth(adminApp);
 export const adminStorage = getStorage(adminApp); // <--- 2. NOWY EKSPORT DLA STORAGE

@@ -19,6 +19,7 @@ import { DimensionalDiscoveryAgent } from './dimensional-discovery.agent';
 import { VoiceAnchorMatcher } from './voice-anchor.matcher';
 import { DualUnitEngine } from './dual-unit.engine';
 import { DeterministicMathEngine } from './deterministic-math.engine';
+import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 
 export interface Module2ExecutionParams {
   canonicalPayload: CanonicalIngestPayload;
@@ -230,8 +231,15 @@ export class Module2Orchestrator {
     if (persistToFirestore) {
       try {
         await adminDb.collection('reconciled_deliveries').doc(reconciliationId).set(result, { merge: true });
-      } catch (err) {
+      } catch (err: any) {
         console.warn('[Module2Orchestrator] Firestore delivery persistence warning:', err);
+        await BiuroLogger.log({
+          run_id: canonicalPayload.meta?.ingest_id || reconciliationId,
+          file_name: docNumber,
+          step: 'FIRESTORE_SAVE',
+          level: 'ERROR',
+          message: `Błąd zapisu WZ (${reconciliationId}) do Firestore: ${err?.message || String(err)}`,
+        });
       }
     }
 
