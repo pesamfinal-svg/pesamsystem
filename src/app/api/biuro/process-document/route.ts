@@ -23,6 +23,7 @@ import { AudioWorkerAgent } from '@/lib/biuro/ingestion/workers/audio.agent';
 import { GatekeeperAgent } from '@/lib/biuro/ingestion/gatekeeper.agent';
 import { Module2Orchestrator } from '@/lib/biuro/normalization/module2-orchestrator';
 import { KSeFReconciler, DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
+import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
@@ -369,6 +370,11 @@ export async function POST(req: Request) {
           message: `Zakończono (${reconciledDelivery.metadata.status}), budowa: ${reconciledDelivery.parties.target_site}, ID: ${reconciledDelivery.reconciliation_id}`,
           details: reconciledDelivery.driver_audit?.verdict_reason,
         });
+
+        // Przelicz ponownie oczekujące faktury tego dostawcy (np. brakujące WZ właśnie wpłynęło)
+        if (reconciledDelivery.parties?.vendor?.nip) {
+          await reconcilePendingInvoicesForVendor(reconciledDelivery.parties.vendor.nip).catch(() => {});
+        }
       } catch (m2Error: any) {
         console.warn('[Process-Document] Module 2 Orchestrator non-fatal warning:', m2Error);
         await BiuroLogger.log({

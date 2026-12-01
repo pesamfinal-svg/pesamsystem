@@ -5,8 +5,21 @@
 import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
+import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
 
 export const runtime = 'nodejs';
+
+export async function POST() {
+  try {
+    const updated = await reconcilePendingInvoicesForVendor();
+    return NextResponse.json({ success: true, updated });
+  } catch (err: any) {
+    return NextResponse.json(
+      { success: false, error: err?.message || 'Błąd przeliczania faktur.' },
+      { status: 500 }
+    );
+  }
+}
 
 export async function GET() {
   try {

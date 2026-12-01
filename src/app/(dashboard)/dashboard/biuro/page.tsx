@@ -132,6 +132,10 @@ export default function BiuroPage() {
     setIsProcessing(true);
     setUploadError(null);
     setSelectedFileName(fileName);
+    setCurrentPayload(null);
+    setCurrentReconciled(null);
+    setCurrentInvoiceReconciliation(null);
+    setA2aMeta(null);
 
     const controller = new AbortController();
     const timeoutId = setTimeout(() => controller.abort(), 65000);
@@ -533,7 +537,14 @@ export default function BiuroPage() {
               payload={currentPayload}
               reconciledDelivery={currentReconciled}
               a2aMeta={a2aMeta}
-              onApproved={() => loadAppData()}
+              onApproved={() => {
+                loadAppData();
+                setTimeout(() => {
+                  setCurrentPayload(null);
+                  setCurrentReconciled(null);
+                  setA2aMeta(null);
+                }, 1500);
+              }}
             />
           )}
         </div>

@@ -128,6 +128,16 @@ export default function BiuroInvoicesPanel({ invoices, sites, onRefresh }: Props
           </button>
           <button
             type="button"
+            onClick={async () => {
+              await fetch('/api/biuro/reconciled-invoices', { method: 'POST' });
+              onRefresh();
+            }}
+            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white cursor-pointer"
+          >
+            🔄 Przelicz z WZ
+          </button>
+          <button
+            type="button"
             onClick={onRefresh}
             className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
           >
