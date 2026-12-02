@@ -3,6 +3,7 @@
 
 import React, { useState } from 'react';
 import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
+import { getDocumentNatureMeta, getInvoiceStatusMeta } from '@/lib/biuro/document-labels';
 
 interface SiteOption {
   id: string;
@@ -58,63 +59,14 @@ export default function InvoiceReconciliationCard({ result, sites = [] }: Props)
     }
   };
 
-  const statusMeta = (() => {
-    switch (currentStatus) {
-      case 'FULLY_MATCHED':
-        return {
-          label: '✅ W pełni rozliczona z dokumentami WZ',
-          bannerClass: 'bg-emerald-50 border-emerald-300 text-emerald-900',
-          badgeClass: 'bg-emerald-600 text-white',
-        };
-      case 'DIRECT_INVOICE_VOICE_CONFIRMED':
-        return {
-          label: '🎙️ Zakup bezpośredni bez WZ — automatycznie potwierdzony meldunkiem kierowcy',
-          bannerClass: 'bg-emerald-50 border-emerald-400 text-emerald-950',
-          badgeClass: 'bg-emerald-700 text-white',
-        };
-      case 'DIRECT_INVOICE_APPROVED':
-        return {
-          label: '✅ Zatwierdzono ręcznie jako zakup bezpośredni na fakturę (bez WZ)',
-          bannerClass: 'bg-emerald-50 border-emerald-300 text-emerald-900',
-          badgeClass: 'bg-emerald-600 text-white',
-        };
-      case 'SUBCONTRACTOR_SERVICE_PENDING':
-        return {
-          label: '👷 Faktura Podwykonawcy (Usługa — nie wymaga dokumentu WZ)',
-          bannerClass: 'bg-indigo-50 border-indigo-300 text-indigo-950',
-          badgeClass: 'bg-indigo-600 text-white',
-        };
-      case 'SUBCONTRACTOR_SERVICE_APPROVED':
-        return {
-          label: '👷✅ Faktura Podwykonawcy zatwierdzona na budowę (bez WZ)',
-          bannerClass: 'bg-emerald-50 border-emerald-300 text-emerald-900',
-          badgeClass: 'bg-emerald-600 text-white',
-        };
-      case 'PARTIAL_MATCH':
-        return {
-          label: '⚠️ Częściowe pokrycie WZ — brakuje części dostaw',
-          bannerClass: 'bg-amber-50 border-amber-400 text-amber-950',
-          badgeClass: 'bg-amber-600 text-white',
-        };
-      case 'PRICE_DISCREPANCY':
-        return {
-          label: '🚨 Wykryto przekroczenie tolerancji cenowej względem WZ',
-          bannerClass: 'bg-rose-50 border-rose-400 text-rose-950',
-          badgeClass: 'bg-rose-600 text-white',
-        };
-      default:
-        return {
-          label: '❌ Brak pasujących WZ i brak meldunku kierowcy w bazie',
-          bannerClass: 'bg-rose-50 border-rose-300 text-rose-900',
-          badgeClass: 'bg-rose-700 text-white',
-        };
-    }
-  })();
+  const statusMeta = getInvoiceStatusMeta(currentStatus);
 
   const isSubcontractor =
     currentStatus === 'SUBCONTRACTOR_SERVICE_PENDING' ||
     currentStatus === 'SUBCONTRACTOR_SERVICE_APPROVED' ||
     result.invoice_category === 'SUBCONTRACTOR_SERVICE';
+
+  const natureMeta = getDocumentNatureMeta(isSubcontractor ? 'SUBCONTRACTOR_SERVICE' : (result.invoice_category || 'MATERIAL_PURCHASE'));
 
   const hasExplicitWzRefs = (result.referenced_wz_numbers?.length || 0) > 0;
 
@@ -128,11 +80,14 @@ export default function InvoiceReconciliationCard({ result, sites = [] }: Props)
             <h3 className="text-base font-black">
               Rozliczenie Faktury: {result.invoice_number}
             </h3>
+            <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${natureMeta.badgeClass}`}>
+              {natureMeta.invoiceBadgeLabel}
+            </span>
             <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${statusMeta.badgeClass}`}>
-              {currentStatus}
+              {statusMeta.shortLabel}
             </span>
           </div>
-          <p className="text-xs font-semibold">{statusMeta.label}</p>
+          <p className="text-xs font-semibold">{statusMeta.bannerLabel}</p>
           <div className="flex flex-wrap items-center gap-3 text-[11px] font-mono opacity-80">
             <span>Dostawca: {result.vendor_name || result.vendor_nip} (NIP: {result.vendor_nip})</span>
             <span>Data: {result.invoice_date}</span>

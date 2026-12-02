@@ -205,6 +205,7 @@ export class Module2Orchestrator {
         confidence_score: status === 'AUTO_RECONCILED' ? 1.0 : 0.85,
         source_wz_id: canonicalPayload.meta.ingest_id || `ING-${cleanDocRef}`,
         source_type: canonicalPayload.meta.source_type,
+        document_category: canonicalPayload.document?.invoice_category || 'MATERIAL_PURCHASE',
         processing_time_ms: executionTimeMs,
       },
       parties: {

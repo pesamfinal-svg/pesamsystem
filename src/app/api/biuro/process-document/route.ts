@@ -15,6 +15,7 @@
 // 10. ReconciledDelivery    -> utrwalenie w kolekcji Firestore `reconciled_deliveries`
 
 import { NextResponse } from 'next/server';
+import crypto from 'crypto';
 import { IngestionRouterAgent } from '@/lib/biuro/ingestion/router.agent';
 import { KsefWorkerAgent } from '@/lib/biuro/ingestion/workers/ksef.agent';
 import { FastPathWorkerAgent } from '@/lib/biuro/ingestion/workers/fast-path.agent';
@@ -43,6 +44,8 @@ export async function POST(req: Request) {
     let driverNoteText = '';
     let routeDecision: any = null;
     let gatekeeperVerdict: any = null;
+    let fileHash: string | null = null;
+    let fileSize = 0;
 
     const contentType = req.headers.get('content-type') || '';
 
@@ -82,8 +85,51 @@ export async function POST(req: Request) {
       const fileName = file.name || 'dokument.bin';
       fileNameForLog = fileName;
       const mimeType = file.type || '';
+      const forceReprocess = formData.get('force') === 'true';
       const arrayBuffer = await file.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
+      fileSize = buffer.length;
+      fileHash = crypto.createHash('sha256').update(buffer).digest('hex');
+
+      // ── KROK 0: Ochrona przed duplikatami (`biuro_ingest_history`) ─────────
+      if (!forceReprocess) {
+        try {
+          const byHashSnap = await adminDb.collection('biuro_ingest_history').doc(fileHash).get();
+          let existingDup: any = byHashSnap.exists ? { id: byHashSnap.id, ...byHashSnap.data() } : null;
+
+          if (!existingDup) {
+            const byNameSnap = await adminDb
+              .collection('biuro_ingest_history')
+              .where('file_name', '==', fileName)
+              .limit(1)
+              .get();
+            if (!byNameSnap.empty) {
+              const d = byNameSnap.docs[0];
+              existingDup = { id: d.id, ...d.data() };
+            }
+          }
+
+          if (existingDup) {
+            await BiuroLogger.log({
+              run_id: runId,
+              file_name: fileName,
+              step: 'DUPLICATE_SKIPPED',
+              level: 'WARN',
+              message: `Pominięto duplikat pliku "${fileName}" (przetworzono wcześniej: ${existingDup.processed_at || 'brak daty'}, nr: ${existingDup.document_number || 'brak'}).`,
+            });
+            return NextResponse.json({
+              success: true,
+              duplicate: true,
+              run_id: runId,
+              status: 'DUPLICATE_SKIPPED',
+              existing: existingDup,
+              message: `Plik "${fileName}" został już wcześniej przetworzony (${existingDup.document_number || 'dokument w bazie'}).`,
+            });
+          }
+        } catch (dupErr) {
+          console.warn('[Process-Document] Duplicate check warning:', dupErr);
+        }
+      }
 
       await BiuroLogger.log({
         run_id: runId,
@@ -388,6 +434,39 @@ export async function POST(req: Request) {
       }
     }
 
+    const module2Status = invoiceReconciliation
+      ? invoiceReconciliation.overall_status
+      : reconciledDelivery
+      ? reconciledDelivery.metadata.status
+      : 'SKIPPED';
+
+    // Zapisz w historii przetworzonych plików (`biuro_ingest_history`)
+    try {
+      const historyId = fileHash || `JSON-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const docCategory =
+        invoiceReconciliation?.invoice_category ||
+        reconciledDelivery?.metadata?.document_category ||
+        finalPayload.document?.invoice_category ||
+        'MATERIAL_PURCHASE';
+
+      await adminDb.collection('biuro_ingest_history').doc(historyId).set(
+        {
+          file_name: fileNameForLog,
+          file_size: fileSize,
+          sha256: fileHash,
+          document_type: finalPayload.document?.type || 'NIEZNANY',
+          document_number: finalPayload.document?.number || null,
+          document_category: docCategory,
+          vendor_name: finalPayload.document?.seller?.name || null,
+          status: module2Status,
+          processed_at: new Date().toISOString(),
+        },
+        { merge: true }
+      );
+    } catch (histErr) {
+      console.warn('[Process-Document] History save warning:', histErr);
+    }
+
     return NextResponse.json({
       success: true,
       run_id: runId,
@@ -397,11 +476,7 @@ export async function POST(req: Request) {
       a2a_meta: {
         route_decision: routeDecision,
         gatekeeper_verdict: gatekeeperVerdict,
-        module2_status: invoiceReconciliation
-          ? invoiceReconciliation.overall_status
-          : reconciledDelivery
-          ? reconciledDelivery.metadata.status
-          : 'SKIPPED',
+        module2_status: module2Status,
         driver_audit: reconciledDelivery ? reconciledDelivery.driver_audit : null,
       }
     });

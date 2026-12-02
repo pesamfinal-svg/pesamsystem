@@ -39,8 +39,9 @@ WAŻNE ZASADY PARSOWANIA TABELI:
 - NIP: same cyfry bez kresek (np. "8722410651").
 - Liczby: separator dziesiętny to kropka.
 - target_site_hint: szukaj w polach "Opis", "Budowa", "Miejsce dostawy", "Plac budowy" (np. "Kielce Przychodnia").
+- Jeśli dokument jest FAKTURĄ lub WZ:
+  * invoice_category: sklasyfikuj jako "MATERIAL_PURCHASE" (zakup/wydanie materiałów lub towarów budowlanych, np. płyty, profile, papa, wkręty, beton) LUB "SUBCONTRACTOR_SERVICE" (usługa podwykonawcy, robocizna, montaż, instalacje, prace ziemne, najem sprzętu/rusztowań, transport — bez fizycznych pozycji materiałowych).
 - Jeśli dokument jest FAKTURĄ:
-  * invoice_category: sklasyfikuj jako "MATERIAL_PURCHASE" (zakup materiałów/towarów budowlanych, np. płyty, profile, papa, wkręty, beton) LUB "SUBCONTRACTOR_SERVICE" (usługa podwykonawcy, robocizna, montaż, instalacje, prace ziemne, najem sprzętu/rusztowań, transport — bez WZ).
   * ksef_id: wyciągnij "Numer KSeF" jeśli jest w tekście (np. "8722410651-20261117-663B2940000B-1A").
   * referenced_wz_numbers: wyciągnij WSZYSTKIE numery dokumentów WZ wskazane na fakturze (np. z sekcji "Lista dokumentów WZ:", "Dotyczy WZ", np. ["WZT/330/11/2026/DE", "WZT/678/11/2026/DE", "WZT/822/11/2026/DE"]). Jeśli brak, zwróć pustą tablicę [].
 

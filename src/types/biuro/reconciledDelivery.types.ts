@@ -80,6 +80,7 @@ export interface ReconciledDelivery {
     confidence_score: number;
     source_wz_id: string;
     source_type?: string;
+    document_category?: 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE' | 'MIXED' | 'UNKNOWN';
     processing_time_ms?: number;
   };
   parties: {

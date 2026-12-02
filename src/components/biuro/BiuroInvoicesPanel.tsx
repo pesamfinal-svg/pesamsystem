@@ -3,6 +3,7 @@
 
 import React, { useState } from 'react';
 import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
+import { getDocumentNatureMeta, getInvoiceStatusMeta } from '@/lib/biuro/document-labels';
 import InvoiceReconciliationCard from './InvoiceReconciliationCard';
 
 export interface SavedInvoiceRecord extends KSeFMatchResult {
@@ -16,35 +17,47 @@ interface Props {
   onRefresh: () => void;
 }
 
-type InvoiceFilter = 'ALL' | 'WITH_WZ' | 'DIRECT_KSEF' | 'SUBCONTRACTOR';
+type InvoiceFilter = 'ALL' | 'WITH_WZ' | 'DIRECT_KSEF' | 'SUBCONTRACTOR' | 'NEEDS_ATTENTION';
 
 export default function BiuroInvoicesPanel({ invoices, sites, onRefresh }: Props) {
   const [filter, setFilter] = useState<InvoiceFilter>('ALL');
   const [expandedId, setExpandedId] = useState<string | null>(null);
-
-  const isWithWz = (inv: SavedInvoiceRecord) =>
-    inv.overall_status === 'FULLY_MATCHED' ||
-    inv.overall_status === 'PARTIAL_MATCH' ||
-    inv.overall_status === 'PRICE_DISCREPANCY';
-
-  const isDirectNoWz = (inv: SavedInvoiceRecord) =>
-    inv.overall_status === 'DIRECT_INVOICE_VOICE_CONFIRMED' ||
-    inv.overall_status === 'DIRECT_INVOICE_APPROVED' ||
-    inv.overall_status === 'MISSING_WZ_ITEMS';
 
   const isSubcontractor = (inv: SavedInvoiceRecord) =>
     inv.overall_status === 'SUBCONTRACTOR_SERVICE_PENDING' ||
     inv.overall_status === 'SUBCONTRACTOR_SERVICE_APPROVED' ||
     inv.invoice_category === 'SUBCONTRACTOR_SERVICE';
 
+  const isWithWz = (inv: SavedInvoiceRecord) =>
+    !isSubcontractor(inv) && (
+      inv.overall_status === 'FULLY_MATCHED' ||
+      inv.overall_status === 'PARTIAL_MATCH' ||
+      inv.overall_status === 'PRICE_DISCREPANCY'
+    );
+
+  const isDirectNoWz = (inv: SavedInvoiceRecord) =>
+    !isSubcontractor(inv) && (
+      inv.overall_status === 'DIRECT_INVOICE_VOICE_CONFIRMED' ||
+      inv.overall_status === 'DIRECT_INVOICE_APPROVED' ||
+      inv.overall_status === 'MISSING_WZ_ITEMS'
+    );
+
+  const needsAttention = (inv: SavedInvoiceRecord) =>
+    inv.overall_status === 'PARTIAL_MATCH' ||
+    inv.overall_status === 'PRICE_DISCREPANCY' ||
+    inv.overall_status === 'MISSING_WZ_ITEMS' ||
+    inv.overall_status === 'SUBCONTRACTOR_SERVICE_PENDING';
+
   const countWithWz = invoices.filter(isWithWz).length;
   const countDirect = invoices.filter(isDirectNoWz).length;
   const countSub = invoices.filter(isSubcontractor).length;
+  const countAttention = invoices.filter(needsAttention).length;
 
   const filtered = invoices.filter(inv => {
     if (filter === 'WITH_WZ') return isWithWz(inv);
     if (filter === 'DIRECT_KSEF') return isDirectNoWz(inv);
     if (filter === 'SUBCONTRACTOR') return isSubcontractor(inv);
+    if (filter === 'NEEDS_ATTENTION') return needsAttention(inv);
     return true;
   });
 
@@ -56,23 +69,12 @@ export default function BiuroInvoicesPanel({ invoices, sites, onRefresh }: Props
   };
 
   const categoryBadge = (inv: SavedInvoiceRecord) => {
-    if (isSubcontractor(inv)) {
-      return (
-        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-100 text-indigo-800 border border-indigo-300">
-          👷 Podwykonawca (Usługa)
-        </span>
-      );
-    }
-    if (isDirectNoWz(inv)) {
-      return (
-        <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300">
-          🎙️ Bez WZ (Kierowca / KSeF)
-        </span>
-      );
-    }
+    const nature = getDocumentNatureMeta(
+      isSubcontractor(inv) ? 'SUBCONTRACTOR_SERVICE' : (inv.invoice_category || 'MATERIAL_PURCHASE')
+    );
     return (
-      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
-        📦 Z przypisanymi WZ
+      <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${nature.badgeClass}`}>
+        {nature.invoiceBadgeLabel}
       </span>
     );
   };
@@ -106,7 +108,7 @@ export default function BiuroInvoicesPanel({ invoices, sites, onRefresh }: Props
               filter === 'WITH_WZ' ? 'bg-emerald-600 text-white' : 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100'
             }`}
           >
-            📦 Z przypisanymi WZ ({countWithWz})
+            📦 Zakupowe z WZ ({countWithWz})
           </button>
           <button
             type="button"
@@ -115,7 +117,7 @@ export default function BiuroInvoicesPanel({ invoices, sites, onRefresh }: Props
               filter === 'DIRECT_KSEF' ? 'bg-amber-600 text-white' : 'bg-amber-50 text-amber-900 border border-amber-200 hover:bg-amber-100'
             }`}
           >
-            🎙️ Bez WZ — Kierowca ({countDirect})
+            🎙️ Zakupowe bez WZ ({countDirect})
           </button>
           <button
             type="button"
@@ -124,7 +126,16 @@ export default function BiuroInvoicesPanel({ invoices, sites, onRefresh }: Props
               filter === 'SUBCONTRACTOR' ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-800 border border-indigo-200 hover:bg-indigo-100'
             }`}
           >
-            👷 Podwykonawcy / Usługi ({countSub})
+            👷 Usługowe / Podwykonawcy ({countSub})
+          </button>
+          <button
+            type="button"
+            onClick={() => setFilter('NEEDS_ATTENTION')}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
+              filter === 'NEEDS_ATTENTION' ? 'bg-rose-600 text-white' : 'bg-rose-50 text-rose-800 border border-rose-200 hover:bg-rose-100'
+            }`}
+          >
+            ⚠️ Wymagają uwagi ({countAttention})
           </button>
           <button
             type="button"
@@ -159,6 +170,7 @@ export default function BiuroInvoicesPanel({ invoices, sites, onRefresh }: Props
           {filtered.map((inv) => {
             const key = inv.id || inv.invoice_number;
             const isExpanded = expandedId === key;
+            const statusMeta = getInvoiceStatusMeta(inv.overall_status);
             return (
               <div key={key} className="border border-slate-200 rounded-2xl overflow-hidden">
                 <div
@@ -169,8 +181,8 @@ export default function BiuroInvoicesPanel({ invoices, sites, onRefresh }: Props
                     <span className="text-slate-400 font-bold">{isExpanded ? '▼' : '▶'}</span>
                     <span className="font-mono font-black text-sm text-slate-900">{inv.invoice_number}</span>
                     {categoryBadge(inv)}
-                    <span className="px-2 py-0.5 rounded bg-white border border-slate-200 font-mono text-[11px] font-bold text-slate-700">
-                      {inv.overall_status}
+                    <span className={`px-2.5 py-0.5 rounded-full border text-[11px] font-bold ${statusMeta.pillClass}`}>
+                      {statusMeta.shortLabel}
                     </span>
                     {inv.target_site && (
                       <span className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-[11px] font-bold text-blue-800">

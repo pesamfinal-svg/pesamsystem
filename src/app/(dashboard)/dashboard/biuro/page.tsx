@@ -13,6 +13,31 @@ import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { sanitizePolishErpArtifacts } from '@/lib/pdf/pdf-fast-extractor';
+import { getDocumentNatureMeta } from '@/lib/biuro/document-labels';
+
+interface IngestHistoryRecord {
+  id: string;
+  file_name: string;
+  file_size?: number;
+  sha256?: string | null;
+  document_type?: string;
+  document_number?: string | null;
+  document_category?: string;
+  vendor_name?: string | null;
+  status?: string;
+  processed_at?: string;
+}
+
+interface BatchQueueItem {
+  id: string;
+  fileName: string;
+  fileSize: number;
+  status: 'PENDING' | 'PROCESSING' | 'DONE' | 'DUPLICATE' | 'ERROR';
+  docType?: string;
+  docNumber?: string;
+  docCategory?: string;
+  message?: string;
+}
 
 type MainTab = 'ingest_lab' | 'saved_wz' | 'invoices' | 'vendors' | 'materials_catalog' | 'settings' | 'architecture' | 'logs';
 
@@ -42,6 +67,13 @@ export default function BiuroPage() {
   // Rzeczywiste dane z Firestore (bez sztucznych baz)
   const [savedDeliveries, setSavedDeliveries] = useState<ReconciledDelivery[]>([]);
   const [savedInvoices, setSavedInvoices] = useState<SavedInvoiceRecord[]>([]);
+  const [ingestHistory, setIngestHistory] = useState<IngestHistoryRecord[]>([]);
+  const [historySearch, setHistorySearch] = useState('');
+  const [showHistory, setShowHistory] = useState(false);
+  const [isDragging, setIsDragging] = useState(false);
+  const [batchQueue, setBatchQueue] = useState<BatchQueueItem[]>([]);
+  const [pendingDupPrompt, setPendingDupPrompt] = useState<{ files: File[]; duplicateNames: string[] } | null>(null);
+  const [wzCategoryFilter, setWzCategoryFilter] = useState<'ALL' | 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE'>('ALL');
   const [expandedWzId, setExpandedWzId] = useState<string | null>(null);
   const [sites, setSites] = useState<SiteOption[]>([]);
   const [vendors, setVendors] = useState<Array<{ nip: string; name?: string }>>([]);
@@ -88,6 +120,20 @@ export default function BiuroPage() {
       setSavedInvoices([]);
     }
 
+    // 1c. Historia przetworzonych plików
+    try {
+      const resHist = await fetch('/api/biuro/ingest-history');
+      const txtHist = await resHist.text();
+      if (txtHist.startsWith('{')) {
+        const jsonHist = JSON.parse(txtHist);
+        if (jsonHist.success && Array.isArray(jsonHist.data)) {
+          setIngestHistory(jsonHist.data);
+        }
+      }
+    } catch {
+      setIngestHistory([]);
+    }
+
     // 2. Baza Dostawców & Dialektów
     try {
       const resVendors = await fetch('/api/biuro/vendor-catalog');
@@ -128,7 +174,7 @@ export default function BiuroPage() {
   }, []);
 
   // Przetwarzanie pliku z pełną automatyczną orkiestracją A2A
-  const processFileOrBlob = async (fileBlob: Blob, fileName: string) => {
+  const processFileOrBlob = async (fileBlob: Blob, fileName: string, force = false) => {
     setIsProcessing(true);
     setUploadError(null);
     setSelectedFileName(fileName);
@@ -143,6 +189,7 @@ export default function BiuroPage() {
     try {
       const formData = new FormData();
       formData.append('file', fileBlob, fileName);
+      if (force) formData.append('force', 'true');
 
       const res = await fetch('/api/biuro/process-document', {
         method: 'POST',
@@ -160,6 +207,12 @@ export default function BiuroPage() {
 
       if (!res.ok || !json.success) {
         throw new Error(json.error || json.details || 'Błąd podczas przetwarzania dokumentu przez agentów A2A.');
+      }
+
+      if (json.duplicate) {
+        setUploadError(json.message || `Plik "${fileName}" był już wcześniej przetworzony.`);
+        await loadAppData();
+        return;
       }
 
       const payload = json.data as CanonicalIngestPayload;
@@ -193,10 +246,130 @@ export default function BiuroPage() {
     }
   };
 
+  // Masowy import wielu plików (20-30 WZ / Faktur naraz) z kontrolowaną współbieżnością
+  const runBatchUpload = async (files: File[], force = false) => {
+    if (files.length === 0) return;
+    setPendingDupPrompt(null);
+    setUploadError(null);
+
+    if (files.length === 1) {
+      setBatchQueue([]);
+      await processFileOrBlob(files[0], files[0].name, force);
+      return;
+    }
+
+    setCurrentPayload(null);
+    setCurrentReconciled(null);
+    setCurrentInvoiceReconciliation(null);
+    setA2aMeta(null);
+
+    const initialQueue: BatchQueueItem[] = files.map((f, idx) => ({
+      id: `${Date.now()}-${idx}-${f.name}`,
+      fileName: f.name,
+      fileSize: f.size,
+      status: 'PENDING',
+    }));
+    setBatchQueue(initialQueue);
+    setIsProcessing(true);
+
+    const CONCURRENCY = 2;
+    let cursor = 0;
+
+    const worker = async () => {
+      while (cursor < files.length) {
+        const idx = cursor++;
+        const file = files[idx];
+        const itemId = initialQueue[idx].id;
+
+        setBatchQueue(prev =>
+          prev.map(it => (it.id === itemId ? { ...it, status: 'PROCESSING' } : it))
+        );
+
+        try {
+          const formData = new FormData();
+          formData.append('file', file, file.name);
+          if (force) formData.append('force', 'true');
+
+          const res = await fetch('/api/biuro/process-document', {
+            method: 'POST',
+            body: formData,
+          });
+          const json = await res.json();
+
+          if (!res.ok || !json.success) {
+            throw new Error(json.error || json.details || 'Błąd przetwarzania');
+          }
+
+          if (json.duplicate) {
+            setBatchQueue(prev =>
+              prev.map(it =>
+                it.id === itemId
+                  ? {
+                      ...it,
+                      status: 'DUPLICATE',
+                      docNumber: json.existing?.document_number || undefined,
+                      message: json.message || 'Duplikat — pominięto',
+                    }
+                  : it
+              )
+            );
+          } else {
+            const payload = json.data as CanonicalIngestPayload;
+            const docCategory =
+              json.invoice_reconciliation?.invoice_category ||
+              json.reconciled_delivery?.metadata?.document_category ||
+              payload.document?.invoice_category ||
+              'MATERIAL_PURCHASE';
+            setBatchQueue(prev =>
+              prev.map(it =>
+                it.id === itemId
+                  ? {
+                      ...it,
+                      status: 'DONE',
+                      docType: payload.document?.type || 'DOKUMENT',
+                      docNumber: payload.document?.number || undefined,
+                      docCategory,
+                    }
+                  : it
+              )
+            );
+          }
+        } catch (err: any) {
+          setBatchQueue(prev =>
+            prev.map(it =>
+              it.id === itemId
+                ? { ...it, status: 'ERROR', message: err?.message || 'Błąd sieci' }
+                : it
+            )
+          );
+        }
+      }
+    };
+
+    await Promise.all(Array.from({ length: Math.min(CONCURRENCY, files.length) }, () => worker()));
+    setIsProcessing(false);
+    await loadAppData();
+  };
+
+  const handleIncomingFiles = async (fileList: FileList | File[]) => {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
+
+    const knownNames = new Set(ingestHistory.map(h => h.file_name));
+    const duplicateNames = files.filter(f => knownNames.has(f.name)).map(f => f.name);
+
+    if (duplicateNames.length > 0) {
+      setPendingDupPrompt({ files, duplicateNames });
+      return;
+    }
+
+    await runBatchUpload(files, false);
+  };
+
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    await processFileOrBlob(file, file.name);
+    if (e.target.files && e.target.files.length > 0) {
+      await handleIncomingFiles(e.target.files);
+    }
     if (fileInputRef.current) fileInputRef.current.value = '';
   };
 
@@ -468,10 +641,29 @@ export default function BiuroPage() {
               </p>
             </div>
 
-            <div className="border-2 border-dashed border-blue-200 hover:border-blue-400 bg-blue-50/20 rounded-2xl p-6 transition text-center space-y-4">
+            <div
+              onDragOver={(e) => {
+                e.preventDefault();
+                setIsDragging(true);
+              }}
+              onDragLeave={() => setIsDragging(false)}
+              onDrop={async (e) => {
+                e.preventDefault();
+                setIsDragging(false);
+                if (e.dataTransfer.files && e.dataTransfer.files.length > 0) {
+                  await handleIncomingFiles(e.dataTransfer.files);
+                }
+              }}
+              className={`border-2 border-dashed rounded-2xl p-6 transition text-center space-y-4 ${
+                isDragging
+                  ? 'border-blue-500 bg-blue-50/70 scale-[1.01]'
+                  : 'border-blue-200 hover:border-blue-400 bg-blue-50/20'
+              }`}
+            >
               <input
                 ref={fileInputRef}
                 type="file"
+                multiple
                 accept=".pdf,.jpg,.jpeg,.png,.webp,.xml,.json,.mp3,.m4a,.wav"
                 onChange={handleFileUpload}
                 className="hidden"
@@ -481,10 +673,10 @@ export default function BiuroPage() {
               <div className="space-y-1">
                 <span className="text-3xl block">📤</span>
                 <h3 className="font-extrabold text-slate-800 text-sm">
-                  Przeciągnij plik WZ tutaj lub wybierz z dysku
+                  Przeciągnij pliki WZ lub faktury tutaj (nawet 20–30 naraz) albo wybierz z dysku
                 </h3>
                 <p className="text-[11px] text-slate-500 max-w-md mx-auto">
-                  PDF cyfrowy (Fast-Path), skan z kabiny (Vision), XML KSeF lub notatka audio kierowcy.
+                  PDF cyfrowy (Fast-Path), skan z kabiny (Vision), XML KSeF lub notatka audio kierowcy. System automatycznie pilnuje duplikatów.
                 </p>
               </div>
 
@@ -494,7 +686,7 @@ export default function BiuroPage() {
                   className="px-5 py-2.5 bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs rounded-xl shadow cursor-pointer transition flex items-center gap-1.5 active:scale-95"
                 >
                   <span>📁</span>
-                  <span>Wybierz plik z dysku</span>
+                  <span>Wybierz pliki z dysku</span>
                 </label>
 
                 <button
@@ -505,7 +697,69 @@ export default function BiuroPage() {
                   <span>📋</span>
                   <span>Wklej JSON</span>
                 </button>
+
+                <button
+                  type="button"
+                  onClick={() => setShowHistory(v => !v)}
+                  className="px-4 py-2.5 bg-white hover:bg-slate-50 text-slate-700 font-bold text-xs rounded-xl shadow-sm cursor-pointer transition flex items-center gap-1.5 border border-slate-300"
+                >
+                  <span>🗂️</span>
+                  <span>Historia plików ({ingestHistory.length})</span>
+                </button>
               </div>
+
+              {pendingDupPrompt && (
+                <div className="p-4 bg-amber-50 border border-amber-300 rounded-2xl max-w-2xl mx-auto text-left space-y-3">
+                  <div className="text-xs font-extrabold text-amber-950 flex items-center gap-2">
+                    <span>⚠️</span>
+                    <span>Wykryto pliki o nazwach już obecnych w historii ({pendingDupPrompt.duplicateNames.length} z {pendingDupPrompt.files.length}):</span>
+                  </div>
+                  <div className="flex flex-wrap gap-1.5">
+                    {pendingDupPrompt.duplicateNames.slice(0, 8).map((name) => (
+                      <span key={name} className="px-2 py-0.5 bg-white border border-amber-200 rounded font-mono text-[11px] text-amber-900">
+                        {name}
+                      </span>
+                    ))}
+                    {pendingDupPrompt.duplicateNames.length > 8 && (
+                      <span className="text-[11px] text-amber-800 font-semibold">
+                        +{pendingDupPrompt.duplicateNames.length - 8} kolejnych...
+                      </span>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const dupSet = new Set(pendingDupPrompt.duplicateNames);
+                        const onlyNew = pendingDupPrompt.files.filter(f => !dupSet.has(f.name));
+                        if (onlyNew.length === 0) {
+                          setPendingDupPrompt(null);
+                          setUploadError('Wszystkie wybrane pliki zostały już wcześniej przetworzone.');
+                          return;
+                        }
+                        runBatchUpload(onlyNew, false);
+                      }}
+                      className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold rounded-xl cursor-pointer transition"
+                    >
+                      ✅ Pomiń duplikaty i wgraj tylko nowe ({pendingDupPrompt.files.length - pendingDupPrompt.duplicateNames.length})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => runBatchUpload(pendingDupPrompt.files, true)}
+                      className="px-3.5 py-1.5 bg-amber-600 hover:bg-amber-700 text-white text-xs font-bold rounded-xl cursor-pointer transition"
+                    >
+                      🔄 Przetwórz wszystkie mimo to
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingDupPrompt(null)}
+                      className="px-3 py-1.5 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 text-xs font-bold rounded-xl cursor-pointer transition"
+                    >
+                      Anuluj
+                    </button>
+                  </div>
+                </div>
+              )}
 
               {uploadError && (
                 <div className="p-3 bg-rose-50 border border-rose-200 text-rose-700 text-xs font-semibold rounded-xl max-w-lg mx-auto">
@@ -513,7 +767,7 @@ export default function BiuroPage() {
                 </div>
               )}
 
-              {isProcessing && (
+              {isProcessing && batchQueue.length === 0 && (
                 <div className="p-4 bg-white border border-blue-200 rounded-2xl max-w-lg mx-auto shadow-sm space-y-2 animate-pulse text-center">
                   <div className="flex items-center justify-center gap-2 text-xs font-bold text-blue-700">
                     <div className="w-4 h-4 border-2 border-blue-600 border-t-transparent rounded-full animate-spin" />
@@ -524,7 +778,140 @@ export default function BiuroPage() {
                   </p>
                 </div>
               )}
+
+              {batchQueue.length > 0 && (() => {
+                const doneCount = batchQueue.filter(i => i.status === 'DONE' || i.status === 'DUPLICATE' || i.status === 'ERROR').length;
+                const okCount = batchQueue.filter(i => i.status === 'DONE').length;
+                const dupCount = batchQueue.filter(i => i.status === 'DUPLICATE').length;
+                const errCount = batchQueue.filter(i => i.status === 'ERROR').length;
+                const pct = Math.round((doneCount / batchQueue.length) * 100);
+                return (
+                  <div className="p-4 bg-white border border-slate-200 rounded-2xl max-w-3xl mx-auto text-left space-y-3 shadow-sm">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-extrabold text-slate-900">
+                        📦 Masowy import dokumentów: {doneCount} / {batchQueue.length} ({pct}%)
+                      </div>
+                      <div className="flex items-center gap-2 text-[11px] font-bold">
+                        <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">✅ Zapisano: {okCount}</span>
+                        {dupCount > 0 && <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800">⚠️ Duplikaty: {dupCount}</span>}
+                        {errCount > 0 && <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800">❌ Błędy: {errCount}</span>}
+                        {!isProcessing && (
+                          <button
+                            type="button"
+                            onClick={() => setBatchQueue([])}
+                            className="px-2 py-0.5 rounded bg-slate-100 hover:bg-slate-200 text-slate-600 cursor-pointer"
+                          >
+                            ✕ Zamknij
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <div className="w-full h-2 bg-slate-100 rounded-full overflow-hidden">
+                      <div className="h-full bg-blue-600 transition-all duration-300" style={{ width: `${pct}%` }} />
+                    </div>
+                    <div className="max-h-56 overflow-y-auto divide-y divide-slate-100 border border-slate-100 rounded-xl">
+                      {batchQueue.map(item => {
+                        const nature = getDocumentNatureMeta(item.docCategory);
+                        return (
+                          <div key={item.id} className="px-3 py-2 flex items-center justify-between gap-3 text-xs">
+                            <div className="min-w-0 flex items-center gap-2">
+                              <span className="font-mono truncate font-semibold text-slate-800">{item.fileName}</span>
+                              {item.docType && (
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-mono text-[10px] font-bold">
+                                  {item.docType} {item.docNumber ? `• ${item.docNumber}` : ''}
+                                </span>
+                              )}
+                              {item.status === 'DONE' && (
+                                <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${nature.badgeClass}`}>
+                                  {nature.shortLabel}
+                                </span>
+                              )}
+                            </div>
+                            <div className="shrink-0 font-bold text-[11px]">
+                              {item.status === 'PENDING' && <span className="text-slate-400">⏳ W kolejce</span>}
+                              {item.status === 'PROCESSING' && <span className="text-blue-600">⚙️ Przetwarzanie...</span>}
+                              {item.status === 'DONE' && <span className="text-emerald-700">✅ Zapisano</span>}
+                              {item.status === 'DUPLICATE' && <span className="text-amber-700">⚠️ Duplikat</span>}
+                              {item.status === 'ERROR' && <span className="text-rose-600" title={item.message}>❌ {item.message || 'Błąd'}</span>}
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </div>
+                );
+              })()}
             </div>
+
+            {showHistory && (
+              <div className="border border-slate-200 rounded-2xl p-4 bg-slate-50/70 space-y-3">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div className="text-xs font-extrabold text-slate-800">
+                    🗂️ Historia przetworzonych plików (`biuro_ingest_history`)
+                  </div>
+                  <input
+                    type="text"
+                    value={historySearch}
+                    onChange={(e) => setHistorySearch(e.target.value)}
+                    placeholder="Szukaj nazwy pliku lub numeru..."
+                    className="px-3 py-1.5 bg-white border border-slate-300 rounded-xl text-xs w-full sm:w-64"
+                  />
+                </div>
+                {ingestHistory.length === 0 ? (
+                  <p className="text-xs text-slate-500 italic">Brak zapisanych plików w historii.</p>
+                ) : (
+                  <div className="max-h-60 overflow-y-auto bg-white border border-slate-200 rounded-xl divide-y divide-slate-100">
+                    {ingestHistory
+                      .filter(h => {
+                        const q = historySearch.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          h.file_name.toLowerCase().includes(q) ||
+                          (h.document_number || '').toLowerCase().includes(q) ||
+                          (h.vendor_name || '').toLowerCase().includes(q)
+                        );
+                      })
+                      .map(h => {
+                        const nature = getDocumentNatureMeta(h.document_category);
+                        return (
+                          <div key={h.id} className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                              <span className="font-mono font-bold text-slate-800 truncate max-w-[240px]">{h.file_name}</span>
+                              {h.document_type && (
+                                <span className="px-1.5 py-0.5 bg-slate-100 text-slate-700 rounded font-mono text-[10px] font-bold">
+                                  {h.document_type}
+                                </span>
+                              )}
+                              {h.document_number && (
+                                <span className="font-mono text-[11px] text-blue-700 font-bold">{h.document_number}</span>
+                              )}
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${nature.badgeClass}`}>
+                                {nature.shortLabel}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                              <span className="font-mono">
+                                {h.processed_at ? new Date(h.processed_at).toLocaleString('pl-PL') : ''}
+                              </span>
+                              <button
+                                type="button"
+                                title="Usuń z historii (pozwoli ponownie wgrać ten plik)"
+                                onClick={async () => {
+                                  await fetch(`/api/biuro/ingest-history?id=${encodeURIComponent(h.id)}`, { method: 'DELETE' });
+                                  await loadAppData();
+                                }}
+                                className="px-2 py-0.5 bg-rose-50 hover:bg-rose-600 text-rose-600 hover:text-white rounded text-[10px] font-bold cursor-pointer transition"
+                              >
+                                🗑️
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                )}
+              </div>
+            )}
           </div>
 
           {currentInvoiceReconciliation && (
@@ -563,9 +950,35 @@ export default function BiuroPage() {
                   Kliknij wybrany wiersz WZ, aby rozwinąć wszystkie szczegóły pozycji, przeliczników oraz audytu. Możesz także zmienić przypisaną budowę lub usunąć WZ.
                 </p>
               </div>
-              <span className="px-3 py-1 bg-emerald-100 text-emerald-800 rounded-full font-mono text-xs font-bold">
-                W bazie: {savedDeliveries.length} WZ
-              </span>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => setWzCategoryFilter('ALL')}
+                  className={`px-3 py-1 rounded-xl text-xs font-bold cursor-pointer transition ${
+                    wzCategoryFilter === 'ALL' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                  }`}
+                >
+                  Wszystkie ({savedDeliveries.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWzCategoryFilter('MATERIAL_PURCHASE')}
+                  className={`px-3 py-1 rounded-xl text-xs font-bold cursor-pointer transition ${
+                    wzCategoryFilter === 'MATERIAL_PURCHASE' ? 'bg-sky-600 text-white' : 'bg-sky-50 text-sky-900 border border-sky-200 hover:bg-sky-100'
+                  }`}
+                >
+                  📦 Materiałowe ({savedDeliveries.filter(d => d.metadata?.document_category !== 'SUBCONTRACTOR_SERVICE').length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setWzCategoryFilter('SUBCONTRACTOR_SERVICE')}
+                  className={`px-3 py-1 rounded-xl text-xs font-bold cursor-pointer transition ${
+                    wzCategoryFilter === 'SUBCONTRACTOR_SERVICE' ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-800 border border-indigo-200 hover:bg-indigo-100'
+                  }`}
+                >
+                  🛠️ Usługowe ({savedDeliveries.filter(d => d.metadata?.document_category === 'SUBCONTRACTOR_SERVICE').length})
+                </button>
+              </div>
             </div>
 
             {savedDeliveries.length === 0 ? (
@@ -584,6 +997,7 @@ export default function BiuroPage() {
                       <th className="p-3 w-8"></th>
                       <th className="p-3">Dostawca</th>
                       <th className="p-3">Numer WZ</th>
+                      <th className="p-3 text-center">Typ</th>
                       <th className="p-3 text-center">Pozycje</th>
                       <th className="p-3 text-right">Kwota Netto / Brutto</th>
                       <th className="p-3">Budowa (Lista Budów)</th>
@@ -594,10 +1008,21 @@ export default function BiuroPage() {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-200">
-                    {savedDeliveries.map((del) => {
+                    {savedDeliveries
+                      .filter(del => {
+                        if (wzCategoryFilter === 'SUBCONTRACTOR_SERVICE') {
+                          return del.metadata?.document_category === 'SUBCONTRACTOR_SERVICE';
+                        }
+                        if (wzCategoryFilter === 'MATERIAL_PURCHASE') {
+                          return del.metadata?.document_category !== 'SUBCONTRACTOR_SERVICE';
+                        }
+                        return true;
+                      })
+                      .map((del) => {
                       const isExpanded = expandedWzId === del.reconciliation_id;
                       const hasAudio = Boolean(del.driver_audit?.is_physically_confirmed || del.driver_audit?.driver_audio_text);
                       const isSigned = Boolean(del.manager_signature?.is_signed);
+                      const wzNature = getDocumentNatureMeta(del.metadata?.document_category);
 
                       return (
                         <React.Fragment key={del.reconciliation_id}>
@@ -619,6 +1044,11 @@ export default function BiuroPage() {
                             </td>
                             <td className="p-3 font-mono font-bold text-blue-700">
                               {del.metadata.source_wz_id}
+                            </td>
+                            <td className="p-3 text-center">
+                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap ${wzNature.badgeClass}`}>
+                                {wzNature.wzBadgeLabel}
+                              </span>
                             </td>
                             <td className="p-3 text-center font-mono font-bold text-slate-700">
                               {del.items?.length || 0} poz.
@@ -696,7 +1126,7 @@ export default function BiuroPage() {
                           {/* ROZWINIĘTE SZCZEGÓŁY PO KLIKNIĘCIU W WIERSZ WZ */}
                           {isExpanded && (
                             <tr className="bg-slate-50/90">
-                              <td colSpan={10} className="p-5 border-b border-slate-200">
+                              <td colSpan={11} className="p-5 border-b border-slate-200">
                                 <div className="space-y-4">
                                   <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
                                     <div className="text-xs font-mono text-slate-600">
