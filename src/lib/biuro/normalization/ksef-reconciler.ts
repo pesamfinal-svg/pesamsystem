@@ -111,7 +111,9 @@ export class KSeFReconciler {
       .filter(d => {
         const dNip = (d.parties?.vendor?.nip || '').replace(/\D/g, '');
         const isSameVendor = !sanitizedVendorNip || dNip === sanitizedVendorNip;
-        const isNotMatchedYet = !d.financial_summary?.ksef_matched_invoice_no;
+        const isNotMatchedYet =
+          !d.financial_summary?.ksef_matched_invoice_no ||
+          d.financial_summary.ksef_matched_invoice_no === ksefInvoice.invoice_number;
         const inWindow = isWithinDateWindow(d.metadata?.created_at, ksefInvoice.invoice_date, dateWindowDays);
         return isSameVendor && isNotMatchedYet && inWindow;
       })
@@ -301,6 +303,37 @@ export class KSeFReconciler {
     let matchedDriverNote: KSeFMatchResult['matched_driver_note'];
     let targetSite: string | null = null;
     let targetSiteId: string | null = null;
+
+    // Dziedzicz budowę / magazyn z dopasowanych dokumentów WZ
+    if (matchedItemsCount > 0) {
+      const usedDeliveryIds = new Set<string>();
+      for (const m of matchedResults) {
+        for (const ref of m.matched_deliveries || []) {
+          usedDeliveryIds.add(ref.reconciliation_id);
+        }
+      }
+      const matchedDels = candidateDeliveries.filter(d => usedDeliveryIds.has(d.reconciliation_id));
+      const uniqueSites = Array.from(
+        new Set(
+          matchedDels
+            .map(d => d.parties?.target_site?.trim())
+            .filter((s): s is string => Boolean(s && s !== 'Nie przypisano'))
+        )
+      );
+      const uniqueSiteIds = Array.from(
+        new Set(
+          matchedDels
+            .map(d => d.parties?.target_site_id)
+            .filter((id): id is string => Boolean(id))
+        )
+      );
+      if (uniqueSites.length > 0) {
+        targetSite = uniqueSites.join(', ');
+      }
+      if (uniqueSiteIds.length === 1) {
+        targetSiteId = uniqueSiteIds[0];
+      }
+    }
 
     if (matchedItemsCount === 0 && unmatchedItemsCount > 0) {
       if (vendorRuleMode === 'DIRECT_NO_WZ') {
