@@ -28,6 +28,7 @@ import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/rec
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
+import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
 import { adminDb } from '@/lib/firebase/admin';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 
@@ -46,6 +47,19 @@ export async function POST(req: Request) {
     let gatekeeperVerdict: any = null;
     let fileHash: string | null = null;
     let fileSize = 0;
+
+    let vendorRules: VendorNaturalRule[] = [];
+    try {
+      const vrSnap = await adminDb.collection('biuro_vendor_rules').limit(50).get();
+      vendorRules = vrSnap.docs
+        .map(d => ({ id: d.id, ...(d.data() as Omit<VendorNaturalRule, 'id'>) }))
+        .filter(r => r.is_active !== false);
+    } catch {
+      vendorRules = [];
+    }
+    const vendorRulesContext = vendorRules
+      .map(r => `- ${r.vendor_name_pattern}${r.vendor_nip ? ` (NIP: ${r.vendor_nip})` : ''}: ${r.rule_text_pl}`)
+      .join('\n');
 
     const contentType = req.headers.get('content-type') || '';
 
@@ -162,12 +176,12 @@ export async function POST(req: Request) {
           break;
 
         case 'Agent-FastPath':
-          finalPayload = await FastPathWorkerAgent.process(buffer, fileName);
+          finalPayload = await FastPathWorkerAgent.process(buffer, fileName, vendorRulesContext);
           break;
 
         case 'Agent-Vision':
         default:
-          finalPayload = await VisionWorkerAgent.process(buffer, fileName, mimeType);
+          finalPayload = await VisionWorkerAgent.process(buffer, fileName, mimeType, { vendorRulesContext });
           break;
       }
 
@@ -197,7 +211,8 @@ export async function POST(req: Request) {
         const fbStart = performance.now();
         const fallbackPayload = await VisionWorkerAgent.process(buffer, fileName, mimeType, {
           fallbackFrom: 'Agent-FastPath',
-          fallbackReason: gatekeeperVerdict.reason
+          fallbackReason: gatekeeperVerdict.reason,
+          vendorRulesContext,
         });
         const fallbackVerdict = GatekeeperAgent.validate(fallbackPayload);
         finalPayload = fallbackPayload;
@@ -221,9 +236,17 @@ export async function POST(req: Request) {
     if (finalPayload.document?.type === 'FAKTURA') {
       const invStart = performance.now();
       const sanitizedNip = (finalPayload.document.seller?.nip || '').replace(/\D/g, '');
+      const sellerUpper = (finalPayload.document.seller?.name || '').toUpperCase();
+      const matchedVendorRule = vendorRules.find(r =>
+        (r.vendor_nip && sanitizedNip && r.vendor_nip.replace(/\D/g, '') === sanitizedNip) ||
+        (r.vendor_name_pattern && sellerUpper.includes(r.vendor_name_pattern.toUpperCase()))
+      );
       const invoiceNumber = finalPayload.document.number || `FV-${Date.now()}`;
       const cleanInvId = invoiceNumber.replace(/[^A-Za-z0-9]/g, '_');
-      const invoiceCategory = finalPayload.document.invoice_category || 'MATERIAL_PURCHASE';
+      const invoiceCategory =
+        matchedVendorRule?.wz_mode === 'SUBCONTRACTOR_SERVICE'
+          ? 'SUBCONTRACTOR_SERVICE'
+          : finalPayload.document.invoice_category || 'MATERIAL_PURCHASE';
 
       if (invoiceCategory === 'SUBCONTRACTOR_SERVICE') {
         // Faktura usługowa podwykonawcy — nie wymaga WZ
@@ -346,6 +369,7 @@ export async function POST(req: Request) {
           deliveries: openDeliveries,
           driverNotes,
           policy,
+          vendorRuleMode: matchedVendorRule?.wz_mode,
         });
         invoiceReconciliation.invoice_category = 'MATERIAL_PURCHASE';
 

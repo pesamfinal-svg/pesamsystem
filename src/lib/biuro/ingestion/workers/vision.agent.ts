@@ -16,6 +16,7 @@ const ai = new GoogleGenAI({
 export interface VisionOptions {
   fallbackFrom?: string;
   fallbackReason?: string;
+  vendorRulesContext?: string;
 }
 
 export class VisionWorkerAgent {
@@ -41,7 +42,11 @@ ZASADY:
 - Odczytaj wszystkie pozycje tabeli materiałowej.
 - Liczby: separator dziesiętny to kropka.
 - NIP: same cyfry bez kresek.
-- target_site_hint: szukaj nazwy budowy/miejsca dostawy (np. "Kielce Przychodnia").`;
+- target_site_hint: szukaj nazwy budowy/miejsca dostawy (np. "Kielce Przychodnia").${
+      options?.vendorRulesContext
+        ? `\n\nDODATKOWE REGUŁY DOSTAWCÓW OD BIURA:\n${options.vendorRulesContext}`
+        : ''
+    }`;
 
     const response = await ai.models.generateContent({
       model: 'gemini-2.5-flash',

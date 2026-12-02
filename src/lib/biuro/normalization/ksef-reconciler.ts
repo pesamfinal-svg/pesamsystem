@@ -13,6 +13,7 @@ import {
   ReconciledItem,
 } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
+import type { VendorBillingMode } from '@/types/biuro/vendorRule.types';
 import { DeterministicMathEngine } from './deterministic-math.engine';
 
 export interface KSeFInvoiceInputItem {
@@ -96,8 +97,9 @@ export class KSeFReconciler {
     deliveries: ReconciledDelivery[];
     driverNotes?: DriverNoteCandidate[];
     policy?: BiuroMatchingPolicy;
+    vendorRuleMode?: VendorBillingMode;
   }): KSeFMatchResult {
-    const { ksefInvoice, deliveries, driverNotes = [], policy = DEFAULT_BIURO_MATCHING_POLICY } = params;
+    const { ksefInvoice, deliveries, driverNotes = [], policy = DEFAULT_BIURO_MATCHING_POLICY, vendorRuleMode } = params;
     const maxVariance = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 5.0;
     const autoDiscounts = policy.ksef_reconciliation_rules?.auto_approve_discounts ?? true;
     const dateWindowDays = policy.ksef_reconciliation_rules?.date_window_tolerance_days ?? 35;
@@ -301,21 +303,25 @@ export class KSeFReconciler {
     let targetSiteId: string | null = null;
 
     if (matchedItemsCount === 0 && unmatchedItemsCount > 0) {
-      // Brak WZ w bazie — sprawdź czy kierowca zostawił meldunek „zakup bezpośredni / faktura na KSeF”
-      const matchedNote = this.findMatchingDriverNote(ksefInvoice, driverNotes, dateWindowDays);
-      if (matchedNote) {
-        overallStatus = 'DIRECT_INVOICE_VOICE_CONFIRMED';
-        matchedDriverNote = {
-          note_id: matchedNote.id,
-          driver_name: matchedNote.driver_name || 'Kierowca',
-          raw_text: matchedNote.raw_text,
-          site_hint: matchedNote.site_hint || null,
-          vendor_hint: matchedNote.vendor_hint || null,
-        };
-        targetSite = matchedNote.site_hint || null;
-        targetSiteId = matchedNote.site_id || null;
+      if (vendorRuleMode === 'DIRECT_NO_WZ') {
+        overallStatus = 'DIRECT_INVOICE_APPROVED';
       } else {
-        overallStatus = 'MISSING_WZ_ITEMS';
+        // Brak WZ w bazie — sprawdź czy kierowca zostawił meldunek „zakup bezpośredni / faktura na KSeF”
+        const matchedNote = this.findMatchingDriverNote(ksefInvoice, driverNotes, dateWindowDays);
+        if (matchedNote) {
+          overallStatus = 'DIRECT_INVOICE_VOICE_CONFIRMED';
+          matchedDriverNote = {
+            note_id: matchedNote.id,
+            driver_name: matchedNote.driver_name || 'Kierowca',
+            raw_text: matchedNote.raw_text,
+            site_hint: matchedNote.site_hint || null,
+            vendor_hint: matchedNote.vendor_hint || null,
+          };
+          targetSite = matchedNote.site_hint || null;
+          targetSiteId = matchedNote.site_id || null;
+        } else {
+          overallStatus = 'MISSING_WZ_ITEMS';
+        }
       }
     } else if (hasPriceAlert) {
       overallStatus = 'PRICE_DISCREPANCY';

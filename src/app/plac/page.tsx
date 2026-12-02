@@ -120,6 +120,26 @@ export default function PlacPage() {
 
         {/* 4 Duże Kafelki Menu */}
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+          {/* Kafelek 0: Meldunek Kierowcy & Odbiór WZ */}
+          <Link
+            href="/plac/meldunek"
+            className="sm:col-span-2 group relative block rounded-3xl border border-emerald-500/50 bg-gradient-to-br from-emerald-500/20 via-slate-900 to-slate-950 p-5 shadow-lg hover:border-emerald-400 active:scale-[0.98] transition flex flex-col justify-between"
+          >
+            <div>
+              <div className="text-4xl mb-2" aria-hidden="true">🎙️</div>
+              <h3 className="text-lg font-black text-emerald-400 group-hover:text-emerald-300 transition">
+                Meldunek Kierowcy & Odbiór WZ
+              </h3>
+              <p className="mt-1 text-xs text-slate-300 leading-relaxed">
+                Nagraj głosem zakup (na WZ lub faktura KSeF), zrób zdjęcie WZ aparatem albo potwierdź odbiór dostawy na placu
+              </p>
+            </div>
+            <div className="mt-4 inline-flex items-center gap-1.5 self-start rounded-xl bg-emerald-500 hover:bg-emerald-400 px-3.5 py-2 text-xs font-black text-slate-950 shadow">
+              <span>Nagraj meldunek / Odbierz WZ</span>
+              <span>→</span>
+            </div>
+          </Link>
+
           {/* Kafelek 1: Resztki i Odpady */}
           <Link
             href="/plac/resztki"

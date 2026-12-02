@@ -15,7 +15,11 @@ const ai = new GoogleGenAI({
 });
 
 export class FastPathWorkerAgent {
-  static async process(buffer: Buffer, fileName: string): Promise<CanonicalIngestPayload> {
+  static async process(
+    buffer: Buffer,
+    fileName: string,
+    vendorRulesContext?: string
+  ): Promise<CanonicalIngestPayload> {
     const startTime = performance.now();
 
     // 1. Ekstrakcja pełnego tekstu ze strumieni FlateDecode z obsługą Windows-1250 (koszt: 0 zł)
@@ -44,7 +48,7 @@ WAŻNE ZASADY PARSOWANIA TABELI:
 - Jeśli dokument jest FAKTURĄ:
   * ksef_id: wyciągnij "Numer KSeF" jeśli jest w tekście (np. "8722410651-20261117-663B2940000B-1A").
   * referenced_wz_numbers: wyciągnij WSZYSTKIE numery dokumentów WZ wskazane na fakturze (np. z sekcji "Lista dokumentów WZ:", "Dotyczy WZ", np. ["WZT/330/11/2026/DE", "WZT/678/11/2026/DE", "WZT/822/11/2026/DE"]). Jeśli brak, zwróć pustą tablicę [].
-
+${vendorRulesContext ? `\nDODATKOWE REGUŁY DOSTAWCÓW OD BIURA (uwzględnij jeśli pasują do sprzedawcy):\n${vendorRulesContext}\n` : ''}
 TEKST DOKUMENTU:
 ---
 ${fullText.slice(0, 15000)}

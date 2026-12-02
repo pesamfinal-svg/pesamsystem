@@ -7,6 +7,7 @@ import { db } from '@/lib/firebase/config';
 import AgentObservabilityConsole from '@/components/biuro/AgentObservabilityConsole';
 import BiuroSettingsPanel from '@/components/biuro/BiuroSettingsPanel';
 import BiuroLogsPanel from '@/components/biuro/BiuroLogsPanel';
+import BiuroVendorRulesPanel from '@/components/biuro/BiuroVendorRulesPanel';
 import InvoiceReconciliationCard from '@/components/biuro/InvoiceReconciliationCard';
 import BiuroInvoicesPanel, { SavedInvoiceRecord } from '@/components/biuro/BiuroInvoicesPanel';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
@@ -39,7 +40,7 @@ interface BatchQueueItem {
   message?: string;
 }
 
-type MainTab = 'ingest_lab' | 'saved_wz' | 'invoices' | 'vendors' | 'materials_catalog' | 'settings' | 'architecture' | 'logs';
+type MainTab = 'ingest_lab' | 'saved_wz' | 'invoices' | 'vendors' | 'materials_catalog' | 'settings' | 'architecture' | 'logs' | 'vendor_rules';
 
 interface SiteOption {
   id: string;
@@ -625,6 +626,18 @@ export default function BiuroPage() {
         >
           <span>📜</span>
           <span>Logi A2A</span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab('vendor_rules')}
+          className={`px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer ${
+            activeTab === 'vendor_rules'
+              ? 'bg-purple-700 text-white shadow-sm'
+              : 'bg-white text-purple-800 hover:bg-purple-50 border border-purple-200'
+          }`}
+        >
+          <span>🧠</span>
+          <span>Reguły Dostawców (AI)</span>
         </button>
       </div>
 
@@ -1537,6 +1550,11 @@ export default function BiuroPage() {
       {/* ── WIDOK 7: LOGI SYSTEMOWE A2A ── */}
       {activeTab === 'logs' && (
         <BiuroLogsPanel />
+      )}
+
+      {/* ── WIDOK 8: REGUŁY DOSTAWCÓW W JĘZYKU NATURALNYM ── */}
+      {activeTab === 'vendor_rules' && (
+        <BiuroVendorRulesPanel />
       )}
 
       {/* ── MODAL WKLEJANIA JSON ── */}
