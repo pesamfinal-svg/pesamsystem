@@ -33,6 +33,7 @@ import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { adminDb } from '@/lib/firebase/admin';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
+import { splitPdfIntoPageBuffers } from '@/lib/pdf/pdf-page-splitter';
 
 export const runtime = 'nodejs';
 export const maxDuration = 60;
@@ -156,81 +157,127 @@ export async function POST(req: Request) {
         message: `Rozpoczęto przetwarzanie pliku (${(buffer.length / 1024).toFixed(1)} KB, MIME: ${mimeType || 'brak'})`,
       });
 
-      // ── KROK 1: Dyspozytor (Ingestion Router Agent) ──────────────────────────
-      routeDecision = IngestionRouterAgent.inspect(buffer, fileName, mimeType);
-      await BiuroLogger.log({
-        run_id: runId,
-        file_name: fileName,
-        step: 'ROUTER',
-        level: 'INFO',
-        message: `Wybrano: ${routeDecision.targetAgent} (${routeDecision.sourceType})`,
-        details: routeDecision.reason,
-      });
+      // ── KROK 1-4: Jeśli to wielostronicowy PDF, podziel na strony za pomocą pdf-lib ──
+      const isPdf = mimeType === 'application/pdf' || fileName.toLowerCase().endsWith('.pdf');
+      const pageBuffers = isPdf ? await splitPdfIntoPageBuffers(buffer) : [buffer];
 
-      // ── KROK 2: Uruchomienie wyznaczonego Agenta Roboczego ──────────────────
-      const workerStart = performance.now();
-      switch (routeDecision.targetAgent) {
-        case 'Agent-KSeF':
-          finalPayload = await KsefWorkerAgent.process(buffer, fileName);
-          break;
-
-        case 'Agent-Audio':
-          finalPayload = await AudioWorkerAgent.process(buffer, fileName, mimeType);
-          break;
-
-        case 'Agent-FastPath':
-          finalPayload = await FastPathWorkerAgent.process(buffer, fileName, vendorRulesContext);
-          break;
-
-        case 'Agent-Vision':
-        default: {
-          const visionDocs = await VisionWorkerAgent.processMulti(buffer, fileName, mimeType, { vendorRulesContext });
-          finalPayload = visionDocs[0];
-          extraPayloads = visionDocs.slice(1);
-          break;
+      const extractSinglePage = async (pageBuf: Buffer, pageLabel: string): Promise<{
+        payload: CanonicalIngestPayload;
+        route: any;
+        gatekeeper: any;
+      }> => {
+        const rd = IngestionRouterAgent.inspect(pageBuf, fileName, mimeType);
+        let p: CanonicalIngestPayload;
+        switch (rd.targetAgent) {
+          case 'Agent-KSeF':
+            p = await KsefWorkerAgent.process(pageBuf, fileName);
+            break;
+          case 'Agent-Audio':
+            p = await AudioWorkerAgent.process(pageBuf, fileName, mimeType);
+            break;
+          case 'Agent-FastPath':
+            p = await FastPathWorkerAgent.process(pageBuf, pageLabel, vendorRulesContext);
+            break;
+          case 'Agent-Vision':
+          default:
+            p = await VisionWorkerAgent.process(pageBuf, pageLabel, mimeType, { vendorRulesContext });
+            break;
         }
-      }
+        let gv = GatekeeperAgent.validate(p);
+        if (!gv.isValid && gv.requiresFallback && rd.targetAgent === 'Agent-FastPath') {
+          p = await VisionWorkerAgent.process(pageBuf, pageLabel, mimeType, {
+            fallbackFrom: 'Agent-FastPath',
+            fallbackReason: gv.reason,
+            vendorRulesContext,
+          });
+          gv = GatekeeperAgent.validate(p);
+        }
+        return { payload: p, route: rd, gatekeeper: gv };
+      };
 
-      await BiuroLogger.log({
-        run_id: runId,
-        file_name: fileName,
-        step: 'WORKER',
-        level: 'INFO',
-        duration_ms: Math.round(performance.now() - workerStart),
-        message: `${routeDecision.targetAgent} wyekstrahował ${finalPayload.items?.length || 0} pozycji (Nr: ${finalPayload.document?.number || 'brak'})`,
-      });
+      const workerStart = performance.now();
+      if (pageBuffers.length > 1) {
+        const pageResults: Array<{ payload: CanonicalIngestPayload; route: any; gatekeeper: any }> = [];
+        const CONCURRENCY = 3;
+        let idx = 0;
+        const worker = async () => {
+          while (idx < pageBuffers.length) {
+            const pIdx = idx++;
+            const res = await extractSinglePage(pageBuffers[pIdx], `${fileName}#str${pIdx + 1}`);
+            pageResults[pIdx] = res;
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(CONCURRENCY, pageBuffers.length) }, () => worker()));
 
-      // ── KROK 3: Walidacja Syntaktyczna (Gatekeeper Agent) ────────────────────
-      gatekeeperVerdict = GatekeeperAgent.validate(finalPayload);
-      await BiuroLogger.log({
-        run_id: runId,
-        file_name: fileName,
-        step: 'GATEKEEPER',
-        level: gatekeeperVerdict.isValid ? 'INFO' : 'WARN',
-        message: gatekeeperVerdict.isValid
-          ? 'Walidacja Gatekeeper: OK'
-          : `Walidacja Gatekeeper: ${gatekeeperVerdict.reason}`,
-      });
+        // Scal strony mające ten sam numer dokumentu (np. wielostronicowa faktura),
+        // a różne numery (np. 7 WZ) zachowaj jako osobne dokumenty
+        const mergedDocs: CanonicalIngestPayload[] = [];
+        const byDocKey = new Map<string, CanonicalIngestPayload>();
 
-      // ── KROK 4: A2A Handshake Fallback (Siatka bezpieczeństwa) ───────────────
-      if (!gatekeeperVerdict.isValid && gatekeeperVerdict.requiresFallback && routeDecision.targetAgent === 'Agent-FastPath') {
-        const fbStart = performance.now();
-        const fallbackPayload = await VisionWorkerAgent.process(buffer, fileName, mimeType, {
-          fallbackFrom: 'Agent-FastPath',
-          fallbackReason: gatekeeperVerdict.reason,
-          vendorRulesContext,
-        });
-        const fallbackVerdict = GatekeeperAgent.validate(fallbackPayload);
-        finalPayload = fallbackPayload;
-        gatekeeperVerdict = fallbackVerdict;
+        for (const pr of pageResults) {
+          const doc = pr.payload;
+          const docNo = (doc.document?.number || '').trim().toUpperCase();
+          const docType = doc.document?.type || 'WZ';
+          const key = docNo ? `${docType}::${docNo}` : `PAGE::${mergedDocs.length}`;
+
+          if (docNo && byDocKey.has(key)) {
+            const existing = byDocKey.get(key)!;
+            const offset = existing.items.length;
+            existing.items.push(
+              ...doc.items.map((it, i) => ({ ...it, lp: offset + i + 1 }))
+            );
+            if (doc.totals?.total_net) existing.totals = doc.totals;
+          } else {
+            byDocKey.set(key, doc);
+            mergedDocs.push(doc);
+          }
+        }
+
+        routeDecision = pageResults[0]?.route || IngestionRouterAgent.inspect(buffer, fileName, mimeType);
+        gatekeeperVerdict = pageResults[0]?.gatekeeper;
+        finalPayload = mergedDocs[0];
+        extraPayloads = mergedDocs.slice(1);
 
         await BiuroLogger.log({
           run_id: runId,
           file_name: fileName,
-          step: 'FALLBACK_VISION',
-          level: fallbackVerdict.isValid ? 'WARN' : 'ERROR',
-          duration_ms: Math.round(performance.now() - fbStart),
-          message: `Przełączono FastPath → Vision. Wynik: ${fallbackVerdict.isValid ? 'OK' : fallbackVerdict.reason}`,
+          step: 'MULTI_PAGE_PDF_SPLIT',
+          level: 'INFO',
+          duration_ms: Math.round(performance.now() - workerStart),
+          message: `Podzielono PDF (${pageBuffers.length} str.) i rozpoznano ${mergedDocs.length} dokument(ów): ${mergedDocs
+            .map(d => d.document?.number || 'brak nr')
+            .join(', ')}`,
+        });
+      } else {
+        const single = await extractSinglePage(buffer, fileName);
+        routeDecision = single.route;
+        finalPayload = single.payload;
+        gatekeeperVerdict = single.gatekeeper;
+
+        await BiuroLogger.log({
+          run_id: runId,
+          file_name: fileName,
+          step: 'ROUTER',
+          level: 'INFO',
+          message: `Wybrano: ${routeDecision.targetAgent} (${routeDecision.sourceType})`,
+          details: routeDecision.reason,
+        });
+        await BiuroLogger.log({
+          run_id: runId,
+          file_name: fileName,
+          step: 'WORKER',
+          level: 'INFO',
+          duration_ms: Math.round(performance.now() - workerStart),
+          message: `${routeDecision.targetAgent} wyekstrahował ${finalPayload.items?.length || 0} pozycji (Nr: ${finalPayload.document?.number || 'brak'})`,
+        });
+        await BiuroLogger.log({
+          run_id: runId,
+          file_name: fileName,
+          step: 'GATEKEEPER',
+          level: gatekeeperVerdict.isValid ? 'INFO' : 'WARN',
+          message: gatekeeperVerdict.isValid
+            ? 'Walidacja Gatekeeper: OK'
+            : `Walidacja Gatekeeper: ${gatekeeperVerdict.reason}`,
         });
       }
     }
