@@ -15,6 +15,8 @@ export interface VendorCatalogItem {
   vendor_nip: string;                 // np. "8722410651"
   vendor_raw_name: string;            // np. "PROFIL C-50/3 MB MFO /10/200/"
   clean_lookup_key: string;           // np. "PROFIL_C_50_3_MB_MFO" (oczyszczone ze znaków specjalnych)
+  aliases?: string[];                 // wyuczone alternatywne nazwy na fakturze (np. "aaab" dla "aaa")
+  alias_keys?: string[];              // oczyszczone klucze aliasów
   vendor_invoiced_unit: string;       // np. "szt" (jednostka, w której ta hurtownia zwykła fakturować)
 
   // Powiązanie z Kanonem PESAM

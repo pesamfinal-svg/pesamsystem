@@ -52,6 +52,13 @@ export interface ItemConversionMetadata {
   confidence?: number;
 }
 
+export interface InvoiceItemAllocation {
+  invoice_number: string;
+  quantity: number;
+  match_track: 'RAW' | 'NORMALIZED';
+  allocated_at: string;
+}
+
 export interface ReconciledItem {
   lp: number;
   canonical_id: string;
@@ -60,6 +67,9 @@ export interface ReconciledItem {
   conversion: ItemConversionMetadata;
   requires_hitl_approval?: boolean;
   hitl_note?: string;
+  billed_raw_qty?: number;
+  billed_norm_qty?: number;
+  invoice_allocations?: InvoiceItemAllocation[];
 }
 
 export interface FinancialSummary {
@@ -67,6 +77,8 @@ export interface FinancialSummary {
   total_vat_wz: number;
   total_gross_wz: number;
   ksef_matched_invoice_no?: string | null;
+  ksef_matched_invoice_nos?: string[];
+  billing_status?: 'OPEN' | 'PARTIALLY_BILLED' | 'FULLY_BILLED';
   ksef_price_variance_pct?: number | null;
   budget_status: 'CHARGED_TO_SITE' | 'PENDING_MATCH' | 'DISCREPANCY_FLAGGED' | 'MANUALLY_OVERRIDDEN';
   ksef_match_track?: 'TOR_RAW' | 'TOR_NORMALIZED' | 'NONE';
@@ -81,6 +93,7 @@ export interface ReconciledDelivery {
     source_wz_id: string;
     source_type?: string;
     document_category?: 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE' | 'MIXED' | 'UNKNOWN';
+    document_date?: string | null;
     processing_time_ms?: number;
   };
   parties: {
@@ -138,7 +151,7 @@ export interface KSeFMatchResult {
     wz_price_net: number | null;
     variance_pct: number | null;
     variance_amount: number | null;
-    status: 'AUTO_APPROVED' | 'PARTIAL_MATCH' | 'HITL_PRICE_ALERT' | 'UNMATCHED';
+    status: 'AUTO_APPROVED' | 'PARTIAL_MATCH' | 'HITL_PRICE_ALERT' | 'UNMATCHED' | 'UNIT_MISMATCH';
     alert_reason?: string;
   }>;
   total_net_ksef: number;
@@ -153,6 +166,35 @@ export interface KSeFMatchResult {
     | 'SUBCONTRACTOR_SERVICE_PENDING'
     | 'SUBCONTRACTOR_SERVICE_APPROVED';
   invoice_category?: 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE' | 'UNKNOWN';
+  reconciliation_mode?: 'TIER1_PRIMARY' | 'TIER2_FALLBACK_BALANCE';
+  tier1_initial_status?:
+    | 'FULLY_MATCHED'
+    | 'PARTIAL_MATCH'
+    | 'PRICE_DISCREPANCY'
+    | 'MISSING_WZ_ITEMS'
+    | 'DIRECT_INVOICE_VOICE_CONFIRMED'
+    | 'DIRECT_INVOICE_APPROVED'
+    | 'SUBCONTRACTOR_SERVICE_PENDING'
+    | 'SUBCONTRACTOR_SERVICE_APPROVED';
+  tier2_summary_note?: string;
+  vendor_balance_snapshot?: Array<{
+    item_name: string;
+    total_wz_qty: number;
+    total_invoiced_qty: number;
+    remaining_wz_qty: number;
+    unit: string;
+  }>;
+  unmatched_wz_candidates?: Array<{
+    reconciliation_id: string;
+    wz_number: string;
+    document_date?: string | null;
+    target_site?: string;
+    lp: number;
+    raw_name: string;
+    remaining_qty: number;
+    unit: string;
+    unit_price_net: number;
+  }>;
   matched_driver_note?: {
     note_id: string;
     driver_name: string;

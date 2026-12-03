@@ -25,10 +25,12 @@ import { GatekeeperAgent } from '@/lib/biuro/ingestion/gatekeeper.agent';
 import { Module2Orchestrator } from '@/lib/biuro/normalization/module2-orchestrator';
 import { KSeFReconciler, DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
 import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
+import { applyInvoiceAllocationsToDeliveries } from '@/lib/biuro/normalization/delivery-allocations';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
+import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { adminDb } from '@/lib/firebase/admin';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 
@@ -328,13 +330,24 @@ export async function POST(req: Request) {
         }
 
         let openDeliveries: ReconciledDelivery[] = [];
+        let vendorAliases: VendorCatalogItem[] = [];
         if (sanitizedNip) {
           const delSnap = await adminDb
             .collection('reconciled_deliveries')
             .where('parties.vendor.nip', '==', sanitizedNip)
-            .limit(100)
+            .limit(300)
             .get();
           openDeliveries = delSnap.docs.map(d => d.data() as ReconciledDelivery);
+
+          try {
+            const aliasSnap = await adminDb
+              .collection(`vendor_catalogs/${sanitizedNip}/items`)
+              .limit(200)
+              .get();
+            vendorAliases = aliasSnap.docs.map(d => d.data() as VendorCatalogItem);
+          } catch {
+            vendorAliases = [];
+          }
         }
 
         let driverNotes: DriverNoteCandidate[] = [];
@@ -348,13 +361,14 @@ export async function POST(req: Request) {
           // ignore
         }
 
-        invoiceReconciliation = KSeFReconciler.reconcileInvoice({
+        invoiceReconciliation = KSeFReconciler.reconcileWithTier2Fallback({
           ksefInvoice: {
             invoice_number: invoiceNumber,
             invoice_date: finalPayload.document.issue_date || new Date().toISOString().slice(0, 10),
             vendor_nip: sanitizedNip,
             vendor_name: finalPayload.document.seller?.name || undefined,
             ksef_id: finalPayload.document.ksef_id || null,
+            target_site_hint: finalPayload.document.target_site_hint || null,
             referenced_wz_numbers: finalPayload.document.referenced_wz_numbers || [],
             items: finalPayload.items.map(it => ({
               name: it.raw_name,
@@ -370,6 +384,7 @@ export async function POST(req: Request) {
           driverNotes,
           policy,
           vendorRuleMode: matchedVendorRule?.wz_mode,
+          vendorAliases,
         });
         invoiceReconciliation.invoice_category = 'MATERIAL_PURCHASE';
 
@@ -381,23 +396,16 @@ export async function POST(req: Request) {
           { merge: true }
         );
 
-        if (
-          invoiceReconciliation.overall_status === 'FULLY_MATCHED' ||
-          invoiceReconciliation.overall_status === 'PRICE_DISCREPANCY'
-        ) {
-          const matchedIds = new Set<string>();
-          for (const item of invoiceReconciliation.item_matches) {
-            for (const ref of item.matched_deliveries || []) {
-              matchedIds.add(ref.reconciliation_id);
-            }
-          }
-          await Promise.all(
-            Array.from(matchedIds).map(id =>
-              adminDb.collection('reconciled_deliveries').doc(id).update({
-                'financial_summary.ksef_matched_invoice_no': invoiceNumber,
-              })
-            )
-          );
+        await applyInvoiceAllocationsToDeliveries(invoiceNumber, invoiceReconciliation.item_matches);
+
+        if (invoiceReconciliation.reconciliation_mode === 'TIER2_FALLBACK_BALANCE') {
+          await BiuroLogger.log({
+            run_id: runId,
+            file_name: fileNameForLog,
+            step: 'INVOICE_RECONCILE_TIER2',
+            level: invoiceReconciliation.overall_status === 'FULLY_MATCHED' ? 'SUCCESS' : 'INFO',
+            message: invoiceReconciliation.tier2_summary_note || `Tryb 2 przeliczył fakturę ${invoiceNumber}: ${invoiceReconciliation.overall_status}`,
+          });
         }
 
         await BiuroLogger.log({

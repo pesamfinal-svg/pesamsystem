@@ -14,6 +14,7 @@ import {
 } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 import type { VendorBillingMode } from '@/types/biuro/vendorRule.types';
+import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { DeterministicMathEngine } from './deterministic-math.engine';
 
 export interface KSeFInvoiceInputItem {
@@ -31,6 +32,7 @@ export interface KSeFInvoiceInput {
   vendor_nip: string;
   vendor_name?: string;
   ksef_id?: string | null;
+  target_site_hint?: string | null;
   referenced_wz_numbers?: string[];
   items: KSeFInvoiceInputItem[];
   total_net: number;
@@ -74,6 +76,65 @@ function isWithinDateWindow(deliveryDateIso: string | undefined, invoiceDateIso:
   if (Number.isNaN(dTime) || Number.isNaN(iTime)) return true;
   const diffDays = Math.abs(iTime - dTime) / (1000 * 60 * 60 * 24);
   return diffDays <= maxDays;
+}
+
+function canonicalizeTextForMatch(text: string): string {
+  return (text || '')
+    .toUpperCase()
+    .replace(/[ĄĆĘŁŃÓŚŹŻ]/g, ch => {
+      const m: Record<string, string> = {
+        'Ą': 'A', 'Ć': 'C', 'Ę': 'E', 'Ł': 'L', 'Ń': 'N',
+        'Ó': 'O', 'Ś': 'S', 'Ź': 'Z', 'Ż': 'Z',
+      };
+      return m[ch] || ch;
+    })
+    // 4,8x35 -> 4.8x35 oraz 4.8 x 35 -> 4.8x35
+    .replace(/(\d),(\d)/g, '$1.$2')
+    .replace(/(\d+(?:\.\d+)?)\s*[X×*]\s*(\d+(?:\.\d+)?)/g, '$1X$2')
+    .trim();
+}
+
+function isNameMatchingTier2(
+  invoiceName: string,
+  candidateName: string,
+  vendorAliases: VendorCatalogItem[] = []
+): boolean {
+  if (isNameMatching(invoiceName, candidateName)) return true;
+
+  const kCan = canonicalizeTextForMatch(invoiceName);
+  const cCan = canonicalizeTextForMatch(candidateName);
+  if (!kCan || !cCan) return false;
+  if (kCan.includes(cCan) || cCan.includes(kCan)) return true;
+
+  // Sprawdź wyuczone aliasy z VendorMemoryAgent (np. aaa <-> aaab)
+  const normKey = (s: string) => s.replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const kKey = normKey(kCan);
+  const cKey = normKey(cCan);
+  for (const rule of vendorAliases) {
+    const ruleKeys = new Set([
+      rule.clean_lookup_key,
+      ...(rule.alias_keys || []),
+      ...(rule.aliases || []).map(a => normKey(canonicalizeTextForMatch(a))),
+    ]);
+    if (ruleKeys.has(kKey) && ruleKeys.has(cKey)) {
+      return true;
+    }
+  }
+
+  const noise = new Set(['SZT', 'OP', 'OPAK', 'KPL', 'MB', 'M2', 'KG', 'L', 'DO', 'NA', 'Z', 'W']);
+  const kTokens = kCan.split(/[\s,/\-()]+/).filter(t => t.length > 1 && !noise.has(t));
+  const cTokens = cCan.split(/[\s,/\-()]+/).filter(t => t.length > 1 && !noise.has(t));
+  const overlap = kTokens.filter(t => cTokens.includes(t)).length;
+  return overlap >= 2 || (kTokens.length === 1 && cTokens.length === 1 && kTokens[0] === cTokens[0]);
+}
+
+function normalizeUnit(u: string): string {
+  const clean = (u || '').toLowerCase().replace(/\./g, '').trim();
+  if (clean === 'szt' || clean === 'sztuk' || clean === 'sztuka' || clean === 'pcs') return 'szt';
+  if (clean === 'op' || clean === 'opak' || clean === 'opakowanie' || clean === 'pacz') return 'opak';
+  if (clean === 'm2' || clean === 'mkw') return 'm2';
+  if (clean === 'mb' || clean === 'm') return 'mb';
+  return clean;
 }
 
 function isNameMatching(invoiceName: string, candidateName: string): boolean {
@@ -375,11 +436,339 @@ export class KSeFReconciler {
       total_net_ksef: ksefInvoice.total_net,
       total_net_wz_matched: matchedTotalNet,
       overall_status: overallStatus,
+      reconciliation_mode: 'TIER1_PRIMARY',
       matched_driver_note: matchedDriverNote,
       target_site: targetSite,
       target_site_id: targetSiteId,
     };
   }
+
+  /**
+   * Architektura dwustopniowa:
+   * - Najpierw uruchamia Tryb 1 (`reconcileInvoice`).
+   * - Jeśli Tryb 1 wykazał PARTIAL_MATCH lub MISSING_WZ_ITEMS, uruchamia Tryb 2 (N-do-M saldo per pozycja + wymiar/aliasy).
+   */
+  static reconcileWithTier2Fallback(params: {
+    ksefInvoice: KSeFInvoiceInput;
+    deliveries: ReconciledDelivery[];
+    driverNotes?: DriverNoteCandidate[];
+    policy?: BiuroMatchingPolicy;
+    vendorRuleMode?: VendorBillingMode;
+    vendorAliases?: VendorCatalogItem[];
+  }): KSeFMatchResult {
+    const tier1 = this.reconcileInvoice(params);
+
+    if (
+      tier1.overall_status !== 'PARTIAL_MATCH' &&
+      tier1.overall_status !== 'MISSING_WZ_ITEMS'
+    ) {
+      return tier1;
+    }
+
+    const { ksefInvoice, deliveries, policy = DEFAULT_BIURO_MATCHING_POLICY, vendorAliases = [] } = params;
+    const maxVariance = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 5.0;
+    const autoDiscounts = policy.ksef_reconciliation_rules?.auto_approve_discounts ?? true;
+    const dateWindowDays = policy.ksef_reconciliation_rules?.date_window_tolerance_days ?? 35;
+    const sanitizedVendorNip = (ksefInvoice.vendor_nip || '').replace(/\D/g, '');
+    const siteHintUpper = (ksefInvoice.target_site_hint || '').toUpperCase().trim();
+
+    // 1. Pobierz wszystkie WZ dostawcy w oknie (wg daty dokumentu lub created_at), włączając częściowo rozliczone
+    const vendorDeliveries = deliveries
+      .filter(d => {
+        const dNip = (d.parties?.vendor?.nip || '').replace(/\D/g, '');
+        const isSameVendor = !sanitizedVendorNip || dNip === sanitizedVendorNip;
+        const dDate = d.metadata?.document_date || d.metadata?.created_at;
+        const inWindow = isWithinDateWindow(dDate, ksefInvoice.invoice_date, dateWindowDays);
+        return isSameVendor && inWindow;
+      })
+      .sort((a, b) => {
+        // Priorytet 1: zgodność budowy jeśli faktura ma target_site_hint
+        if (siteHintUpper) {
+          const aMatch = (a.parties?.target_site || '').toUpperCase().includes(siteHintUpper) ? 0 : 1;
+          const bMatch = (b.parties?.target_site || '').toUpperCase().includes(siteHintUpper) ? 0 : 1;
+          if (aMatch !== bMatch) return aMatch - bMatch;
+        }
+        const aDate = a.metadata?.document_date || a.metadata?.created_at || '';
+        const bDate = b.metadata?.document_date || b.metadata?.created_at || '';
+        return aDate.localeCompare(bDate);
+      });
+
+    // 2. Zbuduj pulę pozostałych wolnych ilości per pozycja (odejmując alokacje INNYCH faktur)
+    interface PoolEntry {
+      delivery: ReconciledDelivery;
+      wzNumber: string;
+      item: ReconciledItem;
+      remainingRawQty: number;
+      remainingNormQty: number;
+      totalWzRawQty: number;
+      otherInvoicedRawQty: number;
+    }
+
+    const pool: PoolEntry[] = [];
+    for (const d of vendorDeliveries) {
+      const wzNumber = extractWzLabel(d);
+      for (const item of d.items || []) {
+        const otherAllocs = (item.invoice_allocations || []).filter(
+          a => a.invoice_number !== ksefInvoice.invoice_number
+        );
+        const usedRawOther = otherAllocs
+          .filter(a => a.match_track === 'RAW')
+          .reduce((s, a) => s + a.quantity, 0);
+        const usedNormOther = otherAllocs
+          .filter(a => a.match_track === 'NORMALIZED')
+          .reduce((s, a) => s + a.quantity, 0);
+
+        // Jeśli WZ było wcześniej oznaczone legacy ksef_matched_invoice_no dla INNEJ faktury i nie ma jeszcze invoice_allocations,
+        // traktujemy je jako w pełni zużyte tylko jeśli nie ma jawnych alokacji (backward compatibility)
+        const legacyLockedByOther =
+          Boolean(d.financial_summary?.ksef_matched_invoice_no) &&
+          d.financial_summary?.ksef_matched_invoice_no !== ksefInvoice.invoice_number &&
+          (!item.invoice_allocations || item.invoice_allocations.length === 0) &&
+          d.financial_summary?.billing_status !== 'PARTIALLY_BILLED' &&
+          d.financial_summary?.billing_status !== 'OPEN';
+
+        const remRaw = legacyLockedByOther
+          ? 0
+          : Math.max(0, DeterministicMathEngine.roundUnits(item.raw.quantity - usedRawOther));
+        const remNorm = legacyLockedByOther
+          ? 0
+          : Math.max(0, DeterministicMathEngine.roundUnits(item.normalized.quantity - usedNormOther));
+
+        pool.push({
+          delivery: d,
+          wzNumber,
+          item,
+          remainingRawQty: remRaw,
+          remainingNormQty: remNorm,
+          totalWzRawQty: item.raw.quantity,
+          otherInvoicedRawQty: usedRawOther,
+        });
+      }
+    }
+
+    const matchedResults: KSeFMatchResult['item_matches'] = [];
+    let matchedTotalNet = 0;
+    let hasPriceAlert = false;
+    let hasPartial = false;
+    let hasUnitMismatch = false;
+    let matchedItemsCount = 0;
+    let unmatchedItemsCount = 0;
+    const balanceRows: NonNullable<KSeFMatchResult['vendor_balance_snapshot']> = [];
+
+    for (const kItem of ksefInvoice.items) {
+      const matchedDeliveries: KSeFMatchedDeliveryRef[] = [];
+      let accumulatedQty = 0;
+      let weightedPriceSum = 0;
+      let primaryTrack: 'RAW' | 'NORMALIZED' | 'UNMATCHED' = 'UNMATCHED';
+      let worstVariancePct = 0;
+      let unitMismatchReason: string | undefined;
+      let totalWzForThisItem = 0;
+      let totalOtherInvForThisItem = 0;
+
+      for (const cand of pool) {
+        const rawNameOk = isNameMatchingTier2(kItem.name, cand.item.raw.name, vendorAliases);
+        const normNameOk = !rawNameOk && isNameMatchingTier2(kItem.name, cand.item.normalized.standard_name, vendorAliases);
+        if (!rawNameOk && !normNameOk) continue;
+
+        totalWzForThisItem += cand.totalWzRawQty;
+        totalOtherInvForThisItem += cand.otherInvoicedRawQty;
+
+        if (accumulatedQty >= kItem.quantity - 0.001) continue;
+
+        const track: 'RAW' | 'NORMALIZED' = rawNameOk ? 'RAW' : 'NORMALIZED';
+        const availQty = track === 'RAW' ? cand.remainingRawQty : cand.remainingNormQty;
+        if (availQty <= 0.001) continue;
+
+        const candUnit = normalizeUnit(track === 'RAW' ? cand.item.raw.unit : cand.item.normalized.unit);
+        const invUnit = normalizeUnit(kItem.unit);
+        if (candUnit && invUnit && candUnit !== invUnit && cand.item.conversion.multiplier === 1) {
+          unitMismatchReason = `Niezgodność jednostek: WZ ma "${candUnit}", a faktura "${invUnit}" (brak reguły przeliczeniowej).`;
+          continue;
+        }
+
+        const wzPrice = track === 'RAW' ? cand.item.raw.unit_price_net : cand.item.normalized.unit_price_net;
+        const needed = DeterministicMathEngine.roundUnits(kItem.quantity - accumulatedQty);
+        const takeQty = Math.min(availQty, needed);
+
+        if (track === 'RAW') cand.remainingRawQty = DeterministicMathEngine.roundUnits(cand.remainingRawQty - takeQty);
+        else cand.remainingNormQty = DeterministicMathEngine.roundUnits(cand.remainingNormQty - takeQty);
+
+        accumulatedQty = DeterministicMathEngine.roundUnits(accumulatedQty + takeQty);
+        weightedPriceSum += wzPrice * takeQty;
+        if (primaryTrack === 'UNMATCHED') primaryTrack = track;
+
+        const varianceResult = DeterministicMathEngine.calculatePriceVariance({
+          priceWz: wzPrice,
+          priceKsef: kItem.unit_price_net,
+        });
+        if (varianceResult.variancePct > worstVariancePct) {
+          worstVariancePct = varianceResult.variancePct;
+        }
+
+        matchedDeliveries.push({
+          reconciliation_id: cand.delivery.reconciliation_id,
+          wz_number: cand.wzNumber,
+          lp: cand.item.lp,
+          quantity: takeQty,
+          unit_price_net: wzPrice,
+          match_track: track,
+        });
+      }
+
+      const missingQty = Math.max(0, DeterministicMathEngine.roundUnits(kItem.quantity - accumulatedQty));
+
+      if (totalWzForThisItem > 0) {
+        const totalInvoiced = DeterministicMathEngine.roundUnits(totalOtherInvForThisItem + accumulatedQty);
+        balanceRows.push({
+          item_name: kItem.name,
+          total_wz_qty: DeterministicMathEngine.roundUnits(totalWzForThisItem),
+          total_invoiced_qty: totalInvoiced,
+          remaining_wz_qty: DeterministicMathEngine.roundUnits(Math.max(0, totalWzForThisItem - totalInvoiced)),
+          unit: kItem.unit,
+        });
+      }
+
+      if (matchedDeliveries.length === 0) {
+        unmatchedItemsCount++;
+        if (unitMismatchReason) hasUnitMismatch = true;
+        matchedResults.push({
+          ksef_item_name: kItem.name,
+          ksef_quantity: kItem.quantity,
+          ksef_unit: kItem.unit,
+          ksef_price_net: kItem.unit_price_net,
+          ksef_total_net: kItem.total_net,
+          matched_quantity_total: 0,
+          missing_quantity: kItem.quantity,
+          matched_deliveries: [],
+          match_track: 'UNMATCHED',
+          wz_price_net: null,
+          variance_pct: null,
+          variance_amount: null,
+          status: unitMismatchReason ? 'UNIT_MISMATCH' : 'UNMATCHED',
+          alert_reason: unitMismatchReason || 'Brak pasujących wolnych pozycji w WZ tego dostawcy.',
+        });
+        continue;
+      }
+
+      matchedItemsCount++;
+      const avgWzPrice = DeterministicMathEngine.roundCurrency(weightedPriceSum / accumulatedQty);
+      const overallVariance = DeterministicMathEngine.calculatePriceVariance({
+        priceWz: avgWzPrice,
+        priceKsef: kItem.unit_price_net,
+      });
+      matchedTotalNet = DeterministicMathEngine.roundCurrency(
+        matchedTotalNet + DeterministicMathEngine.roundCurrency(accumulatedQty * kItem.unit_price_net)
+      );
+
+      let status: 'AUTO_APPROVED' | 'PARTIAL_MATCH' | 'HITL_PRICE_ALERT' = 'AUTO_APPROVED';
+      let alertReason: string;
+      if (worstVariancePct > maxVariance || overallVariance.variancePct > maxVariance) {
+        status = 'HITL_PRICE_ALERT';
+        hasPriceAlert = true;
+        alertReason = `🚨 Tryb 2: Przekroczono tolerancję ceny (+${overallVariance.variancePct}% > ${maxVariance}%).`;
+      } else if (missingQty > 0.01) {
+        status = 'PARTIAL_MATCH';
+        hasPartial = true;
+        alertReason = `⚠️ Tryb 2: Pokryto ${accumulatedQty} z ${kItem.quantity} ${kItem.unit} z pozostałych sald WZ (brakuje ${missingQty} ${kItem.unit}).`;
+      } else if (overallVariance.isPriceDecrease && autoDiscounts) {
+        alertReason = `✅ Tryb 2: Pokryto 100% z pozostałego salda WZ (rabat -${Math.abs(overallVariance.variancePct)}%).`;
+      } else {
+        alertReason = `✅ Tryb 2: Pokryto 100% z salda WZ (${matchedDeliveries.length} pozycji WZ).`;
+      }
+
+      matchedResults.push({
+        ksef_item_name: kItem.name,
+        ksef_quantity: kItem.quantity,
+        ksef_unit: kItem.unit,
+        ksef_price_net: kItem.unit_price_net,
+        ksef_total_net: kItem.total_net,
+        matched_reconciled_id: matchedDeliveries[0].reconciliation_id,
+        matched_lp: matchedDeliveries[0].lp,
+        matched_quantity_total: accumulatedQty,
+        missing_quantity: missingQty,
+        matched_deliveries: matchedDeliveries,
+        match_track: primaryTrack,
+        wz_price_net: avgWzPrice,
+        variance_pct: overallVariance.variancePct,
+        variance_amount: overallVariance.varianceAmount,
+        status,
+        alert_reason: alertReason,
+      });
+    }
+
+    // Zbierz wolnych kandydatów WZ do ręcznego połączenia nazw (aaa <-> aaab) jeśli zostały braki
+    const unmatchedWzCandidates: NonNullable<KSeFMatchResult['unmatched_wz_candidates']> = pool
+      .filter(p => p.remainingRawQty > 0.001)
+      .slice(0, 40)
+      .map(p => ({
+        reconciliation_id: p.delivery.reconciliation_id,
+        wz_number: p.wzNumber,
+        document_date: p.delivery.metadata?.document_date || p.delivery.metadata?.created_at || null,
+        target_site: p.delivery.parties?.target_site,
+        lp: p.item.lp,
+        raw_name: p.item.raw.name,
+        remaining_qty: p.remainingRawQty,
+        unit: p.item.raw.unit,
+        unit_price_net: p.item.raw.unit_price_net,
+      }));
+
+    let overallStatus: KSeFMatchResult['overall_status'] = 'FULLY_MATCHED';
+    if (matchedItemsCount === 0 && unmatchedItemsCount > 0) {
+      overallStatus = 'MISSING_WZ_ITEMS';
+    } else if (hasPriceAlert) {
+      overallStatus = 'PRICE_DISCREPANCY';
+    } else if (hasPartial || unmatchedItemsCount > 0 || hasUnitMismatch) {
+      overallStatus = 'PARTIAL_MATCH';
+    }
+
+    // Dziedzicz budowę z dopasowanych WZ
+    let targetSite: string | null = tier1.target_site || null;
+    let targetSiteId: string | null = tier1.target_site_id || null;
+    if (matchedItemsCount > 0) {
+      const usedIds = new Set(
+        matchedResults.flatMap(m => (m.matched_deliveries || []).map(d => d.reconciliation_id))
+      );
+      const usedDels = vendorDeliveries.filter(d => usedIds.has(d.reconciliation_id));
+      const uniqueSites = Array.from(
+        new Set(
+          usedDels
+            .map(d => d.parties?.target_site?.trim())
+            .filter((s): s is string => Boolean(s && s !== 'Nie przypisano'))
+        )
+      );
+      const uniqueSiteIds = Array.from(
+        new Set(usedDels.map(d => d.parties?.target_site_id).filter((id): id is string => Boolean(id)))
+      );
+      if (uniqueSites.length > 0) targetSite = uniqueSites.join(', ');
+      if (uniqueSiteIds.length === 1) targetSiteId = uniqueSiteIds[0];
+    }
+
+    const tier2Improved =
+      matchedTotalNet > tier1.total_net_wz_matched + 0.01 ||
+      (overallStatus === 'FULLY_MATCHED' && tier1.overall_status !== 'FULLY_MATCHED') ||
+      (overallStatus === 'PARTIAL_MATCH' && tier1.overall_status === 'MISSING_WZ_ITEMS');
+
+    if (!tier2Improved && unmatchedWzCandidates.length === 0) {
+      return tier1;
+    }
+
+    return {
+      ...tier1,
+      item_matches: tier2Improved ? matchedResults : tier1.item_matches,
+      total_net_wz_matched: tier2Improved ? matchedTotalNet : tier1.total_net_wz_matched,
+      overall_status: tier2Improved ? overallStatus : tier1.overall_status,
+      reconciliation_mode: tier2Improved ? 'TIER2_FALLBACK_BALANCE' : 'TIER1_PRIMARY',
+      tier1_initial_status: tier1.overall_status,
+      tier2_summary_note: tier2Improved
+        ? `Tryb 1 wykazał "${tier1.overall_status}", a Tryb 2 (weryfikacja salda N-do-M) przeliczył pozostałe ilości na WZ dostawcy i uzyskał status "${overallStatus}".`
+        : undefined,
+      vendor_balance_snapshot: balanceRows.length > 0 ? balanceRows : undefined,
+      unmatched_wz_candidates: unmatchedWzCandidates.length > 0 ? unmatchedWzCandidates : undefined,
+      target_site: targetSite,
+      target_site_id: targetSiteId,
+    };
+  }
+}
 
   /**
    * Szuka meldunku kierowcy typu „kupiłem w punkcie A na budowę X, faktura na KSeF”

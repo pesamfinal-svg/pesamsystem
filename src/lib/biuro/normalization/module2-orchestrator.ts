@@ -156,7 +156,13 @@ export class Module2Orchestrator {
     const docNumber = canonicalPayload.document.number || `WZ-${Date.now()}`;
     const cleanDocRef = docNumber.replace(/[^A-Za-z0-9]/g, '').substring(0, 15);
     const dateStr = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    const reconciliationId = `REC-${dateStr}-${cleanDocRef || 'DOC'}-001`;
+    const uniqSeed = `${vendorNip}|${docNumber}|${canonicalPayload.document.issue_date || ''}`;
+    let hashNum = 0;
+    for (let i = 0; i < uniqSeed.length; i++) {
+      hashNum = (hashNum * 31 + uniqSeed.charCodeAt(i)) >>> 0;
+    }
+    const shortHash = hashNum.toString(36).toUpperCase().padStart(4, '0').slice(0, 4);
+    const reconciliationId = `REC-${dateStr}-${cleanDocRef || 'DOC'}-${shortHash}`;
 
     // ── 4. STATUS KOŃCOWY (Reconciliation Verdict & Granular Policy) ──
     let status: ReconciledStatus = 'AUTO_RECONCILED';
@@ -206,6 +212,7 @@ export class Module2Orchestrator {
         source_wz_id: canonicalPayload.meta.ingest_id || `ING-${cleanDocRef}`,
         source_type: canonicalPayload.meta.source_type,
         document_category: canonicalPayload.document?.invoice_category || 'MATERIAL_PURCHASE',
+        document_date: canonicalPayload.document?.issue_date || null,
         processing_time_ms: executionTimeMs,
       },
       parties: {
