@@ -44,6 +44,7 @@ export async function POST(req: Request) {
 
   try {
     let finalPayload: CanonicalIngestPayload;
+    let extraPayloads: CanonicalIngestPayload[] = [];
     let driverNoteText = '';
     let routeDecision: any = null;
     let gatekeeperVerdict: any = null;
@@ -182,9 +183,12 @@ export async function POST(req: Request) {
           break;
 
         case 'Agent-Vision':
-        default:
-          finalPayload = await VisionWorkerAgent.process(buffer, fileName, mimeType, { vendorRulesContext });
+        default: {
+          const visionDocs = await VisionWorkerAgent.processMulti(buffer, fileName, mimeType, { vendorRulesContext });
+          finalPayload = visionDocs[0];
+          extraPayloads = visionDocs.slice(1);
           break;
+        }
       }
 
       await BiuroLogger.log({
@@ -499,9 +503,47 @@ export async function POST(req: Request) {
       console.warn('[Process-Document] History save warning:', histErr);
     }
 
+    // Jeśli wielostronicowy skan PDF zawierał kolejne dokumenty (np. 7 WZ w jednym pliku), przetwórz pozostałe
+    const extraProcessedNumbers: string[] = [];
+    if (extraPayloads.length > 0) {
+      for (const extra of extraPayloads) {
+        try {
+          if (extra.document?.type === 'WZ') {
+            const extraDel = await Module2Orchestrator.process({
+              canonicalPayload: extra,
+              driverAudioNote: driverNoteText ? { text: driverNoteText, driverName: undefined } : undefined,
+              persistToFirestore: true,
+            });
+            extraProcessedNumbers.push(extra.document?.number || extraDel.reconciliation_id);
+            if (extraDel.parties?.vendor?.nip) {
+              await reconcilePendingInvoicesForVendor(extraDel.parties.vendor.nip).catch(() => {});
+            }
+          }
+        } catch (extraErr) {
+          console.warn('[Process-Document] Extra multi-doc item warning:', extraErr);
+        }
+      }
+      await BiuroLogger.log({
+        run_id: runId,
+        file_name: fileNameForLog,
+        step: 'MULTI_DOC_PDF',
+        level: 'SUCCESS',
+        message: `Rozpoznano i zapisano ${1 + extraProcessedNumbers.length} oddzielnych dokumentów z wielostronicowego PDF: ${[
+          finalPayload.document?.number || '1',
+          ...extraProcessedNumbers,
+        ].join(', ')}`,
+      });
+    }
+
     return NextResponse.json({
       success: true,
       run_id: runId,
+      multi_document: extraProcessedNumbers.length > 0,
+      processed_count: 1 + extraProcessedNumbers.length,
+      extracted_numbers: [
+        finalPayload.document?.number || 'Dokument 1',
+        ...extraProcessedNumbers,
+      ],
       data: finalPayload,
       reconciled_delivery: reconciledDelivery,
       invoice_reconciliation: invoiceReconciliation,

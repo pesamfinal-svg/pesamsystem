@@ -19,13 +19,127 @@ export interface VisionOptions {
   vendorRulesContext?: string;
 }
 
+const SINGLE_DOC_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    document_type: { type: Type.STRING, description: 'WZ, FAKTURA, NOTATKA_KIEROWCY lub NIEZNANY' },
+    document_number: { type: Type.STRING },
+    issue_date: { type: Type.STRING, description: 'YYYY-MM-DD' },
+    seller: {
+      type: Type.OBJECT,
+      properties: {
+        name: { type: Type.STRING },
+        nip: { type: Type.STRING },
+      },
+      required: ['name', 'nip'],
+    },
+    buyer: {
+      type: Type.OBJECT,
+      properties: {
+        name: { type: Type.STRING },
+        nip: { type: Type.STRING },
+      },
+      required: ['name', 'nip'],
+    },
+    target_site_hint: { type: Type.STRING },
+    invoice_category: {
+      type: Type.STRING,
+      description: 'MATERIAL_PURCHASE (zakup/wydanie materiałów) lub SUBCONTRACTOR_SERVICE (usługa podwykonawcy/robocizna)',
+    },
+    referenced_wz_numbers: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+    items: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          lp: { type: Type.INTEGER },
+          raw_name: { type: Type.STRING },
+          quantity: { type: Type.NUMBER },
+          raw_unit: { type: Type.STRING },
+          unit_price_net: { type: Type.NUMBER },
+          total_net: { type: Type.NUMBER },
+          vat_rate: { type: Type.INTEGER },
+        },
+        required: ['lp', 'raw_name', 'quantity', 'raw_unit'],
+      },
+    },
+    totals: {
+      type: Type.OBJECT,
+      properties: {
+        total_net: { type: Type.NUMBER },
+        total_vat: { type: Type.NUMBER },
+        total_gross: { type: Type.NUMBER },
+        currency: { type: Type.STRING },
+      },
+    },
+  },
+  required: ['document_type', 'document_number', 'items'],
+};
+
+function mapRawToCanonical(
+  rawJson: any,
+  executionTimeMs: number,
+  costUsd: number,
+  options?: VisionOptions
+): CanonicalIngestPayload {
+  return {
+    meta: {
+      ingest_id: `ING-VISION-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
+      timestamp: new Date().toISOString(),
+      source_type: 'SCAN_VISION',
+      processed_by_agent: 'Agent-Vision',
+      fallback_occurred: Boolean(options?.fallbackFrom),
+      fallback_reason: options?.fallbackReason,
+      cost_usd: Math.round(costUsd * 100000) / 100000,
+      confidence_score: 0.88,
+      execution_time_ms: executionTimeMs,
+    },
+    document: {
+      type: (rawJson.document_type || 'WZ') as any,
+      number: rawJson.document_number || null,
+      issue_date: rawJson.issue_date || null,
+      seller: {
+        name: rawJson.seller?.name || null,
+        nip: rawJson.seller?.nip?.replace(/\D/g, '') || null,
+      },
+      buyer: {
+        name: rawJson.buyer?.name || null,
+        nip: rawJson.buyer?.nip?.replace(/\D/g, '') || null,
+      },
+      target_site_hint: rawJson.target_site_hint || null,
+      invoice_category: rawJson.invoice_category || 'MATERIAL_PURCHASE',
+      referenced_wz_numbers: Array.isArray(rawJson.referenced_wz_numbers)
+        ? rawJson.referenced_wz_numbers.map((s: any) => String(s).trim()).filter(Boolean)
+        : [],
+    },
+    items: (rawJson.items || []).map((it: any, idx: number) => ({
+      lp: it.lp || idx + 1,
+      raw_name: it.raw_name || `Pozycja ${idx + 1}`,
+      quantity: it.quantity || 0,
+      raw_unit: it.raw_unit || 'szt',
+      unit_price_net: it.unit_price_net ?? null,
+      total_net: it.total_net ?? null,
+      vat_rate: it.vat_rate ?? null,
+    })),
+    totals: {
+      total_net: rawJson.totals?.total_net ?? null,
+      total_vat: rawJson.totals?.total_vat ?? null,
+      total_gross: rawJson.totals?.total_gross ?? null,
+      currency: (rawJson.totals?.currency || 'PLN') as 'PLN' | 'EUR',
+    },
+  };
+}
+
 export class VisionWorkerAgent {
-  static async process(
+  static async processMulti(
     buffer: Buffer,
     fileName: string,
     mimeType?: string,
     options?: VisionOptions
-  ): Promise<CanonicalIngestPayload> {
+  ): Promise<CanonicalIngestPayload[]> {
     const startTime = performance.now();
     const base64Data = buffer.toString('base64');
 
@@ -35,14 +149,18 @@ export class VisionWorkerAgent {
     ) ? mimeType : (fileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/jpeg');
 
     const prompt = `Jesteś wyspecjalizowanym Agentem Wizyjnym OCR w systemie budowlanym PESAM.
-Odczytaj dokument (skan, zdjęcie WZ lub faktury, pogniecioną kartkę z kabiny auta) o nazwie "${fileName}".
-Zwróć precyzyjny JSON zgodny ze schematem.
+Odczytaj dokument(y) z pliku "${fileName}" (może to być wielostronicowy skan PDF zawierający kilka różnych WZ lub faktur).
 
-ZASADY:
-- Odczytaj wszystkie pozycje tabeli materiałowej.
+WAŻNA ZASADA DLA WIELOSTRONICOWYCH PDF:
+- Jeśli na kolejnych stronach znajdują się ODDZIELNE dokumenty o różnych numerach (np. strona 1 to WZP/1674/2026/D, strona 2 to WZP/1662/2026/D itd.), zwróć KAŻDY oddzielny dokument jako osobny obiekt w tablicy "documents"!
+- Jeśli jeden dokument zajmuje kilka stron (ten sam numer dokumentu), połącz jego pozycje w jeden obiekt.
+
+ZASADY EKSTRAKCJI:
+- Odczytaj wszystkie pozycje tabeli materiałowej dla każdego dokumentu.
 - Liczby: separator dziesiętny to kropka.
 - NIP: same cyfry bez kresek.
-- target_site_hint: szukaj nazwy budowy/miejsca dostawy (np. "Kielce Przychodnia").${
+- target_site_hint: szukaj nazwy budowy/miejsca dostawy w polach "Komentarz", "Opis", "Budowa" lub dopiskach ręcznych (np. "RYGLICE", "Kielce").
+- invoice_category: "MATERIAL_PURCHASE" (materiały/towary) lub "SUBCONTRACTOR_SERVICE" (usługi/robocizna).${
       options?.vendorRulesContext
         ? `\n\nDODATKOWE REGUŁY DOSTAWCÓW OD BIURA:\n${options.vendorRulesContext}`
         : ''
@@ -54,8 +172,8 @@ ZASADY:
         role: 'user',
         parts: [
           { text: prompt },
-          { inlineData: { mimeType: effectiveMime, data: base64Data } }
-        ]
+          { inlineData: { mimeType: effectiveMime, data: base64Data } },
+        ],
       }],
       config: {
         temperature: 0.1,
@@ -63,108 +181,42 @@ ZASADY:
         responseSchema: {
           type: Type.OBJECT,
           properties: {
-            document_type: { type: Type.STRING, description: 'WZ, FAKTURA, NOTATKA_KIEROWCY lub NIEZNANY' },
-            document_number: { type: Type.STRING },
-            issue_date: { type: Type.STRING, description: 'YYYY-MM-DD' },
-            seller: {
-              type: Type.OBJECT,
-              properties: {
-                name: { type: Type.STRING },
-                nip: { type: Type.STRING }
-              },
-              required: ['name', 'nip']
-            },
-            buyer: {
-              type: Type.OBJECT,
-              properties: {
-                name: { type: Type.STRING },
-                nip: { type: Type.STRING }
-              },
-              required: ['name', 'nip']
-            },
-            target_site_hint: { type: Type.STRING },
-            items: {
+            documents: {
               type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  lp: { type: Type.INTEGER },
-                  raw_name: { type: Type.STRING },
-                  quantity: { type: Type.NUMBER },
-                  raw_unit: { type: Type.STRING },
-                  unit_price_net: { type: Type.NUMBER },
-                  total_net: { type: Type.NUMBER },
-                  vat_rate: { type: Type.INTEGER }
-                },
-                required: ['lp', 'raw_name', 'quantity', 'raw_unit']
-              }
+              items: SINGLE_DOC_SCHEMA,
             },
-            totals: {
-              type: Type.OBJECT,
-              properties: {
-                total_net: { type: Type.NUMBER },
-                total_vat: { type: Type.NUMBER },
-                total_gross: { type: Type.NUMBER },
-                currency: { type: Type.STRING }
-              }
-            }
           },
-          required: ['document_type', 'document_number', 'items']
-        }
-      }
+          required: ['documents'],
+        },
+      },
     });
 
-    let rawJson: any = {};
+    let docsRaw: any[] = [];
     try {
-      rawJson = JSON.parse(response.text || '{}');
+      const parsed = JSON.parse(response.text || '{}');
+      docsRaw = Array.isArray(parsed.documents) ? parsed.documents : [];
     } catch {
-      rawJson = {};
+      docsRaw = [];
     }
 
     const executionTimeMs = Math.round((performance.now() - startTime) * 100) / 100;
-    const costUsd = Math.max(0.001, (buffer.length / 1024) * 0.00001);
+    const totalCostUsd = Math.max(0.001, (buffer.length / 1024) * 0.00001);
+    const perDocCost = docsRaw.length > 0 ? totalCostUsd / docsRaw.length : totalCostUsd;
 
-    return {
-      meta: {
-        ingest_id: `ING-VISION-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
-        timestamp: new Date().toISOString(),
-        source_type: 'SCAN_VISION',
-        processed_by_agent: 'Agent-Vision',
-        fallback_occurred: Boolean(options?.fallbackFrom),
-        fallback_reason: options?.fallbackReason,
-        cost_usd: Math.round(costUsd * 100000) / 100000,
-        confidence_score: 0.88,
-        execution_time_ms: executionTimeMs
-      },
-      document: {
-        type: (rawJson.document_type || 'WZ') as any,
-        number: rawJson.document_number || null,
-        issue_date: rawJson.issue_date || null,
-        seller: {
-          name: rawJson.seller?.name || null,
-          nip: rawJson.seller?.nip?.replace(/\D/g, '') || null
-        },
-        buyer: {
-          name: rawJson.buyer?.name || null,
-          nip: rawJson.buyer?.nip?.replace(/\D/g, '') || null
-        },
-        target_site_hint: rawJson.target_site_hint || null
-      },
-      items: (rawJson.items || []).map((it: any, idx: number) => ({
-        lp: it.lp || idx + 1,
-        raw_name: it.raw_name || `Pozycja ${idx + 1}`,
-        quantity: it.quantity || 0,
-        raw_unit: it.raw_unit || 'szt',
-        unit_price_net: it.unit_price_net ?? null,
-        total_net: it.total_net ?? null,
-        vat_rate: it.vat_rate ?? null
-      })),
-      totals: {
-        total_net: rawJson.totals?.total_net ?? null,
-        total_vat: rawJson.totals?.total_vat ?? null,
-        total_gross: rawJson.totals?.total_gross ?? null,
-        currency: (rawJson.totals?.currency || 'PLN') as 'PLN' | 'EUR'
-      }
-    };
+    if (docsRaw.length === 0) {
+      return [mapRawToCanonical({}, executionTimeMs, totalCostUsd, options)];
+    }
+
+    return docsRaw.map(rawDoc => mapRawToCanonical(rawDoc, executionTimeMs, perDocCost, options));
+  }
+
+  static async process(
+    buffer: Buffer,
+    fileName: string,
+    mimeType?: string,
+    options?: VisionOptions
+  ): Promise<CanonicalIngestPayload> {
+    const docs = await this.processMulti(buffer, fileName, mimeType, options);
+    return docs[0];
   }
 }

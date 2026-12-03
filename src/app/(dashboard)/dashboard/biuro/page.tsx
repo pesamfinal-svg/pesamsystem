@@ -233,6 +233,13 @@ export default function BiuroPage() {
       setCurrentInvoiceReconciliation(json.invoice_reconciliation || null);
       setA2aMeta(json.a2a_meta);
 
+      if (json.multi_document && json.processed_count > 1) {
+        setUploadError(null);
+        alert(
+          `📚 Rozpoznano i zapisano ${json.processed_count} dokumentów z jednego pliku PDF:\n${(json.extracted_numbers || []).join(', ')}`
+        );
+      }
+
       // Odśwież dane z Firestore (zapisane WZ oraz nowo nauczone reguły dostawców)
       await loadAppData();
     } catch (err: any) {
@@ -328,7 +335,10 @@ export default function BiuroPage() {
                       ...it,
                       status: 'DONE',
                       docType: payload.document?.type || 'DOKUMENT',
-                      docNumber: payload.document?.number || undefined,
+                      docNumber:
+                        json.multi_document && json.processed_count > 1
+                          ? `${json.processed_count} dok. (${(json.extracted_numbers || []).slice(0, 2).join(', ')}...)`
+                          : payload.document?.number || undefined,
                       docCategory,
                     }
                   : it
