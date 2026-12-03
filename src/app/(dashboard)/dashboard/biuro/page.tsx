@@ -1096,13 +1096,40 @@ export default function BiuroPage() {
                               )}
                             </td>
                             <td className="p-3 text-center font-mono text-[10px]">
-                              {del.financial_summary.ksef_matched_invoice_no ? (
-                                <span className="px-2 py-0.5 bg-blue-100 text-blue-800 rounded font-bold">
-                                  {del.financial_summary.ksef_matched_invoice_no}
-                                </span>
-                              ) : (
-                                <span className="text-slate-400 italic">— Oczekuje na FV</span>
-                              )}
+                              {(() => {
+                                const invNos =
+                                  del.financial_summary.ksef_matched_invoice_nos &&
+                                  del.financial_summary.ksef_matched_invoice_nos.length > 0
+                                    ? del.financial_summary.ksef_matched_invoice_nos
+                                    : del.financial_summary.ksef_matched_invoice_no
+                                    ? [del.financial_summary.ksef_matched_invoice_no]
+                                    : [];
+                                const billingStatus = del.financial_summary.billing_status;
+                                if (invNos.length === 0) {
+                                  return <span className="text-slate-400 italic">— Oczekuje na FV</span>;
+                                }
+                                return (
+                                  <div className="flex flex-col items-center gap-1">
+                                    {billingStatus === 'PARTIALLY_BILLED' && (
+                                      <span className="px-1.5 py-0.5 bg-amber-100 text-amber-900 rounded text-[9px] font-bold">
+                                        ⏳ Częściowo na FV
+                                      </span>
+                                    )}
+                                    {billingStatus === 'FULLY_BILLED' && (
+                                      <span className="px-1.5 py-0.5 bg-emerald-100 text-emerald-800 rounded text-[9px] font-bold">
+                                        ✅ Rozliczone 100%
+                                      </span>
+                                    )}
+                                    <div className="flex flex-wrap justify-center gap-1">
+                                      {invNos.map(no => (
+                                        <span key={no} className="px-2 py-0.5 bg-blue-100 text-blue-800 rounded font-bold">
+                                          {no}
+                                        </span>
+                                      ))}
+                                    </div>
+                                  </div>
+                                );
+                              })()}
                             </td>
                             <td className="p-3 text-center font-mono" onClick={(e) => e.stopPropagation()}>
                               {isSigned ? (

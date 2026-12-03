@@ -14,14 +14,18 @@ interface SiteOption {
 interface Props {
   result: KSeFMatchResult;
   sites?: SiteOption[];
+  onUpdated?: () => void;
 }
 
-export default function InvoiceReconciliationCard({ result, sites = [] }: Props) {
+export default function InvoiceReconciliationCard({ result, sites = [], onUpdated }: Props) {
   const [statusOverride, setStatusOverride] = useState<KSeFMatchResult['overall_status'] | null>(null);
   const [selectedSiteId, setSelectedSiteId] = useState<string>(result.target_site_id || '');
   const [approvedSiteName, setApprovedSiteName] = useState<string | null>(result.target_site || null);
   const [isApproving, setIsApproving] = useState(false);
   const [approveError, setApproveError] = useState<string | null>(null);
+  const [selectedWzCandByItem, setSelectedWzCandByItem] = useState<Record<number, string>>({});
+  const [linkingAliasIdx, setLinkingAliasIdx] = useState<number | null>(null);
+  const [aliasMessage, setAliasMessage] = useState<string | null>(null);
 
   const currentStatus = statusOverride || result.overall_status;
 
@@ -56,6 +60,40 @@ export default function InvoiceReconciliationCard({ result, sites = [] }: Props)
       setApproveError(err?.message || 'Błąd połączenia z serwerem.');
     } finally {
       setIsApproving(false);
+    }
+  };
+
+  const handleLinkAlias = async (itemIdx: number, invoiceItemName: string, unit: string) => {
+    const wzRawName = selectedWzCandByItem[itemIdx];
+    if (!wzRawName) return;
+    setLinkingAliasIdx(itemIdx);
+    setAliasMessage(null);
+    setApproveError(null);
+    try {
+      const res = await fetch('/api/biuro/reconciled-invoices', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          invoice_number: result.invoice_number,
+          link_alias: {
+            vendor_nip: result.vendor_nip,
+            vendor_name: result.vendor_name,
+            wz_item_name: wzRawName,
+            invoice_item_name: invoiceItemName,
+            unit,
+          },
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się zapisać powiązania aliasu.');
+      }
+      setAliasMessage(`✅ Zapamiętano alias: "${wzRawName}" ↔ "${invoiceItemName}" i przeliczono fakturę.`);
+      if (onUpdated) onUpdated();
+    } catch (err: any) {
+      setApproveError(err?.message || 'Błąd zapisu aliasu.');
+    } finally {
+      setLinkingAliasIdx(null);
     }
   };
 
@@ -165,6 +203,22 @@ export default function InvoiceReconciliationCard({ result, sites = [] }: Props)
                 ? '✅ Zatwierdź fakturę usługową'
                 : '✅ Zatwierdź jako zakup bezpośredni (bez WZ)'}
             </button>
+          </div>
+        </div>
+      )}
+
+      {/* Baner Trybu 2 (Weryfikacja krzyżowa N-do-M) */}
+      {result.reconciliation_mode === 'TIER2_FALLBACK_BALANCE' && (
+        <div className="p-4 border-b border-sky-200 bg-sky-50/80 text-sky-950 text-xs flex items-start gap-2.5">
+          <span className="text-base">🧮</span>
+          <div>
+            <div className="font-extrabold">
+              Weryfikacja krzyżowa Tryb 2 (N-do-M saldo per pozycja)
+            </div>
+            <p className="text-sky-900 mt-0.5">
+              {result.tier2_summary_note ||
+                `Tryb 1 zgłosił status "${result.tier1_initial_status || 'PARTIAL_MATCH'}", ale Tryb 2 sprawdził pozostałe wolne salda na dokumentach WZ dostawcy i przeliczył rozliczenie.`}
+            </p>
           </div>
         </div>
       )}
@@ -280,6 +334,108 @@ export default function InvoiceReconciliationCard({ result, sites = [] }: Props)
           </tbody>
         </table>
       </div>
+
+      {/* Bilans zbiorczy pozycji u dostawcy */}
+      {result.vendor_balance_snapshot && result.vendor_balance_snapshot.length > 0 && (
+        <div className="p-4 border-t border-slate-200 bg-slate-50/60 space-y-2">
+          <div className="text-[11px] font-extrabold text-slate-700 uppercase tracking-wide">
+            📊 Bilans pozycji u dostawcy (WZ vs Faktury)
+          </div>
+          <div className="overflow-x-auto border border-slate-200 rounded-xl bg-white">
+            <table className="w-full text-left text-[11px] border-collapse">
+              <thead>
+                <tr className="bg-slate-100 text-slate-600 font-bold border-b border-slate-200">
+                  <th className="p-2">Pozycja</th>
+                  <th className="p-2 text-right">Suma na WZ</th>
+                  <th className="p-2 text-right">Zafakturowano</th>
+                  <th className="p-2 text-right">Pozostałe saldo WZ</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 font-mono">
+                {result.vendor_balance_snapshot.map((b, bIdx) => (
+                  <tr key={bIdx}>
+                    <td className="p-2 font-sans font-semibold text-slate-800">{b.item_name}</td>
+                    <td className="p-2 text-right">{b.total_wz_qty} {b.unit}</td>
+                    <td className="p-2 text-right text-blue-700 font-bold">{b.total_invoiced_qty} {b.unit}</td>
+                    <td className="p-2 text-right font-bold">
+                      <span className={b.remaining_wz_qty > 0 ? 'text-amber-700' : 'text-emerald-700'}>
+                        {b.remaining_wz_qty} {b.unit}
+                      </span>
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Panel łączenia różnego nazewnictwa (aaa na WZ <-> aaab na FV) */}
+      {!isSubcontractor &&
+        result.unmatched_wz_candidates &&
+        result.unmatched_wz_candidates.length > 0 &&
+        result.item_matches.some(m => m.status === 'UNMATCHED' || m.status === 'PARTIAL_MATCH' || m.status === 'UNIT_MISMATCH') && (
+          <div className="p-4 border-t border-amber-200 bg-amber-50/60 space-y-3">
+            <div>
+              <div className="text-xs font-extrabold text-amber-950">
+                🔗 Połącz niedopasowane pozycje z otwartych WZ dostawcy (zapamięta alias dla przyszłych faktur)
+              </div>
+              <p className="text-[11px] text-amber-900">
+                Jeśli hurtownia użyła innej nazwy na fakturze niż na WZ (np. „aaa” na WZ i „aaab” na FV), wskaż pasującą pozycję z WZ i kliknij Połącz.
+              </p>
+            </div>
+            {aliasMessage && (
+              <div className="p-2.5 bg-emerald-100 border border-emerald-300 text-emerald-900 rounded-xl text-xs font-bold">
+                {aliasMessage}
+              </div>
+            )}
+            <div className="space-y-2">
+              {result.item_matches.map((m, mIdx) => {
+                if (m.status !== 'UNMATCHED' && m.status !== 'PARTIAL_MATCH' && m.status !== 'UNIT_MISMATCH') {
+                  return null;
+                }
+                return (
+                  <div
+                    key={mIdx}
+                    className="p-3 bg-white border border-amber-200 rounded-xl flex flex-col lg:flex-row lg:items-center justify-between gap-2 text-xs"
+                  >
+                    <div className="font-semibold text-slate-900">
+                      FV: <span className="text-rose-700">{m.ksef_item_name}</span>{' '}
+                      <span className="font-mono text-[11px] text-slate-500">
+                        ({m.ksef_quantity} {m.ksef_unit})
+                      </span>
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <select
+                        value={selectedWzCandByItem[mIdx] || ''}
+                        onChange={(e) =>
+                          setSelectedWzCandByItem(prev => ({ ...prev, [mIdx]: e.target.value }))
+                        }
+                        className="px-2.5 py-1.5 bg-white border border-slate-300 rounded-lg text-xs max-w-xs"
+                      >
+                        <option value="">-- Wybierz pozycję z otwartego WZ --</option>
+                        {result.unmatched_wz_candidates!.map((cand, cIdx) => (
+                          <option key={cIdx} value={cand.raw_name}>
+                            {cand.raw_name} • {cand.wz_number} (wolne: {cand.remaining_qty} {cand.unit}
+                            {cand.target_site ? `, ${cand.target_site}` : ''})
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        disabled={!selectedWzCandByItem[mIdx] || linkingAliasIdx === mIdx}
+                        onClick={() => handleLinkAlias(mIdx, m.ksef_item_name, m.ksef_unit)}
+                        className="px-3 py-1.5 bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold rounded-lg text-xs cursor-pointer transition"
+                      >
+                        {linkingAliasIdx === mIdx ? '⏳ Łączenie...' : '🔗 Połącz i zapamiętaj'}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
     </div>
   );
 }

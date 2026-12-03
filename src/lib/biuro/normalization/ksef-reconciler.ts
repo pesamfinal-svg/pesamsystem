@@ -745,7 +745,7 @@ export class KSeFReconciler {
 
     const tier2Improved =
       matchedTotalNet > tier1.total_net_wz_matched + 0.01 ||
-      (overallStatus === 'FULLY_MATCHED' && tier1.overall_status !== 'FULLY_MATCHED') ||
+      overallStatus === 'FULLY_MATCHED' ||
       (overallStatus === 'PARTIAL_MATCH' && tier1.overall_status === 'MISSING_WZ_ITEMS');
 
     if (!tier2Improved && unmatchedWzCandidates.length === 0) {
@@ -768,7 +768,6 @@ export class KSeFReconciler {
       target_site_id: targetSiteId,
     };
   }
-}
 
   /**
    * Szuka meldunku kierowcy typu „kupiłem w punkcie A na budowę X, faktura na KSeF”

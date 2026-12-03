@@ -184,6 +184,11 @@ export default function BiuroInvoicesPanel({ invoices, sites, onRefresh }: Props
                     <span className={`px-2.5 py-0.5 rounded-full border text-[11px] font-bold ${statusMeta.pillClass}`}>
                       {statusMeta.shortLabel}
                     </span>
+                    {inv.reconciliation_mode === 'TIER2_FALLBACK_BALANCE' && (
+                      <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-900 border border-sky-300 text-[10px] font-bold">
+                        🧮 Tryb 2 (N-do-M)
+                      </span>
+                    )}
                     {inv.target_site && (
                       <span className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-[11px] font-bold text-blue-800">
                         📍 {inv.target_site}
@@ -210,7 +215,7 @@ export default function BiuroInvoicesPanel({ invoices, sites, onRefresh }: Props
 
                 {isExpanded && (
                   <div className="p-4 border-t border-slate-200 bg-white">
-                    <InvoiceReconciliationCard result={inv} sites={sites} />
+                    <InvoiceReconciliationCard result={inv} sites={sites} onUpdated={onRefresh} />
                   </div>
                 )}
               </div>
