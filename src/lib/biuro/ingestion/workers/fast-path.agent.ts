@@ -7,6 +7,7 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { extractFullTextFromPdf, sanitizePolishErpArtifacts } from '@/lib/pdf/pdf-fast-extractor';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
+import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 
 const ai = new GoogleGenAI({
   vertexai: true,
@@ -22,8 +23,8 @@ export class FastPathWorkerAgent {
   ): Promise<CanonicalIngestPayload> {
     const startTime = performance.now();
 
-    // 1. Ekstrakcja pełnego tekstu ze strumieni FlateDecode z obsługą Windows-1250 (koszt: 0 zł)
-    const { fullText } = extractFullTextFromPdf(buffer);
+    // 1. Ekstrakcja pełnego tekstu z PDF za pomocą silnika unpdf (koszt: 0 zł)
+    const { fullText } = await extractFullTextFromPdf(buffer);
 
     // 2. Strukturyzacja tabeli za pomocą modelu text-only (Gemini Flash)
     const prompt = `Jesteś Agentem Fast-Path w systemie budowlanym PESAM. Poniżej znajduje się tekst wyekstrahowany z cyfrowego dokumentu budowlanego WZ o nazwie "${fileName}".
@@ -43,6 +44,7 @@ WAŻNE ZASADY PARSOWANIA TABELI:
 - NIP: same cyfry bez kresek (np. "8722410651").
 - Liczby: separator dziesiętny to kropka.
 - target_site_hint: szukaj w polach "Opis", "Budowa", "Miejsce dostawy", "Plac budowy" (np. "Kielce Przychodnia").
+- is_continuation: ustaw true, jeśli strona NIE zaczyna nowego dokumentu (brak własnego nagłówka i numeru nowego dokumentu), lecz jest dalszą częścią tabeli pozycji, podsumowaniem „Razem” lub podpisami z poprzedniej strony. Jeśli na stronie nie ma nazwy sprzedawcy/nabywcy, zwróć null/pusty ciąg (NIE zgaduj nazwy firmy).
 - Jeśli dokument jest FAKTURĄ lub WZ:
   * invoice_category: sklasyfikuj jako "MATERIAL_PURCHASE" (zakup/wydanie materiałów lub towarów budowlanych, np. płyty, profile, papa, wkręty, beton) LUB "SUBCONTRACTOR_SERVICE" (usługa podwykonawcy, robocizna, montaż, instalacje, prace ziemne, najem sprzętu/rusztowań, transport — bez fizycznych pozycji materiałowych).
 - Jeśli dokument jest FAKTURĄ:
@@ -54,19 +56,25 @@ TEKST DOKUMENTU:
 ${fullText.slice(0, 15000)}
 ---`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      config: {
-        temperature: 0.1,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            document_type: { type: Type.STRING, description: 'WZ, FAKTURA, NOTATKA_KIEROWCY lub NIEZNANY' },
-            document_number: { type: Type.STRING, description: 'Numer dokumentu np. WZT/963/11/2026/DE' },
-            issue_date: { type: Type.STRING, description: 'YYYY-MM-DD' },
-            seller: {
+    const response = await generateContentWithRetry(
+      ai,
+      {
+        model: 'gemini-2.5-flash',
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        config: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              document_type: { type: Type.STRING, description: 'WZ, FAKTURA, NOTATKA_KIEROWCY lub NIEZNANY' },
+              document_number: { type: Type.STRING, description: 'Numer dokumentu np. WZT/963/11/2026/DE (pusty jeśli strona kontynuacji bez numeru)' },
+              issue_date: { type: Type.STRING, description: 'YYYY-MM-DD' },
+              is_continuation: {
+                type: Type.BOOLEAN,
+                description: 'true jeśli strona nie zaczyna nowego dokumentu (brak własnego nagłówka i numeru nowego dokumentu), lecz jest dalszą częścią tabeli pozycji, podsumowaniem Razem lub podpisami z poprzedniej strony'
+              },
+              seller: {
               type: Type.OBJECT,
               properties: {
                 name: { type: Type.STRING },
@@ -119,10 +127,12 @@ ${fullText.slice(0, 15000)}
               }
             }
           },
-          required: ['document_type', 'document_number', 'items']
+          required: ['document_type', 'items', 'is_continuation']
         }
       }
-    });
+    },
+    { label: `FastPath:${fileName}` }
+  );
 
     let rawJson: any = {};
     try {
@@ -148,17 +158,18 @@ ${fullText.slice(0, 15000)}
       },
       document: {
         type: (rawJson.document_type || 'WZ') as any,
-        number: rawJson.document_number || null,
+        number: rawJson.document_number ? String(rawJson.document_number).trim() || null : null,
         issue_date: rawJson.issue_date || null,
+        is_continuation: Boolean(rawJson.is_continuation),
         seller: {
-          name: sanitizePolishErpArtifacts(rawJson.seller?.name || 'PRZEDSIĘBIORSTWO HANDLOWO USŁUGOWE CMB DĘBICA SP. Z O.O.'),
+          name: rawJson.seller?.name ? sanitizePolishErpArtifacts(String(rawJson.seller.name).trim()) || null : null,
           nip: rawJson.seller?.nip?.replace(/\D/g, '') || null
         },
         buyer: {
-          name: sanitizePolishErpArtifacts(rawJson.buyer?.name || 'PESAM SPÓŁKA Z O.O. SP. K.'),
+          name: rawJson.buyer?.name ? sanitizePolishErpArtifacts(String(rawJson.buyer.name).trim()) || null : null,
           nip: rawJson.buyer?.nip?.replace(/\D/g, '') || null
         },
-        target_site_hint: rawJson.target_site_hint || null,
+        target_site_hint: rawJson.target_site_hint ? String(rawJson.target_site_hint).trim() || null : null,
         invoice_category: rawJson.invoice_category || 'MATERIAL_PURCHASE',
         ksef_id: rawJson.ksef_id || null,
         referenced_wz_numbers: Array.isArray(rawJson.referenced_wz_numbers)

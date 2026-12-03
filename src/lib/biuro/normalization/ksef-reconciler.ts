@@ -94,19 +94,106 @@ function canonicalizeTextForMatch(text: string): string {
     .trim();
 }
 
+// Jednostki, przyimki i słowa ogólne — same w sobie nie mogą przesądzać o dopasowaniu towarów
+const UNIT_AND_PREP_NOISE = new Set([
+  'SZT', 'SZTUK', 'OP', 'OPAK', 'KPL', 'MB', 'M2', 'M3', 'KG', 'ML', 'MM', 'CM',
+  'DO', 'NA', 'ZE', 'OD', 'PO', 'Z', 'W', 'I', 'ORAZ', 'DLA', 'POD', 'BEZ',
+]);
+
+const GENERIC_CATEGORY_NOISE = new Set([
+  ...UNIT_AND_PREP_NOISE,
+  'WORKI', 'WOREK', 'SMIECI', 'SMIEC', 'GRUZ', 'GRUZU',
+  'KOLKI', 'KOLEK', 'KOLKOW',
+  'WKRETY', 'WKRET', 'WKRETOW', 'SRUBY', 'SRUBA',
+  'NOZ', 'NOZYK', 'OSTRZA', 'OSTRZE', 'OSTRZY',
+  'WIERTLO', 'WIERTLA', 'WIERTEL',
+  'PIANKA', 'PIANA', 'PIANKI', 'PIANY',
+  'TARCZA', 'TARCZE', 'TARCZ',
+  'KLAMKA', 'KLAMKI', 'WKLADKA', 'WKLADKI',
+  'FOLIA', 'FOLII', 'TASMA', 'TASMY',
+  'PLYTA', 'PLYTY', 'PROFIL', 'PROFILE', 'LACZNIK', 'LACZNIKI',
+  'REKAWICE', 'REKAWICZKI', 'KLEJ', 'SILIKON', 'AKRYL', 'GRUNT', 'FARBA',
+  'BARDZO', 'MOCNE', 'MOCNY', 'BUDOWLANY', 'BUDOWLANA', 'UNIWERSALNY', 'UNIWERSALNA',
+]);
+
+function tokenizeProductName(canonicalText: string): string[] {
+  const rawParts = canonicalText.split(/[\s,\-()]+/).filter(Boolean);
+  const tokens: string[] = [];
+  for (const part of rawParts) {
+    // Zachowaj wymiary typu "30/30" jako jeden token, a inne cięcia po "/" rozbij
+    if (/^\d+\/\d+$/.test(part)) {
+      tokens.push(part);
+    } else {
+      for (const sub of part.split('/')) {
+        if (sub) tokens.push(sub);
+      }
+    }
+  }
+  return tokens.filter(t => t.length > 1);
+}
+
+const SITE_STOP_WORDS = new Set([
+  'BUDOWA', 'PLAC', 'UL', 'ULICA', 'DOSTAWA', 'OBIEKT', 'NR', 'NA', 'DO', 'PRZY',
+]);
+
+function extractSiteTokens(siteText: string): string[] {
+  return canonicalizeTextForMatch(siteText)
+    .split(/[\s,./\-()]+/)
+    .filter(t => t.length >= 3 && !SITE_STOP_WORDS.has(t));
+}
+
+function isDeliveryCompatibleWithInvoiceSite(
+  delivery: ReconciledDelivery,
+  invoiceSiteHint?: string | null
+): { compatible: boolean; isExactSiteMatch: boolean } {
+  const invRaw = (invoiceSiteHint || '').trim();
+  if (!invRaw || invRaw.toUpperCase() === 'NIE PRZYPISANO') {
+    return { compatible: true, isExactSiteMatch: false };
+  }
+
+  const delRaw = (delivery.parties?.target_site || '').trim();
+  if (!delRaw || delRaw.toUpperCase() === 'NIE PRZYPISANO') {
+    // WZ bez przypisanej budowy pozostaje dostępna jako fallback
+    return { compatible: true, isExactSiteMatch: false };
+  }
+
+  const invCan = canonicalizeTextForMatch(invRaw);
+  const delCan = canonicalizeTextForMatch(delRaw);
+  if (delCan.includes(invCan) || invCan.includes(delCan)) {
+    return { compatible: true, isExactSiteMatch: true };
+  }
+
+  const invTokens = extractSiteTokens(invRaw);
+  const delTokens = extractSiteTokens(delRaw);
+  const shared = invTokens.some(t => delTokens.includes(t));
+  if (shared) {
+    return { compatible: true, isExactSiteMatch: true };
+  }
+
+  // Obie strony mają jawne, ale zupełnie różne nazwy budów (np. MAGAZYN vs SIM RYGLICE)
+  return { compatible: false, isExactSiteMatch: false };
+}
+
+function getNormPerRawRatio(item: ReconciledItem): number {
+  if (item.raw.quantity > 0 && item.normalized.quantity > 0) {
+    return item.normalized.quantity / item.raw.quantity;
+  }
+  if (item.conversion?.multiplier && item.conversion.multiplier > 0) {
+    return item.conversion.multiplier;
+  }
+  return 1;
+}
+
 function isNameMatchingTier2(
   invoiceName: string,
   candidateName: string,
   vendorAliases: VendorCatalogItem[] = []
 ): boolean {
-  if (isNameMatching(invoiceName, candidateName)) return true;
-
   const kCan = canonicalizeTextForMatch(invoiceName);
   const cCan = canonicalizeTextForMatch(candidateName);
   if (!kCan || !cCan) return false;
-  if (kCan.includes(cCan) || cCan.includes(kCan)) return true;
 
-  // Sprawdź wyuczone aliasy z VendorMemoryAgent (np. aaa <-> aaab)
+  // Sprawdź wyuczone aliasy z VendorMemoryAgent (np. aaa <-> aaab) przed regułami tokenowymi
   const normKey = (s: string) => s.replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').substring(0, 80);
   const kKey = normKey(kCan);
   const cKey = normKey(cCan);
@@ -121,11 +208,7 @@ function isNameMatchingTier2(
     }
   }
 
-  const noise = new Set(['SZT', 'OP', 'OPAK', 'KPL', 'MB', 'M2', 'KG', 'L', 'DO', 'NA', 'Z', 'W']);
-  const kTokens = kCan.split(/[\s,/\-()]+/).filter(t => t.length > 1 && !noise.has(t));
-  const cTokens = cCan.split(/[\s,/\-()]+/).filter(t => t.length > 1 && !noise.has(t));
-  const overlap = kTokens.filter(t => cTokens.includes(t)).length;
-  return overlap >= 2 || (kTokens.length === 1 && cTokens.length === 1 && kTokens[0] === cTokens[0]);
+  return isNameMatching(invoiceName, candidateName);
 }
 
 function normalizeUnit(u: string): string {
@@ -138,15 +221,30 @@ function normalizeUnit(u: string): string {
 }
 
 function isNameMatching(invoiceName: string, candidateName: string): boolean {
-  const kName = invoiceName.toUpperCase().trim();
-  const cName = candidateName.toUpperCase().trim();
-  if (!kName || !cName) return false;
-  if (kName.includes(cName) || cName.includes(kName)) return true;
+  const kCan = canonicalizeTextForMatch(invoiceName);
+  const cCan = canonicalizeTextForMatch(candidateName);
+  if (!kCan || !cCan) return false;
+  if (kCan.includes(cCan) || cCan.includes(kCan)) return true;
 
-  const kTokens = kName.split(/[\s,/\-()]+/).filter(t => t.length > 2);
-  const cTokens = cName.split(/[\s,/\-()]+/).filter(t => t.length > 2);
-  const overlap = kTokens.filter(t => cTokens.includes(t)).length;
-  return overlap >= 2;
+  const kAll = tokenizeProductName(kCan);
+  const cAll = tokenizeProductName(cCan);
+
+  const kMeaningful = kAll.filter(t => !UNIT_AND_PREP_NOISE.has(t));
+  const cMeaningful = cAll.filter(t => !UNIT_AND_PREP_NOISE.has(t));
+
+  const kDistinct = kAll.filter(t => !GENERIC_CATEGORY_NOISE.has(t));
+  const cDistinct = cAll.filter(t => !GENERIC_CATEGORY_NOISE.has(t));
+
+  const distinctOverlap = kDistinct.filter(t => cDistinct.includes(t)).length;
+  // Wymagaj dopasowania przynajmniej jednego słowa/kodu wyróżniającego
+  if (distinctOverlap === 0) return false;
+
+  const totalOverlap = kMeaningful.filter(t => cMeaningful.includes(t)).length;
+  return (
+    distinctOverlap >= 2 ||
+    (distinctOverlap >= 1 && totalOverlap >= 2) ||
+    (kDistinct.length === 1 && cDistinct.length === 1 && distinctOverlap === 1)
+  );
 }
 
 export class KSeFReconciler {
@@ -166,8 +264,9 @@ export class KSeFReconciler {
     const dateWindowDays = policy.ksef_reconciliation_rules?.date_window_tolerance_days ?? 35;
 
     const sanitizedVendorNip = (ksefInvoice.vendor_nip || '').replace(/\D/g, '');
+    const referencedWzNumbers = (ksefInvoice.referenced_wz_numbers || []).filter(Boolean);
 
-    // 1. Wybierz otwarte WZ tego dostawcy (nieprzypisane jeszcze do innej faktury)
+    // 1. Wybierz otwarte WZ tego dostawcy (nieprzypisane jeszcze do innej faktury, z izolacją budów)
     const openVendorDeliveries = deliveries
       .filter(d => {
         const dNip = (d.parties?.vendor?.nip || '').replace(/\D/g, '');
@@ -176,12 +275,19 @@ export class KSeFReconciler {
           !d.financial_summary?.ksef_matched_invoice_no ||
           d.financial_summary.ksef_matched_invoice_no === ksefInvoice.invoice_number;
         const inWindow = isWithinDateWindow(d.metadata?.created_at, ksefInvoice.invoice_date, dateWindowDays);
-        return isSameVendor && isNotMatchedYet && inWindow;
+        const siteCompat =
+          referencedWzNumbers.length > 0 ||
+          isDeliveryCompatibleWithInvoiceSite(d, ksefInvoice.target_site_hint).compatible;
+        return isSameVendor && isNotMatchedYet && inWindow && siteCompat;
       })
-      .sort((a, b) => (a.metadata?.created_at || '').localeCompare(b.metadata?.created_at || ''));
+      .sort((a, b) => {
+        const aExact = isDeliveryCompatibleWithInvoiceSite(a, ksefInvoice.target_site_hint).isExactSiteMatch ? 0 : 1;
+        const bExact = isDeliveryCompatibleWithInvoiceSite(b, ksefInvoice.target_site_hint).isExactSiteMatch ? 0 : 1;
+        if (aExact !== bExact) return aExact - bExact;
+        return (a.metadata?.created_at || '').localeCompare(b.metadata?.created_at || '');
+      });
 
     // 2. Obsługa jawnych referencji WZ (np. Lista dokumentów WZ na fakturze CMB)
-    const referencedWzNumbers = (ksefInvoice.referenced_wz_numbers || []).filter(Boolean);
     const foundWzNumbers: string[] = [];
     const missingWzNumbers: string[] = [];
 
@@ -200,13 +306,14 @@ export class KSeFReconciler {
       candidateDeliveries = Array.from(matchedSet);
     }
 
-    // Spłaszcz pozycje z wybranych dostaw (z oznaczeniem dostępnej ilości do alokacji FIFO)
+    // Spłaszcz pozycje z wybranych dostaw (wspólna pula ilościowa RAW + NORMALIZED na jedną pozycję WZ)
     const candidatePool: Array<{
       deliveryId: string;
       wzNumber: string;
       item: ReconciledItem;
       remainingRawQty: number;
       remainingNormQty: number;
+      normPerRaw: number;
     }> = [];
 
     for (const d of candidateDeliveries) {
@@ -218,6 +325,7 @@ export class KSeFReconciler {
           item,
           remainingRawQty: item.raw.quantity,
           remainingNormQty: item.normalized.quantity,
+          normPerRaw: getNormPerRawRatio(item),
         });
       }
     }
@@ -254,8 +362,27 @@ export class KSeFReconciler {
         const needed = DeterministicMathEngine.roundUnits(kItem.quantity - accumulatedQty);
         const takeQty = Math.min(availQty, needed);
 
-        if (rawMatch) cand.remainingRawQty = DeterministicMathEngine.roundUnits(cand.remainingRawQty - takeQty);
-        else cand.remainingNormQty = DeterministicMathEngine.roundUnits(cand.remainingNormQty - takeQty);
+        if (rawMatch) {
+          cand.remainingRawQty = Math.max(0, DeterministicMathEngine.roundUnits(cand.remainingRawQty - takeQty));
+          if (cand.remainingRawQty <= 0.001) {
+            cand.remainingRawQty = 0;
+            cand.remainingNormQty = 0;
+          } else {
+            const normUsed = DeterministicMathEngine.roundUnits(takeQty * cand.normPerRaw);
+            cand.remainingNormQty = Math.max(0, DeterministicMathEngine.roundUnits(cand.remainingNormQty - normUsed));
+          }
+        } else {
+          cand.remainingNormQty = Math.max(0, DeterministicMathEngine.roundUnits(cand.remainingNormQty - takeQty));
+          if (cand.remainingNormQty <= 0.001) {
+            cand.remainingNormQty = 0;
+            cand.remainingRawQty = 0;
+          } else {
+            const rawUsed = cand.normPerRaw > 0
+              ? DeterministicMathEngine.roundUnits(takeQty / cand.normPerRaw)
+              : takeQty;
+            cand.remainingRawQty = Math.max(0, DeterministicMathEngine.roundUnits(cand.remainingRawQty - rawUsed));
+          }
+        }
 
         accumulatedQty = DeterministicMathEngine.roundUnits(accumulatedQty + takeQty);
         weightedPriceSum += wzPrice * takeQty;
@@ -440,6 +567,7 @@ export class KSeFReconciler {
       matched_driver_note: matchedDriverNote,
       target_site: targetSite,
       target_site_id: targetSiteId,
+      target_site_hint: ksefInvoice.target_site_hint || null,
     };
   }
 
@@ -472,20 +600,21 @@ export class KSeFReconciler {
     const sanitizedVendorNip = (ksefInvoice.vendor_nip || '').replace(/\D/g, '');
     const siteHintUpper = (ksefInvoice.target_site_hint || '').toUpperCase().trim();
 
-    // 1. Pobierz wszystkie WZ dostawcy w oknie (wg daty dokumentu lub created_at), włączając częściowo rozliczone
+    // 1. Pobierz wszystkie WZ dostawcy w oknie (wg daty dokumentu lub created_at), włączając częściowo rozliczone i z izolacją budów
     const vendorDeliveries = deliveries
       .filter(d => {
         const dNip = (d.parties?.vendor?.nip || '').replace(/\D/g, '');
         const isSameVendor = !sanitizedVendorNip || dNip === sanitizedVendorNip;
         const dDate = d.metadata?.document_date || d.metadata?.created_at;
         const inWindow = isWithinDateWindow(dDate, ksefInvoice.invoice_date, dateWindowDays);
-        return isSameVendor && inWindow;
+        const siteCompat = isDeliveryCompatibleWithInvoiceSite(d, ksefInvoice.target_site_hint).compatible;
+        return isSameVendor && inWindow && siteCompat;
       })
       .sort((a, b) => {
         // Priorytet 1: zgodność budowy jeśli faktura ma target_site_hint
         if (siteHintUpper) {
-          const aMatch = (a.parties?.target_site || '').toUpperCase().includes(siteHintUpper) ? 0 : 1;
-          const bMatch = (b.parties?.target_site || '').toUpperCase().includes(siteHintUpper) ? 0 : 1;
+          const aMatch = isDeliveryCompatibleWithInvoiceSite(a, ksefInvoice.target_site_hint).isExactSiteMatch ? 0 : 1;
+          const bMatch = isDeliveryCompatibleWithInvoiceSite(b, ksefInvoice.target_site_hint).isExactSiteMatch ? 0 : 1;
           if (aMatch !== bMatch) return aMatch - bMatch;
         }
         const aDate = a.metadata?.document_date || a.metadata?.created_at || '';
@@ -493,13 +622,14 @@ export class KSeFReconciler {
         return aDate.localeCompare(bDate);
       });
 
-    // 2. Zbuduj pulę pozostałych wolnych ilości per pozycja (odejmując alokacje INNYCH faktur)
+    // 2. Zbuduj pulę pozostałych wolnych ilości per pozycja (odejmując alokacje INNYCH faktur we wspólnej puli RAW/NORMALIZED)
     interface PoolEntry {
       delivery: ReconciledDelivery;
       wzNumber: string;
       item: ReconciledItem;
       remainingRawQty: number;
       remainingNormQty: number;
+      normPerRaw: number;
       totalWzRawQty: number;
       otherInvoicedRawQty: number;
     }
@@ -518,6 +648,14 @@ export class KSeFReconciler {
           .filter(a => a.match_track === 'NORMALIZED')
           .reduce((s, a) => s + a.quantity, 0);
 
+        const normPerRaw = getNormPerRawRatio(item);
+        const totalUsedAsRaw = DeterministicMathEngine.roundUnits(
+          usedRawOther + (normPerRaw > 0 ? usedNormOther / normPerRaw : usedNormOther)
+        );
+        const totalUsedAsNorm = DeterministicMathEngine.roundUnits(
+          usedNormOther + usedRawOther * normPerRaw
+        );
+
         // Jeśli WZ było wcześniej oznaczone legacy ksef_matched_invoice_no dla INNEJ faktury i nie ma jeszcze invoice_allocations,
         // traktujemy je jako w pełni zużyte tylko jeśli nie ma jawnych alokacji (backward compatibility)
         const legacyLockedByOther =
@@ -527,12 +665,17 @@ export class KSeFReconciler {
           d.financial_summary?.billing_status !== 'PARTIALLY_BILLED' &&
           d.financial_summary?.billing_status !== 'OPEN';
 
-        const remRaw = legacyLockedByOther
+        let remRaw = legacyLockedByOther
           ? 0
-          : Math.max(0, DeterministicMathEngine.roundUnits(item.raw.quantity - usedRawOther));
-        const remNorm = legacyLockedByOther
+          : Math.max(0, DeterministicMathEngine.roundUnits(item.raw.quantity - totalUsedAsRaw));
+        let remNorm = legacyLockedByOther
           ? 0
-          : Math.max(0, DeterministicMathEngine.roundUnits(item.normalized.quantity - usedNormOther));
+          : Math.max(0, DeterministicMathEngine.roundUnits(item.normalized.quantity - totalUsedAsNorm));
+
+        if (remRaw <= 0.001 || remNorm <= 0.001) {
+          remRaw = 0;
+          remNorm = 0;
+        }
 
         pool.push({
           delivery: d,
@@ -540,8 +683,9 @@ export class KSeFReconciler {
           item,
           remainingRawQty: remRaw,
           remainingNormQty: remNorm,
+          normPerRaw,
           totalWzRawQty: item.raw.quantity,
-          otherInvoicedRawQty: usedRawOther,
+          otherInvoicedRawQty: Math.min(item.raw.quantity, totalUsedAsRaw),
         });
       }
     }
@@ -590,8 +734,27 @@ export class KSeFReconciler {
         const needed = DeterministicMathEngine.roundUnits(kItem.quantity - accumulatedQty);
         const takeQty = Math.min(availQty, needed);
 
-        if (track === 'RAW') cand.remainingRawQty = DeterministicMathEngine.roundUnits(cand.remainingRawQty - takeQty);
-        else cand.remainingNormQty = DeterministicMathEngine.roundUnits(cand.remainingNormQty - takeQty);
+        if (track === 'RAW') {
+          cand.remainingRawQty = Math.max(0, DeterministicMathEngine.roundUnits(cand.remainingRawQty - takeQty));
+          if (cand.remainingRawQty <= 0.001) {
+            cand.remainingRawQty = 0;
+            cand.remainingNormQty = 0;
+          } else {
+            const normUsed = DeterministicMathEngine.roundUnits(takeQty * cand.normPerRaw);
+            cand.remainingNormQty = Math.max(0, DeterministicMathEngine.roundUnits(cand.remainingNormQty - normUsed));
+          }
+        } else {
+          cand.remainingNormQty = Math.max(0, DeterministicMathEngine.roundUnits(cand.remainingNormQty - takeQty));
+          if (cand.remainingNormQty <= 0.001) {
+            cand.remainingNormQty = 0;
+            cand.remainingRawQty = 0;
+          } else {
+            const rawUsed = cand.normPerRaw > 0
+              ? DeterministicMathEngine.roundUnits(takeQty / cand.normPerRaw)
+              : takeQty;
+            cand.remainingRawQty = Math.max(0, DeterministicMathEngine.roundUnits(cand.remainingRawQty - rawUsed));
+          }
+        }
 
         accumulatedQty = DeterministicMathEngine.roundUnits(accumulatedQty + takeQty);
         weightedPriceSum += wzPrice * takeQty;
@@ -766,6 +929,7 @@ export class KSeFReconciler {
       unmatched_wz_candidates: unmatchedWzCandidates.length > 0 ? unmatchedWzCandidates : undefined,
       target_site: targetSite,
       target_site_id: targetSiteId,
+      target_site_hint: ksefInvoice.target_site_hint || null,
     };
   }
 

@@ -6,6 +6,7 @@
 
 import { GoogleGenAI, Type } from '@google/genai';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
+import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 
 const ai = new GoogleGenAI({
   vertexai: true,
@@ -23,8 +24,12 @@ const SINGLE_DOC_SCHEMA = {
   type: Type.OBJECT,
   properties: {
     document_type: { type: Type.STRING, description: 'WZ, FAKTURA, NOTATKA_KIEROWCY lub NIEZNANY' },
-    document_number: { type: Type.STRING },
+    document_number: { type: Type.STRING, description: 'Numer dokumentu (pusty string jeśli to strona kontynuacji bez numeru lub sama strona z kodem QR)' },
     issue_date: { type: Type.STRING, description: 'YYYY-MM-DD' },
+    is_continuation: {
+      type: Type.BOOLEAN,
+      description: 'true jeśli strona nie zaczyna nowego dokumentu (brak własnego nagłówka i numeru nowego dokumentu), lecz jest dalszą częścią tabeli pozycji, podsumowaniem Razem, podpisami lub stroną techniczną (np. QR) z poprzedniej strony',
+    },
     seller: {
       type: Type.OBJECT,
       properties: {
@@ -46,6 +51,7 @@ const SINGLE_DOC_SCHEMA = {
       type: Type.STRING,
       description: 'MATERIAL_PURCHASE (zakup/wydanie materiałów) lub SUBCONTRACTOR_SERVICE (usługa podwykonawcy/robocizna)',
     },
+    ksef_id: { type: Type.STRING },
     referenced_wz_numbers: {
       type: Type.ARRAY,
       items: { type: Type.STRING },
@@ -76,7 +82,7 @@ const SINGLE_DOC_SCHEMA = {
       },
     },
   },
-  required: ['document_type', 'document_number', 'items'],
+  required: ['document_type', 'items', 'is_continuation'],
 };
 
 function mapRawToCanonical(
@@ -99,18 +105,20 @@ function mapRawToCanonical(
     },
     document: {
       type: (rawJson.document_type || 'WZ') as any,
-      number: rawJson.document_number || null,
+      number: rawJson.document_number ? String(rawJson.document_number).trim() || null : null,
       issue_date: rawJson.issue_date || null,
+      is_continuation: Boolean(rawJson.is_continuation),
       seller: {
-        name: rawJson.seller?.name || null,
+        name: rawJson.seller?.name ? String(rawJson.seller.name).trim() || null : null,
         nip: rawJson.seller?.nip?.replace(/\D/g, '') || null,
       },
       buyer: {
-        name: rawJson.buyer?.name || null,
+        name: rawJson.buyer?.name ? String(rawJson.buyer.name).trim() || null : null,
         nip: rawJson.buyer?.nip?.replace(/\D/g, '') || null,
       },
-      target_site_hint: rawJson.target_site_hint || null,
+      target_site_hint: rawJson.target_site_hint ? String(rawJson.target_site_hint).trim() || null : null,
       invoice_category: rawJson.invoice_category || 'MATERIAL_PURCHASE',
+      ksef_id: rawJson.ksef_id ? String(rawJson.ksef_id).trim() || null : null,
       referenced_wz_numbers: Array.isArray(rawJson.referenced_wz_numbers)
         ? rawJson.referenced_wz_numbers.map((s: any) => String(s).trim()).filter(Boolean)
         : [],
@@ -154,42 +162,48 @@ Odczytaj dokument(y) z pliku "${fileName}" (może to być wielostronicowy skan P
 WAŻNA ZASADA DLA WIELOSTRONICOWYCH PDF:
 - Jeśli na kolejnych stronach znajdują się ODDZIELNE dokumenty o różnych numerach (np. strona 1 to WZP/1674/2026/D, strona 2 to WZP/1662/2026/D itd.), zwróć KAŻDY oddzielny dokument jako osobny obiekt w tablicy "documents"!
 - Jeśli jeden dokument zajmuje kilka stron (ten sam numer dokumentu), połącz jego pozycje w jeden obiekt.
+- is_continuation: ustaw true, jeśli strona NIE zaczyna nowego dokumentu (brak własnego nagłówka i numeru nowego dokumentu), lecz jest dalszą częścią tabeli pozycji, podsumowaniem „Razem”, podpisami lub stroną techniczną (np. sam kod QR KSeF) z poprzedniej strony. Na stronie kontynuacji bez tabeli pozycji (np. sam kod QR) ustaw items: [] oraz document_number: "".
+- Jeśli na stronie kontynuacji brak nazwy sprzedawcy lub nabywcy, NIE zgaduj ich — zwróć pusty ciąg/null.
 
 ZASADY EKSTRAKCJI:
 - Odczytaj wszystkie pozycje tabeli materiałowej dla każdego dokumentu.
 - Liczby: separator dziesiętny to kropka.
 - NIP: same cyfry bez kresek.
-- target_site_hint: szukaj nazwy budowy/miejsca dostawy w polach "Komentarz", "Opis", "Budowa" lub dopiskach ręcznych (np. "RYGLICE", "Kielce").
+- target_site_hint: szukaj nazwy budowy/miejsca dostawy w polach "Komentarz", "Opis", "Budowa" lub dopiskach ręcznych (np. "RYGLICE", "Kielce", "MAGAZYN").
 - invoice_category: "MATERIAL_PURCHASE" (materiały/towary) lub "SUBCONTRACTOR_SERVICE" (usługi/robocizna).${
       options?.vendorRulesContext
         ? `\n\nDODATKOWE REGUŁY DOSTAWCÓW OD BIURA:\n${options.vendorRulesContext}`
         : ''
     }`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: [{
-        role: 'user',
-        parts: [
-          { text: prompt },
-          { inlineData: { mimeType: effectiveMime, data: base64Data } },
-        ],
-      }],
-      config: {
-        temperature: 0.1,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            documents: {
-              type: Type.ARRAY,
-              items: SINGLE_DOC_SCHEMA,
+    const response = await generateContentWithRetry(
+      ai,
+      {
+        model: 'gemini-2.5-flash',
+        contents: [{
+          role: 'user',
+          parts: [
+            { text: prompt },
+            { inlineData: { mimeType: effectiveMime, data: base64Data } },
+          ],
+        }],
+        config: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              documents: {
+                type: Type.ARRAY,
+                items: SINGLE_DOC_SCHEMA,
+              },
             },
+            required: ['documents'],
           },
-          required: ['documents'],
         },
       },
-    });
+      { label: `Vision:${fileName}` }
+    );
 
     let docsRaw: any[] = [];
     try {

@@ -24,6 +24,7 @@ export interface CanonicalIngestPayload {
     type: 'WZ' | 'FAKTURA' | 'NOTATKA_KIEROWCY' | 'NIEZNANY';
     number: string | null;         // np. "WZT/963/11/2026/DE"
     issue_date: string | null;     // format "YYYY-MM-DD"
+    is_continuation?: boolean;     // true jeśli strona jest kontynuacją dokumentu z poprzedniej strony
     seller: {
       name: string | null;
       nip: string | null;

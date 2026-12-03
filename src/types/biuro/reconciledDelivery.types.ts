@@ -91,6 +91,7 @@ export interface ReconciledDelivery {
     status: ReconciledStatus;
     confidence_score: number;
     source_wz_id: string;
+    ingest_id?: string;
     source_type?: string;
     document_category?: 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE' | 'MIXED' | 'UNKNOWN';
     document_date?: string | null;
@@ -204,4 +205,5 @@ export interface KSeFMatchResult {
   };
   target_site?: string | null;
   target_site_id?: string | null;
+  target_site_hint?: string | null;
 }

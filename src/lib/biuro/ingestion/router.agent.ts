@@ -5,8 +5,8 @@
 // Bada nagłówki pliku, sygnatury binarne i warstwę tekstową,
 // po czym wybiera dedykowanego agenta roboczego.
 
-import { detectDocumentTextLayer, DetectionResult } from '@/lib/pdf/text-layer-detector';
-import { DocumentSourceType } from '@/types/biuro/canonicalDocument';
+import { detectDocumentTextLayer, type DetectionResult } from '@/lib/pdf/text-layer-detector';
+import type { DocumentSourceType } from '@/types/biuro/canonicalDocument';
 
 export type WorkerAgentType = 'Agent-KSeF' | 'Agent-FastPath' | 'Agent-Vision' | 'Agent-Audio';
 
@@ -19,9 +19,9 @@ export interface RouteDecision {
 
 export class IngestionRouterAgent {
   /**
-   * Analizuje surowy bufor pliku oraz metadane wejściowe.
+   * Analizuje surowy bufor pliku oraz metadane wejściowe (asynchronicznie dla PDF z unpdf).
    */
-  static inspect(buffer: Buffer, fileName: string, mimeType?: string): RouteDecision {
+  static async inspect(buffer: Buffer, fileName: string, mimeType?: string): Promise<RouteDecision> {
     const lowerName = fileName.toLowerCase();
 
     // 1. Sprawdzenie JSON (KSeF API / Canonical Payload)
@@ -109,20 +109,20 @@ export class IngestionRouterAgent {
     );
 
     if (isPdf) {
-      const detection = detectDocumentTextLayer(buffer, fileName, mimeType);
+      const detection = await detectDocumentTextLayer(buffer, fileName, mimeType);
 
       if (detection.hasTextLayer) {
         return {
           targetAgent: 'Agent-FastPath',
           sourceType: 'PDF_DIGITAL',
-          reason: `Wykryto cyfrową warstwę tekstową w PDF (${detection.extractedCharactersCount} znaków, ${detection.detectedMetadata?.hasFonts ? 'czcionki' : 'strumienie'}). Kierowany do szybkiej ścieżki (Fast Path, 0 zł).`,
+          reason: detection.reason,
           detectionDetails: detection
         };
       } else {
         return {
           targetAgent: 'Agent-Vision',
           sourceType: 'SCAN_VISION',
-          reason: 'Plik PDF nie posiada cyfrowej warstwy tekstowej (jest to skan lub zdjęcie osadzone w PDF). Kierowany do agenta wizyjnego.',
+          reason: detection.reason,
           detectionDetails: detection
         };
       }

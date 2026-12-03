@@ -5,7 +5,10 @@
 
 import { adminDb } from '@/lib/firebase/admin';
 import { KSeFReconciler, DriverNoteCandidate } from './ksef-reconciler';
-import { applyInvoiceAllocationsToDeliveries } from './delivery-allocations';
+import {
+  applyInvoiceAllocationsToDeliveries,
+  rollbackInvoiceAllocationsFromDeliveries,
+} from './delivery-allocations';
 import { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
@@ -61,6 +64,16 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
     const nip = (prev.vendor_nip || '').replace(/\D/g, '');
     if (!nip) continue;
 
+    // Cofnij stare alokacje tej faktury z dokumentów WZ przed ponownym przeliczeniem
+    const prevDeliveryIds = Array.from(
+      new Set(
+        (prev.item_matches || [])
+          .flatMap(m => (m.matched_deliveries || []).map(d => d.reconciliation_id))
+          .filter(Boolean)
+      )
+    );
+    await rollbackInvoiceAllocationsFromDeliveries(prev.invoice_number, prevDeliveryIds);
+
     const delSnap = await adminDb
       .collection('reconciled_deliveries')
       .where('parties.vendor.nip', '==', nip)
@@ -83,7 +96,7 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
         vendor_nip: nip,
         vendor_name: prev.vendor_name,
         ksef_id: prev.ksef_id || null,
-        target_site_hint: prev.target_site || null,
+        target_site_hint: prev.target_site_hint || prev.target_site || null,
         referenced_wz_numbers: prev.referenced_wz_numbers || [],
         items: (prev.item_matches || []).map(it => ({
           name: it.ksef_item_name,
@@ -101,13 +114,10 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
     });
     newResult.invoice_category = prev.invoice_category || 'MATERIAL_PURCHASE';
 
-    await adminDb.collection('reconciled_invoices').doc(invDoc.id).set(
-      {
-        ...newResult,
-        updated_at: new Date().toISOString(),
-      },
-      { merge: true }
-    );
+    await adminDb.collection('reconciled_invoices').doc(invDoc.id).set({
+      ...newResult,
+      updated_at: new Date().toISOString(),
+    });
     updatedCount++;
 
     await applyInvoiceAllocationsToDeliveries(prev.invoice_number, newResult.item_matches);

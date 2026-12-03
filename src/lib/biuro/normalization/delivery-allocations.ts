@@ -37,8 +37,20 @@ function recomputeDeliveryBillingState(
   for (const it of items) {
     const rawUsed = it.billed_raw_qty || 0;
     const normUsed = it.billed_norm_qty || 0;
-    const rawFull = it.raw.quantity > 0 && rawUsed >= it.raw.quantity - 0.01;
-    const normFull = it.normalized.quantity > 0 && normUsed >= it.normalized.quantity - 0.01;
+    const normPerRaw =
+      it.raw.quantity > 0 && it.normalized.quantity > 0
+        ? it.normalized.quantity / it.raw.quantity
+        : it.conversion?.multiplier && it.conversion.multiplier > 0
+        ? it.conversion.multiplier
+        : 1;
+    const effectiveRawUsed = DeterministicMathEngine.roundUnits(
+      rawUsed + (normPerRaw > 0 ? normUsed / normPerRaw : normUsed)
+    );
+    const effectiveNormUsed = DeterministicMathEngine.roundUnits(
+      normUsed + rawUsed * normPerRaw
+    );
+    const rawFull = it.raw.quantity > 0 && effectiveRawUsed >= it.raw.quantity - 0.01;
+    const normFull = it.normalized.quantity > 0 && effectiveNormUsed >= it.normalized.quantity - 0.01;
     if (rawUsed > 0.001 || normUsed > 0.001) anyBilled = true;
     if (rawFull || normFull) fullyBilledItems++;
   }
@@ -127,13 +139,20 @@ export async function rollbackInvoiceAllocationsFromDeliveries(
   const nowIso = new Date().toISOString();
   const idSet = new Set(candidateDeliveryIds.filter(Boolean));
 
-  // Upewnij się, że złapiemy też WZ mające przypisany ten numer w financial_summary
+  // Upewnij się, że złapiemy też WZ mające przypisany ten numer w financial_summary (zarówno pojedynczy jak i w tablicy)
   try {
-    const byMatchedSnap = await adminDb
-      .collection('reconciled_deliveries')
-      .where('financial_summary.ksef_matched_invoice_no', '==', invoiceNumber)
-      .get();
+    const [byMatchedSnap, byArraySnap] = await Promise.all([
+      adminDb
+        .collection('reconciled_deliveries')
+        .where('financial_summary.ksef_matched_invoice_no', '==', invoiceNumber)
+        .get(),
+      adminDb
+        .collection('reconciled_deliveries')
+        .where('financial_summary.ksef_matched_invoice_nos', 'array-contains', invoiceNumber)
+        .get(),
+    ]);
     for (const d of byMatchedSnap.docs) idSet.add(d.id);
+    for (const d of byArraySnap.docs) idSet.add(d.id);
   } catch {
     // ignore
   }

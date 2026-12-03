@@ -25,7 +25,10 @@ import { GatekeeperAgent } from '@/lib/biuro/ingestion/gatekeeper.agent';
 import { Module2Orchestrator } from '@/lib/biuro/normalization/module2-orchestrator';
 import { KSeFReconciler, DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
 import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
-import { applyInvoiceAllocationsToDeliveries } from '@/lib/biuro/normalization/delivery-allocations';
+import {
+  applyInvoiceAllocationsToDeliveries,
+  rollbackInvoiceAllocationsFromDeliveries,
+} from '@/lib/biuro/normalization/delivery-allocations';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
@@ -36,7 +39,266 @@ import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 import { splitPdfIntoPageBuffers } from '@/lib/pdf/pdf-page-splitter';
 
 export const runtime = 'nodejs';
-export const maxDuration = 60;
+export const maxDuration = 300;
+
+interface ProcessedDocResult {
+  payload: CanonicalIngestPayload;
+  reconciledDelivery: ReconciledDelivery | null;
+  invoiceReconciliation: KSeFMatchResult | null;
+  documentNumber: string | null;
+  documentType: string;
+  documentCategory: string;
+  status: string;
+}
+
+async function processCanonicalDocument(
+  payload: CanonicalIngestPayload,
+  opts: {
+    runId: string;
+    fileNameForLog: string;
+    driverNoteText: string;
+    vendorRules: VendorNaturalRule[];
+    policy: BiuroMatchingPolicy;
+    driverNotes: DriverNoteCandidate[];
+  }
+): Promise<ProcessedDocResult> {
+  const { runId, fileNameForLog, driverNoteText, vendorRules, policy, driverNotes } = opts;
+  let reconciledDelivery: ReconciledDelivery | null = null;
+  let invoiceReconciliation: KSeFMatchResult | null = null;
+
+  if (payload.document?.type === 'FAKTURA') {
+    const invStart = performance.now();
+    const sanitizedNip = (payload.document.seller?.nip || '').replace(/\D/g, '');
+    const sellerUpper = (payload.document.seller?.name || '').toUpperCase();
+    const matchedVendorRule = vendorRules.find(r =>
+      (r.vendor_nip && sanitizedNip && r.vendor_nip.replace(/\D/g, '') === sanitizedNip) ||
+      (r.vendor_name_pattern && sellerUpper.includes(r.vendor_name_pattern.toUpperCase()))
+    );
+    const invoiceNumber = payload.document.number || `FV-${Date.now()}`;
+    const cleanInvId = invoiceNumber.replace(/[^A-Za-z0-9]/g, '_');
+    const invoiceCategory =
+      matchedVendorRule?.wz_mode === 'SUBCONTRACTOR_SERVICE'
+        ? 'SUBCONTRACTOR_SERVICE'
+        : payload.document.invoice_category || 'MATERIAL_PURCHASE';
+
+    if (invoiceCategory === 'SUBCONTRACTOR_SERVICE') {
+      let matchedSiteId: string | null = null;
+      let matchedSiteName: string | null = payload.document.target_site_hint || null;
+      if (matchedSiteName) {
+        try {
+          const sitesSnap = await adminDb.collection('sites').get();
+          const hintTokens = matchedSiteName.toUpperCase().split(/[\s,/-]+/).filter(t => t.length > 2);
+          let bestScore = 0;
+          for (const sDoc of sitesSnap.docs) {
+            const sData = sDoc.data() as any;
+            const siteText = `${sData.name || ''} ${sData.location || ''}`.toUpperCase();
+            const score = hintTokens.filter(t => siteText.includes(t)).length;
+            if (score > bestScore) {
+              bestScore = score;
+              matchedSiteId = sDoc.id;
+              matchedSiteName = sData.name || sData.location;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+
+      invoiceReconciliation = {
+        invoice_number: invoiceNumber,
+        invoice_date: payload.document.issue_date || new Date().toISOString().slice(0, 10),
+        vendor_nip: sanitizedNip,
+        vendor_name: payload.document.seller?.name || undefined,
+        ksef_id: payload.document.ksef_id || null,
+        invoice_category: 'SUBCONTRACTOR_SERVICE',
+        item_matches: payload.items.map(it => ({
+          ksef_item_name: it.raw_name,
+          ksef_quantity: it.quantity,
+          ksef_unit: it.raw_unit,
+          ksef_price_net: it.unit_price_net ?? 0,
+          ksef_total_net: it.total_net ?? 0,
+          matched_quantity_total: it.quantity,
+          missing_quantity: 0,
+          matched_deliveries: [],
+          match_track: 'RAW',
+          wz_price_net: null,
+          variance_pct: null,
+          variance_amount: null,
+          status: 'AUTO_APPROVED',
+          alert_reason: 'Usługa podwykonawcy — nie wymaga dokumentu WZ.',
+        })),
+        total_net_ksef: payload.totals?.total_net ?? 0,
+        total_net_wz_matched: 0,
+        overall_status: 'SUBCONTRACTOR_SERVICE_PENDING',
+        target_site: matchedSiteName,
+        target_site_id: matchedSiteId,
+        target_site_hint: payload.document.target_site_hint || null,
+      };
+
+      await rollbackInvoiceAllocationsFromDeliveries(invoiceNumber);
+
+      await adminDb.collection('reconciled_invoices').doc(cleanInvId).set({
+        ...invoiceReconciliation,
+        updated_at: new Date().toISOString(),
+      });
+
+      await BiuroLogger.log({
+        run_id: runId,
+        file_name: fileNameForLog,
+        step: 'SUBCONTRACTOR_INVOICE',
+        level: 'INFO',
+        duration_ms: Math.round(performance.now() - invStart),
+        message: `Rozpoznano fakturę usługową podwykonawcy ${invoiceNumber} (nie wymaga WZ). Budowa: ${matchedSiteName || 'Do przypisania'}`,
+      });
+    } else {
+      // Cofnij ewentualne stare alokacje przed ponownym wgraniem i przeliczeniem tej faktury
+      await rollbackInvoiceAllocationsFromDeliveries(invoiceNumber);
+
+      let openDeliveries: ReconciledDelivery[] = [];
+      let vendorAliases: VendorCatalogItem[] = [];
+      if (sanitizedNip) {
+        const delSnap = await adminDb
+          .collection('reconciled_deliveries')
+          .where('parties.vendor.nip', '==', sanitizedNip)
+          .limit(300)
+          .get();
+        openDeliveries = delSnap.docs.map(d => d.data() as ReconciledDelivery);
+
+        try {
+          const aliasSnap = await adminDb
+            .collection(`vendor_catalogs/${sanitizedNip}/items`)
+            .limit(200)
+            .get();
+          vendorAliases = aliasSnap.docs.map(d => d.data() as VendorCatalogItem);
+        } catch {
+          vendorAliases = [];
+        }
+      }
+
+      invoiceReconciliation = KSeFReconciler.reconcileWithTier2Fallback({
+        ksefInvoice: {
+          invoice_number: invoiceNumber,
+          invoice_date: payload.document.issue_date || new Date().toISOString().slice(0, 10),
+          vendor_nip: sanitizedNip,
+          vendor_name: payload.document.seller?.name || undefined,
+          ksef_id: payload.document.ksef_id || null,
+          target_site_hint: payload.document.target_site_hint || null,
+          referenced_wz_numbers: payload.document.referenced_wz_numbers || [],
+          items: payload.items.map(it => ({
+            name: it.raw_name,
+            quantity: it.quantity,
+            unit: it.raw_unit,
+            unit_price_net: it.unit_price_net ?? 0,
+            total_net: it.total_net ?? 0,
+            vat_rate: it.vat_rate ?? undefined,
+          })),
+          total_net: payload.totals?.total_net ?? 0,
+        },
+        deliveries: openDeliveries,
+        driverNotes,
+        policy,
+        vendorRuleMode: matchedVendorRule?.wz_mode,
+        vendorAliases,
+      });
+      invoiceReconciliation.invoice_category = 'MATERIAL_PURCHASE';
+
+      await adminDb.collection('reconciled_invoices').doc(cleanInvId).set({
+        ...invoiceReconciliation,
+        updated_at: new Date().toISOString(),
+      });
+
+      await applyInvoiceAllocationsToDeliveries(invoiceNumber, invoiceReconciliation.item_matches);
+
+      if (invoiceReconciliation.reconciliation_mode === 'TIER2_FALLBACK_BALANCE') {
+        await BiuroLogger.log({
+          run_id: runId,
+          file_name: fileNameForLog,
+          step: 'INVOICE_RECONCILE_TIER2',
+          level: invoiceReconciliation.overall_status === 'FULLY_MATCHED' ? 'SUCCESS' : 'INFO',
+          message: invoiceReconciliation.tier2_summary_note || `Tryb 2 przeliczył fakturę ${invoiceNumber}: ${invoiceReconciliation.overall_status}`,
+        });
+      }
+
+      await BiuroLogger.log({
+        run_id: runId,
+        file_name: fileNameForLog,
+        step: 'INVOICE_RECONCILE',
+        level: invoiceReconciliation.overall_status === 'FULLY_MATCHED' || invoiceReconciliation.overall_status === 'DIRECT_INVOICE_VOICE_CONFIRMED' ? 'SUCCESS' : 'WARN',
+        duration_ms: Math.round(performance.now() - invStart),
+        message: `Rozliczono fakturę ${invoiceNumber}: ${invoiceReconciliation.overall_status} (otwartych WZ dostawcy: ${openDeliveries.length})`,
+        details: [
+          invoiceReconciliation.referenced_wz_numbers?.length
+            ? `Wskazane WZ na fakturze: ${invoiceReconciliation.referenced_wz_numbers.join(', ')}`
+            : 'Brak jawnych numerów WZ na fakturze — użyto agregacji ilościowej FIFO / meldunków kierowcy.',
+          invoiceReconciliation.missing_wz_numbers?.length
+            ? `Brakujące WZ w bazie: ${invoiceReconciliation.missing_wz_numbers.join(', ')}`
+            : '',
+        ]
+          .filter(Boolean)
+          .join('\n'),
+      });
+    }
+  } else {
+    const m2Start = performance.now();
+    try {
+      reconciledDelivery = await Module2Orchestrator.process({
+        canonicalPayload: payload,
+        driverAudioNote: driverNoteText ? {
+          text: driverNoteText,
+          driverName: undefined,
+        } : undefined,
+        policy,
+        persistToFirestore: true,
+      });
+
+      await BiuroLogger.log({
+        run_id: runId,
+        file_name: fileNameForLog,
+        step: 'MODULE2',
+        level: 'SUCCESS',
+        duration_ms: Math.round(performance.now() - m2Start),
+        message: `Zakończono WZ ${payload.document?.number || reconciledDelivery.metadata.source_wz_id} (${reconciledDelivery.metadata.status}), budowa: ${reconciledDelivery.parties.target_site}, ID: ${reconciledDelivery.reconciliation_id}`,
+        details: reconciledDelivery.driver_audit?.verdict_reason,
+      });
+
+      if (reconciledDelivery.parties?.vendor?.nip) {
+        await reconcilePendingInvoicesForVendor(reconciledDelivery.parties.vendor.nip).catch(() => {});
+      }
+    } catch (m2Error: any) {
+      console.warn('[Process-Document] Module 2 Orchestrator non-fatal warning:', m2Error);
+      await BiuroLogger.log({
+        run_id: runId,
+        file_name: fileNameForLog,
+        step: 'MODULE2',
+        level: 'WARN',
+        duration_ms: Math.round(performance.now() - m2Start),
+        message: `Ostrzeżenie Modułu 2 (${payload.document?.number || 'WZ'}): ${m2Error?.message || String(m2Error)}`,
+      });
+    }
+  }
+
+  const status = invoiceReconciliation
+    ? invoiceReconciliation.overall_status
+    : reconciledDelivery
+    ? reconciledDelivery.metadata.status
+    : 'SKIPPED';
+
+  const documentCategory =
+    invoiceReconciliation?.invoice_category ||
+    reconciledDelivery?.metadata?.document_category ||
+    payload.document?.invoice_category ||
+    'MATERIAL_PURCHASE';
+
+  return {
+    payload,
+    reconciledDelivery,
+    invoiceReconciliation,
+    documentNumber: payload.document?.number || reconciledDelivery?.metadata?.source_wz_id || null,
+    documentType: payload.document?.type || 'NIEZNANY',
+    documentCategory,
+    status,
+  };
+}
 
 export async function POST(req: Request) {
   const runId = `RUN-${Date.now().toString(36).toUpperCase()}`;
@@ -161,12 +423,16 @@ export async function POST(req: Request) {
       const isPdf = mimeType === 'application/pdf' || fileName.toLowerCase().endsWith('.pdf');
       const pageBuffers = isPdf ? await splitPdfIntoPageBuffers(buffer) : [buffer];
 
-      const extractSinglePage = async (pageBuf: Buffer, pageLabel: string): Promise<{
+      const extractSinglePage = async (
+        pageBuf: Buffer,
+        pageLabel: string,
+        isMultiPage: boolean
+      ): Promise<{
         payload: CanonicalIngestPayload;
         route: any;
         gatekeeper: any;
       }> => {
-        const rd = IngestionRouterAgent.inspect(pageBuf, fileName, mimeType);
+        const rd = await IngestionRouterAgent.inspect(pageBuf, fileName, mimeType);
         let p: CanonicalIngestPayload;
         switch (rd.targetAgent) {
           case 'Agent-KSeF':
@@ -183,6 +449,26 @@ export async function POST(req: Request) {
             p = await VisionWorkerAgent.process(pageBuf, pageLabel, mimeType, { vendorRulesContext });
             break;
         }
+
+        if (isMultiPage) {
+          // Na poziomie pojedynczej strony przed scaleniem sprawdzamy tylko pusty / technicznie błędny wynik FastPath
+          const isEmptyTechnicalFastPath =
+            rd.targetAgent === 'Agent-FastPath' &&
+            !p.document?.is_continuation &&
+            !p.document?.number &&
+            (!p.items || p.items.length === 0) &&
+            (p.totals?.total_net === null || p.totals?.total_net === undefined);
+
+          if (isEmptyTechnicalFastPath) {
+            p = await VisionWorkerAgent.process(pageBuf, pageLabel, mimeType, {
+              fallbackFrom: 'Agent-FastPath',
+              fallbackReason: 'Pusty lub niekompletny odczyt FastPath na pojedynczej stronie PDF.',
+              vendorRulesContext,
+            });
+          }
+          return { payload: p, route: rd, gatekeeper: null };
+        }
+
         let gv = GatekeeperAgent.validate(p);
         if (!gv.isValid && gv.requiresFallback && rd.targetAgent === 'Agent-FastPath') {
           p = await VisionWorkerAgent.process(pageBuf, pageLabel, mimeType, {
@@ -198,19 +484,19 @@ export async function POST(req: Request) {
       const workerStart = performance.now();
       if (pageBuffers.length > 1) {
         const pageResults: Array<{ payload: CanonicalIngestPayload; route: any; gatekeeper: any }> = [];
-        const CONCURRENCY = 3;
+        const CONCURRENCY = pageBuffers.length > 5 ? 1 : 2;
         let idx = 0;
         const worker = async () => {
           while (idx < pageBuffers.length) {
             const pIdx = idx++;
-            const res = await extractSinglePage(pageBuffers[pIdx], `${fileName}#str${pIdx + 1}`);
+            const res = await extractSinglePage(pageBuffers[pIdx], `${fileName}#str${pIdx + 1}`, true);
             pageResults[pIdx] = res;
           }
         };
         await Promise.all(Array.from({ length: Math.min(CONCURRENCY, pageBuffers.length) }, () => worker()));
 
-        // Scal strony mające ten sam numer dokumentu (np. wielostronicowa faktura),
-        // a różne numery (np. 7 WZ) zachowaj jako osobne dokumenty
+        // Scal strony mające ten sam numer dokumentu LUB oznaczone jako kontynuacja (is_continuation / brak numeru),
+        // ignorując puste strony techniczne (np. sama strona z kodem QR).
         const mergedDocs: CanonicalIngestPayload[] = [];
         const byDocKey = new Map<string, CanonicalIngestPayload>();
 
@@ -218,23 +504,105 @@ export async function POST(req: Request) {
           const doc = pr.payload;
           const docNo = (doc.document?.number || '').trim().toUpperCase();
           const docType = doc.document?.type || 'WZ';
-          const key = docNo ? `${docType}::${docNo}` : `PAGE::${mergedDocs.length}`;
+          const key = docNo ? `${docType}::${docNo}` : '';
+          const hasItems = (doc.items?.length || 0) > 0;
+          const hasTotals =
+            (doc.totals?.total_net !== null && doc.totals?.total_net !== undefined) ||
+            (doc.totals?.total_gross !== null && doc.totals?.total_gross !== undefined);
+          const isCont = Boolean(doc.document?.is_continuation);
 
-          if (docNo && byDocKey.has(key)) {
-            const existing = byDocKey.get(key)!;
-            const offset = existing.items.length;
-            existing.items.push(
-              ...doc.items.map((it, i) => ({ ...it, lp: offset + i + 1 }))
-            );
-            if (doc.totals?.total_net) existing.totals = doc.totals;
+          // Ignoruj puste strony techniczne (np. sama strona z kodem QR bez pozycji i bez sum)
+          if (!hasItems && !hasTotals) {
+            if (mergedDocs.length > 0 && doc.document?.ksef_id && !mergedDocs[mergedDocs.length - 1].document.ksef_id) {
+              mergedDocs[mergedDocs.length - 1].document.ksef_id = doc.document.ksef_id;
+            }
+            continue;
+          }
+
+          let targetDoc: CanonicalIngestPayload | undefined;
+          if (key && byDocKey.has(key)) {
+            targetDoc = byDocKey.get(key);
+          } else if ((isCont || (!docNo && (hasItems || hasTotals))) && mergedDocs.length > 0) {
+            targetDoc = mergedDocs[mergedDocs.length - 1];
+          }
+
+          if (targetDoc) {
+            const offset = targetDoc.items.length;
+            if (hasItems) {
+              targetDoc.items.push(
+                ...doc.items.map((it, i) => ({ ...it, lp: offset + i + 1 }))
+              );
+            }
+            if (doc.totals) {
+              if (doc.totals.total_net !== null && doc.totals.total_net !== undefined) {
+                targetDoc.totals.total_net = doc.totals.total_net;
+              }
+              if (doc.totals.total_vat !== null && doc.totals.total_vat !== undefined) {
+                targetDoc.totals.total_vat = doc.totals.total_vat;
+              }
+              if (doc.totals.total_gross !== null && doc.totals.total_gross !== undefined) {
+                targetDoc.totals.total_gross = doc.totals.total_gross;
+              }
+              if (doc.totals.currency) {
+                targetDoc.totals.currency = doc.totals.currency;
+              }
+            }
+            if (!targetDoc.document.number && doc.document?.number) {
+              targetDoc.document.number = doc.document.number;
+              const newKey = `${targetDoc.document.type || 'WZ'}::${doc.document.number.trim().toUpperCase()}`;
+              byDocKey.set(newKey, targetDoc);
+            }
+            if (!targetDoc.document.issue_date && doc.document?.issue_date) {
+              targetDoc.document.issue_date = doc.document.issue_date;
+            }
+            if (!targetDoc.document.seller?.name && doc.document?.seller?.name) {
+              targetDoc.document.seller.name = doc.document.seller.name;
+            }
+            if (!targetDoc.document.seller?.nip && doc.document?.seller?.nip) {
+              targetDoc.document.seller.nip = doc.document.seller.nip;
+            }
+            if (!targetDoc.document.buyer?.name && doc.document?.buyer?.name) {
+              targetDoc.document.buyer.name = doc.document.buyer.name;
+            }
+            if (!targetDoc.document.buyer?.nip && doc.document?.buyer?.nip) {
+              targetDoc.document.buyer.nip = doc.document.buyer.nip;
+            }
+            if (!targetDoc.document.target_site_hint && doc.document?.target_site_hint) {
+              targetDoc.document.target_site_hint = doc.document.target_site_hint;
+            }
+            if (!targetDoc.document.ksef_id && doc.document?.ksef_id) {
+              targetDoc.document.ksef_id = doc.document.ksef_id;
+            }
+            if (doc.document?.referenced_wz_numbers?.length) {
+              targetDoc.document.referenced_wz_numbers = Array.from(
+                new Set([...(targetDoc.document.referenced_wz_numbers || []), ...doc.document.referenced_wz_numbers])
+              );
+            }
           } else {
-            byDocKey.set(key, doc);
-            mergedDocs.push(doc);
+            const cloned: CanonicalIngestPayload = {
+              ...doc,
+              document: {
+                ...doc.document,
+                seller: { ...doc.document.seller },
+                buyer: { ...doc.document.buyer },
+                referenced_wz_numbers: [...(doc.document.referenced_wz_numbers || [])],
+              },
+              items: doc.items.map((it, i) => ({ ...it, lp: i + 1 })),
+              totals: { ...doc.totals },
+            };
+            if (key) byDocKey.set(key, cloned);
+            mergedDocs.push(cloned);
           }
         }
 
-        routeDecision = pageResults[0]?.route || IngestionRouterAgent.inspect(buffer, fileName, mimeType);
-        gatekeeperVerdict = pageResults[0]?.gatekeeper;
+        if (mergedDocs.length === 0 && pageResults.length > 0) {
+          mergedDocs.push(pageResults[0].payload);
+        }
+
+        // Walidacja kwotowa GatekeeperAgent dopiero po scaleniu stron dokumentu
+        const gatekeeperVerdicts = mergedDocs.map(d => GatekeeperAgent.validate(d));
+        routeDecision = pageResults[0]?.route || (await IngestionRouterAgent.inspect(buffer, fileName, mimeType));
+        gatekeeperVerdict = gatekeeperVerdicts[0];
         finalPayload = mergedDocs[0];
         extraPayloads = mergedDocs.slice(1);
 
@@ -244,12 +612,21 @@ export async function POST(req: Request) {
           step: 'MULTI_PAGE_PDF_SPLIT',
           level: 'INFO',
           duration_ms: Math.round(performance.now() - workerStart),
-          message: `Podzielono PDF (${pageBuffers.length} str.) i rozpoznano ${mergedDocs.length} dokument(ów): ${mergedDocs
+          message: `Podzielono PDF (${pageBuffers.length} str., równoległość=${CONCURRENCY}) i scalono do ${mergedDocs.length} dokument(ów): ${mergedDocs
             .map(d => d.document?.number || 'brak nr')
             .join(', ')}`,
         });
+        await BiuroLogger.log({
+          run_id: runId,
+          file_name: fileName,
+          step: 'GATEKEEPER',
+          level: gatekeeperVerdicts.every(v => v.isValid) ? 'INFO' : 'WARN',
+          message: gatekeeperVerdicts
+            .map((v, i) => `${mergedDocs[i]?.document?.number || `Dok ${i + 1}`}: ${v.isValid ? 'OK' : v.reason}`)
+            .join(' | '),
+        });
       } else {
-        const single = await extractSinglePage(buffer, fileName);
+        const single = await extractSinglePage(buffer, fileName, false);
         routeDecision = single.route;
         finalPayload = single.payload;
         gatekeeperVerdict = single.gatekeeper;
@@ -282,255 +659,84 @@ export async function POST(req: Request) {
       }
     }
 
-    // ── KROK 5-10: ROZLICZENIE FAKTURY (N-do-1) LUB ORKIESTRACJA WZ (MODUŁ 2) ──
-    let reconciledDelivery: ReconciledDelivery | null = null;
-    let invoiceReconciliation: KSeFMatchResult | null = null;
+    // ── KROK 5-10: JEDNOLITE PRZETWARZANIE WSZYSTKICH DOKUMENTÓW Z PACZKI (WZ + FAKTURA) ──
+    let policy = DEFAULT_BIURO_MATCHING_POLICY;
+    try {
+      const policySnap = await adminDb.doc('settings/biuro_matching_policy').get();
+      if (policySnap.exists) policy = policySnap.data() as BiuroMatchingPolicy;
+    } catch {
+      // fallback to default
+    }
 
-    if (finalPayload.document?.type === 'FAKTURA') {
-      const invStart = performance.now();
-      const sanitizedNip = (finalPayload.document.seller?.nip || '').replace(/\D/g, '');
-      const sellerUpper = (finalPayload.document.seller?.name || '').toUpperCase();
-      const matchedVendorRule = vendorRules.find(r =>
-        (r.vendor_nip && sanitizedNip && r.vendor_nip.replace(/\D/g, '') === sanitizedNip) ||
-        (r.vendor_name_pattern && sellerUpper.includes(r.vendor_name_pattern.toUpperCase()))
-      );
-      const invoiceNumber = finalPayload.document.number || `FV-${Date.now()}`;
-      const cleanInvId = invoiceNumber.replace(/[^A-Za-z0-9]/g, '_');
-      const invoiceCategory =
-        matchedVendorRule?.wz_mode === 'SUBCONTRACTOR_SERVICE'
-          ? 'SUBCONTRACTOR_SERVICE'
-          : finalPayload.document.invoice_category || 'MATERIAL_PURCHASE';
+    let driverNotes: DriverNoteCandidate[] = [];
+    try {
+      const notesSnap = await adminDb.collection('driver_wz_notes').limit(50).get();
+      driverNotes = notesSnap.docs.map(d => ({
+        id: d.id,
+        ...(d.data() as Omit<DriverNoteCandidate, 'id'>),
+      }));
+    } catch {
+      // ignore
+    }
 
-      if (invoiceCategory === 'SUBCONTRACTOR_SERVICE') {
-        // Faktura usługowa podwykonawcy — nie wymaga WZ
-        let matchedSiteId: string | null = null;
-        let matchedSiteName: string | null = finalPayload.document.target_site_hint || null;
-        if (matchedSiteName) {
-          try {
-            const sitesSnap = await adminDb.collection('sites').get();
-            const hintTokens = matchedSiteName.toUpperCase().split(/[\s,/-]+/).filter(t => t.length > 2);
-            let bestScore = 0;
-            for (const sDoc of sitesSnap.docs) {
-              const sData = sDoc.data() as any;
-              const siteText = `${sData.name || ''} ${sData.location || ''}`.toUpperCase();
-              const score = hintTokens.filter(t => siteText.includes(t)).length;
-              if (score > bestScore) {
-                bestScore = score;
-                matchedSiteId = sDoc.id;
-                matchedSiteName = sData.name || sData.location;
-              }
-            }
-          } catch {
-            // ignore
-          }
-        }
+    const allPayloads = [finalPayload, ...extraPayloads];
+    const processedResults: ProcessedDocResult[] = [];
 
-        invoiceReconciliation = {
-          invoice_number: invoiceNumber,
-          invoice_date: finalPayload.document.issue_date || new Date().toISOString().slice(0, 10),
-          vendor_nip: sanitizedNip,
-          vendor_name: finalPayload.document.seller?.name || undefined,
-          ksef_id: finalPayload.document.ksef_id || null,
-          invoice_category: 'SUBCONTRACTOR_SERVICE',
-          item_matches: finalPayload.items.map(it => ({
-            ksef_item_name: it.raw_name,
-            ksef_quantity: it.quantity,
-            ksef_unit: it.raw_unit,
-            ksef_price_net: it.unit_price_net ?? 0,
-            ksef_total_net: it.total_net ?? 0,
-            matched_quantity_total: it.quantity,
-            missing_quantity: 0,
-            matched_deliveries: [],
-            match_track: 'RAW',
-            wz_price_net: null,
-            variance_pct: null,
-            variance_amount: null,
-            status: 'AUTO_APPROVED',
-            alert_reason: 'Usługa podwykonawcy — nie wymaga dokumentu WZ.',
-          })),
-          total_net_ksef: finalPayload.totals?.total_net ?? 0,
-          total_net_wz_matched: 0,
-          overall_status: 'SUBCONTRACTOR_SERVICE_PENDING',
-          target_site: matchedSiteName,
-          target_site_id: matchedSiteId,
-        };
-
-        await adminDb.collection('reconciled_invoices').doc(cleanInvId).set(
-          {
-            ...invoiceReconciliation,
-            updated_at: new Date().toISOString(),
-          },
-          { merge: true }
-        );
-
-        await BiuroLogger.log({
-          run_id: runId,
-          file_name: fileNameForLog,
-          step: 'SUBCONTRACTOR_INVOICE',
-          level: 'INFO',
-          duration_ms: Math.round(performance.now() - invStart),
-          message: `Rozpoznano fakturę usługową podwykonawcy ${invoiceNumber} (nie wymaga WZ). Budowa: ${matchedSiteName || 'Do przypisania'}`,
-        });
-      } else {
-        let policy = DEFAULT_BIURO_MATCHING_POLICY;
-        try {
-          const policySnap = await adminDb.doc('settings/biuro_matching_policy').get();
-          if (policySnap.exists) policy = policySnap.data() as BiuroMatchingPolicy;
-        } catch {
-          // fallback to default
-        }
-
-        let openDeliveries: ReconciledDelivery[] = [];
-        let vendorAliases: VendorCatalogItem[] = [];
-        if (sanitizedNip) {
-          const delSnap = await adminDb
-            .collection('reconciled_deliveries')
-            .where('parties.vendor.nip', '==', sanitizedNip)
-            .limit(300)
-            .get();
-          openDeliveries = delSnap.docs.map(d => d.data() as ReconciledDelivery);
-
-          try {
-            const aliasSnap = await adminDb
-              .collection(`vendor_catalogs/${sanitizedNip}/items`)
-              .limit(200)
-              .get();
-            vendorAliases = aliasSnap.docs.map(d => d.data() as VendorCatalogItem);
-          } catch {
-            vendorAliases = [];
-          }
-        }
-
-        let driverNotes: DriverNoteCandidate[] = [];
-        try {
-          const notesSnap = await adminDb.collection('driver_wz_notes').limit(50).get();
-          driverNotes = notesSnap.docs.map(d => ({
-            id: d.id,
-            ...(d.data() as Omit<DriverNoteCandidate, 'id'>),
-          }));
-        } catch {
-          // ignore
-        }
-
-        invoiceReconciliation = KSeFReconciler.reconcileWithTier2Fallback({
-          ksefInvoice: {
-            invoice_number: invoiceNumber,
-            invoice_date: finalPayload.document.issue_date || new Date().toISOString().slice(0, 10),
-            vendor_nip: sanitizedNip,
-            vendor_name: finalPayload.document.seller?.name || undefined,
-            ksef_id: finalPayload.document.ksef_id || null,
-            target_site_hint: finalPayload.document.target_site_hint || null,
-            referenced_wz_numbers: finalPayload.document.referenced_wz_numbers || [],
-            items: finalPayload.items.map(it => ({
-              name: it.raw_name,
-              quantity: it.quantity,
-              unit: it.raw_unit,
-              unit_price_net: it.unit_price_net ?? 0,
-              total_net: it.total_net ?? 0,
-              vat_rate: it.vat_rate ?? undefined,
-            })),
-            total_net: finalPayload.totals?.total_net ?? 0,
-          },
-          deliveries: openDeliveries,
-          driverNotes,
-          policy,
-          vendorRuleMode: matchedVendorRule?.wz_mode,
-          vendorAliases,
-        });
-        invoiceReconciliation.invoice_category = 'MATERIAL_PURCHASE';
-
-        await adminDb.collection('reconciled_invoices').doc(cleanInvId).set(
-          {
-            ...invoiceReconciliation,
-            updated_at: new Date().toISOString(),
-          },
-          { merge: true }
-        );
-
-        await applyInvoiceAllocationsToDeliveries(invoiceNumber, invoiceReconciliation.item_matches);
-
-        if (invoiceReconciliation.reconciliation_mode === 'TIER2_FALLBACK_BALANCE') {
-          await BiuroLogger.log({
-            run_id: runId,
-            file_name: fileNameForLog,
-            step: 'INVOICE_RECONCILE_TIER2',
-            level: invoiceReconciliation.overall_status === 'FULLY_MATCHED' ? 'SUCCESS' : 'INFO',
-            message: invoiceReconciliation.tier2_summary_note || `Tryb 2 przeliczył fakturę ${invoiceNumber}: ${invoiceReconciliation.overall_status}`,
-          });
-        }
-
-        await BiuroLogger.log({
-          run_id: runId,
-          file_name: fileNameForLog,
-          step: 'INVOICE_RECONCILE',
-          level: invoiceReconciliation.overall_status === 'FULLY_MATCHED' || invoiceReconciliation.overall_status === 'DIRECT_INVOICE_VOICE_CONFIRMED' ? 'SUCCESS' : 'WARN',
-          duration_ms: Math.round(performance.now() - invStart),
-          message: `Rozliczono fakturę ${invoiceNumber}: ${invoiceReconciliation.overall_status} (otwartych WZ dostawcy: ${openDeliveries.length})`,
-          details: [
-            invoiceReconciliation.referenced_wz_numbers?.length
-              ? `Wskazane WZ na fakturze: ${invoiceReconciliation.referenced_wz_numbers.join(', ')}`
-              : 'Brak jawnych numerów WZ na fakturze — użyto agregacji ilościowej FIFO / meldunków kierowcy.',
-            invoiceReconciliation.missing_wz_numbers?.length
-              ? `Brakujące WZ w bazie: ${invoiceReconciliation.missing_wz_numbers.join(', ')}`
-              : '',
-          ]
-            .filter(Boolean)
-            .join('\n'),
-        });
-      }
-    } else {
-      const m2Start = performance.now();
+    for (let docIdx = 0; docIdx < allPayloads.length; docIdx++) {
+      const docPayload = allPayloads[docIdx];
       try {
-        reconciledDelivery = await Module2Orchestrator.process({
-          canonicalPayload: finalPayload,
-          driverAudioNote: driverNoteText ? {
-            text: driverNoteText,
-            driverName: undefined,
-          } : undefined,
-          persistToFirestore: true,
+        const res = await processCanonicalDocument(docPayload, {
+          runId,
+          fileNameForLog,
+          driverNoteText,
+          vendorRules,
+          policy,
+          driverNotes,
         });
-
+        processedResults.push(res);
+      } catch (docErr: any) {
+        console.error(`[Process-Document] Błąd przetwarzania dokumentu #${docIdx + 1}:`, docErr);
         await BiuroLogger.log({
           run_id: runId,
           file_name: fileNameForLog,
-          step: 'MODULE2',
-          level: 'SUCCESS',
-          duration_ms: Math.round(performance.now() - m2Start),
-          message: `Zakończono (${reconciledDelivery.metadata.status}), budowa: ${reconciledDelivery.parties.target_site}, ID: ${reconciledDelivery.reconciliation_id}`,
-          details: reconciledDelivery.driver_audit?.verdict_reason,
+          step: 'DOC_PROCESS_ERROR',
+          level: 'ERROR',
+          message: `Błąd przetwarzania dokumentu ${docPayload.document?.number || `#${docIdx + 1}`}: ${docErr?.message || String(docErr)}`,
         });
-
-        // Przelicz ponownie oczekujące faktury tego dostawcy (np. brakujące WZ właśnie wpłynęło)
-        if (reconciledDelivery.parties?.vendor?.nip) {
-          await reconcilePendingInvoicesForVendor(reconciledDelivery.parties.vendor.nip).catch(() => {});
-        }
-      } catch (m2Error: any) {
-        console.warn('[Process-Document] Module 2 Orchestrator non-fatal warning:', m2Error);
-        await BiuroLogger.log({
-          run_id: runId,
-          file_name: fileNameForLog,
-          step: 'MODULE2',
-          level: 'WARN',
-          duration_ms: Math.round(performance.now() - m2Start),
-          message: `Ostrzeżenie Modułu 2: ${m2Error?.message || String(m2Error)}`,
+        processedResults.push({
+          payload: docPayload,
+          reconciledDelivery: null,
+          invoiceReconciliation: null,
+          documentNumber: docPayload.document?.number || null,
+          documentType: docPayload.document?.type || 'NIEZNANY',
+          documentCategory: docPayload.document?.invoice_category || 'MATERIAL_PURCHASE',
+          status: 'ERROR',
         });
       }
     }
 
-    const module2Status = invoiceReconciliation
-      ? invoiceReconciliation.overall_status
-      : reconciledDelivery
-      ? reconciledDelivery.metadata.status
-      : 'SKIPPED';
+    const firstResult = processedResults[0];
+    const reconciledDelivery = firstResult?.reconciledDelivery || null;
+    const invoiceReconciliation = firstResult?.invoiceReconciliation || null;
+    const module2Status = firstResult?.status || 'SKIPPED';
+    const allDocNumbers = processedResults
+      .map(r => r.documentNumber)
+      .filter((n): n is string => Boolean(n));
 
-    // Zapisz w historii przetworzonych plików (`biuro_ingest_history`)
+    if (processedResults.length > 1) {
+      await BiuroLogger.log({
+        run_id: runId,
+        file_name: fileNameForLog,
+        step: 'MULTI_DOC_PDF',
+        level: 'SUCCESS',
+        message: `Rozpoznano i przetworzono ${processedResults.length} dokumentów z paczki PDF: ${allDocNumbers.join(', ')}`,
+      });
+    }
+
+    // Zapisz w historii przetworzonych plików (`biuro_ingest_history`) z pełną tablicą numerów
     try {
       const historyId = fileHash || `JSON-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
-      const docCategory =
-        invoiceReconciliation?.invoice_category ||
-        reconciledDelivery?.metadata?.document_category ||
-        finalPayload.document?.invoice_category ||
-        'MATERIAL_PURCHASE';
+      const docCategory = firstResult?.documentCategory || 'MATERIAL_PURCHASE';
 
       await adminDb.collection('biuro_ingest_history').doc(historyId).set(
         {
@@ -538,10 +744,12 @@ export async function POST(req: Request) {
           file_size: fileSize,
           sha256: fileHash,
           document_type: finalPayload.document?.type || 'NIEZNANY',
-          document_number: finalPayload.document?.number || null,
+          document_number: allDocNumbers[0] || finalPayload.document?.number || null,
+          document_numbers: allDocNumbers,
           document_category: docCategory,
           vendor_name: finalPayload.document?.seller?.name || null,
           status: module2Status,
+          processed_count: processedResults.length,
           processed_at: new Date().toISOString(),
         },
         { merge: true }
@@ -550,50 +758,22 @@ export async function POST(req: Request) {
       console.warn('[Process-Document] History save warning:', histErr);
     }
 
-    // Jeśli wielostronicowy skan PDF zawierał kolejne dokumenty (np. 7 WZ w jednym pliku), przetwórz pozostałe
-    const extraProcessedNumbers: string[] = [];
-    if (extraPayloads.length > 0) {
-      for (const extra of extraPayloads) {
-        try {
-          if (extra.document?.type === 'WZ') {
-            const extraDel = await Module2Orchestrator.process({
-              canonicalPayload: extra,
-              driverAudioNote: driverNoteText ? { text: driverNoteText, driverName: undefined } : undefined,
-              persistToFirestore: true,
-            });
-            extraProcessedNumbers.push(extra.document?.number || extraDel.reconciliation_id);
-            if (extraDel.parties?.vendor?.nip) {
-              await reconcilePendingInvoicesForVendor(extraDel.parties.vendor.nip).catch(() => {});
-            }
-          }
-        } catch (extraErr) {
-          console.warn('[Process-Document] Extra multi-doc item warning:', extraErr);
-        }
-      }
-      await BiuroLogger.log({
-        run_id: runId,
-        file_name: fileNameForLog,
-        step: 'MULTI_DOC_PDF',
-        level: 'SUCCESS',
-        message: `Rozpoznano i zapisano ${1 + extraProcessedNumbers.length} oddzielnych dokumentów z wielostronicowego PDF: ${[
-          finalPayload.document?.number || '1',
-          ...extraProcessedNumbers,
-        ].join(', ')}`,
-      });
-    }
-
     return NextResponse.json({
       success: true,
       run_id: runId,
-      multi_document: extraProcessedNumbers.length > 0,
-      processed_count: 1 + extraProcessedNumbers.length,
-      extracted_numbers: [
-        finalPayload.document?.number || 'Dokument 1',
-        ...extraProcessedNumbers,
-      ],
+      multi_document: processedResults.length > 1,
+      processed_count: processedResults.length,
+      extracted_numbers: processedResults.map(
+        (r, idx) => r.documentNumber || `Dokument ${idx + 1}`
+      ),
       data: finalPayload,
       reconciled_delivery: reconciledDelivery,
       invoice_reconciliation: invoiceReconciliation,
+      extra_results: processedResults.slice(1).map(r => ({
+        document_type: r.documentType,
+        document_number: r.documentNumber,
+        status: r.status,
+      })),
       a2a_meta: {
         route_decision: routeDecision,
         gatekeeper_verdict: gatekeeperVerdict,

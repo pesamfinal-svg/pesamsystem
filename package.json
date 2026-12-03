@@ -30,6 +30,7 @@
     "react-chartjs-2": "^5.3.1",
     "react-dom": "19.2.4",
     "undici": "^6.13.0",
+    "unpdf": "^2.2.3",
     "xlsx": "^0.18.5"
   },
   "devDependencies": {

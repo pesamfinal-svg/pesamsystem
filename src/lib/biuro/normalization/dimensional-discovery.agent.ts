@@ -8,6 +8,7 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { PesamAccountingUnit, VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { DeterministicMathEngine } from './deterministic-math.engine';
+import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 
 const ai = new GoogleGenAI({
   vertexai: true,
@@ -217,8 +218,13 @@ export class DimensionalDiscoveryAgent {
       };
     }
 
-    // ── 5. Narzędzia, taśmy, wiertła, piany, silikony (1 szt = 1 szt) -> szt ──
+    // ── 5. Narzędzia, taśmy, wiertła, piany, silikony, worki na śmieci (1 szt = 1 szt) -> szt ──
+    const isDryBulkBag = upper.includes('KLEJ') || upper.includes('GIPS') || upper.includes('TYNK') || upper.includes('CEMENT') || upper.includes('ZAPRAWA');
+    const normalizedRawUnit = (rawUnit || 'szt').toLowerCase().replace(/\./g, '').trim();
+    const isBagUnitPieceOrPack = normalizedRawUnit === 'szt' || normalizedRawUnit === 'op' || normalizedRawUnit === 'opak' || normalizedRawUnit === 'pacz' || normalizedRawUnit === 'rol' || normalizedRawUnit === 'kpl' || !rawUnit;
+
     if (
+      ((upper.includes('WORKI') || upper.includes('WOREK')) && !isDryBulkBag && isBagUnitPieceOrPack) ||
       upper.includes('TAŚMA') || upper.includes('TASMA') ||
       upper.includes('WIERTŁO') || upper.includes('WIERTLO') ||
       upper.includes('PIANA') || upper.includes('SILIKON') ||
@@ -264,32 +270,59 @@ Zadanie:
 1. Odczytaj wymiary geometryczne (np. grubość, długość, szerokość, objętość, sztuki w paczce).
 2. Wyznacz jednostkę docelową PESAM ('m2' | 'mb' | 'szt' | 'kg' | 'l').
 3. Podaj mnożnik (multiplier) dla 1 jednostki surowej. Pamiętaj: NIE licz kwot, podaj tylko fizyczny mnożnik.
-4. Określ poziom pewności (confidence 0.0 - 1.0).`;
+4. Określ poziom pewności (confidence 0.0 - 1.0).
+5. WAŻNE: Dla pozycji typu WORKI NA ŚMIECI / WORKI NA GRUZ / WORKI (np. "240L", "380L") sprzedawanych w jednostce "szt" lub "op", liczba z "L" to pojemność worka, NIE ilość litrów płynu! Dla takich pozycji zawsze zwróć pesam_accounting_unit: "szt" i multiplier: 1.`;
 
-    const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
-      contents: [{ role: 'user', parts: [{ text: prompt }] }],
-      config: {
-        temperature: 0.1,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            canonical_product_id: { type: Type.STRING },
-            canonical_name: { type: Type.STRING },
-            pesam_accounting_unit: { type: Type.STRING, enum: ['m2', 'mb', 'szt', 'kg', 'l', 'kpl'] },
-            multiplier: { type: Type.NUMBER },
-            formula: { type: Type.STRING },
-            confidence_score: { type: Type.NUMBER },
-            reasoning: { type: Type.STRING }
-          },
-          required: ['canonical_product_id', 'canonical_name', 'pesam_accounting_unit', 'multiplier', 'formula', 'confidence_score']
+    const response = await generateContentWithRetry(
+      ai,
+      {
+        model: 'gemini-2.5-flash',
+        contents: [{ role: 'user', parts: [{ text: prompt }] }],
+        config: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              canonical_product_id: { type: Type.STRING },
+              canonical_name: { type: Type.STRING },
+              pesam_accounting_unit: { type: Type.STRING, enum: ['m2', 'mb', 'szt', 'kg', 'l', 'kpl'] },
+              multiplier: { type: Type.NUMBER },
+              formula: { type: Type.STRING },
+              confidence_score: { type: Type.NUMBER },
+              reasoning: { type: Type.STRING }
+            },
+            required: ['canonical_product_id', 'canonical_name', 'pesam_accounting_unit', 'multiplier', 'formula', 'confidence_score']
+          }
         }
-      }
-    });
+      },
+      { maxRetries: 2, baseDelayMs: 1000, label: 'DimensionalDiscovery' }
+    );
 
     const parsed = JSON.parse(response.text || '{}');
     if (!parsed.multiplier || parsed.multiplier <= 0) return null;
+
+    // Dodatkowe zabezpieczenie przed rozbiciem worków na śmieci na litry (0.07 zł/L)
+    const upperName = rawName.toUpperCase();
+    const isBagItem = (upperName.includes('WORKI') || upperName.includes('WOREK')) && parsed.pesam_accounting_unit === 'l';
+    if (isBagItem) {
+      return {
+        vendor_nip: vendorNip,
+        vendor_raw_name: rawName,
+        vendor_invoiced_unit: rawUnit || 'szt',
+        canonical_product_id: `MAT-SZT-${rawName.replace(/[^A-Z0-9]/gi, '').slice(0, 12).toUpperCase()}`,
+        canonical_name: rawName,
+        pesam_accounting_unit: 'szt',
+        conversion_rule: {
+          multiplier: 1.0,
+          formula: `1 ${rawUnit || 'szt'} = 1 szt`,
+          operation: 'STATIC',
+        },
+        confidence_score: 0.96,
+        is_high_confidence: true,
+        source: 'REGEX_DETERMINISTIC',
+      };
+    }
 
     const confidence = parsed.confidence_score || 0.85;
 

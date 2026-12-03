@@ -13,7 +13,7 @@ import BiuroInvoicesPanel, { SavedInvoiceRecord } from '@/components/biuro/Biuro
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
-import { sanitizePolishErpArtifacts } from '@/lib/pdf/pdf-fast-extractor';
+import { sanitizePolishErpArtifacts } from '@/lib/pdf/polish-erp-sanitizer';
 import { getDocumentNatureMeta } from '@/lib/biuro/document-labels';
 
 interface IngestHistoryRecord {
@@ -23,6 +23,7 @@ interface IngestHistoryRecord {
   sha256?: string | null;
   document_type?: string;
   document_number?: string | null;
+  document_numbers?: string[];
   document_category?: string;
   vendor_name?: string | null;
   status?: string;
@@ -55,6 +56,7 @@ export default function BiuroPage() {
   // Stan przetwarzania dokumentu w Ingestion Gateway A2A
   const [isProcessing, setIsProcessing] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [multiDocBanner, setMultiDocBanner] = useState<{ count: number; numbers: string[] } | null>(null);
   const [currentPayload, setCurrentPayload] = useState<CanonicalIngestPayload | null>(null);
   const [currentReconciled, setCurrentReconciled] = useState<ReconciledDelivery | null>(null);
   const [currentInvoiceReconciliation, setCurrentInvoiceReconciliation] = useState<KSeFMatchResult | null>(null);
@@ -178,6 +180,7 @@ export default function BiuroPage() {
   const processFileOrBlob = async (fileBlob: Blob, fileName: string, force = false) => {
     setIsProcessing(true);
     setUploadError(null);
+    setMultiDocBanner(null);
     setSelectedFileName(fileName);
     setCurrentPayload(null);
     setCurrentReconciled(null);
@@ -185,7 +188,7 @@ export default function BiuroPage() {
     setA2aMeta(null);
 
     const controller = new AbortController();
-    const timeoutId = setTimeout(() => controller.abort(), 65000);
+    const timeoutId = setTimeout(() => controller.abort(), 180000);
 
     try {
       const formData = new FormData();
@@ -235,16 +238,17 @@ export default function BiuroPage() {
 
       if (json.multi_document && json.processed_count > 1) {
         setUploadError(null);
-        alert(
-          `📚 Rozpoznano i zapisano ${json.processed_count} dokumentów z jednego pliku PDF:\n${(json.extracted_numbers || []).join(', ')}`
-        );
+        setMultiDocBanner({
+          count: json.processed_count,
+          numbers: Array.isArray(json.extracted_numbers) ? json.extracted_numbers : [],
+        });
       }
 
       // Odśwież dane z Firestore (zapisane WZ oraz nowo nauczone reguły dostawców)
       await loadAppData();
     } catch (err: any) {
       if (err?.name === 'AbortError') {
-        setUploadError('Przekroczono czas oczekiwania (65s) na odpowiedź serwera A2A. Sprawdź szczegóły w zakładce „Logi A2A”.');
+        setUploadError('Przekroczono czas oczekiwania (180s) na odpowiedź serwera A2A. Sprawdź szczegóły w zakładce „Logi A2A”.');
       } else {
         setUploadError(err.message || 'Wystąpił błąd podczas analizy pliku.');
       }
@@ -259,6 +263,7 @@ export default function BiuroPage() {
     if (files.length === 0) return;
     setPendingDupPrompt(null);
     setUploadError(null);
+    setMultiDocBanner(null);
 
     if (files.length === 1) {
       setBatchQueue([]);
@@ -790,6 +795,36 @@ export default function BiuroPage() {
                 </div>
               )}
 
+              {multiDocBanner && (
+                <div className="p-4 bg-emerald-50 border border-emerald-300 text-emerald-950 text-xs rounded-2xl max-w-2xl mx-auto text-left space-y-2 shadow-sm">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="font-extrabold flex items-center gap-2">
+                      <span>📚</span>
+                      <span>Rozpoznano i zapisano {multiDocBanner.count} dokumentów z jednego pliku PDF</span>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setMultiDocBanner(null)}
+                      className="px-2 py-0.5 rounded bg-emerald-100 hover:bg-emerald-200 text-emerald-800 font-bold cursor-pointer"
+                    >
+                      ✕
+                    </button>
+                  </div>
+                  {multiDocBanner.numbers.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5">
+                      {multiDocBanner.numbers.map((num, idx) => (
+                        <span
+                          key={`${num}-${idx}`}
+                          className="px-2 py-0.5 bg-white border border-emerald-200 rounded font-mono text-[11px] font-bold text-emerald-900"
+                        >
+                          {num}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+
               {isProcessing && batchQueue.length === 0 && (
                 <div className="p-4 bg-white border border-blue-200 rounded-2xl max-w-lg mx-auto shadow-sm space-y-2 animate-pulse text-center">
                   <div className="flex items-center justify-center gap-2 text-xs font-bold text-blue-700">
@@ -891,6 +926,7 @@ export default function BiuroPage() {
                         return (
                           h.file_name.toLowerCase().includes(q) ||
                           (h.document_number || '').toLowerCase().includes(q) ||
+                          (h.document_numbers || []).some(n => n.toLowerCase().includes(q)) ||
                           (h.vendor_name || '').toLowerCase().includes(q)
                         );
                       })
@@ -905,8 +941,12 @@ export default function BiuroPage() {
                                   {h.document_type}
                                 </span>
                               )}
-                              {h.document_number && (
-                                <span className="font-mono text-[11px] text-blue-700 font-bold">{h.document_number}</span>
+                              {(h.document_numbers?.length || h.document_number) && (
+                                <span className="font-mono text-[11px] text-blue-700 font-bold">
+                                  {h.document_numbers && h.document_numbers.length > 1
+                                    ? h.document_numbers.join(', ')
+                                    : h.document_number}
+                                </span>
                               )}
                               <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${nature.badgeClass}`}>
                                 {nature.shortLabel}

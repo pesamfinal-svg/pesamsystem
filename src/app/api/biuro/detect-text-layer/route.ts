@@ -22,7 +22,7 @@ export async function POST(req: Request) {
         const arrayBuffer = await file.arrayBuffer();
         const buffer = Buffer.from(arrayBuffer);
 
-        const result = detectDocumentTextLayer(buffer, fileName, mimeType);
+        const result = await detectDocumentTextLayer(buffer, fileName, mimeType);
 
         return NextResponse.json({
             success: true,

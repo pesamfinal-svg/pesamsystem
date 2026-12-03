@@ -4,7 +4,10 @@
 
 import { NextResponse } from 'next/server';
 import { KSeFReconciler, KSeFInvoiceInput, DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
-import { applyInvoiceAllocationsToDeliveries } from '@/lib/biuro/normalization/delivery-allocations';
+import {
+  applyInvoiceAllocationsToDeliveries,
+  rollbackInvoiceAllocationsFromDeliveries,
+} from '@/lib/biuro/normalization/delivery-allocations';
 import { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 import { adminDb } from '@/lib/firebase/admin';
@@ -80,6 +83,7 @@ export async function POST(req: Request) {
     );
 
     if (ksefInvoice.invoice_number) {
+      await rollbackInvoiceAllocationsFromDeliveries(ksefInvoice.invoice_number);
       await applyInvoiceAllocationsToDeliveries(ksefInvoice.invoice_number, matchResult.item_matches);
     }
 
