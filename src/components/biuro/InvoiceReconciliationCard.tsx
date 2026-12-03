@@ -19,7 +19,9 @@ interface Props {
 
 export default function InvoiceReconciliationCard({ result, sites = [], onUpdated }: Props) {
   const [statusOverride, setStatusOverride] = useState<KSeFMatchResult['overall_status'] | null>(null);
-  const [selectedSiteId, setSelectedSiteId] = useState<string>(result.target_site_id || '');
+  const [selectedSiteId, setSelectedSiteId] = useState<string>(
+    result.target_site_id || result.suggested_site_id || ''
+  );
   const [approvedSiteName, setApprovedSiteName] = useState<string | null>(result.target_site || null);
   const [isApproving, setIsApproving] = useState(false);
   const [approveError, setApproveError] = useState<string | null>(null);
@@ -174,6 +176,11 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
                 ? 'System rozpoznał usługę budowlaną / najem / transport. Nie wymaga ona dokumentu WZ.'
                 : 'W bazie nie ma WZ ani meldunku kierowcy dla tej faktury. Jeśli towar został kupiony od razu na fakturę, wybierz budowę i zatwierdź poniżej.'}
             </p>
+            {!result.target_site_id && result.suggested_site_id && selectedSiteId === result.suggested_site_id && (
+              <p className="text-[11px] font-bold text-emerald-800">
+                💡 Podpowiedziano z dokumentu ({result.target_site_hint || result.suggested_site_name})
+              </p>
+            )}
             {approveError && <p className="text-xs font-bold text-rose-700">❌ {approveError}</p>}
           </div>
 
@@ -184,6 +191,15 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
               className="px-3 py-2 bg-white border border-amber-300 rounded-xl text-xs font-semibold text-slate-800 cursor-pointer"
             >
               <option value="">-- Wybierz budowę (opcjonalnie) --</option>
+              {result.site_candidates && result.site_candidates.length > 1 && (
+                <optgroup label="Sugerowane z dokumentu">
+                  {result.site_candidates.map(cand => (
+                    <option key={`sug-${cand.id}`} value={cand.id}>
+                      ⭐ {cand.name} {cand.location ? `(${cand.location})` : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
               {sites.map(s => (
                 <option key={s.id} value={s.id}>
                   {s.name} {s.location ? `(${s.location})` : ''}

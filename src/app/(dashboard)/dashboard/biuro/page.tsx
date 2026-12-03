@@ -76,7 +76,7 @@ export default function BiuroPage() {
   const [isDragging, setIsDragging] = useState(false);
   const [batchQueue, setBatchQueue] = useState<BatchQueueItem[]>([]);
   const [pendingDupPrompt, setPendingDupPrompt] = useState<{ files: File[]; duplicateNames: string[] } | null>(null);
-  const [wzCategoryFilter, setWzCategoryFilter] = useState<'ALL' | 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE'>('ALL');
+  const [wzCategoryFilter, setWzCategoryFilter] = useState<'ALL' | 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE' | 'NEEDS_SITE'>('ALL');
   const [expandedWzId, setExpandedWzId] = useState<string | null>(null);
   const [sites, setSites] = useState<SiteOption[]>([]);
   const [vendors, setVendors] = useState<Array<{ nip: string; name?: string }>>([]);
@@ -1041,6 +1041,17 @@ export default function BiuroPage() {
                 >
                   🛠️ Usługowe ({savedDeliveries.filter(d => d.metadata?.document_category === 'SUBCONTRACTOR_SERVICE').length})
                 </button>
+                {savedDeliveries.some(d => !d.parties?.target_site_id) && (
+                  <button
+                    type="button"
+                    onClick={() => setWzCategoryFilter('NEEDS_SITE')}
+                    className={`px-3 py-1 rounded-xl text-xs font-bold cursor-pointer transition ${
+                      wzCategoryFilter === 'NEEDS_SITE' ? 'bg-amber-600 text-white' : 'bg-amber-50 text-amber-900 border border-amber-300 hover:bg-amber-100'
+                    }`}
+                  >
+                    ⚠️ Do wyboru budowy ({savedDeliveries.filter(d => !d.parties?.target_site_id).length})
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1073,6 +1084,9 @@ export default function BiuroPage() {
                   <tbody className="divide-y divide-slate-200">
                     {savedDeliveries
                       .filter(del => {
+                        if (wzCategoryFilter === 'NEEDS_SITE') {
+                          return !del.parties?.target_site_id;
+                        }
                         if (wzCategoryFilter === 'SUBCONTRACTOR_SERVICE') {
                           return del.metadata?.document_category === 'SUBCONTRACTOR_SERVICE';
                         }
@@ -1120,19 +1134,48 @@ export default function BiuroPage() {
                               <div className="font-bold text-slate-900">{del.financial_summary.total_net_wz.toFixed(2)} zł</div>
                               <div className="text-[10px] text-emerald-700 font-bold">{del.financial_summary.total_gross_wz.toFixed(2)} zł br.</div>
                             </td>
-                            <td className="p-3" onClick={(e) => e.stopPropagation()}>
-                              <select
-                                value={del.parties.target_site_id || ''}
-                                onChange={(e) => handleChangeWzSite(del.reconciliation_id, e.target.value, e)}
-                                className="px-2 py-1 bg-white border border-slate-300 rounded-lg text-xs font-semibold text-slate-800 max-w-[180px] truncate cursor-pointer"
-                              >
-                                <option value="">{del.parties.target_site ? `${del.parties.target_site} (Wykryto)` : '-- Wybierz budowę --'}</option>
-                                {sites.map(site => (
-                                  <option key={site.id} value={site.id}>
-                                    {site.name} {site.location ? `(${site.location})` : ''}
+                            <td
+                              className={`p-3 ${!del.parties.target_site_id ? 'bg-amber-50 border-x border-amber-300' : ''}`}
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <div className="space-y-1">
+                                <select
+                                  value={del.parties.target_site_id || ''}
+                                  onChange={(e) => handleChangeWzSite(del.reconciliation_id, e.target.value, e)}
+                                  className={`px-2 py-1 rounded-lg text-xs font-semibold text-slate-800 max-w-[200px] truncate cursor-pointer ${
+                                    !del.parties.target_site_id
+                                      ? 'bg-white border-2 border-amber-400'
+                                      : 'bg-white border border-slate-300'
+                                  }`}
+                                >
+                                  <option value="">
+                                    {del.parties.target_site ? `-- Wybierz (${del.parties.raw_site_hint || del.parties.target_site}) --` : '-- Wybierz budowę --'}
                                   </option>
-                                ))}
-                              </select>
+                                  {del.parties.site_candidates && del.parties.site_candidates.length > 0 && (
+                                    <optgroup label="Pasujące z dokumentu">
+                                      {del.parties.site_candidates.map(cand => (
+                                        <option key={`cand-${cand.id}`} value={cand.id}>
+                                          ⭐ {cand.name} {cand.location ? `(${cand.location})` : ''}
+                                        </option>
+                                      ))}
+                                    </optgroup>
+                                  )}
+                                  <optgroup label="Wszystkie budowy PESAM">
+                                    {sites.map(site => (
+                                      <option key={site.id} value={site.id}>
+                                        {site.name} {site.location ? `(${site.location})` : ''}
+                                      </option>
+                                    ))}
+                                  </optgroup>
+                                </select>
+                                {!del.parties.target_site_id && (
+                                  <div className="text-[10px] font-bold text-amber-900 leading-tight max-w-[210px]">
+                                    {del.parties.site_match_status === 'AMBIGUOUS'
+                                      ? `⚠️ Wybierz właściwą budowę (na WZ: "${del.parties.raw_site_hint || del.parties.target_site}")`
+                                      : `⚠️ Nieznana budowa "${del.parties.raw_site_hint || del.parties.target_site}" — przypisz z listy PESAM`}
+                                  </div>
+                                )}
+                              </div>
                             </td>
                             <td className="p-3 text-center font-mono">
                               {hasAudio ? (

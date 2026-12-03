@@ -37,6 +37,7 @@ import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { adminDb } from '@/lib/firebase/admin';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 import { splitPdfIntoPageBuffers } from '@/lib/pdf/pdf-page-splitter';
+import { matchSiteFromHint, type SiteRecord } from '@/lib/biuro/site-matcher';
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -60,9 +61,10 @@ async function processCanonicalDocument(
     vendorRules: VendorNaturalRule[];
     policy: BiuroMatchingPolicy;
     driverNotes: DriverNoteCandidate[];
+    sites: SiteRecord[];
   }
 ): Promise<ProcessedDocResult> {
-  const { runId, fileNameForLog, driverNoteText, vendorRules, policy, driverNotes } = opts;
+  const { runId, fileNameForLog, driverNoteText, vendorRules, policy, driverNotes, sites } = opts;
   let reconciledDelivery: ReconciledDelivery | null = null;
   let invoiceReconciliation: KSeFMatchResult | null = null;
 
@@ -81,28 +83,11 @@ async function processCanonicalDocument(
         ? 'SUBCONTRACTOR_SERVICE'
         : payload.document.invoice_category || 'MATERIAL_PURCHASE';
 
+    const siteMatch = matchSiteFromHint(payload.document.target_site_hint, sites);
+
     if (invoiceCategory === 'SUBCONTRACTOR_SERVICE') {
-      let matchedSiteId: string | null = null;
-      let matchedSiteName: string | null = payload.document.target_site_hint || null;
-      if (matchedSiteName) {
-        try {
-          const sitesSnap = await adminDb.collection('sites').get();
-          const hintTokens = matchedSiteName.toUpperCase().split(/[\s,/-]+/).filter(t => t.length > 2);
-          let bestScore = 0;
-          for (const sDoc of sitesSnap.docs) {
-            const sData = sDoc.data() as any;
-            const siteText = `${sData.name || ''} ${sData.location || ''}`.toUpperCase();
-            const score = hintTokens.filter(t => siteText.includes(t)).length;
-            if (score > bestScore) {
-              bestScore = score;
-              matchedSiteId = sDoc.id;
-              matchedSiteName = sData.name || sData.location;
-            }
-          }
-        } catch {
-          // ignore
-        }
-      }
+      const matchedSiteId = siteMatch.matchedSiteId;
+      const matchedSiteName = matchedSiteId ? siteMatch.matchedSiteName : null;
 
       invoiceReconciliation = {
         invoice_number: invoiceNumber,
@@ -133,6 +118,10 @@ async function processCanonicalDocument(
         target_site: matchedSiteName,
         target_site_id: matchedSiteId,
         target_site_hint: payload.document.target_site_hint || null,
+        site_match_status: siteMatch.status,
+        suggested_site_id: siteMatch.matchedSiteId,
+        suggested_site_name: siteMatch.matchedSiteId ? siteMatch.matchedSiteName : null,
+        site_candidates: siteMatch.candidates,
       };
 
       await rollbackInvoiceAllocationsFromDeliveries(invoiceNumber);
@@ -183,6 +172,7 @@ async function processCanonicalDocument(
           vendor_name: payload.document.seller?.name || undefined,
           ksef_id: payload.document.ksef_id || null,
           target_site_hint: payload.document.target_site_hint || null,
+          site_candidate_ids: siteMatch.candidates.map(c => c.id),
           referenced_wz_numbers: payload.document.referenced_wz_numbers || [],
           items: payload.items.map(it => ({
             name: it.raw_name,
@@ -201,6 +191,10 @@ async function processCanonicalDocument(
         vendorAliases,
       });
       invoiceReconciliation.invoice_category = 'MATERIAL_PURCHASE';
+      invoiceReconciliation.site_match_status = siteMatch.status;
+      invoiceReconciliation.suggested_site_id = siteMatch.matchedSiteId;
+      invoiceReconciliation.suggested_site_name = siteMatch.matchedSiteId ? siteMatch.matchedSiteName : null;
+      invoiceReconciliation.site_candidates = siteMatch.candidates;
 
       await adminDb.collection('reconciled_invoices').doc(cleanInvId).set({
         ...invoiceReconciliation,
@@ -679,6 +673,14 @@ export async function POST(req: Request) {
       // ignore
     }
 
+    let sitesList: SiteRecord[] = [];
+    try {
+      const sitesSnap = await adminDb.collection('sites').get();
+      sitesList = sitesSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+    } catch {
+      // ignore
+    }
+
     const allPayloads = [finalPayload, ...extraPayloads];
     const processedResults: ProcessedDocResult[] = [];
 
@@ -692,6 +694,7 @@ export async function POST(req: Request) {
           vendorRules,
           policy,
           driverNotes,
+          sites: sitesList,
         });
         processedResults.push(res);
       } catch (docErr: any) {

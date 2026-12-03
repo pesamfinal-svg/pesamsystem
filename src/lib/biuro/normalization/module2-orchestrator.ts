@@ -20,6 +20,7 @@ import { VoiceAnchorMatcher } from './voice-anchor.matcher';
 import { DualUnitEngine } from './dual-unit.engine';
 import { DeterministicMathEngine } from './deterministic-math.engine';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
+import { matchSiteFromHint, type SiteMatchResult, type SiteRecord } from '@/lib/biuro/site-matcher';
 
 export interface Module2ExecutionParams {
   canonicalPayload: CanonicalIngestPayload;
@@ -61,31 +62,17 @@ export class Module2Orchestrator {
     const rawSiteHint = canonicalPayload.document.target_site_hint || '';
 
     // ── 0. DOPASOWANIE DO LISTY BUDÓW Z FIRESTORE (sites) ──
-    let matchedSiteId: string | null = null;
-    let matchedSiteName: string = rawSiteHint || 'Nie przypisano';
-
+    let activeSites: SiteRecord[] = [];
     try {
       const sitesSnap = await adminDb.collection('sites').get();
-      const activeSites = sitesSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
-      const hintTokens = rawSiteHint.toUpperCase().split(/[\s,/-]+/).filter(t => t.length > 2);
-
-      if (hintTokens.length > 0 && activeSites.length > 0) {
-        let bestScore = 0;
-        for (const site of activeSites) {
-          const siteText = `${site.name || ''} ${site.location || ''}`.toUpperCase();
-          const score = hintTokens.filter(t => siteText.includes(t)).length;
-          if (score > bestScore) {
-            bestScore = score;
-            matchedSiteId = site.id;
-            matchedSiteName = site.name || site.location;
-          }
-        }
-      }
+      activeSites = sitesSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
     } catch (err) {
       console.warn('[Module2Orchestrator] Sites lookup warning:', err);
     }
 
-    const targetSite = matchedSiteName;
+    const siteMatch: SiteMatchResult = matchSiteFromHint(rawSiteHint, activeSites);
+    const matchedSiteId = siteMatch.matchedSiteId;
+    const targetSite = siteMatch.matchedSiteName;
 
     // ── 1. PODAGENT WERYFIKACJI KOTWICY (VoiceAnchorMatcher) ──
     const driverAudit = VoiceAnchorMatcher.verify({
@@ -227,6 +214,9 @@ export class Module2Orchestrator {
         },
         target_site: targetSite,
         target_site_id: matchedSiteId,
+        raw_site_hint: siteMatch.rawSiteHint,
+        site_match_status: siteMatch.status,
+        site_candidates: siteMatch.candidates,
       },
       manager_signature: {
         is_signed: false,

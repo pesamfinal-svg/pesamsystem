@@ -10,6 +10,7 @@
 import { DriverAuditInfo } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 import { DeterministicMathEngine } from './deterministic-math.engine';
+import { canonicalizeSiteText } from '@/lib/biuro/site-matcher';
 
 export interface VoiceAnchorInput {
   driverText: string;
@@ -121,9 +122,9 @@ export class VoiceAnchorMatcher {
     }
 
     if (parsed.siteHint && wzTargetSite) {
-      const siteHintUpper = parsed.siteHint.toUpperCase();
-      const wzSiteUpper = wzTargetSite.toUpperCase();
-      if (!wzSiteUpper.includes(siteHintUpper) && !siteHintUpper.includes(wzSiteUpper)) {
+      const siteHintCan = canonicalizeSiteText(parsed.siteHint);
+      const wzSiteCan = canonicalizeSiteText(wzTargetSite);
+      if (!wzSiteCan.includes(siteHintCan) && !siteHintCan.includes(wzSiteCan)) {
         contextMatched = false;
         contextMismatchReason += `Niezgodność budowy: meldunek "${parsed.siteHint}" vs WZ "${wzTargetSite}". `;
       }

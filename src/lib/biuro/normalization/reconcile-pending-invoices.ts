@@ -97,6 +97,7 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
         vendor_name: prev.vendor_name,
         ksef_id: prev.ksef_id || null,
         target_site_hint: prev.target_site_hint || prev.target_site || null,
+        site_candidate_ids: (prev.site_candidates || []).map(c => c.id),
         referenced_wz_numbers: prev.referenced_wz_numbers || [],
         items: (prev.item_matches || []).map(it => ({
           name: it.ksef_item_name,
@@ -113,6 +114,10 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
       vendorAliases,
     });
     newResult.invoice_category = prev.invoice_category || 'MATERIAL_PURCHASE';
+    newResult.site_match_status = prev.site_match_status;
+    newResult.suggested_site_id = prev.suggested_site_id;
+    newResult.suggested_site_name = prev.suggested_site_name;
+    newResult.site_candidates = prev.site_candidates;
 
     await adminDb.collection('reconciled_invoices').doc(invDoc.id).set({
       ...newResult,

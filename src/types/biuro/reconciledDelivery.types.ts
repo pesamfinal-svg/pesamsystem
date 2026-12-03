@@ -108,6 +108,9 @@ export interface ReconciledDelivery {
     };
     target_site: string;
     target_site_id?: string | null;
+    raw_site_hint?: string | null;
+    site_match_status?: 'MATCHED' | 'AMBIGUOUS' | 'UNMATCHED';
+    site_candidates?: Array<{ id: string; name: string; location?: string }>;
   };
   manager_signature?: {
     is_signed: boolean;
@@ -206,4 +209,8 @@ export interface KSeFMatchResult {
   target_site?: string | null;
   target_site_id?: string | null;
   target_site_hint?: string | null;
+  site_match_status?: 'MATCHED' | 'AMBIGUOUS' | 'UNMATCHED';
+  suggested_site_id?: string | null;
+  suggested_site_name?: string | null;
+  site_candidates?: Array<{ id: string; name: string; location?: string }>;
 }

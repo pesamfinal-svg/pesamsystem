@@ -33,6 +33,7 @@ export interface KSeFInvoiceInput {
   vendor_name?: string;
   ksef_id?: string | null;
   target_site_hint?: string | null;
+  site_candidate_ids?: string[];
   referenced_wz_numbers?: string[];
   items: KSeFInvoiceInputItem[];
   total_net: number;
@@ -133,22 +134,32 @@ function tokenizeProductName(canonicalText: string): string[] {
 }
 
 const SITE_STOP_WORDS = new Set([
-  'BUDOWA', 'PLAC', 'UL', 'ULICA', 'DOSTAWA', 'OBIEKT', 'NR', 'NA', 'DO', 'PRZY',
+  'NA', 'DO', 'UL', 'NR', 'PRZY', 'OD', 'ZE', 'WE', 'POD', 'ZA', 'PO',
+  'BUDOWA', 'PLAC', 'ULICA', 'DOSTAWA', 'OBIEKT',
 ]);
 
 function extractSiteTokens(siteText: string): string[] {
   return canonicalizeTextForMatch(siteText)
     .split(/[\s,./\-()]+/)
-    .filter(t => t.length >= 3 && !SITE_STOP_WORDS.has(t));
+    .filter(t => t.length >= 2 && !SITE_STOP_WORDS.has(t));
 }
 
 function isDeliveryCompatibleWithInvoiceSite(
   delivery: ReconciledDelivery,
-  invoiceSiteHint?: string | null
+  invoiceSiteHint?: string | null,
+  invoiceSiteCandidateIds?: string[]
 ): { compatible: boolean; isExactSiteMatch: boolean } {
   const invRaw = (invoiceSiteHint || '').trim();
   if (!invRaw || invRaw.toUpperCase() === 'NIE PRZYPISANO') {
     return { compatible: true, isExactSiteMatch: false };
+  }
+
+  const delSiteId = delivery.parties?.target_site_id;
+  if (invoiceSiteCandidateIds && invoiceSiteCandidateIds.length > 0 && delSiteId) {
+    if (invoiceSiteCandidateIds.includes(delSiteId)) {
+      return { compatible: true, isExactSiteMatch: true };
+    }
+    return { compatible: false, isExactSiteMatch: false };
   }
 
   const delRaw = (delivery.parties?.target_site || '').trim();
@@ -184,31 +195,157 @@ function getNormPerRawRatio(item: ReconciledItem): number {
   return 1;
 }
 
+function hasConflictingDimensionTokens(kAll: string[], cAll: string[]): boolean {
+  const classes: RegExp[] = [
+    /^\d+(?:\.\d+)?L$/,
+    /^\d+(?:\.\d+)?MM$/,
+    /^\d+(?:\.\d+)?X\d+(?:\.\d+)?$/,
+    /^\d+\/\d+$/,
+  ];
+  for (const rx of classes) {
+    const kDims = kAll.filter(t => rx.test(t));
+    const cDims = cAll.filter(t => rx.test(t));
+    if (kDims.length > 0 && cDims.length > 0) {
+      const anyMatch = kDims.some(kd => cDims.includes(kd));
+      if (!anyMatch) return true;
+    }
+  }
+  return false;
+}
+
+function matchTokenOrErpPrefix(a: string, b: string): number {
+  if (a === b) return 1.0;
+  // Prefiks dla skrótów ERP (np. HYDR <-> HYDROCHL, BIEL <-> BIALE, NIERDZ <-> NIERDZEWNA)
+  if (
+    a.length >= 4 &&
+    b.length >= 4 &&
+    /^[A-Z]+$/.test(a) &&
+    /^[A-Z]+$/.test(b) &&
+    (a.startsWith(b) || b.startsWith(a))
+  ) {
+    return 0.85;
+  }
+  return 0;
+}
+
+function scoreProductNameMatch(
+  invoiceName: string,
+  candidateName: string,
+  vendorAliases: VendorCatalogItem[] = []
+): { matched: boolean; score: number } {
+  const kCan = canonicalizeTextForMatch(invoiceName);
+  const cCan = canonicalizeTextForMatch(candidateName);
+  if (!kCan || !cCan) return { matched: false, score: 0 };
+
+  if (kCan === cCan) {
+    return { matched: true, score: 1000 };
+  }
+
+  // Sprawdź wyuczone aliasy z VendorMemoryAgent (np. aaa <-> aaab) przed regułami tokenowymi
+  if (vendorAliases.length > 0) {
+    const normKey = (s: string) => s.replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').substring(0, 80);
+    const kKey = normKey(kCan);
+    const cKey = normKey(cCan);
+    for (const rule of vendorAliases) {
+      const ruleKeys = new Set([
+        rule.clean_lookup_key,
+        ...(rule.alias_keys || []),
+        ...(rule.aliases || []).map(a => normKey(canonicalizeTextForMatch(a))),
+      ]);
+      if (ruleKeys.has(kKey) && ruleKeys.has(cKey)) {
+        return { matched: true, score: 950 };
+      }
+    }
+  }
+
+  const kAll = tokenizeProductName(kCan);
+  const cAll = tokenizeProductName(cCan);
+
+  if (hasConflictingDimensionTokens(kAll, cAll)) {
+    return { matched: false, score: 0 };
+  }
+
+  const kMeaningful = kAll.filter(t => !UNIT_AND_PREP_NOISE.has(t));
+  const cMeaningful = cAll.filter(t => !UNIT_AND_PREP_NOISE.has(t));
+
+  const kDistinct = kAll.filter(t => !GENERIC_CATEGORY_NOISE.has(t));
+  const cDistinct = cAll.filter(t => !GENERIC_CATEGORY_NOISE.has(t));
+
+  if (kCan.includes(cCan) || cCan.includes(kCan)) {
+    const matchedDistinct = kDistinct.filter(kd => cDistinct.some(cd => matchTokenOrErpPrefix(kd, cd) > 0)).length;
+    const unionCount = Math.max(1, kDistinct.length + cDistinct.length - matchedDistinct);
+    const overlapRatio = matchedDistinct / unionCount;
+    return { matched: true, score: Math.round(700 + overlapRatio * 200) };
+  }
+
+  // Dopasowanie 1-do-1 tokenów wyróżniających (z obsługą skrótów ERP)
+  const usedCIdx = new Set<number>();
+  let distinctMatchCount = 0;
+  let distinctWeightedSum = 0;
+
+  for (const kd of kDistinct) {
+    let bestW = 0;
+    let bestIdx = -1;
+    for (let j = 0; j < cDistinct.length; j++) {
+      if (usedCIdx.has(j)) continue;
+      const w = matchTokenOrErpPrefix(kd, cDistinct[j]);
+      if (w > bestW) {
+        bestW = w;
+        bestIdx = j;
+      }
+    }
+    if (bestIdx >= 0 && bestW > 0) {
+      usedCIdx.add(bestIdx);
+      distinctMatchCount++;
+      distinctWeightedSum += bestW;
+    }
+  }
+
+  if (distinctMatchCount === 0) {
+    return { matched: false, score: 0 };
+  }
+
+  const totalOverlap = kMeaningful.filter(km =>
+    cMeaningful.some(cm => matchTokenOrErpPrefix(km, cm) > 0)
+  ).length;
+
+  const passesThreshold =
+    distinctMatchCount >= 2 ||
+    (distinctMatchCount >= 1 && totalOverlap >= 2) ||
+    (kDistinct.length === 1 && cDistinct.length === 1 && distinctMatchCount === 1);
+
+  if (!passesThreshold) {
+    return { matched: false, score: 0 };
+  }
+
+  const unionDistinct = Math.max(1, kDistinct.length + cDistinct.length - distinctMatchCount);
+  const jaccard = distinctWeightedSum / unionDistinct;
+  let score = Math.round(400 + jaccard * 400 + distinctMatchCount * 40);
+
+  const unmatchedK = kDistinct.length - distinctMatchCount;
+  const unmatchedC = cDistinct.length - distinctMatchCount;
+  if (unmatchedK > 0 && unmatchedC > 0) {
+    score -= 120 * Math.min(unmatchedK, unmatchedC);
+  }
+
+  return { matched: true, score };
+}
+
+function computePriceTieScore(wzPrice: number, invoicePrice: number, maxVariancePct: number): number {
+  if (wzPrice <= 0 || invoicePrice <= 0) return 0;
+  const relDiff = Math.abs(wzPrice - invoicePrice) / Math.max(wzPrice, invoicePrice, 0.01);
+  if (relDiff <= 0.02) return 100;
+  if (relDiff <= maxVariancePct / 100) return 60;
+  if (relDiff <= 0.10) return 20;
+  return -80;
+}
+
 function isNameMatchingTier2(
   invoiceName: string,
   candidateName: string,
   vendorAliases: VendorCatalogItem[] = []
 ): boolean {
-  const kCan = canonicalizeTextForMatch(invoiceName);
-  const cCan = canonicalizeTextForMatch(candidateName);
-  if (!kCan || !cCan) return false;
-
-  // Sprawdź wyuczone aliasy z VendorMemoryAgent (np. aaa <-> aaab) przed regułami tokenowymi
-  const normKey = (s: string) => s.replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').substring(0, 80);
-  const kKey = normKey(kCan);
-  const cKey = normKey(cCan);
-  for (const rule of vendorAliases) {
-    const ruleKeys = new Set([
-      rule.clean_lookup_key,
-      ...(rule.alias_keys || []),
-      ...(rule.aliases || []).map(a => normKey(canonicalizeTextForMatch(a))),
-    ]);
-    if (ruleKeys.has(kKey) && ruleKeys.has(cKey)) {
-      return true;
-    }
-  }
-
-  return isNameMatching(invoiceName, candidateName);
+  return scoreProductNameMatch(invoiceName, candidateName, vendorAliases).matched;
 }
 
 function normalizeUnit(u: string): string {
@@ -221,30 +358,7 @@ function normalizeUnit(u: string): string {
 }
 
 function isNameMatching(invoiceName: string, candidateName: string): boolean {
-  const kCan = canonicalizeTextForMatch(invoiceName);
-  const cCan = canonicalizeTextForMatch(candidateName);
-  if (!kCan || !cCan) return false;
-  if (kCan.includes(cCan) || cCan.includes(kCan)) return true;
-
-  const kAll = tokenizeProductName(kCan);
-  const cAll = tokenizeProductName(cCan);
-
-  const kMeaningful = kAll.filter(t => !UNIT_AND_PREP_NOISE.has(t));
-  const cMeaningful = cAll.filter(t => !UNIT_AND_PREP_NOISE.has(t));
-
-  const kDistinct = kAll.filter(t => !GENERIC_CATEGORY_NOISE.has(t));
-  const cDistinct = cAll.filter(t => !GENERIC_CATEGORY_NOISE.has(t));
-
-  const distinctOverlap = kDistinct.filter(t => cDistinct.includes(t)).length;
-  // Wymagaj dopasowania przynajmniej jednego słowa/kodu wyróżniającego
-  if (distinctOverlap === 0) return false;
-
-  const totalOverlap = kMeaningful.filter(t => cMeaningful.includes(t)).length;
-  return (
-    distinctOverlap >= 2 ||
-    (distinctOverlap >= 1 && totalOverlap >= 2) ||
-    (kDistinct.length === 1 && cDistinct.length === 1 && distinctOverlap === 1)
-  );
+  return scoreProductNameMatch(invoiceName, candidateName).matched;
 }
 
 export class KSeFReconciler {
@@ -277,12 +391,12 @@ export class KSeFReconciler {
         const inWindow = isWithinDateWindow(d.metadata?.created_at, ksefInvoice.invoice_date, dateWindowDays);
         const siteCompat =
           referencedWzNumbers.length > 0 ||
-          isDeliveryCompatibleWithInvoiceSite(d, ksefInvoice.target_site_hint).compatible;
+          isDeliveryCompatibleWithInvoiceSite(d, ksefInvoice.target_site_hint, ksefInvoice.site_candidate_ids).compatible;
         return isSameVendor && isNotMatchedYet && inWindow && siteCompat;
       })
       .sort((a, b) => {
-        const aExact = isDeliveryCompatibleWithInvoiceSite(a, ksefInvoice.target_site_hint).isExactSiteMatch ? 0 : 1;
-        const bExact = isDeliveryCompatibleWithInvoiceSite(b, ksefInvoice.target_site_hint).isExactSiteMatch ? 0 : 1;
+        const aExact = isDeliveryCompatibleWithInvoiceSite(a, ksefInvoice.target_site_hint, ksefInvoice.site_candidate_ids).isExactSiteMatch ? 0 : 1;
+        const bExact = isDeliveryCompatibleWithInvoiceSite(b, ksefInvoice.target_site_hint, ksefInvoice.site_candidate_ids).isExactSiteMatch ? 0 : 1;
         if (aExact !== bExact) return aExact - bExact;
         return (a.metadata?.created_at || '').localeCompare(b.metadata?.created_at || '');
       });
@@ -310,6 +424,8 @@ export class KSeFReconciler {
     const candidatePool: Array<{
       deliveryId: string;
       wzNumber: string;
+      documentDate: string;
+      isExactSiteMatch: boolean;
       item: ReconciledItem;
       remainingRawQty: number;
       remainingNormQty: number;
@@ -318,10 +434,18 @@ export class KSeFReconciler {
 
     for (const d of candidateDeliveries) {
       const wzNumber = extractWzLabel(d);
+      const isExactSiteMatch = isDeliveryCompatibleWithInvoiceSite(
+        d,
+        ksefInvoice.target_site_hint,
+        ksefInvoice.site_candidate_ids
+      ).isExactSiteMatch;
+      const documentDate = d.metadata?.document_date || d.metadata?.created_at || '';
       for (const item of d.items || []) {
         candidatePool.push({
           deliveryId: d.reconciliation_id,
           wzNumber,
+          documentDate,
+          isExactSiteMatch,
           item,
           remainingRawQty: item.raw.quantity,
           remainingNormQty: item.normalized.quantity,
@@ -347,22 +471,62 @@ export class KSeFReconciler {
       let worstVarianceAmount = 0;
       let priceAlertReason: string | undefined;
 
+      // Zbierz wszystkich pasujących kandydatów i posortuj wg trafności nazwy, ceny i budowy zamiast ślepego FIFO
+      const rankedCandidates: Array<{
+        cand: (typeof candidatePool)[number];
+        track: 'RAW' | 'NORMALIZED';
+        nameScore: number;
+        priceTieScore: number;
+        wzPrice: number;
+      }> = [];
+
       for (const cand of candidatePool) {
+        const rawEval =
+          cand.remainingRawQty > 0.001
+            ? scoreProductNameMatch(kItem.name, cand.item.raw.name)
+            : { matched: false, score: 0 };
+        const normEval =
+          !rawEval.matched && cand.remainingNormQty > 0.001
+            ? scoreProductNameMatch(kItem.name, cand.item.normalized.standard_name)
+            : { matched: false, score: 0 };
+
+        if (!rawEval.matched && !normEval.matched) continue;
+
+        const track: 'RAW' | 'NORMALIZED' = rawEval.matched ? 'RAW' : 'NORMALIZED';
+        const nameScore = rawEval.matched ? rawEval.score : normEval.score;
+        const wzPrice = track === 'RAW' ? cand.item.raw.unit_price_net : cand.item.normalized.unit_price_net;
+        const priceTieScore = computePriceTieScore(wzPrice, kItem.unit_price_net, maxVariance);
+
+        rankedCandidates.push({ cand, track, nameScore, priceTieScore, wzPrice });
+      }
+
+      rankedCandidates.sort((a, b) => {
+        if (Math.abs(a.nameScore - b.nameScore) >= 50) {
+          return b.nameScore - a.nameScore;
+        }
+        if (a.priceTieScore !== b.priceTieScore) {
+          return b.priceTieScore - a.priceTieScore;
+        }
+        if (a.nameScore !== b.nameScore) {
+          return b.nameScore - a.nameScore;
+        }
+        if (a.cand.isExactSiteMatch !== b.cand.isExactSiteMatch) {
+          return (b.cand.isExactSiteMatch ? 1 : 0) - (a.cand.isExactSiteMatch ? 1 : 0);
+        }
+        return a.cand.documentDate.localeCompare(b.cand.documentDate);
+      });
+
+      for (const ranked of rankedCandidates) {
         if (accumulatedQty >= kItem.quantity - 0.001) break;
 
-        const rawMatch = cand.remainingRawQty > 0.001 && isNameMatching(kItem.name, cand.item.raw.name);
-        const normMatch = !rawMatch && cand.remainingNormQty > 0.001 && isNameMatching(kItem.name, cand.item.normalized.standard_name);
-
-        if (!rawMatch && !normMatch) continue;
-
-        const track: 'RAW' | 'NORMALIZED' = rawMatch ? 'RAW' : 'NORMALIZED';
-        const availQty = rawMatch ? cand.remainingRawQty : cand.remainingNormQty;
-        const wzPrice = rawMatch ? cand.item.raw.unit_price_net : cand.item.normalized.unit_price_net;
+        const { cand, track, wzPrice } = ranked;
+        const availQty = track === 'RAW' ? cand.remainingRawQty : cand.remainingNormQty;
+        if (availQty <= 0.001) continue;
 
         const needed = DeterministicMathEngine.roundUnits(kItem.quantity - accumulatedQty);
         const takeQty = Math.min(availQty, needed);
 
-        if (rawMatch) {
+        if (track === 'RAW') {
           cand.remainingRawQty = Math.max(0, DeterministicMathEngine.roundUnits(cand.remainingRawQty - takeQty));
           if (cand.remainingRawQty <= 0.001) {
             cand.remainingRawQty = 0;
@@ -607,14 +771,14 @@ export class KSeFReconciler {
         const isSameVendor = !sanitizedVendorNip || dNip === sanitizedVendorNip;
         const dDate = d.metadata?.document_date || d.metadata?.created_at;
         const inWindow = isWithinDateWindow(dDate, ksefInvoice.invoice_date, dateWindowDays);
-        const siteCompat = isDeliveryCompatibleWithInvoiceSite(d, ksefInvoice.target_site_hint).compatible;
+        const siteCompat = isDeliveryCompatibleWithInvoiceSite(d, ksefInvoice.target_site_hint, ksefInvoice.site_candidate_ids).compatible;
         return isSameVendor && inWindow && siteCompat;
       })
       .sort((a, b) => {
         // Priorytet 1: zgodność budowy jeśli faktura ma target_site_hint
         if (siteHintUpper) {
-          const aMatch = isDeliveryCompatibleWithInvoiceSite(a, ksefInvoice.target_site_hint).isExactSiteMatch ? 0 : 1;
-          const bMatch = isDeliveryCompatibleWithInvoiceSite(b, ksefInvoice.target_site_hint).isExactSiteMatch ? 0 : 1;
+          const aMatch = isDeliveryCompatibleWithInvoiceSite(a, ksefInvoice.target_site_hint, ksefInvoice.site_candidate_ids).isExactSiteMatch ? 0 : 1;
+          const bMatch = isDeliveryCompatibleWithInvoiceSite(b, ksefInvoice.target_site_hint, ksefInvoice.site_candidate_ids).isExactSiteMatch ? 0 : 1;
           if (aMatch !== bMatch) return aMatch - bMatch;
         }
         const aDate = a.metadata?.document_date || a.metadata?.created_at || '';
@@ -626,6 +790,8 @@ export class KSeFReconciler {
     interface PoolEntry {
       delivery: ReconciledDelivery;
       wzNumber: string;
+      documentDate: string;
+      isExactSiteMatch: boolean;
       item: ReconciledItem;
       remainingRawQty: number;
       remainingNormQty: number;
@@ -637,6 +803,12 @@ export class KSeFReconciler {
     const pool: PoolEntry[] = [];
     for (const d of vendorDeliveries) {
       const wzNumber = extractWzLabel(d);
+      const isExactSiteMatch = isDeliveryCompatibleWithInvoiceSite(
+        d,
+        ksefInvoice.target_site_hint,
+        ksefInvoice.site_candidate_ids
+      ).isExactSiteMatch;
+      const documentDate = d.metadata?.document_date || d.metadata?.created_at || '';
       for (const item of d.items || []) {
         const otherAllocs = (item.invoice_allocations || []).filter(
           a => a.invoice_number !== ksefInvoice.invoice_number
@@ -680,6 +852,8 @@ export class KSeFReconciler {
         pool.push({
           delivery: d,
           wzNumber,
+          documentDate,
+          isExactSiteMatch,
           item,
           remainingRawQty: remRaw,
           remainingNormQty: remNorm,
@@ -709,17 +883,25 @@ export class KSeFReconciler {
       let totalWzForThisItem = 0;
       let totalOtherInvForThisItem = 0;
 
+      const rankedPool: Array<{
+        cand: PoolEntry;
+        track: 'RAW' | 'NORMALIZED';
+        nameScore: number;
+        priceTieScore: number;
+        wzPrice: number;
+      }> = [];
+
       for (const cand of pool) {
-        const rawNameOk = isNameMatchingTier2(kItem.name, cand.item.raw.name, vendorAliases);
-        const normNameOk = !rawNameOk && isNameMatchingTier2(kItem.name, cand.item.normalized.standard_name, vendorAliases);
-        if (!rawNameOk && !normNameOk) continue;
+        const rawEval = scoreProductNameMatch(kItem.name, cand.item.raw.name, vendorAliases);
+        const normEval = !rawEval.matched
+          ? scoreProductNameMatch(kItem.name, cand.item.normalized.standard_name, vendorAliases)
+          : { matched: false, score: 0 };
+        if (!rawEval.matched && !normEval.matched) continue;
 
         totalWzForThisItem += cand.totalWzRawQty;
         totalOtherInvForThisItem += cand.otherInvoicedRawQty;
 
-        if (accumulatedQty >= kItem.quantity - 0.001) continue;
-
-        const track: 'RAW' | 'NORMALIZED' = rawNameOk ? 'RAW' : 'NORMALIZED';
+        const track: 'RAW' | 'NORMALIZED' = rawEval.matched ? 'RAW' : 'NORMALIZED';
         const availQty = track === 'RAW' ? cand.remainingRawQty : cand.remainingNormQty;
         if (availQty <= 0.001) continue;
 
@@ -730,7 +912,36 @@ export class KSeFReconciler {
           continue;
         }
 
+        const nameScore = rawEval.matched ? rawEval.score : normEval.score;
         const wzPrice = track === 'RAW' ? cand.item.raw.unit_price_net : cand.item.normalized.unit_price_net;
+        const priceTieScore = computePriceTieScore(wzPrice, kItem.unit_price_net, maxVariance);
+
+        rankedPool.push({ cand, track, nameScore, priceTieScore, wzPrice });
+      }
+
+      rankedPool.sort((a, b) => {
+        if (Math.abs(a.nameScore - b.nameScore) >= 50) {
+          return b.nameScore - a.nameScore;
+        }
+        if (a.priceTieScore !== b.priceTieScore) {
+          return b.priceTieScore - a.priceTieScore;
+        }
+        if (a.nameScore !== b.nameScore) {
+          return b.nameScore - a.nameScore;
+        }
+        if (a.cand.isExactSiteMatch !== b.cand.isExactSiteMatch) {
+          return (b.cand.isExactSiteMatch ? 1 : 0) - (a.cand.isExactSiteMatch ? 1 : 0);
+        }
+        return a.cand.documentDate.localeCompare(b.cand.documentDate);
+      });
+
+      for (const ranked of rankedPool) {
+        if (accumulatedQty >= kItem.quantity - 0.001) break;
+
+        const { cand, track, wzPrice } = ranked;
+        const availQty = track === 'RAW' ? cand.remainingRawQty : cand.remainingNormQty;
+        if (availQty <= 0.001) continue;
+
         const needed = DeterministicMathEngine.roundUnits(kItem.quantity - accumulatedQty);
         const takeQty = Math.min(availQty, needed);
 
