@@ -22,10 +22,14 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
   const pendingDocs = invSnap.docs.filter(d => {
     const data = d.data() as KSeFMatchResult;
     const status = data.overall_status;
+    const hasUnmatchedItems = (data.item_matches || []).some(
+      m => m.status === 'UNMATCHED' || m.status === 'PARTIAL_MATCH' || m.status === 'UNIT_MISMATCH'
+    );
     return (
       status === 'PARTIAL_MATCH' ||
       status === 'MISSING_WZ_ITEMS' ||
-      (!data.target_site && (status === 'FULLY_MATCHED' || status === 'PRICE_DISCREPANCY'))
+      (status === 'PRICE_DISCREPANCY' && (hasUnmatchedItems || !data.target_site)) ||
+      (!data.target_site && status === 'FULLY_MATCHED')
     );
   });
 

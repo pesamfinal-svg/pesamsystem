@@ -107,7 +107,7 @@ function isNameMatchingTier2(
   if (kCan.includes(cCan) || cCan.includes(kCan)) return true;
 
   // Sprawdź wyuczone aliasy z VendorMemoryAgent (np. aaa <-> aaab)
-  const normKey = (s: string) => s.replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '');
+  const normKey = (s: string) => s.replace(/[^A-Z0-9]+/g, '_').replace(/^_+|_+$/g, '').substring(0, 80);
   const kKey = normKey(kCan);
   const cKey = normKey(cCan);
   for (const rule of vendorAliases) {

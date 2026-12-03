@@ -4,6 +4,7 @@
 
 import { NextResponse } from 'next/server';
 import { KSeFReconciler, KSeFInvoiceInput, DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
+import { applyInvoiceAllocationsToDeliveries } from '@/lib/biuro/normalization/delivery-allocations';
 import { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 import { adminDb } from '@/lib/firebase/admin';
@@ -61,7 +62,7 @@ export async function POST(req: Request) {
       // ignore
     }
 
-    const matchResult = KSeFReconciler.reconcileInvoice({
+    const matchResult = KSeFReconciler.reconcileWithTier2Fallback({
       ksefInvoice,
       deliveries: deliveriesToMatch,
       driverNotes,
@@ -78,21 +79,8 @@ export async function POST(req: Request) {
       { merge: true }
     );
 
-    // Jeśli faktura jest w pełni pokryta przez WZ, oznacz powiązane WZ numerem faktury
-    if (matchResult.overall_status === 'FULLY_MATCHED' || matchResult.overall_status === 'PRICE_DISCREPANCY') {
-      const matchedIds = new Set<string>();
-      for (const item of matchResult.item_matches) {
-        for (const ref of item.matched_deliveries || []) {
-          matchedIds.add(ref.reconciliation_id);
-        }
-      }
-      await Promise.all(
-        Array.from(matchedIds).map(id =>
-          adminDb.collection('reconciled_deliveries').doc(id).update({
-            'financial_summary.ksef_matched_invoice_no': ksefInvoice.invoice_number,
-          })
-        )
-      );
+    if (ksefInvoice.invoice_number) {
+      await applyInvoiceAllocationsToDeliveries(ksefInvoice.invoice_number, matchResult.item_matches);
     }
 
     return NextResponse.json({
