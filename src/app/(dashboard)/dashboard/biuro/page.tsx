@@ -8,6 +8,9 @@ import AgentObservabilityConsole from '@/components/biuro/AgentObservabilityCons
 import BiuroSettingsPanel from '@/components/biuro/BiuroSettingsPanel';
 import BiuroLogsPanel from '@/components/biuro/BiuroLogsPanel';
 import BiuroVendorRulesPanel from '@/components/biuro/BiuroVendorRulesPanel';
+import BiuroWzModal from '@/components/biuro/BiuroWzModal';
+import BiuroInvoiceModal from '@/components/biuro/BiuroInvoiceModal';
+import BiuroSitesTreePanel from '@/components/biuro/BiuroSitesTreePanel';
 import InvoiceReconciliationCard from '@/components/biuro/InvoiceReconciliationCard';
 import BiuroInvoicesPanel, { SavedInvoiceRecord } from '@/components/biuro/BiuroInvoicesPanel';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
@@ -41,7 +44,16 @@ interface BatchQueueItem {
   message?: string;
 }
 
-type MainTab = 'ingest_lab' | 'saved_wz' | 'invoices' | 'vendors' | 'materials_catalog' | 'settings' | 'architecture' | 'logs' | 'vendor_rules';
+type MainTab =
+  | 'ingest_lab'
+  | 'saved_wz'
+  | 'invoices'
+  | 'sites_tree'
+  | 'vendors'
+  | 'materials_catalog'
+  | 'settings'
+  | 'logs_arch'
+  | 'vendor_rules';
 
 interface SiteOption {
   id: string;
@@ -51,7 +63,7 @@ interface SiteOption {
 }
 
 export default function BiuroPage() {
-  const [activeTab, setActiveTab] = useState<MainTab>('ingest_lab');
+  const [activeTab, setActiveTab] = useState<MainTab>('sites_tree');
 
   // Stan przetwarzania dokumentu w Ingestion Gateway A2A
   const [isProcessing, setIsProcessing] = useState(false);
@@ -76,8 +88,18 @@ export default function BiuroPage() {
   const [isDragging, setIsDragging] = useState(false);
   const [batchQueue, setBatchQueue] = useState<BatchQueueItem[]>([]);
   const [pendingDupPrompt, setPendingDupPrompt] = useState<{ files: File[]; duplicateNames: string[] } | null>(null);
-  const [wzCategoryFilter, setWzCategoryFilter] = useState<'ALL' | 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE' | 'NEEDS_SITE'>('ALL');
-  const [expandedWzId, setExpandedWzId] = useState<string | null>(null);
+  const [wzCategoryFilter, setWzCategoryFilter] = useState<'ALL' | 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE'>('ALL');
+  const [wzModeToggle, setWzModeToggle] = useState<'ALL' | 'NEEDS_SITE'>('ALL');
+  const [wzVendorFilter, setWzVendorFilter] = useState<string>('');
+  const [wzSiteFilter, setWzSiteFilter] = useState<string>('');
+  const [wzStatusFilter, setWzStatusFilter] = useState<string>('ALL');
+  const [wzSearch, setWzSearch] = useState<string>('');
+  const [wzSortBy, setWzSortBy] = useState<'DATE_DESC' | 'NET_DESC' | 'NET_ASC'>('DATE_DESC');
+  const [editingWzSiteId, setEditingWzSiteId] = useState<string | null>(null);
+  const [isAdvMenuOpen, setIsAdvMenuOpen] = useState(false);
+  const [modalWzId, setModalWzId] = useState<string | null>(null);
+  const [modalInvoiceKey, setModalInvoiceKey] = useState<string | null>(null);
+  const [modalReturnWzId, setModalReturnWzId] = useState<string | null>(null);
   const [sites, setSites] = useState<SiteOption[]>([]);
   const [vendors, setVendors] = useState<Array<{ nip: string; name?: string }>>([]);
   const [vendorRules, setVendorRules] = useState<VendorCatalogItem[]>([]);
@@ -397,8 +419,8 @@ export default function BiuroPage() {
   };
 
   // Usunięcie WZ z Firestore
-  const handleDeleteWz = async (reconciliationId: string, e: React.MouseEvent) => {
-    e.stopPropagation();
+  const handleDeleteWz = async (reconciliationId: string, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
     if (!confirm(`Czy na pewno chcesz trwale usunąć dokument WZ (${reconciliationId})?`)) return;
 
     try {
@@ -407,16 +429,16 @@ export default function BiuroPage() {
       });
       if (res.ok) {
         setSavedDeliveries(prev => prev.filter(d => d.reconciliation_id !== reconciliationId));
-        if (expandedWzId === reconciliationId) setExpandedWzId(null);
+        if (modalWzId === reconciliationId) setModalWzId(null);
       }
     } catch (err) {
       console.error('Błąd podczas usuwania WZ:', err);
     }
   };
 
-  // Szybkie zatwierdzenie WZ w tabeli 2. Zapisane WZ & Dostawy
-  const handleApproveWzQuick = async (reconciliationId: string, e: React.MouseEvent) => {
-    e.stopPropagation();
+  // Szybkie zatwierdzenie WZ w tabeli / modalu
+  const handleApproveWzQuick = async (reconciliationId: string, e?: React.MouseEvent) => {
+    if (e) e.stopPropagation();
     try {
       const res = await fetch('/api/biuro/reconciled-deliveries', {
         method: 'PATCH',
@@ -432,8 +454,8 @@ export default function BiuroPage() {
   };
 
   // Zmiana przypisanej budowy dla WZ
-  const handleChangeWzSite = async (reconciliationId: string, siteId: string, e: React.ChangeEvent<HTMLSelectElement>) => {
-    e.stopPropagation();
+  const handleChangeWzSite = async (reconciliationId: string, siteId: string, e?: React.ChangeEvent<HTMLSelectElement>) => {
+    if (e) e.stopPropagation();
     const chosenSite = sites.find(s => s.id === siteId);
     const targetSiteName = chosenSite ? chosenSite.name : 'Nie przypisano';
 
@@ -451,6 +473,7 @@ export default function BiuroPage() {
       }
       return d;
     }));
+    setEditingWzSiteId(null);
 
     try {
       await fetch('/api/biuro/reconciled-deliveries', {
@@ -525,135 +548,138 @@ export default function BiuroPage() {
     }
   };
 
+  const unassignedWzCount = savedDeliveries.filter(d => !d.parties?.target_site_id).length;
+  const isAdvancedTabActive =
+    activeTab === 'vendors' ||
+    activeTab === 'materials_catalog' ||
+    activeTab === 'settings' ||
+    activeTab === 'vendor_rules' ||
+    activeTab === 'logs_arch';
+
+  const modalWz = modalWzId
+    ? savedDeliveries.find(d => d.reconciliation_id === modalWzId) || null
+    : null;
+  const modalInvoice = modalInvoiceKey
+    ? savedInvoices.find(
+        inv => (inv.id || inv.invoice_number) === modalInvoiceKey || inv.invoice_number === modalInvoiceKey
+      ) || null
+    : null;
+
   return (
     <div className="space-y-6 pb-12 font-sans max-w-7xl mx-auto">
-      {/* ── NAGŁÓWEK MODUŁU BIURO AI ── */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 border-b border-slate-200 pb-4">
-        <div>
-          <div className="flex items-center gap-2.5">
-            <span className="text-2xl">🏢</span>
-            <h1 className="text-2xl font-black text-slate-900 tracking-tight">
-              Biuro AI & Automatyzacja Dokumentów (PESAM 3.0)
-            </h1>
-            <span className="px-2.5 py-0.5 rounded-full text-xs font-black bg-emerald-100 text-emerald-800 uppercase tracking-wider">
-              Czysta Baza Produkcyjna
-            </span>
-          </div>
-          <p className="text-xs text-slate-500 mt-1 max-w-3xl">
-            Mózg logistyczno-finansowy: automatyczne przetwarzanie dokumentów WZ, dopasowanie do listy budów, normalizacja dwutorowa oraz przygotowanie pod parowanie z fakturami KSeF.
-          </p>
-        </div>
+      {/* ── NAGŁÓWEK MODUŁU BIURO (BEZ DUPLIKACJI SIDEBARA/HEADERA) ── */}
+      <div className="space-y-1">
+        <h1 className="text-2xl font-black text-slate-900 tracking-tight">
+          Obieg dokumentów i rozliczenia budów
+        </h1>
+        <p className="text-xs text-slate-500">
+          Wgrywaj dokumenty, przypisuj WZ do budów, rozliczaj faktury oraz przeglądaj powiązania na projektach.
+        </p>
       </div>
 
-      {/* ── ZAKŁADKI SYSTEMU ── */}
-      <div className="flex flex-wrap items-center gap-2 border-b border-slate-200 pb-2">
-        <button
-          onClick={() => setActiveTab('ingest_lab')}
-          className={`px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer ${
-            activeTab === 'ingest_lab'
-              ? 'bg-blue-600 text-white shadow-sm'
-              : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <span>🚀</span>
-          <span>1. Ingestia & Agenci A2A</span>
-        </button>
+      {/* ── PASEK ZAKŁADEK POD LINIĄ + MENU ZAAWANSOWANE ── */}
+      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200">
+        <div className="flex flex-wrap items-center gap-1 -mb-px">
+          <button
+            type="button"
+            onClick={() => { setActiveTab('ingest_lab'); setIsAdvMenuOpen(false); }}
+            className={`px-4 py-3 text-xs font-bold border-b-2 transition cursor-pointer flex items-center gap-2 ${
+              activeTab === 'ingest_lab'
+                ? 'border-blue-600 text-blue-700'
+                : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+            }`}
+          >
+            <span>↑</span>
+            <span>Wgraj dokumenty</span>
+          </button>
 
-        <button
-          onClick={() => setActiveTab('saved_wz')}
-          className={`px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer ${
-            activeTab === 'saved_wz'
-              ? 'bg-emerald-600 text-white shadow-sm'
-              : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <span>📦</span>
-          <span>2. Zapisane WZ & Dostawy ({savedDeliveries.length})</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => { setActiveTab('saved_wz'); setIsAdvMenuOpen(false); }}
+            className={`px-4 py-3 text-xs font-bold border-b-2 transition cursor-pointer flex items-center gap-2 ${
+              activeTab === 'saved_wz'
+                ? 'border-blue-600 text-blue-700'
+                : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+            }`}
+          >
+            <span>Dokumenty WZ</span>
+            <span className="font-mono text-[11px] text-slate-500">{savedDeliveries.length}</span>
+            {unassignedWzCount > 0 && (
+              <span className="font-mono text-[11px] font-bold text-amber-600">
+                · {unassignedWzCount} do wyboru
+              </span>
+            )}
+          </button>
 
-        <button
-          onClick={() => setActiveTab('invoices')}
-          className={`px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer ${
-            activeTab === 'invoices'
-              ? 'bg-emerald-600 text-white shadow-sm'
-              : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <span>🧾</span>
-          <span>Faktury: Z WZ / Bez WZ / Podwykonawcy ({savedInvoices.length})</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => { setActiveTab('invoices'); setIsAdvMenuOpen(false); }}
+            className={`px-4 py-3 text-xs font-bold border-b-2 transition cursor-pointer flex items-center gap-2 ${
+              activeTab === 'invoices'
+                ? 'border-blue-600 text-blue-700'
+                : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+            }`}
+          >
+            <span>Faktury</span>
+            <span className="font-mono text-[11px] text-slate-500">{savedInvoices.length}</span>
+          </button>
 
-        <button
-          onClick={() => setActiveTab('vendors')}
-          className={`px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer ${
-            activeTab === 'vendors'
-              ? 'bg-emerald-600 text-white shadow-sm'
-              : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <span>🏢</span>
-          <span>3. Baza Dostawców & Dialektów ({vendors.length})</span>
-        </button>
+          <button
+            type="button"
+            onClick={() => { setActiveTab('sites_tree'); setIsAdvMenuOpen(false); }}
+            className={`px-4 py-3 text-xs font-bold border-b-2 transition cursor-pointer flex items-center gap-2 ${
+              activeTab === 'sites_tree'
+                ? 'border-blue-600 text-blue-700'
+                : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+            }`}
+          >
+            <span>Budowy i dopasowania</span>
+          </button>
+        </div>
 
-        <button
-          onClick={() => setActiveTab('materials_catalog')}
-          className={`px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer ${
-            activeTab === 'materials_catalog'
-              ? 'bg-emerald-600 text-white shadow-sm'
-              : 'bg-white text-slate-700 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <span>📐</span>
-          <span>4. Reguły Normalizacji</span>
-        </button>
+        {/* Menu rozwijane Zaawansowane */}
+        <div className="relative pb-2">
+          <button
+            type="button"
+            onClick={() => setIsAdvMenuOpen(v => !v)}
+            className={`px-3.5 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer flex items-center gap-1.5 ${
+              isAdvancedTabActive
+                ? 'bg-slate-900 text-white border-slate-900'
+                : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+            }`}
+          >
+            <span>Zaawansowane</span>
+            <span className="text-[10px]">{isAdvMenuOpen ? '▴' : '▾'}</span>
+          </button>
 
-        <button
-          onClick={() => setActiveTab('settings')}
-          className={`px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer ${
-            activeTab === 'settings'
-              ? 'bg-indigo-600 text-white shadow-sm'
-              : 'bg-white text-slate-700 hover:bg-indigo-50 hover:text-indigo-700 border border-indigo-200'
-          }`}
-        >
-          <span>⚙️</span>
-          <span>5. Ustawienia & Reguły Decyzyjne</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('architecture')}
-          className={`px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer ${
-            activeTab === 'architecture'
-              ? 'bg-slate-800 text-white shadow-sm'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <span>📐</span>
-          <span>Architektura A2A</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('logs')}
-          className={`px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer ${
-            activeTab === 'logs'
-              ? 'bg-slate-900 text-white shadow-sm'
-              : 'bg-white text-slate-600 hover:bg-slate-100 border border-slate-200'
-          }`}
-        >
-          <span>📜</span>
-          <span>Logi A2A</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab('vendor_rules')}
-          className={`px-4 py-2.5 rounded-xl font-bold text-xs transition flex items-center gap-2 cursor-pointer ${
-            activeTab === 'vendor_rules'
-              ? 'bg-purple-700 text-white shadow-sm'
-              : 'bg-white text-purple-800 hover:bg-purple-50 border border-purple-200'
-          }`}
-        >
-          <span>🧠</span>
-          <span>Reguły Dostawców (AI)</span>
-        </button>
+          {isAdvMenuOpen && (
+            <div className="absolute right-0 mt-2 w-64 bg-white border border-slate-200 rounded-xl shadow-xl py-1.5 z-40">
+              {[
+                { id: 'vendors' as MainTab, label: `Baza dostawców i aliasy (${vendors.length})` },
+                { id: 'materials_catalog' as MainTab, label: 'Reguły normalizacji jednostek' },
+                { id: 'settings' as MainTab, label: 'Ustawienia i progi decyzyjne' },
+                { id: 'vendor_rules' as MainTab, label: 'Reguły dostawców (AI)' },
+                { id: 'logs_arch' as MainTab, label: 'Logi i architektura systemu' },
+              ].map(item => (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveTab(item.id);
+                    setIsAdvMenuOpen(false);
+                  }}
+                  className={`w-full text-left px-4 py-2 text-xs font-semibold transition cursor-pointer ${
+                    activeTab === item.id
+                      ? 'bg-blue-50 text-blue-700 font-bold'
+                      : 'text-slate-700 hover:bg-slate-50'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
       </div>
 
       {/* ── WIDOK 1: INGESTIA & AGENT OBSERVABILITY ── */}
@@ -1000,153 +1026,272 @@ export default function BiuroPage() {
         </div>
       )}
 
-      {/* ── WIDOK 2: ZAPISANE WZ & DOSTAWY (MASTER-DETAIL Z ROZWIJANIEM) ── */}
-      {activeTab === 'saved_wz' && (
-        <div className="space-y-6">
-          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-              <div>
-                <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
-                  <span>📦</span> Zapisane Dokumenty WZ (`reconciled_deliveries`)
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  Kliknij wybrany wiersz WZ, aby rozwinąć wszystkie szczegóły pozycji, przeliczników oraz audytu. Możesz także zmienić przypisaną budowę lub usunąć WZ.
-                </p>
-              </div>
-              <div className="flex flex-wrap items-center gap-2">
-                <button
-                  type="button"
-                  onClick={() => setWzCategoryFilter('ALL')}
-                  className={`px-3 py-1 rounded-xl text-xs font-bold cursor-pointer transition ${
-                    wzCategoryFilter === 'ALL' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
-                  }`}
-                >
-                  Wszystkie ({savedDeliveries.length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setWzCategoryFilter('MATERIAL_PURCHASE')}
-                  className={`px-3 py-1 rounded-xl text-xs font-bold cursor-pointer transition ${
-                    wzCategoryFilter === 'MATERIAL_PURCHASE' ? 'bg-sky-600 text-white' : 'bg-sky-50 text-sky-900 border border-sky-200 hover:bg-sky-100'
-                  }`}
-                >
-                  📦 Materiałowe ({savedDeliveries.filter(d => d.metadata?.document_category !== 'SUBCONTRACTOR_SERVICE').length})
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setWzCategoryFilter('SUBCONTRACTOR_SERVICE')}
-                  className={`px-3 py-1 rounded-xl text-xs font-bold cursor-pointer transition ${
-                    wzCategoryFilter === 'SUBCONTRACTOR_SERVICE' ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-800 border border-indigo-200 hover:bg-indigo-100'
-                  }`}
-                >
-                  🛠️ Usługowe ({savedDeliveries.filter(d => d.metadata?.document_category === 'SUBCONTRACTOR_SERVICE').length})
-                </button>
-                {savedDeliveries.some(d => !d.parties?.target_site_id) && (
+      {/* ── WIDOK 2: DOKUMENTY WZ (CZYSTA TABELA + MODAL PODGLĄDU) ── */}
+      {activeTab === 'saved_wz' && (() => {
+        const uniqueVendors = Array.from(new Set(savedDeliveries.map(d => d.parties.vendor.name).filter(Boolean)));
+        const filteredWzs = savedDeliveries
+          .filter(del => {
+            if (wzModeToggle === 'NEEDS_SITE' && del.parties?.target_site_id) return false;
+            if (wzCategoryFilter === 'SUBCONTRACTOR_SERVICE' && del.metadata?.document_category !== 'SUBCONTRACTOR_SERVICE') return false;
+            if (wzCategoryFilter === 'MATERIAL_PURCHASE' && del.metadata?.document_category === 'SUBCONTRACTOR_SERVICE') return false;
+            if (wzVendorFilter && del.parties.vendor.name !== wzVendorFilter) return false;
+            if (wzSiteFilter === 'UNASSIGNED' && del.parties?.target_site_id) return false;
+            if (wzSiteFilter && wzSiteFilter !== 'UNASSIGNED' && del.parties?.target_site_id !== wzSiteFilter) return false;
+
+            const hasInv =
+              Boolean(del.financial_summary.ksef_matched_invoice_no) ||
+              (del.financial_summary.ksef_matched_invoice_nos?.length || 0) > 0;
+            const isSigned = Boolean(del.manager_signature?.is_signed);
+            if (wzStatusFilter === 'WAITING_FV' && hasInv) return false;
+            if (wzStatusFilter === 'MATCHED_FV' && !hasInv) return false;
+            if (wzStatusFilter === 'WAITING_MGR' && isSigned) return false;
+            if (wzStatusFilter === 'SIGNED_MGR' && !isSigned) return false;
+
+            if (wzSearch.trim()) {
+              const q = wzSearch.trim().toLowerCase();
+              const itemNames = (del.items || []).map(i => i.raw.name).join(' ');
+              const hay = `${del.metadata.source_wz_id} ${del.parties.vendor.name} ${del.parties.target_site} ${del.parties.raw_site_hint || ''} ${itemNames}`.toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          })
+          .sort((a, b) => {
+            if (wzSortBy === 'NET_DESC') return (b.financial_summary.total_net_wz || 0) - (a.financial_summary.total_net_wz || 0);
+            if (wzSortBy === 'NET_ASC') return (a.financial_summary.total_net_wz || 0) - (b.financial_summary.total_net_wz || 0);
+            const da = a.metadata.document_date || a.metadata.created_at || '';
+            const dbDate = b.metadata.document_date || b.metadata.created_at || '';
+            return dbDate.localeCompare(da);
+          });
+
+        const clearWzFilters = () => {
+          setWzModeToggle('ALL');
+          setWzCategoryFilter('ALL');
+          setWzVendorFilter('');
+          setWzSiteFilter('');
+          setWzStatusFilter('ALL');
+          setWzSearch('');
+          setWzSortBy('DATE_DESC');
+        };
+
+        return (
+          <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+            {/* Pasek górny z przełącznikiem 2-opcjowym i filtrami */}
+            <div className="p-4 border-b border-slate-200 space-y-3">
+              <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+                <div className="flex flex-wrap items-center gap-1.5 bg-slate-100 p-1 rounded-xl w-fit">
                   <button
                     type="button"
-                    onClick={() => setWzCategoryFilter('NEEDS_SITE')}
-                    className={`px-3 py-1 rounded-xl text-xs font-bold cursor-pointer transition ${
-                      wzCategoryFilter === 'NEEDS_SITE' ? 'bg-amber-600 text-white' : 'bg-amber-50 text-amber-900 border border-amber-300 hover:bg-amber-100'
+                    onClick={() => setWzModeToggle('ALL')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                      wzModeToggle === 'ALL' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    ⚠️ Do wyboru budowy ({savedDeliveries.filter(d => !d.parties?.target_site_id).length})
+                    Wszystkie WZ ({savedDeliveries.length})
                   </button>
-                )}
+                  <button
+                    type="button"
+                    onClick={() => setWzModeToggle('NEEDS_SITE')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                      wzModeToggle === 'NEEDS_SITE' ? 'bg-white text-amber-800 shadow-xs' : 'text-amber-700 hover:text-amber-900'
+                    }`}
+                  >
+                    Do wyboru budowy ({unassignedWzCount})
+                  </button>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <input
+                    type="text"
+                    value={wzSearch}
+                    onChange={(e) => setWzSearch(e.target.value)}
+                    placeholder="Szukaj nr WZ, dostawcy, towaru..."
+                    className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs w-56 outline-none focus:ring-2 focus:ring-blue-500"
+                  />
+                  <button
+                    type="button"
+                    onClick={clearWzFilters}
+                    className="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-xl text-xs font-bold cursor-pointer transition"
+                  >
+                    Wyczyść filtry
+                  </button>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+                <select
+                  value={wzVendorFilter}
+                  onChange={(e) => setWzVendorFilter(e.target.value)}
+                  className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                >
+                  <option value="">Wszyscy dostawcy</option>
+                  {uniqueVendors.map(v => <option key={v} value={v}>{v}</option>)}
+                </select>
+
+                <select
+                  value={wzSiteFilter}
+                  onChange={(e) => setWzSiteFilter(e.target.value)}
+                  className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                >
+                  <option value="">Wszystkie budowy</option>
+                  <option value="UNASSIGNED">Wymagają wskazania budowy</option>
+                  {sites.map(s => <option key={s.id} value={s.id}>{s.name}</option>)}
+                </select>
+
+                <select
+                  value={wzStatusFilter}
+                  onChange={(e) => setWzStatusFilter(e.target.value)}
+                  className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                >
+                  <option value="ALL">Wszystkie statusy</option>
+                  <option value="WAITING_FV">Oczekują na fakturę</option>
+                  <option value="MATCHED_FV">Rozliczone z fakturą</option>
+                  <option value="WAITING_MGR">Czekają na potwierdzenie kierownika</option>
+                  <option value="SIGNED_MGR">Potwierdzone przez kierownika</option>
+                </select>
+
+                <select
+                  value={wzCategoryFilter}
+                  onChange={(e) => setWzCategoryFilter(e.target.value as any)}
+                  className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                >
+                  <option value="ALL">Typ: Wszystkie</option>
+                  <option value="MATERIAL_PURCHASE">Typ: Materiałowe</option>
+                  <option value="SUBCONTRACTOR_SERVICE">Typ: Usługowe</option>
+                </select>
+
+                <select
+                  value={wzSortBy}
+                  onChange={(e) => setWzSortBy(e.target.value as any)}
+                  className="px-2.5 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs"
+                >
+                  <option value="DATE_DESC">Sortuj: Najnowsze</option>
+                  <option value="NET_DESC">Sortuj: Kwota malejąco</option>
+                  <option value="NET_ASC">Sortuj: Kwota rosnąco</option>
+                </select>
               </div>
             </div>
 
-            {savedDeliveries.length === 0 ? (
-              <div className="p-10 text-center bg-slate-50 border border-dashed border-slate-200 rounded-xl space-y-2">
-                <span className="text-3xl block">📭</span>
-                <div className="font-bold text-slate-700 text-sm">Brak zapisanych dokumentów WZ w bazie</div>
-                <p className="text-xs text-slate-500">
-                  Wgraj pierwszy plik WZ w zakładce <b>1. Ingestia & Agenci A2A</b>, a pojawi się on tutaj automatycznie.
-                </p>
+            {filteredWzs.length === 0 ? (
+              <div className="p-10 text-center text-xs text-slate-500 space-y-1">
+                <div className="font-bold text-slate-700 text-sm">Brak dokumentów WZ spełniających kryteria</div>
+                <p>Zmień filtry lub wgraj nowy plik WZ w zakładce „Wgraj dokumenty”.</p>
               </div>
             ) : (
-              <div className="overflow-x-auto border border-slate-200 rounded-xl">
+              <div className="overflow-x-auto">
                 <table className="w-full text-left text-xs border-collapse">
                   <thead>
-                    <tr className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px] border-b border-slate-200">
-                      <th className="p-3 w-8"></th>
-                      <th className="p-3">Dostawca</th>
-                      <th className="p-3">Numer WZ</th>
-                      <th className="p-3 text-center">Typ</th>
-                      <th className="p-3 text-center">Pozycje</th>
-                      <th className="p-3 text-right">Kwota Netto / Brutto</th>
-                      <th className="p-3">Budowa (Lista Budów)</th>
-                      <th className="p-3 text-center">Nagranie Kierowcy</th>
-                      <th className="p-3 text-center">Dopasowanie do FV</th>
-                      <th className="p-3 text-center">Podpis Kierownika</th>
-                      <th className="p-3 text-center">Akcje</th>
+                    <tr className="bg-slate-50 text-slate-500 font-bold uppercase text-[10px] border-b border-slate-200">
+                      <th className="p-3.5">Numer WZ i rozliczenie</th>
+                      <th className="p-3.5">Dostawca</th>
+                      <th className="p-3.5">Budowa (PESAM)</th>
+                      <th className="p-3.5">Nagranie kierowcy</th>
+                      <th className="p-3.5 text-right">Netto / Brutto</th>
+                      <th className="p-3.5 text-right">Akcje</th>
                     </tr>
                   </thead>
-                  <tbody className="divide-y divide-slate-200">
-                    {savedDeliveries
-                      .filter(del => {
-                        if (wzCategoryFilter === 'NEEDS_SITE') {
-                          return !del.parties?.target_site_id;
-                        }
-                        if (wzCategoryFilter === 'SUBCONTRACTOR_SERVICE') {
-                          return del.metadata?.document_category === 'SUBCONTRACTOR_SERVICE';
-                        }
-                        if (wzCategoryFilter === 'MATERIAL_PURCHASE') {
-                          return del.metadata?.document_category !== 'SUBCONTRACTOR_SERVICE';
-                        }
-                        return true;
-                      })
-                      .map((del) => {
-                      const isExpanded = expandedWzId === del.reconciliation_id;
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredWzs.map((del) => {
+                      const hasSite = Boolean(del.parties?.target_site_id);
                       const hasAudio = Boolean(del.driver_audit?.is_physically_confirmed || del.driver_audit?.driver_audio_text);
                       const isSigned = Boolean(del.manager_signature?.is_signed);
-                      const wzNature = getDocumentNatureMeta(del.metadata?.document_category);
+                      const invNos =
+                        del.financial_summary.ksef_matched_invoice_nos &&
+                        del.financial_summary.ksef_matched_invoice_nos.length > 0
+                          ? del.financial_summary.ksef_matched_invoice_nos
+                          : del.financial_summary.ksef_matched_invoice_no
+                          ? [del.financial_summary.ksef_matched_invoice_no]
+                          : [];
+                      const isEditingSite = editingWzSiteId === del.reconciliation_id;
 
                       return (
-                        <React.Fragment key={del.reconciliation_id}>
-                          {/* GŁÓWNY WIERSZ WZ */}
-                          <tr
-                            onClick={() => setExpandedWzId(isExpanded ? null : del.reconciliation_id)}
-                            className={`cursor-pointer transition ${isExpanded ? 'bg-blue-50/60' : 'hover:bg-slate-50'}`}
-                          >
-                            <td className="p-3 text-center text-slate-400 font-bold">
-                              {isExpanded ? '▼' : '▶'}
-                            </td>
-                            <td className="p-3">
-                              <div className="font-bold text-slate-900 truncate max-w-[200px]">
-                                {del.parties.vendor.name}
-                              </div>
-                              <div className="font-mono text-slate-400 text-[10px]">
-                                NIP: {del.parties.vendor.nip || 'Brak'}
-                              </div>
-                            </td>
-                            <td className="p-3 font-mono font-bold text-blue-700">
+                        <tr
+                          key={del.reconciliation_id}
+                          onClick={() => setModalWzId(del.reconciliation_id)}
+                          className="hover:bg-slate-50/80 cursor-pointer transition align-top"
+                        >
+                          {/* 1. Numer WZ i rozliczenie */}
+                          <td className="p-3.5 space-y-1">
+                            <div className="font-mono font-black text-blue-700 hover:underline">
                               {del.metadata.source_wz_id}
-                            </td>
-                            <td className="p-3 text-center">
-                              <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold whitespace-nowrap ${wzNature.badgeClass}`}>
-                                {wzNature.wzBadgeLabel}
-                              </span>
-                            </td>
-                            <td className="p-3 text-center font-mono font-bold text-slate-700">
-                              {del.items?.length || 0} poz.
-                            </td>
-                            <td className="p-3 text-right font-mono">
-                              <div className="font-bold text-slate-900">{del.financial_summary.total_net_wz.toFixed(2)} zł</div>
-                              <div className="text-[10px] text-emerald-700 font-bold">{del.financial_summary.total_gross_wz.toFixed(2)} zł br.</div>
-                            </td>
-                            <td
-                              className={`p-3 ${!del.parties.target_site_id ? 'bg-amber-50 border-x border-amber-300' : ''}`}
-                              onClick={(e) => e.stopPropagation()}
-                            >
-                              <div className="space-y-1">
+                            </div>
+                            <div className="text-[11px] font-semibold">
+                              {invNos.length > 0 ? (
+                                !hasSite ? (
+                                  <span className="text-amber-700">
+                                    Podpięta pod {invNos[0]} (brak budowy)
+                                  </span>
+                                ) : (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setModalReturnWzId(del.reconciliation_id);
+                                      setModalInvoiceKey(invNos[0]);
+                                    }}
+                                    className="text-emerald-700 hover:underline cursor-pointer"
+                                  >
+                                    {del.financial_summary.billing_status === 'PARTIALLY_BILLED'
+                                      ? `Częściowo na FV: ${invNos.join(', ')}`
+                                      : `Rozliczona: ${invNos.join(', ')}`}
+                                  </button>
+                                )
+                              ) : (
+                                <span className="text-blue-700">Oczekuje na fakturę</span>
+                              )}
+                            </div>
+                            <div className="text-[11px]">
+                              {isSigned ? (
+                                <span className="text-emerald-700 font-semibold">✓ Potwierdził kierownik</span>
+                              ) : (
+                                <span className="text-slate-400">Czeka na kierownika budowy</span>
+                              )}
+                            </div>
+                          </td>
+
+                          {/* 2. Dostawca */}
+                          <td className="p-3.5">
+                            <div className="font-semibold text-slate-900 max-w-[210px] truncate">
+                              {del.parties.vendor.name}
+                            </div>
+                            <div className="font-mono text-[11px] text-slate-500 mt-0.5">
+                              {del.metadata.document_date || (del.metadata.created_at || '').slice(0, 10)} · {del.items?.length || 0} poz.
+                            </div>
+                            <div className="font-mono text-[10px] text-slate-400">
+                              NIP: {del.parties.vendor.nip || 'brak'}
+                            </div>
+                          </td>
+
+                          {/* 3. Budowa (PESAM) */}
+                          <td className="p-3.5" onClick={(e) => e.stopPropagation()}>
+                            {hasSite && !isEditingSite ? (
+                              <div className="space-y-0.5">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-semibold text-slate-900">{del.parties.target_site}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => setEditingWzSiteId(del.reconciliation_id)}
+                                    className="text-[11px] font-bold text-blue-600 hover:text-blue-800 cursor-pointer"
+                                  >
+                                    Zmień
+                                  </button>
+                                </div>
+                                {del.parties.raw_site_hint && del.parties.raw_site_hint !== del.parties.target_site && (
+                                  <div className="text-[10px] text-slate-400">
+                                    Na WZ: {del.parties.raw_site_hint}
+                                  </div>
+                                )}
+                              </div>
+                            ) : (
+                              <div className={`p-2 rounded-xl border space-y-1.5 ${hasSite ? 'bg-slate-50 border-slate-200' : 'bg-amber-50 border-amber-200'}`}>
+                                {!hasSite && (
+                                  <div className="text-[10px] font-semibold text-amber-900">
+                                    Na WZ: {del.parties.raw_site_hint || del.parties.target_site || 'brak dopisku'}
+                                  </div>
+                                )}
                                 <select
                                   value={del.parties.target_site_id || ''}
                                   onChange={(e) => handleChangeWzSite(del.reconciliation_id, e.target.value, e)}
-                                  className={`px-2 py-1 rounded-lg text-xs font-semibold text-slate-800 max-w-[200px] truncate cursor-pointer ${
-                                    !del.parties.target_site_id
-                                      ? 'bg-white border-2 border-amber-400'
-                                      : 'bg-white border border-slate-300'
-                                  }`}
+                                  className="px-2 py-1 bg-white border border-slate-300 rounded-lg text-xs font-semibold text-slate-800 max-w-[200px] cursor-pointer"
                                 >
                                   <option value="">
                                     {del.parties.target_site ? `-- Wybierz (${del.parties.raw_site_hint || del.parties.target_site}) --` : '-- Wybierz budowę --'}
@@ -1168,154 +1313,36 @@ export default function BiuroPage() {
                                     ))}
                                   </optgroup>
                                 </select>
-                                {!del.parties.target_site_id && (
-                                  <div className="text-[10px] font-bold text-amber-900 leading-tight max-w-[210px]">
-                                    {del.parties.site_match_status === 'AMBIGUOUS'
-                                      ? `⚠️ Wybierz właściwą budowę (na WZ: "${del.parties.raw_site_hint || del.parties.target_site}")`
-                                      : `⚠️ Nieznana budowa "${del.parties.raw_site_hint || del.parties.target_site}" — przypisz z listy PESAM`}
-                                  </div>
-                                )}
                               </div>
-                            </td>
-                            <td className="p-3 text-center font-mono">
-                              {hasAudio ? (
-                                <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded text-[10px] font-bold">
-                                  🎙️ Powiązano
-                                </span>
-                              ) : (
-                                <span className="px-2 py-0.5 bg-slate-100 text-slate-600 rounded text-[10px] font-bold">
-                                  🔇 Brak nagrania
-                                </span>
-                              )}
-                            </td>
-                            <td className="p-3 text-center font-mono text-[10px]">
-                              {(() => {
-                                const invNos =
-                                  del.financial_summary.ksef_matched_invoice_nos &&
-                                  del.financial_summary.ksef_matched_invoice_nos.length > 0
-                                    ? del.financial_summary.ksef_matched_invoice_nos
-                                    : del.financial_summary.ksef_matched_invoice_no
-                                    ? [del.financial_summary.ksef_matched_invoice_no]
-                                    : [];
-                                const billingStatus = del.financial_summary.billing_status;
-                                if (invNos.length === 0) {
-                                  return <span className="text-slate-400 italic">— Oczekuje na FV</span>;
-                                }
-                                return (
-                                  <div className="flex flex-col items-center gap-1">
-                                    {billingStatus === 'PARTIALLY_BILLED' && (
-                                      <span className="px-1.5 py-0.5 bg-amber-100 text-amber-900 rounded text-[9px] font-bold">
-                                        ⏳ Częściowo na FV
-                                      </span>
-                                    )}
-                                    {billingStatus === 'FULLY_BILLED' && (
-                                      <span className="px-1.5 py-0.5 bg-emerald-100 text-emerald-800 rounded text-[9px] font-bold">
-                                        ✅ Rozliczone 100%
-                                      </span>
-                                    )}
-                                    <div className="flex flex-wrap justify-center gap-1">
-                                      {invNos.map(no => (
-                                        <span key={no} className="px-2 py-0.5 bg-blue-100 text-blue-800 rounded font-bold">
-                                          {no}
-                                        </span>
-                                      ))}
-                                    </div>
-                                  </div>
-                                );
-                              })()}
-                            </td>
-                            <td className="p-3 text-center font-mono" onClick={(e) => e.stopPropagation()}>
-                              {isSigned ? (
-                                <span className="px-2 py-0.5 bg-emerald-100 text-emerald-800 rounded text-[10px] font-bold">
-                                  ✍️ Podpisano
-                                </span>
-                              ) : (
-                                <div className="flex flex-col items-center gap-1">
-                                  <span className="px-2 py-0.5 bg-amber-100 text-amber-800 rounded text-[10px] font-bold">
-                                    ⏳ Brak podpisu
-                                  </span>
-                                  <button
-                                    type="button"
-                                    onClick={(e) => handleApproveWzQuick(del.reconciliation_id, e)}
-                                    className="px-2 py-0.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded text-[10px] font-bold cursor-pointer transition"
-                                  >
-                                    ✅ Zatwierdź
-                                  </button>
-                                </div>
-                              )}
-                            </td>
-                            <td className="p-3 text-center">
-                              <button
-                                type="button"
-                                onClick={(e) => handleDeleteWz(del.reconciliation_id, e)}
-                                className="px-2.5 py-1 bg-rose-50 hover:bg-rose-600 text-rose-600 hover:text-white border border-rose-200 rounded-lg text-[11px] font-bold transition cursor-pointer"
-                                title="Usuń WZ z bazy"
-                              >
-                                🗑️ Usuń
-                              </button>
-                            </td>
-                          </tr>
+                            )}
+                          </td>
 
-                          {/* ROZWINIĘTE SZCZEGÓŁY PO KLIKNIĘCIU W WIERSZ WZ */}
-                          {isExpanded && (
-                            <tr className="bg-slate-50/90">
-                              <td colSpan={11} className="p-5 border-b border-slate-200">
-                                <div className="space-y-4">
-                                  <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-200 pb-3">
-                                    <div className="text-xs font-mono text-slate-600">
-                                      ID Rekordu: <b className="text-slate-900">{del.reconciliation_id}</b> | Data utworzenia: <b>{new Date(del.metadata.created_at).toLocaleString('pl-PL')}</b>
-                                    </div>
-                                    <div className="text-xs font-semibold text-slate-700">
-                                      Status weryfikacji: <span className="px-2 py-0.5 bg-blue-100 text-blue-800 rounded font-mono">{del.metadata.status}</span>
-                                    </div>
-                                  </div>
+                          {/* 4. Nagranie kierowcy */}
+                          <td className="p-3.5 text-[11px]">
+                            {hasAudio ? (
+                              <span className="text-emerald-700 font-semibold">✓ Powiązano</span>
+                            ) : (
+                              <span className="text-slate-400">Brak nagrania</span>
+                            )}
+                          </td>
 
-                                  {/* Audyt głosu kierowcy w szczegółach */}
-                                  <div className="p-3 bg-white border border-slate-200 rounded-xl text-xs">
-                                    <span className="font-bold text-slate-800 block mb-1">🎙️ Szczegóły Powiązania z Nagraniem Kierowcy:</span>
-                                    <span className="text-slate-600">{del.driver_audit?.verdict_reason || 'Brak powiązanej notatki audio dla tej dostawy.'}</span>
-                                  </div>
+                          {/* 5. Netto / Brutto */}
+                          <td className="p-3.5 text-right font-mono">
+                            <div className="font-bold text-slate-900">{del.financial_summary.total_net_wz.toFixed(2)} zł</div>
+                            <div className="text-[10px] text-slate-500">{del.financial_summary.total_gross_wz.toFixed(2)} zł br.</div>
+                          </td>
 
-                                  {/* Tabela pozycji dwutorowych (RAW vs NORMALIZED) */}
-                                  <div className="overflow-x-auto border border-slate-200 rounded-xl bg-white">
-                                    <table className="w-full text-left text-xs border-collapse">
-                                      <thead>
-                                        <tr className="bg-slate-100 text-slate-700 font-bold uppercase text-[10px] border-b border-slate-200">
-                                          <th className="p-2.5 w-10 text-center">Lp</th>
-                                          <th className="p-2.5 bg-amber-50/60 border-r border-slate-200">TOR 1: Dane z WZ (RAW)</th>
-                                          <th className="p-2.5 border-r border-slate-200">Przelicznik</th>
-                                          <th className="p-2.5 bg-emerald-50/60">TOR 2: Znormalizowane PESAM (NORMALIZED)</th>
-                                        </tr>
-                                      </thead>
-                                      <tbody className="divide-y divide-slate-100">
-                                        {del.items?.map(it => (
-                                          <tr key={it.lp}>
-                                            <td className="p-2.5 text-center font-mono text-slate-400">{it.lp}</td>
-                                            <td className="p-2.5 bg-amber-50/20 border-r border-slate-200">
-                                              <div className="font-semibold text-slate-800">{it.raw.name}</div>
-                                              <div className="font-mono text-amber-800 text-[11px]">
-                                                {it.raw.quantity} {it.raw.unit} × {it.raw.unit_price_net.toFixed(2)} zł = <b>{it.raw.total_net.toFixed(2)} zł</b>
-                                              </div>
-                                            </td>
-                                            <td className="p-2.5 border-r border-slate-200 font-mono text-[11px] text-blue-700 font-bold">
-                                              {it.conversion.formula}
-                                            </td>
-                                            <td className="p-2.5 bg-emerald-50/20">
-                                              <div className="font-semibold text-emerald-900">{it.normalized.standard_name}</div>
-                                              <div className="font-mono text-emerald-800 text-[11px]">
-                                                {it.normalized.quantity} {it.normalized.unit} × {it.normalized.unit_price_net.toFixed(2)} zł/{it.normalized.unit} = <b>{it.normalized.total_net.toFixed(2)} zł</b>
-                                              </div>
-                                            </td>
-                                          </tr>
-                                        ))}
-                                      </tbody>
-                                    </table>
-                                  </div>
-                                </div>
-                              </td>
-                            </tr>
-                          )}
-                        </React.Fragment>
+                          {/* 6. Akcje */}
+                          <td className="p-3.5 text-right" onClick={(e) => e.stopPropagation()}>
+                            <button
+                              type="button"
+                              onClick={() => setModalWzId(del.reconciliation_id)}
+                              className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-[11px] font-bold text-slate-700 cursor-pointer transition"
+                            >
+                              Otwórz WZ
+                            </button>
+                          </td>
+                        </tr>
                       );
                     })}
                   </tbody>
@@ -1323,15 +1350,33 @@ export default function BiuroPage() {
               </div>
             )}
           </div>
-        </div>
-      )}
+        );
+      })()}
 
-      {/* ── WIDOK 2B: FAKTURY (Z WZ / BEZ WZ / PODWYKONAWCY) ── */}
+      {/* ── WIDOK 3: FAKTURY ── */}
       {activeTab === 'invoices' && (
         <BiuroInvoicesPanel
           invoices={savedInvoices}
           sites={sites}
           onRefresh={loadAppData}
+          onOpenInvoice={(inv) => {
+            setModalReturnWzId(null);
+            setModalInvoiceKey(inv.id || inv.invoice_number);
+          }}
+        />
+      )}
+
+      {/* ── WIDOK 4: BUDOWY I DOPASOWANIA ── */}
+      {activeTab === 'sites_tree' && (
+        <BiuroSitesTreePanel
+          sites={sites}
+          deliveries={savedDeliveries}
+          invoices={savedInvoices}
+          onOpenWz={(del) => setModalWzId(del.reconciliation_id)}
+          onOpenInvoice={(inv) => {
+            setModalReturnWzId(null);
+            setModalInvoiceKey(inv.id || inv.invoice_number);
+          }}
         />
       )}
 
@@ -1605,76 +1650,127 @@ export default function BiuroPage() {
         <BiuroSettingsPanel />
       )}
 
-      {/* ── WIDOK 6: DOKUMENTACJA ARCHITEKTURY A2A ── */}
-      {activeTab === 'architecture' && (
-        <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-6">
-          <div>
-            <div className="flex items-center gap-2">
-              <span className="text-xl">📐</span>
-              <h2 className="text-base font-black text-slate-900">
-                Architektura A2A PESAM: Moduł 1 + Moduł 2
-              </h2>
-              <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 uppercase">
-                8 Agentów Wykonawczych
-              </span>
-            </div>
-            <p className="text-xs text-slate-500 mt-1">
-              Rozdział semantyki tekstu (modele AI) od ścisłej arytmetyki finansowej (TypeScript + Decimal.js) eliminuje halucynacje i zapewnia 100% zgodności z KSeF.
-            </p>
-          </div>
+      {/* ── WIDOK 6 & 7: LOGI I ARCHITEKTURA SYSTEMU A2A ── */}
+      {activeTab === 'logs_arch' && (
+        <div className="space-y-6">
+          <BiuroLogsPanel />
 
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-            <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/60 space-y-2">
-              <div className="font-bold text-slate-900 text-sm flex items-center gap-2">
-                <span>🧭</span>
-                <span>1. IngestionRouterAgent (Dyspozytor)</span>
+          <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-6">
+            <div>
+              <div className="flex items-center gap-2">
+                <span className="text-xl">📐</span>
+                <h2 className="text-base font-black text-slate-900">
+                  Architektura A2A PESAM: Moduł 1 + Moduł 2
+                </h2>
+                <span className="px-2.5 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800 uppercase">
+                  8 Agentów Wykonawczych
+                </span>
               </div>
-              <p className="text-slate-600">
-                Deterministyczna analiza nagłówków i struktury binarnej bez użycia LLM (0 zł kosztu, 2-10 ms).
+              <p className="text-xs text-slate-500 mt-1">
+                Rozdział semantyki tekstu (modele AI) od ścisłej arytmetyki finansowej (TypeScript + Decimal.js) eliminuje halucynacje i zapewnia 100% zgodności z KSeF.
               </p>
             </div>
 
-            <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/60 space-y-2">
-              <div className="font-bold text-slate-900 text-sm flex items-center gap-2">
-                <span>⚡</span>
-                <span>2. FastPathWorkerAgent & Gatekeeper</span>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+              <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/60 space-y-2">
+                <div className="font-bold text-slate-900 text-sm flex items-center gap-2">
+                  <span>🧭</span>
+                  <span>1. IngestionRouterAgent (Dyspozytor)</span>
+                </div>
+                <p className="text-slate-600">
+                  Deterministyczna analiza nagłówków i struktury binarnej bez użycia LLM (0 zł kosztu, 2-10 ms).
+                </p>
               </div>
-              <p className="text-slate-600">
-                Dekompresja FlateDecode z pełną obsługą Windows-1250 i autokorektą polskich znaków.
-              </p>
-            </div>
 
-            <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/60 space-y-2">
-              <div className="font-bold text-slate-900 text-sm flex items-center gap-2">
-                <span>🗄️</span>
-                <span>3. VendorMemoryAgent (per NIP)</span>
+              <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/60 space-y-2">
+                <div className="font-bold text-slate-900 text-sm flex items-center gap-2">
+                  <span>⚡</span>
+                  <span>2. FastPathWorkerAgent & Gatekeeper</span>
+                </div>
+                <p className="text-slate-600">
+                  Dekompresja FlateDecode z pełną obsługą Windows-1250 i autokorektą polskich znaków.
+                </p>
               </div>
-              <p className="text-slate-600">
-                Pamięć Firestore mapująca specyficzne nazwy hurtowni na standard PESAM za 0 zł kosztu API.
-              </p>
-            </div>
 
-            <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/60 space-y-2">
-              <div className="font-bold text-slate-900 text-sm flex items-center gap-2">
-                <span>🎙️</span>
-                <span>4. VoiceAnchorMatcher (SOP 4s)</span>
+              <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/60 space-y-2">
+                <div className="font-bold text-slate-900 text-sm flex items-center gap-2">
+                  <span>🗄️</span>
+                  <span>3. VendorMemoryAgent (per NIP)</span>
+                </div>
+                <p className="text-slate-600">
+                  Pamięć Firestore mapująca specyficzne nazwy hurtowni na standard PESAM za 0 zł kosztu API.
+                </p>
               </div>
-              <p className="text-slate-600">
-                Dwuetapowa weryfikacja meldunku kierowcy z konfigurowalnymi progami tolerancji i dopasowaniem budów.
-              </p>
+
+              <div className="border border-slate-200 rounded-xl p-4 bg-slate-50/60 space-y-2">
+                <div className="font-bold text-slate-900 text-sm flex items-center gap-2">
+                  <span>🎙️</span>
+                  <span>4. VoiceAnchorMatcher (SOP 4s)</span>
+                </div>
+                <p className="text-slate-600">
+                  Dwuetapowa weryfikacja meldunku kierowcy z konfigurowalnymi progami tolerancji i dopasowaniem budów.
+                </p>
+              </div>
             </div>
           </div>
         </div>
       )}
 
-      {/* ── WIDOK 7: LOGI SYSTEMOWE A2A ── */}
-      {activeTab === 'logs' && (
-        <BiuroLogsPanel />
-      )}
-
       {/* ── WIDOK 8: REGUŁY DOSTAWCÓW W JĘZYKU NATURALNYM ── */}
       {activeTab === 'vendor_rules' && (
         <BiuroVendorRulesPanel />
+      )}
+
+      {/* ── MODAL PODGLĄDU DOKUMENTU WZ ── */}
+      {modalWz && (
+        <BiuroWzModal
+          delivery={modalWz}
+          sites={sites}
+          onClose={() => setModalWzId(null)}
+          onChangeSite={(recId, siteId) => handleChangeWzSite(recId, siteId)}
+          onApproveQuick={(recId) => handleApproveWzQuick(recId)}
+          onDelete={(recId) => handleDeleteWz(recId)}
+          onOpenInvoice={(invNo, fromWzId) => {
+            setModalWzId(null);
+            setModalReturnWzId(fromWzId);
+            setModalInvoiceKey(invNo);
+          }}
+        />
+      )}
+
+      {/* ── MODAL PODGLĄDU FAKTURY ── */}
+      {modalInvoice && (
+        <BiuroInvoiceModal
+          invoice={modalInvoice}
+          sites={sites}
+          backToWzLabel={
+            modalReturnWzId
+              ? savedDeliveries.find(d => d.reconciliation_id === modalReturnWzId)?.metadata.source_wz_id || modalReturnWzId
+              : null
+          }
+          onBackToWz={
+            modalReturnWzId
+              ? () => {
+                  const targetWz = modalReturnWzId;
+                  setModalInvoiceKey(null);
+                  setModalReturnWzId(null);
+                  setModalWzId(targetWz);
+                }
+              : undefined
+          }
+          onClose={() => {
+            setModalInvoiceKey(null);
+            setModalReturnWzId(null);
+          }}
+          onUpdated={loadAppData}
+          onDelete={async (id) => {
+            if (!confirm('Usunąć tę fakturę z listy rozliczeń?')) return;
+            await fetch(`/api/biuro/reconciled-invoices?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+            setModalInvoiceKey(null);
+            setModalReturnWzId(null);
+            await loadAppData();
+          }}
+        />
       )}
 
       {/* ── MODAL WKLEJANIA JSON ── */}

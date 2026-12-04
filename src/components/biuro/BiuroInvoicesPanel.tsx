@@ -1,10 +1,9 @@
 // src/components/biuro/BiuroInvoicesPanel.tsx
 'use client';
 
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
-import { getDocumentNatureMeta, getInvoiceStatusMeta } from '@/lib/biuro/document-labels';
-import InvoiceReconciliationCard from './InvoiceReconciliationCard';
+import { getInvoiceStatusMeta } from '@/lib/biuro/document-labels';
 
 export interface SavedInvoiceRecord extends KSeFMatchResult {
   id?: string;
@@ -15,13 +14,20 @@ interface Props {
   invoices: SavedInvoiceRecord[];
   sites: Array<{ id: string; name: string; location?: string }>;
   onRefresh: () => void;
+  onOpenInvoice: (invoice: SavedInvoiceRecord) => void;
 }
 
-type InvoiceFilter = 'ALL' | 'WITH_WZ' | 'DIRECT_KSEF' | 'SUBCONTRACTOR' | 'NEEDS_ATTENTION';
+type InvoiceSegment = 'ALL' | 'DIRECT_KSEF' | 'WITH_WZ' | 'SUBCONTRACTOR';
 
-export default function BiuroInvoicesPanel({ invoices, sites, onRefresh }: Props) {
-  const [filter, setFilter] = useState<InvoiceFilter>('ALL');
-  const [expandedId, setExpandedId] = useState<string | null>(null);
+export default function BiuroInvoicesPanel({
+  invoices,
+  onRefresh,
+  onOpenInvoice,
+}: Props) {
+  const [segment, setSegment] = useState<InvoiceSegment>('ALL');
+  const [onlyNeedsDecision, setOnlyNeedsDecision] = useState(false);
+  const [search, setSearch] = useState('');
+  const [recalculating, setRecalculating] = useState(false);
 
   const isSubcontractor = (inv: SavedInvoiceRecord) =>
     inv.overall_status === 'SUBCONTRACTOR_SERVICE_PENDING' ||
@@ -29,37 +35,42 @@ export default function BiuroInvoicesPanel({ invoices, sites, onRefresh }: Props
     inv.invoice_category === 'SUBCONTRACTOR_SERVICE';
 
   const isWithWz = (inv: SavedInvoiceRecord) =>
-    !isSubcontractor(inv) && (
-      inv.overall_status === 'FULLY_MATCHED' ||
+    !isSubcontractor(inv) &&
+    (inv.overall_status === 'FULLY_MATCHED' ||
       inv.overall_status === 'PARTIAL_MATCH' ||
-      inv.overall_status === 'PRICE_DISCREPANCY'
-    );
+      inv.overall_status === 'PRICE_DISCREPANCY');
 
   const isDirectNoWz = (inv: SavedInvoiceRecord) =>
-    !isSubcontractor(inv) && (
-      inv.overall_status === 'DIRECT_INVOICE_VOICE_CONFIRMED' ||
+    !isSubcontractor(inv) &&
+    (inv.overall_status === 'DIRECT_INVOICE_VOICE_CONFIRMED' ||
       inv.overall_status === 'DIRECT_INVOICE_APPROVED' ||
-      inv.overall_status === 'MISSING_WZ_ITEMS'
-    );
+      inv.overall_status === 'MISSING_WZ_ITEMS');
 
-  const needsAttention = (inv: SavedInvoiceRecord) =>
+  const needsDecision = (inv: SavedInvoiceRecord) =>
     inv.overall_status === 'PARTIAL_MATCH' ||
     inv.overall_status === 'PRICE_DISCREPANCY' ||
     inv.overall_status === 'MISSING_WZ_ITEMS' ||
     inv.overall_status === 'SUBCONTRACTOR_SERVICE_PENDING';
 
-  const countWithWz = invoices.filter(isWithWz).length;
-  const countDirect = invoices.filter(isDirectNoWz).length;
-  const countSub = invoices.filter(isSubcontractor).length;
-  const countAttention = invoices.filter(needsAttention).length;
+  const countDirect = useMemo(() => invoices.filter(isDirectNoWz).length, [invoices]);
+  const countWithWz = useMemo(() => invoices.filter(isWithWz).length, [invoices]);
+  const countSub = useMemo(() => invoices.filter(isSubcontractor).length, [invoices]);
+  const countDecision = useMemo(() => invoices.filter(needsDecision).length, [invoices]);
 
-  const filtered = invoices.filter(inv => {
-    if (filter === 'WITH_WZ') return isWithWz(inv);
-    if (filter === 'DIRECT_KSEF') return isDirectNoWz(inv);
-    if (filter === 'SUBCONTRACTOR') return isSubcontractor(inv);
-    if (filter === 'NEEDS_ATTENTION') return needsAttention(inv);
-    return true;
-  });
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return invoices.filter((inv) => {
+      if (segment === 'DIRECT_KSEF' && !isDirectNoWz(inv)) return false;
+      if (segment === 'WITH_WZ' && !isWithWz(inv)) return false;
+      if (segment === 'SUBCONTRACTOR' && !isSubcontractor(inv)) return false;
+      if (onlyNeedsDecision && !needsDecision(inv)) return false;
+      if (q) {
+        const hay = `${inv.invoice_number} ${inv.vendor_name || ''} ${inv.vendor_nip || ''} ${inv.target_site || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [invoices, segment, onlyNeedsDecision, search]);
 
   const handleDelete = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -68,159 +79,232 @@ export default function BiuroInvoicesPanel({ invoices, sites, onRefresh }: Props
     onRefresh();
   };
 
-  const categoryBadge = (inv: SavedInvoiceRecord) => {
-    const nature = getDocumentNatureMeta(
-      isSubcontractor(inv) ? 'SUBCONTRACTOR_SERVICE' : (inv.invoice_category || 'MATERIAL_PURCHASE')
-    );
-    return (
-      <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${nature.badgeClass}`}>
-        {nature.invoiceBadgeLabel}
-      </span>
-    );
+  const handleRecalculate = async () => {
+    setRecalculating(true);
+    try {
+      await fetch('/api/biuro/reconciled-invoices', { method: 'POST' });
+      onRefresh();
+    } finally {
+      setRecalculating(false);
+    }
   };
 
   return (
-    <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-5">
-      <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-4 border-b border-slate-100 pb-4">
-        <div>
-          <h2 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
-            <span>🧾</span> Faktury KSeF & Usługi (`reconciled_invoices`)
-          </h2>
-          <p className="text-xs text-slate-500 mt-0.5">
-            Wyraźny podział na faktury powiązane z WZ, zakupy bezpośrednie kierowców bez WZ oraz usługi podwykonawców.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
+    <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+      {/* Pasek górny */}
+      <div className="p-4 border-b border-slate-200 flex flex-col xl:flex-row xl:items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-1.5 bg-slate-100 p-1 rounded-xl w-fit">
           <button
             type="button"
-            onClick={() => setFilter('ALL')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-              filter === 'ALL' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+            onClick={() => setSegment('ALL')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+              segment === 'ALL' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
             Wszystkie ({invoices.length})
           </button>
           <button
             type="button"
-            onClick={() => setFilter('WITH_WZ')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-              filter === 'WITH_WZ' ? 'bg-emerald-600 text-white' : 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100'
+            onClick={() => setSegment('DIRECT_KSEF')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+              segment === 'DIRECT_KSEF' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            📦 Zakupowe z WZ ({countWithWz})
+            Faktury bez WZ ({countDirect})
           </button>
           <button
             type="button"
-            onClick={() => setFilter('DIRECT_KSEF')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-              filter === 'DIRECT_KSEF' ? 'bg-amber-600 text-white' : 'bg-amber-50 text-amber-900 border border-amber-200 hover:bg-amber-100'
+            onClick={() => setSegment('WITH_WZ')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+              segment === 'WITH_WZ' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            🎙️ Zakupowe bez WZ ({countDirect})
+            Faktury z WZ ({countWithWz})
           </button>
           <button
             type="button"
-            onClick={() => setFilter('SUBCONTRACTOR')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-              filter === 'SUBCONTRACTOR' ? 'bg-indigo-600 text-white' : 'bg-indigo-50 text-indigo-800 border border-indigo-200 hover:bg-indigo-100'
+            onClick={() => setSegment('SUBCONTRACTOR')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+              segment === 'SUBCONTRACTOR' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600 hover:text-slate-900'
             }`}
           >
-            👷 Usługowe / Podwykonawcy ({countSub})
+            Usługowe / Podwykonawcy ({countSub})
           </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
           <button
             type="button"
-            onClick={() => setFilter('NEEDS_ATTENTION')}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
-              filter === 'NEEDS_ATTENTION' ? 'bg-rose-600 text-white' : 'bg-rose-50 text-rose-800 border border-rose-200 hover:bg-rose-100'
+            onClick={() => setOnlyNeedsDecision((v) => !v)}
+            className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
+              onlyNeedsDecision
+                ? 'bg-amber-50 border-amber-300 text-amber-900'
+                : 'bg-white border-slate-200 text-slate-600 hover:bg-slate-50'
             }`}
           >
-            ⚠️ Wymagają uwagi ({countAttention})
+            Tylko do decyzji ({countDecision})
           </button>
+
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Szukaj nr FV lub dostawcy..."
+            className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs w-52 outline-none focus:ring-2 focus:ring-blue-500"
+          />
+
           <button
             type="button"
-            onClick={async () => {
-              await fetch('/api/biuro/reconciled-invoices', { method: 'POST' });
-              onRefresh();
-            }}
-            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white cursor-pointer"
+            disabled={recalculating}
+            onClick={handleRecalculate}
+            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-blue-600 hover:bg-blue-700 disabled:opacity-50 text-white cursor-pointer transition"
           >
-            🔄 Przelicz z WZ
+            {recalculating ? 'Przeliczanie...' : 'Przelicz z WZ'}
           </button>
+
           <button
             type="button"
             onClick={onRefresh}
-            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer"
+            className="px-3 py-1.5 rounded-xl text-xs font-bold bg-slate-100 hover:bg-slate-200 text-slate-700 cursor-pointer transition"
           >
-            ↻ Odśwież
+            Odśwież
           </button>
         </div>
       </div>
 
+      {/* Tabela faktur */}
       {filtered.length === 0 ? (
-        <div className="p-10 text-center bg-slate-50 border border-dashed border-slate-200 rounded-xl space-y-2">
-          <span className="text-3xl block">🧾</span>
-          <div className="font-bold text-slate-700 text-sm">Brak faktur w tej kategorii</div>
-          <p className="text-xs text-slate-500">
-            Wgraj fakturę PDF lub JSON/XML KSeF w zakładce <b>1. Ingestia & Agenci A2A</b>, a pojawi się tutaj automatycznie.
-          </p>
+        <div className="p-10 text-center text-xs text-slate-500 space-y-1">
+          <div className="font-bold text-slate-700 text-sm">Brak faktur spełniających kryteria</div>
+          <p>Zmień filtr lub wgraj dokument w zakładce „Wgraj dokumenty”.</p>
         </div>
       ) : (
-        <div className="space-y-3">
-          {filtered.map((inv) => {
-            const key = inv.id || inv.invoice_number;
-            const isExpanded = expandedId === key;
-            const statusMeta = getInvoiceStatusMeta(inv.overall_status);
-            return (
-              <div key={key} className="border border-slate-200 rounded-2xl overflow-hidden">
-                <div
-                  onClick={() => setExpandedId(isExpanded ? null : key)}
-                  className="p-4 bg-slate-50/60 hover:bg-slate-100/70 cursor-pointer flex flex-col sm:flex-row sm:items-center justify-between gap-3 transition"
-                >
-                  <div className="flex flex-wrap items-center gap-2.5">
-                    <span className="text-slate-400 font-bold">{isExpanded ? '▼' : '▶'}</span>
-                    <span className="font-mono font-black text-sm text-slate-900">{inv.invoice_number}</span>
-                    {categoryBadge(inv)}
-                    <span className={`px-2.5 py-0.5 rounded-full border text-[11px] font-bold ${statusMeta.pillClass}`}>
-                      {statusMeta.shortLabel}
-                    </span>
-                    {inv.reconciliation_mode === 'TIER2_FALLBACK_BALANCE' && (
-                      <span className="px-2 py-0.5 rounded-full bg-sky-100 text-sky-900 border border-sky-300 text-[10px] font-bold">
-                        🧮 Tryb 2 (N-do-M)
-                      </span>
-                    )}
-                    {inv.target_site && (
-                      <span className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-[11px] font-bold text-blue-800">
-                        📍 {inv.target_site}
-                      </span>
-                    )}
-                  </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs border-collapse">
+            <thead>
+              <tr className="bg-slate-50 text-slate-500 border-b border-slate-200 text-[10px] uppercase font-bold">
+                <th className="p-3.5">Numer faktury</th>
+                <th className="p-3.5">Dostawca</th>
+                <th className="p-3.5">Budowa</th>
+                <th className="p-3.5">Powiązane WZ / Potwierdzenie</th>
+                <th className="p-3.5 text-right">Kwota netto</th>
+                <th className="p-3.5">Status</th>
+                <th className="p-3.5 text-right">Akcja</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {filtered.map((inv) => {
+                const key = inv.id || inv.invoice_number;
+                const statusMeta = getInvoiceStatusMeta(inv.overall_status);
+                const sub = isSubcontractor(inv);
+                const direct = isDirectNoWz(inv);
+                const linkedWzs = Array.from(
+                  new Set(
+                    (inv.item_matches || [])
+                      .flatMap((m) => (m.matched_deliveries || []).map((d) => d.wz_number))
+                      .filter(Boolean)
+                  )
+                );
 
-                  <div className="flex items-center gap-3 shrink-0">
-                    <div className="text-right font-mono text-xs">
-                      <div className="font-bold text-slate-900">{(inv.total_net_ksef || 0).toFixed(2)} zł netto</div>
-                      <div className="text-[10px] text-slate-500">{inv.vendor_name || inv.vendor_nip}</div>
-                    </div>
-                    {inv.id && (
-                      <button
-                        type="button"
-                        onClick={(e) => handleDelete(inv.id!, e)}
-                        className="px-2.5 py-1 bg-rose-50 hover:bg-rose-600 text-rose-600 hover:text-white border border-rose-200 rounded-lg text-[11px] font-bold transition cursor-pointer"
+                return (
+                  <tr
+                    key={key}
+                    onClick={() => onOpenInvoice(inv)}
+                    className="hover:bg-slate-50/80 cursor-pointer transition align-top"
+                  >
+                    <td className="p-3.5">
+                      <div className="font-mono font-black text-blue-700">{inv.invoice_number}</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5">
+                        {inv.invoice_date} {inv.ksef_id ? '· KSeF' : ''}
+                      </div>
+                    </td>
+
+                    <td className="p-3.5">
+                      <div className="font-semibold text-slate-900 max-w-[230px] truncate">
+                        {inv.vendor_name || inv.vendor_nip}
+                      </div>
+                      <div className="font-mono text-[11px] text-slate-500 mt-0.5">
+                        NIP: {inv.vendor_nip || 'brak'} · {inv.item_matches?.length || 0} poz.
+                      </div>
+                    </td>
+
+                    <td className="p-3.5">
+                      {inv.target_site ? (
+                        <span className="font-semibold text-slate-800">{inv.target_site}</span>
+                      ) : (
+                        <span className="text-amber-700 font-semibold">Do wyboru</span>
+                      )}
+                    </td>
+
+                    <td className="p-3.5 text-[11px]">
+                      {sub ? (
+                        <span className="text-indigo-700 font-semibold">Usługa podwykonawcy (bez WZ)</span>
+                      ) : direct ? (
+                        <div className="space-y-0.5">
+                          {inv.matched_driver_note ? (
+                            <div className="text-emerald-700 font-semibold">
+                              ✓ Meldunek: {inv.matched_driver_note.driver_name}
+                            </div>
+                          ) : (
+                            <div className="text-slate-500">Brak meldunku kierowcy</div>
+                          )}
+                          {inv.overall_status !== 'DIRECT_INVOICE_APPROVED' && (
+                            <div className="text-slate-400">Czeka na kierownika budowy</div>
+                          )}
+                        </div>
+                      ) : linkedWzs.length > 0 ? (
+                        <div className="font-mono text-slate-700">
+                          {linkedWzs.slice(0, 3).join(', ')}
+                          {linkedWzs.length > 3 ? ` (+${linkedWzs.length - 3})` : ''}
+                        </div>
+                      ) : (
+                        <span className="text-rose-600 font-semibold">Brak dopasowanych WZ</span>
+                      )}
+                    </td>
+
+                    <td className="p-3.5 text-right font-mono">
+                      <div className="font-bold text-slate-900">
+                        {(inv.total_net_ksef || 0).toFixed(2)} zł
+                      </div>
+                      {inv.reconciliation_mode === 'TIER2_FALLBACK_BALANCE' && (
+                        <div className="text-[10px] text-sky-700 font-semibold">Tryb 2 (N-do-M)</div>
+                      )}
+                    </td>
+
+                    <td className="p-3.5">
+                      <span
+                        className={`inline-block px-2.5 py-0.5 rounded-full border text-[11px] font-bold ${statusMeta.pillClass}`}
                       >
-                        🗑️
-                      </button>
-                    )}
-                  </div>
-                </div>
+                        {statusMeta.shortLabel}
+                      </span>
+                    </td>
 
-                {isExpanded && (
-                  <div className="p-4 border-t border-slate-200 bg-white">
-                    <InvoiceReconciliationCard result={inv} sites={sites} onUpdated={onRefresh} />
-                  </div>
-                )}
-              </div>
-            );
-          })}
+                    <td className="p-3.5 text-right" onClick={(e) => e.stopPropagation()}>
+                      <div className="inline-flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          onClick={() => onOpenInvoice(inv)}
+                          className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-[11px] font-bold text-slate-700 cursor-pointer transition"
+                        >
+                          Otwórz
+                        </button>
+                        {inv.id && (
+                          <button
+                            type="button"
+                            onClick={(e) => handleDelete(inv.id!, e)}
+                            title="Usuń fakturę"
+                            className="px-2 py-1 bg-rose-50 hover:bg-rose-600 text-rose-600 hover:text-white border border-rose-200 rounded-lg text-[11px] font-bold cursor-pointer transition"
+                          >
+                            ✕
+                          </button>
+                        )}
+                      </div>
+                    </td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
         </div>
       )}
     </div>
