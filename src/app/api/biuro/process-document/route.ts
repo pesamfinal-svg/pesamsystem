@@ -39,6 +39,22 @@ import { adminDb } from '@/lib/firebase/admin';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 import { splitPdfIntoPageBuffers } from '@/lib/pdf/pdf-page-splitter';
 import { matchSiteFromHint, type SiteRecord } from '@/lib/biuro/site-matcher';
+import { DeterministicMathEngine } from '@/lib/biuro/normalization/deterministic-math.engine';
+
+function resolveEffectiveTotalNet(payload: CanonicalIngestPayload): number {
+  const rawTotal = payload.totals?.total_net;
+  if (rawTotal !== null && rawTotal !== undefined && rawTotal > 0) {
+    return DeterministicMathEngine.roundCurrency(rawTotal);
+  }
+  const sum = (payload.items || []).reduce((acc, it) => {
+    const lineNet =
+      it.total_net !== null && it.total_net !== undefined && it.total_net > 0
+        ? it.total_net
+        : (it.quantity || 0) * (it.unit_price_net || 0);
+    return acc + (lineNet > 0 ? lineNet : 0);
+  }, 0);
+  return DeterministicMathEngine.roundCurrency(sum);
+}
 
 export const runtime = 'nodejs';
 export const maxDuration = 300;
@@ -124,7 +140,7 @@ async function processCanonicalDocument(
           status: 'AUTO_APPROVED',
           alert_reason: 'Usługa podwykonawcy — nie wymaga dokumentu WZ.',
         })),
-        total_net_ksef: payload.totals?.total_net ?? 0,
+        total_net_ksef: resolveEffectiveTotalNet(payload),
         total_net_wz_matched: 0,
         overall_status: 'SUBCONTRACTOR_SERVICE_PENDING',
         target_site: matchedSiteName,
@@ -195,7 +211,7 @@ async function processCanonicalDocument(
             total_net: it.total_net ?? 0,
             vat_rate: it.vat_rate ?? undefined,
           })),
-          total_net: payload.totals?.total_net ?? 0,
+          total_net: resolveEffectiveTotalNet(payload),
         },
         deliveries: openDeliveries,
         driverNotes,
@@ -530,8 +546,8 @@ export async function POST(req: Request) {
           const key = docNo ? `${docType}::${docNo}` : '';
           const hasItems = (doc.items?.length || 0) > 0;
           const hasTotals =
-            (doc.totals?.total_net !== null && doc.totals?.total_net !== undefined) ||
-            (doc.totals?.total_gross !== null && doc.totals?.total_gross !== undefined);
+            (doc.totals?.total_net !== null && doc.totals?.total_net !== undefined && doc.totals.total_net > 0) ||
+            (doc.totals?.total_gross !== null && doc.totals?.total_gross !== undefined && doc.totals.total_gross > 0);
           const isCont = Boolean(doc.document?.is_continuation);
 
           // Ignoruj puste strony techniczne (np. sama strona z kodem QR bez pozycji i bez sum)
@@ -557,13 +573,13 @@ export async function POST(req: Request) {
               );
             }
             if (doc.totals) {
-              if (doc.totals.total_net !== null && doc.totals.total_net !== undefined) {
+              if (doc.totals.total_net !== null && doc.totals.total_net !== undefined && doc.totals.total_net > 0) {
                 targetDoc.totals.total_net = doc.totals.total_net;
               }
-              if (doc.totals.total_vat !== null && doc.totals.total_vat !== undefined) {
+              if (doc.totals.total_vat !== null && doc.totals.total_vat !== undefined && doc.totals.total_vat > 0) {
                 targetDoc.totals.total_vat = doc.totals.total_vat;
               }
-              if (doc.totals.total_gross !== null && doc.totals.total_gross !== undefined) {
+              if (doc.totals.total_gross !== null && doc.totals.total_gross !== undefined && doc.totals.total_gross > 0) {
                 targetDoc.totals.total_gross = doc.totals.total_gross;
               }
               if (doc.totals.currency) {

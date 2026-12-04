@@ -144,7 +144,7 @@ function extractSiteTokens(siteText: string): string[] {
     .filter(t => t.length >= 2 && !SITE_STOP_WORDS.has(t));
 }
 
-function isDeliveryCompatibleWithInvoiceSite(
+export function isDeliveryCompatibleWithInvoiceSite(
   delivery: ReconciledDelivery,
   invoiceSiteHint?: string | null,
   invoiceSiteCandidateIds?: string[]
@@ -160,6 +160,27 @@ function isDeliveryCompatibleWithInvoiceSite(
       return { compatible: true, isExactSiteMatch: true };
     }
     return { compatible: false, isExactSiteMatch: false };
+  }
+
+  if (
+    invoiceSiteCandidateIds &&
+    invoiceSiteCandidateIds.length > 0 &&
+    delivery.parties?.site_candidates &&
+    delivery.parties.site_candidates.length > 0
+  ) {
+    const sharedCandidate = delivery.parties.site_candidates.some(c =>
+      invoiceSiteCandidateIds.includes(c.id)
+    );
+    if (sharedCandidate) {
+      return { compatible: true, isExactSiteMatch: Boolean(delSiteId) };
+    }
+  }
+
+  if (
+    delivery.parties?.site_match_status === 'UNMATCHED' ||
+    (!delSiteId && delivery.parties?.site_match_status !== 'MATCHED')
+  ) {
+    return { compatible: true, isExactSiteMatch: false };
   }
 
   const delRaw = (delivery.parties?.target_site || '').trim();
@@ -213,6 +234,24 @@ function hasConflictingDimensionTokens(kAll: string[], cAll: string[]): boolean 
   return false;
 }
 
+function levenshteinDistance(a: string, b: string): number {
+  const m = a.length;
+  const n = b.length;
+  if (m === 0) return n;
+  if (n === 0) return m;
+
+  let prev = Array.from({ length: n + 1 }, (_, j) => j);
+  for (let i = 1; i <= m; i++) {
+    const curr = [i];
+    for (let j = 1; j <= n; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      curr[j] = Math.min(prev[j] + 1, curr[j - 1] + 1, prev[j - 1] + cost);
+    }
+    prev = curr;
+  }
+  return prev[n];
+}
+
 function matchTokenOrErpPrefix(a: string, b: string): number {
   if (a === b) return 1.0;
   // Prefiks dla skrótów ERP (np. HYDR <-> HYDROCHL, BIEL <-> BIALE, NIERDZ <-> NIERDZEWNA)
@@ -225,10 +264,21 @@ function matchTokenOrErpPrefix(a: string, b: string): number {
   ) {
     return 0.85;
   }
+  // Drobne literówki OCR dla dłuższych tokenów literowych (np. LAWKOMEC <-> LAWKOWIEC)
+  if (
+    a.length >= 6 &&
+    b.length >= 6 &&
+    /^[A-Z]+$/.test(a) &&
+    /^[A-Z]+$/.test(b) &&
+    a[0] === b[0] &&
+    levenshteinDistance(a, b) <= 2
+  ) {
+    return 0.75;
+  }
   return 0;
 }
 
-function scoreProductNameMatch(
+export function scoreProductNameMatch(
   invoiceName: string,
   candidateName: string,
   vendorAliases: VendorCatalogItem[] = []
