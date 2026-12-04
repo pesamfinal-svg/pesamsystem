@@ -44,7 +44,13 @@ export async function POST(req: Request) {
     let driverName = 'Kierowca';
     let siteId: string | null = null;
     let siteNameHint: string | null = null;
+    let explicitVendorHint: string | null = null;
+    let explicitVendorNipHint: string | null = null;
     let explicitPurchaseMode: 'DIRECT_KSEF' | 'WZ_DELIVERY' | '' = '';
+    let explicitEventDate = '';
+    let explicitDeclaredLineCount = 0;
+    let preParsedItems: { name: string; quantity: number; unit: string }[] | null = null;
+    let skipAi = false;
     let audioBuffer: Buffer | null = null;
     let audioMime = 'audio/webm';
 
@@ -54,8 +60,23 @@ export async function POST(req: Request) {
       rawText = String(formData.get('raw_text') || '').trim();
       driverName = String(formData.get('driver_name') || 'Kierowca').trim();
       siteId = (formData.get('site_id') as string) || null;
-      siteNameHint = (formData.get('site_name') as string) || null;
+      siteNameHint = ((formData.get('site_name') as string) || '').trim() || null;
+      explicitVendorHint = ((formData.get('vendor_hint') as string) || '').trim() || null;
+      explicitVendorNipHint = ((formData.get('vendor_nip_hint') as string) || '').replace(/\D/g, '') || null;
       explicitPurchaseMode = String(formData.get('purchase_mode') || '') as any;
+      explicitEventDate = String(formData.get('event_date') || '').trim();
+      const dlcRaw = formData.get('declared_line_count');
+      if (dlcRaw) explicitDeclaredLineCount = parseInt(String(dlcRaw), 10) || 0;
+      const preParsedRaw = formData.get('pre_parsed_items') as string | null;
+      if (preParsedRaw) {
+        try {
+          const arr = JSON.parse(preParsedRaw);
+          if (Array.isArray(arr)) preParsedItems = arr;
+        } catch {
+          preParsedItems = null;
+        }
+      }
+      skipAi = formData.get('skip_ai') === 'true';
 
       const audioFile = formData.get('audio') as File | null;
       if (audioFile && audioFile.size > 0) {
@@ -68,31 +89,56 @@ export async function POST(req: Request) {
       rawText = String(body.raw_text || '').trim();
       driverName = String(body.driver_name || 'Kierowca').trim();
       siteId = body.site_id || null;
-      siteNameHint = body.site_name || null;
+      siteNameHint = (body.site_name ? String(body.site_name).trim() : '') || null;
+      explicitVendorHint = (body.vendor_hint ? String(body.vendor_hint).trim() : '') || null;
+      explicitVendorNipHint = (body.vendor_nip_hint ? String(body.vendor_nip_hint).replace(/\D/g, '') : '') || null;
       explicitPurchaseMode = body.purchase_mode || '';
+      explicitEventDate = String(body.event_date || '').trim();
+      explicitDeclaredLineCount = typeof body.declared_line_count === 'number' ? body.declared_line_count : 0;
+      if (Array.isArray(body.pre_parsed_items)) {
+        preParsedItems = body.pre_parsed_items;
+      }
+      skipAi = Boolean(body.skip_ai);
     }
 
-    if (!rawText && !audioBuffer) {
+    if (!rawText && !audioBuffer && !(preParsedItems && preParsedItems.length > 0)) {
       return NextResponse.json(
-        { error: 'Wymagane jest nagranie audio lub treść meldunku (raw_text).' },
+        { error: 'Wymagane jest nagranie audio, treść meldunku (raw_text) lub pozycje.' },
         { status: 400 }
       );
     }
 
-    const parts: any[] = [];
-    if (audioBuffer) {
-      parts.push({
-        inlineData: {
-          mimeType: audioMime,
-          data: audioBuffer.toString('base64'),
-        },
-      });
-    }
+    const eventDate = /^\d{4}-\d{2}-\d{2}$/.test(explicitEventDate)
+      ? explicitEventDate
+      : new Date().toISOString().slice(0, 10);
 
-    parts.push({
-      text: `Jesteś asystentem logistyki budowlanej PESAM. Przeanalizuj meldunek kierowcy${
-        rawText ? `: "${rawText}"` : ' z załączonego nagrania audio.'
+    let parsedItems: { name: string; quantity: number; unit: string }[] = preParsedItems || [];
+    let vendorHint: string | null = explicitVendorHint;
+    let siteHint: string | null = siteNameHint;
+    let transcript = rawText;
+    let aiMode: 'DIRECT_KSEF' | 'WZ_DELIVERY' | '' = '';
+    let declaredLineCount = explicitDeclaredLineCount || 0;
+
+    // Jeśli kreator już sparsował i kierowca potwierdził (lub podał pozycje/tekst ze skip_ai), nie płacimy drugi raz za Gemini STT
+    const shouldCallGemini =
+      !skipAi &&
+      (Boolean(audioBuffer && !preParsedItems) || (!preParsedItems && Boolean(rawText)));
+
+    if (shouldCallGemini) {
+      const parts: any[] = [];
+      if (audioBuffer) {
+        parts.push({
+          inlineData: {
+            mimeType: audioMime,
+            data: audioBuffer.toString('base64'),
+          },
+        });
       }
+
+      parts.push({
+        text: `Jesteś asystentem logistyki budowlanej PESAM. Przeanalizuj meldunek kierowcy${
+          rawText ? `: "${rawText}"` : ' z załączonego nagrania audio.'
+        }
 
 Wyciągnij dokładnie:
 1. transcript: pełna transkrypcja wypowiedzi po polsku.
@@ -104,64 +150,67 @@ Wyciągnij dokładnie:
 4. vendor_hint: nazwa sklepu / hurtowni (np. "CMB", "SIG", "Castorama", "Ogrodnik").
 5. site_hint: nazwa budowy / miejscowości (np. "Kielce", "Ryglice").
 6. items: lista wymienionych materiałów/pozycji kotwiczących (np. "w tym 30 płyt OSB" -> name: "płyty OSB", quantity: 30, unit: "szt").`,
-    });
+      });
 
-    const response = await ai.models.generateContent({
-      model: audioBuffer ? 'gemini-2.5-flash' : 'gemini-2.5-flash-lite',
-      contents: [{ role: 'user', parts }],
-      config: {
-        temperature: 0.1,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            transcript: { type: Type.STRING },
-            purchase_mode: { type: Type.STRING },
-            declared_line_count: { type: Type.INTEGER },
-            vendor_hint: { type: Type.STRING },
-            site_hint: { type: Type.STRING },
-            items: {
-              type: Type.ARRAY,
+      const response = await ai.models.generateContent({
+        model: audioBuffer ? 'gemini-2.5-flash' : 'gemini-2.5-flash-lite',
+        contents: [{ role: 'user', parts }],
+        config: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              transcript: { type: Type.STRING },
+              purchase_mode: { type: Type.STRING },
+              declared_line_count: { type: Type.INTEGER },
+              vendor_hint: { type: Type.STRING },
+              site_hint: { type: Type.STRING },
               items: {
-                type: Type.OBJECT,
-                properties: {
-                  name: { type: Type.STRING },
-                  quantity: { type: Type.NUMBER },
-                  unit: { type: Type.STRING },
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    name: { type: Type.STRING },
+                    quantity: { type: Type.NUMBER },
+                    unit: { type: Type.STRING },
+                  },
+                  required: ['name', 'quantity', 'unit'],
                 },
-                required: ['name', 'quantity', 'unit'],
               },
             },
+            required: ['items'],
           },
-          required: ['items'],
         },
-      },
-    });
+      });
 
-    let parsedItems: { name: string; quantity: number; unit: string }[] = [];
-    let vendorHint: string | null = null;
-    let siteHint: string | null = siteNameHint;
-    let transcript = rawText;
-    let aiMode: 'DIRECT_KSEF' | 'WZ_DELIVERY' | '' = '';
-    let declaredLineCount = 0;
-
-    try {
-      const aiJson = JSON.parse(response.text || '{}');
-      parsedItems = aiJson.items || [];
-      vendorHint = aiJson.vendor_hint?.trim() || null;
-      if (aiJson.site_hint?.trim()) siteHint = aiJson.site_hint.trim();
-      if (aiJson.transcript?.trim()) transcript = aiJson.transcript.trim();
-      if (aiJson.purchase_mode === 'DIRECT_KSEF' || aiJson.purchase_mode === 'WZ_DELIVERY') {
-        aiMode = aiJson.purchase_mode;
+      try {
+        const aiJson = JSON.parse(response.text || '{}');
+        if (!preParsedItems) parsedItems = aiJson.items || [];
+        // Priorytet wyborów klikniętych nad zgadywaniem z tekstu:
+        if (!explicitVendorHint && aiJson.vendor_hint?.trim()) {
+          vendorHint = aiJson.vendor_hint.trim();
+        }
+        if (!siteId && !siteNameHint && aiJson.site_hint?.trim()) {
+          siteHint = aiJson.site_hint.trim();
+        }
+        if (!transcript && aiJson.transcript?.trim()) {
+          transcript = aiJson.transcript.trim();
+        } else if (audioBuffer && aiJson.transcript?.trim()) {
+          transcript = aiJson.transcript.trim();
+        }
+        if (aiJson.purchase_mode === 'DIRECT_KSEF' || aiJson.purchase_mode === 'WZ_DELIVERY') {
+          aiMode = aiJson.purchase_mode;
+        }
+        if (!declaredLineCount && typeof aiJson.declared_line_count === 'number' && aiJson.declared_line_count > 0) {
+          declaredLineCount = aiJson.declared_line_count;
+        }
+      } catch {
+        if (!preParsedItems) parsedItems = [];
       }
-      if (typeof aiJson.declared_line_count === 'number' && aiJson.declared_line_count > 0) {
-        declaredLineCount = aiJson.declared_line_count;
-      }
-    } catch {
-      parsedItems = [];
     }
 
-    const finalText = transcript || rawText || '[Nagranie audio kierowcy]';
+    const finalText = transcript || rawText || (parsedItems.length > 0 ? parsedItems.map(i => `${i.quantity} ${i.unit} ${i.name}`).join(', ') : '[Nagranie audio kierowcy]');
     const finalMode: 'DIRECT_KSEF' | 'WZ_DELIVERY' =
       explicitPurchaseMode === 'DIRECT_KSEF' || explicitPurchaseMode === 'WZ_DELIVERY'
         ? explicitPurchaseMode
@@ -181,11 +230,15 @@ Wyciągnij dokładnie:
       declared_line_count: declaredLineCount || null,
       raw_text: finalText,
       vendor_hint: vendorHint,
+      vendor_nip_hint: explicitVendorNipHint || null,
       site_hint: siteHint,
       items: parsedItems,
       driver_name: driverName || 'Kierowca',
       site_id: siteId || null,
-      source: audioBuffer ? 'VOICE_AUDIO' : 'MANUAL_TEXT',
+      source: audioBuffer ? 'VOICE_AUDIO' : preParsedItems ? 'WIZARD_PARSED' : 'MANUAL_TEXT',
+      event_date: eventDate,
+      matched_document_no: null,
+      matched_document_type: null,
       created_at_iso: new Date().toISOString(),
       createdAt: FieldValue.serverTimestamp(),
     });
@@ -198,7 +251,9 @@ Wyciągnij dokładnie:
       declared_line_count: declaredLineCount || null,
       transcript: finalText,
       vendor_hint: vendorHint,
+      vendor_nip_hint: explicitVendorNipHint || null,
       site_hint: siteHint,
+      event_date: eventDate,
       extracted_items: parsedItems,
     });
   } catch (error: any) {

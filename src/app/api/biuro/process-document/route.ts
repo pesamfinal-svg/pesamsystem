@@ -24,6 +24,7 @@ import { AudioWorkerAgent } from '@/lib/biuro/ingestion/workers/audio.agent';
 import { GatekeeperAgent } from '@/lib/biuro/ingestion/gatekeeper.agent';
 import { Module2Orchestrator } from '@/lib/biuro/normalization/module2-orchestrator';
 import { KSeFReconciler, DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
+import { findBestDriverNoteForWz } from '@/lib/biuro/normalization/driver-note-matcher';
 import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
 import {
   applyInvoiceAllocationsToDeliveries,
@@ -239,6 +240,21 @@ async function processCanonicalDocument(
         updated_at: new Date().toISOString(),
       });
 
+      if (invoiceReconciliation.matched_driver_note?.note_id) {
+        await adminDb
+          .collection('driver_wz_notes')
+          .doc(invoiceReconciliation.matched_driver_note.note_id)
+          .set(
+            {
+              matched_document_no: invoiceNumber,
+              matched_document_type: 'FAKTURA',
+              matched_at: new Date().toISOString(),
+            },
+            { merge: true }
+          )
+          .catch(() => {});
+      }
+
       await BiuroLogger.log({
         run_id: runId,
         file_name: fileNameForLog,
@@ -325,6 +341,21 @@ async function processCanonicalDocument(
         updated_at: new Date().toISOString(),
       });
 
+      if (invoiceReconciliation.matched_driver_note?.note_id) {
+        await adminDb
+          .collection('driver_wz_notes')
+          .doc(invoiceReconciliation.matched_driver_note.note_id)
+          .set(
+            {
+              matched_document_no: invoiceNumber,
+              matched_document_type: 'FAKTURA',
+              matched_at: new Date().toISOString(),
+            },
+            { merge: true }
+          )
+          .catch(() => {});
+      }
+
       const resolvedInvoiceSite = resolveInvoiceSiteForAllocation(invoiceReconciliation);
       await applyInvoiceAllocationsToDeliveries(
         invoiceNumber,
@@ -364,12 +395,49 @@ async function processCanonicalDocument(
   } else {
     const m2Start = performance.now();
     try {
+      let autoMatchedNoteResult: ReturnType<typeof findBestDriverNoteForWz> = null;
+      if (!driverNoteText && driverNotes.length > 0) {
+        const wzSiteMatch = matchSiteFromHint(payload.document?.target_site_hint, sites, siteAliases);
+        autoMatchedNoteResult = findBestDriverNoteForWz({
+          wzNumber: payload.document?.number,
+          documentDate: payload.document?.issue_date,
+          vendorName: payload.document?.seller?.name,
+          vendorNip: payload.document?.seller?.nip,
+          targetSiteId: wzSiteMatch.matchedSiteId,
+          targetSiteName: wzSiteMatch.matchedSiteName,
+          siteMatchStatus: wzSiteMatch.status,
+          siteCandidates: wzSiteMatch.candidates,
+          items: (payload.items || []).map((it, idx) => ({
+            lp: it.lp || idx + 1,
+            name: it.raw_name,
+            quantity: it.quantity,
+            unit: it.raw_unit,
+            total_net: it.total_net,
+          })),
+          driverNotes,
+          policy,
+          activeSites: sites,
+          siteAliases,
+        });
+      }
+
+      const effectiveDriverAudioNote = driverNoteText
+        ? {
+            text: driverNoteText,
+            driverName: undefined,
+          }
+        : autoMatchedNoteResult
+        ? {
+            text: autoMatchedNoteResult.verificationText,
+            driverName: autoMatchedNoteResult.note.driver_name,
+            siteId: autoMatchedNoteResult.note.site_id || autoMatchedNoteResult.resolvedSite?.siteId || null,
+            siteHint: autoMatchedNoteResult.note.site_hint || autoMatchedNoteResult.resolvedSite?.siteName || null,
+          }
+        : undefined;
+
       reconciledDelivery = await Module2Orchestrator.process({
         canonicalPayload: payload,
-        driverAudioNote: driverNoteText ? {
-          text: driverNoteText,
-          driverName: undefined,
-        } : undefined,
+        driverAudioNote: effectiveDriverAudioNote,
         policy,
         persistToFirestore: true,
         siteAliases,
@@ -377,6 +445,21 @@ async function processCanonicalDocument(
         repeaterConfidence,
         sourceFile,
       });
+
+      if (autoMatchedNoteResult?.note.id) {
+        await adminDb
+          .collection('driver_wz_notes')
+          .doc(autoMatchedNoteResult.note.id)
+          .set(
+            {
+              matched_document_no: payload.document?.number || reconciledDelivery.metadata.source_wz_id,
+              matched_document_type: 'WZ',
+              matched_at: new Date().toISOString(),
+            },
+            { merge: true }
+          )
+          .catch(() => {});
+      }
 
       await BiuroLogger.log({
         run_id: runId,
@@ -817,7 +900,12 @@ export async function POST(req: Request) {
 
     let driverNotes: DriverNoteCandidate[] = [];
     try {
-      const notesSnap = await adminDb.collection('driver_wz_notes').limit(50).get();
+      const notesSnap = await adminDb
+        .collection('driver_wz_notes')
+        .orderBy('created_at_iso', 'desc')
+        .limit(200)
+        .get()
+        .catch(() => adminDb.collection('driver_wz_notes').limit(200).get());
       driverNotes = notesSnap.docs.map(d => ({
         id: d.id,
         ...(d.data() as Omit<DriverNoteCandidate, 'id'>),

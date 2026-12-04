@@ -15,6 +15,7 @@ export interface BiuroMatchingPolicy {
     auto_approve_without_driver_note_below_pln: number; // Próg kwotowy WZ auto-zatwierdzanej bez nagrania (np. 300.00 PLN)
     allow_partial_item_coverage: boolean;        // Czy zezwalać na brak wymienienia drobnicy montażowej
     low_value_item_threshold_pln: number;        // np. 40.00 PLN (pozycje poniżej tej kwoty traktowane jako drobnica)
+    driver_note_date_window_days: number;        // Domyślnie: 2 (szukaj nagrań w oknie ±2 dni od daty WZ/FV)
   };
 
   // Progi dla Parowania z Fakturą KSeF
@@ -46,6 +47,7 @@ export const DEFAULT_BIURO_MATCHING_POLICY: BiuroMatchingPolicy = {
     auto_approve_without_driver_note_below_pln: 300.0, // WZ do 300 zł netto przechodzi z automatu bez głosu
     allow_partial_item_coverage: true,
     low_value_item_threshold_pln: 40.0,
+    driver_note_date_window_days: 2,
   },
   ksef_reconciliation_rules: {
     max_price_variance_pct: 5.0,

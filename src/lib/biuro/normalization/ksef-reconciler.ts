@@ -16,6 +16,7 @@ import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biur
 import type { VendorBillingMode } from '@/types/biuro/vendorRule.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { DeterministicMathEngine } from './deterministic-math.engine';
+import { isCalendarDateInWindow } from './driver-note-matcher';
 
 export interface KSeFInvoiceInputItem {
   name: string;
@@ -29,6 +30,7 @@ export interface KSeFInvoiceInputItem {
 export interface KSeFInvoiceInput {
   invoice_number: string;
   invoice_date: string;
+  delivery_date?: string | null;
   vendor_nip: string;
   vendor_name?: string;
   ksef_id?: string | null;
@@ -45,9 +47,14 @@ export interface DriverNoteCandidate {
   purchase_mode?: 'DIRECT_KSEF' | 'WZ_DELIVERY' | string;
   raw_text: string;
   vendor_hint?: string | null;
+  vendor_nip_hint?: string | null;
   site_hint?: string | null;
   site_id?: string | null;
   driver_name?: string;
+  event_date?: string;
+  declared_line_count?: number | null;
+  matched_document_no?: string | null;
+  matched_document_type?: 'WZ' | 'FAKTURA' | null;
   created_at_iso?: string;
   items?: Array<{ name: string; quantity: number; unit: string }>;
 }
@@ -434,6 +441,7 @@ export class KSeFReconciler {
     const maxVariance = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 5.0;
     const autoDiscounts = policy.ksef_reconciliation_rules?.auto_approve_discounts ?? true;
     const dateWindowDays = policy.ksef_reconciliation_rules?.date_window_tolerance_days ?? 35;
+    const voiceDateWindowDays = policy.voice_rules?.driver_note_date_window_days ?? 2;
 
     const sanitizedVendorNip = (ksefInvoice.vendor_nip || '').replace(/\D/g, '');
     const effectiveHasWzHistory =
@@ -757,8 +765,8 @@ export class KSeFReconciler {
         overallStatus = 'DIRECT_INVOICE_APPROVED';
         billingBucket = 'DIRECT_NO_WZ';
       } else {
-        // Brak WZ w bazie — sprawdź czy kierowca zostawił meldunek „zakup bezpośredni / faktura na KSeF”
-        const matchedNote = this.findMatchingDriverNote(ksefInvoice, driverNotes, dateWindowDays);
+        // Brak WZ w bazie — sprawdź czy kierowca zostawił meldunek „zakup bezpośredni / faktura na KSeF” w oknie ±2 dni
+        const matchedNote = this.findMatchingDriverNote(ksefInvoice, driverNotes, voiceDateWindowDays);
         if (matchedNote) {
           overallStatus = 'DIRECT_INVOICE_VOICE_CONFIRMED';
           billingBucket = 'DIRECT_NO_WZ';
@@ -842,6 +850,7 @@ export class KSeFReconciler {
     const maxVariance = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 5.0;
     const autoDiscounts = policy.ksef_reconciliation_rules?.auto_approve_discounts ?? true;
     const dateWindowDays = policy.ksef_reconciliation_rules?.date_window_tolerance_days ?? 35;
+    const voiceDateWindowDays = policy.voice_rules?.driver_note_date_window_days ?? 2;
     const sanitizedVendorNip = (ksefInvoice.vendor_nip || '').replace(/\D/g, '');
     const siteHintUpper = (ksefInvoice.target_site_hint || '').toUpperCase().trim();
 
@@ -1240,6 +1249,9 @@ export class KSeFReconciler {
   ): DriverNoteCandidate | null {
     if (!driverNotes || driverNotes.length === 0) return null;
     const vendorUpper = (invoice.vendor_name || '').toUpperCase();
+    const invoiceNip = (invoice.vendor_nip || '').replace(/\D/g, '');
+    const invCandidateIds = (invoice.site_candidate_ids || []).filter(Boolean);
+    const invSiteHintCanon = canonicalizeTextForMatch(invoice.target_site_hint || '');
 
     for (const note of driverNotes) {
       const isDirectKsef =
@@ -1248,10 +1260,41 @@ export class KSeFReconciler {
         /ksef|na\s+faktur/i.test(note.raw_text || '');
       if (!isDirectKsef) continue;
 
-      if (!isWithinDateWindow(note.created_at_iso, invoice.invoice_date, dateWindowDays)) continue;
+      const noteDate = note.event_date || note.created_at_iso?.slice(0, 10);
+      const inInvoiceWindow = isCalendarDateInWindow(noteDate, invoice.invoice_date, dateWindowDays);
+      const inDeliveryWindow = invoice.delivery_date
+        ? isCalendarDateInWindow(noteDate, invoice.delivery_date, dateWindowDays)
+        : false;
+      if (!inInvoiceWindow && !inDeliveryWindow) continue;
+
+      // Izolacja budów: jeśli zarówno faktura jak i nagranie mają przypisaną budowę i są rozłączne, nie łączymy
+      if (note.site_id && invCandidateIds.length > 0 && !invCandidateIds.includes(note.site_id)) {
+        continue;
+      }
+      if (
+        invSiteHintCanon &&
+        invSiteHintCanon !== 'NIE PRZYPISANO' &&
+        note.site_hint &&
+        invCandidateIds.length === 0
+      ) {
+        const noteSiteCanon = canonicalizeTextForMatch(note.site_hint);
+        if (
+          noteSiteCanon &&
+          !invSiteHintCanon.includes(noteSiteCanon) &&
+          !noteSiteCanon.includes(invSiteHintCanon)
+        ) {
+          continue;
+        }
+      }
+
+      const noteNip = (note.vendor_nip_hint || '').replace(/\D/g, '');
+      if (noteNip && invoiceNip && noteNip !== invoiceNip) {
+        continue;
+      }
 
       const vHint = (note.vendor_hint || '').toUpperCase().trim();
       const vendorMatches =
+        Boolean(noteNip && invoiceNip && noteNip === invoiceNip) ||
         Boolean(vHint && vendorUpper && (vendorUpper.includes(vHint) || vHint.includes(vendorUpper)));
 
       const itemMatches = (note.items || []).some(ni =>

@@ -296,6 +296,38 @@ export default function BiuroSettingsPanel({ onPolicyUpdated }: BiuroSettingsPan
                 </div>
               </div>
 
+              {/* Reguła 1b: Okno czasowe dopasowania nagrań kierowców */}
+              <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
+                <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                  <div>
+                    <label className="font-bold text-slate-800 text-xs block">
+                      Okno czasowe dopasowania nagrań kierowców (± dni od daty WZ / faktury)
+                    </label>
+                    <span className="text-[11px] text-slate-500">
+                      System szuka nagrań kierowców wyłącznie w tym zakresie dni wokół daty WZ, dostawy lub faktury (domyślnie ±2 dni).
+                    </span>
+                  </div>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <input
+                      type="number"
+                      step="1"
+                      min="0"
+                      max="14"
+                      value={policy.voice_rules.driver_note_date_window_days ?? 2}
+                      onChange={(e) => setPolicy({
+                        ...policy,
+                        voice_rules: {
+                          ...policy.voice_rules,
+                          driver_note_date_window_days: Math.max(0, parseInt(e.target.value, 10) || 0)
+                        }
+                      })}
+                      className="w-20 px-3 py-1.5 bg-white border border-slate-300 rounded-lg text-slate-900 font-mono font-bold text-right"
+                    />
+                    <span className="font-bold text-slate-700">dni</span>
+                  </div>
+                </div>
+              </div>
+
               {/* Reguła 2: Dopuszczalna różnica wierszy (Tolerancja Checksum) */}
               <div className="p-4 bg-slate-50 rounded-xl border border-slate-200 space-y-2">
                 <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">

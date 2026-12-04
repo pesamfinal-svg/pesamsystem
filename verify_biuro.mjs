@@ -246,4 +246,129 @@ const { isDeliveryCompatibleWithInvoiceSite, scoreProductNameMatch } = reconcile
   console.log('✓ Test 4 (matchSiteFromHint: MAGAZYN, odmiany, literówka Ryglce, TC AMBIGUOUS, alias STOMIL SOŁTYS) OK');
 }
 
+// 5. Test okna czasowego ±2 dni dla nagrań kierowcy (WZ + faktury KSeF bez WZ)
+{
+  const matcher = loadTsModule('src/lib/biuro/normalization/driver-note-matcher.ts');
+  const { isCalendarDateInWindow, isDriverNoteInDateWindow, findBestDriverNoteForWz } = matcher;
+  const { KSeFReconciler } = reconciler;
+
+  // 5a. Test granic kalendarzowych -2d, +2d, -3d, +5d
+  assert.equal(isCalendarDateInWindow('2026-11-23', '2026-11-25', 2), true, 'Nagranie -2d powinno pasować');
+  assert.equal(isCalendarDateInWindow('2026-11-27', '2026-11-25', 2), true, 'Nagranie +2d powinno pasować');
+  assert.equal(isCalendarDateInWindow('2026-11-22', '2026-11-25', 2), false, 'Nagranie -3d powinno być odrzucone');
+  assert.equal(isCalendarDateInWindow('2026-11-30', '2026-11-25', 2), false, 'Nagranie +5d powinno być odrzucone');
+
+  assert.equal(
+    isDriverNoteInDateWindow({ event_date: '2026-11-25', created_at_iso: '2026-12-04T20:00:00Z' }, '2026-11-25', 2),
+    true,
+    'event_date powinno mieć priorytet nad created_at_iso'
+  );
+
+  // 5b. Test WZ z niejednoznacznym TC + nagranie kierowcy z 2026-11-25 (WZP/1653/2026/D)
+  const activeSites = [
+    { id: 'SITE_TC_1', name: 'TC DĘBICA H400 ŚCIANA' },
+    { id: 'SITE_TC_2', name: 'TC DĘBICA H200 DACH' },
+    { id: 'SITE_TUCHOW', name: 'CZP TUCHÓW' },
+  ];
+  const note25 = {
+    id: 'note-25',
+    wz_ref: 'WZ_PENDING',
+    purchase_mode: 'WZ_DELIVERY',
+    raw_text: '2 pozycje, dwie pace hydrochłonne',
+    declared_line_count: 2,
+    vendor_hint: 'Ogrodnik Ruciak',
+    site_id: 'SITE_TC_1',
+    site_hint: 'TC DĘBICA H400 ŚCIANA',
+    event_date: '2026-11-25',
+    created_at_iso: '2026-12-04T18:00:00Z',
+    items: [{ name: 'paca hydrochłonna', quantity: 2, unit: 'szt' }],
+  };
+  const noteOutOfWindow = {
+    ...note25,
+    id: 'note-01',
+    event_date: '2026-11-01',
+  };
+
+  const wzMatchOk = findBestDriverNoteForWz({
+    wzNumber: 'WZP/1653/2026/D',
+    documentDate: '2026-11-25',
+    vendorName: 'OGRODNIK RUCIAK SP. J.',
+    siteMatchStatus: 'AMBIGUOUS',
+    siteCandidates: [
+      { id: 'SITE_TC_1', name: 'TC DĘBICA H400 ŚCIANA' },
+      { id: 'SITE_TC_2', name: 'TC DĘBICA H200 DACH' },
+    ],
+    items: [
+      { lp: 1, name: 'PACA HYDROCHŁONNA 280X140', quantity: 2, unit: 'szt', total_net: 120 },
+      { lp: 2, name: 'KLEJ MONTAŻOWY', quantity: 1, unit: 'szt', total_net: 35 },
+    ],
+    driverNotes: [noteOutOfWindow, note25],
+    activeSites,
+  });
+  assert.ok(wzMatchOk, 'WZ z 2026-11-25 powinno znaleźć nagranie z 2026-11-25');
+  assert.equal(wzMatchOk.note.id, 'note-25');
+  assert.equal(wzMatchOk.resolvedSite?.siteId, 'SITE_TC_1');
+  assert.equal(wzMatchOk.verification.is_physically_confirmed, true);
+
+  const wzOtherDate = findBestDriverNoteForWz({
+    wzNumber: 'WZP/1583/2026/D',
+    documentDate: '2026-11-09',
+    vendorName: 'OGRODNIK RUCIAK SP. J.',
+    items: [
+      { lp: 1, name: 'PACA HYDROCHŁONNA 280X140', quantity: 2, unit: 'szt', total_net: 120 },
+      { lp: 2, name: 'KLEJ MONTAŻOWY', quantity: 1, unit: 'szt', total_net: 35 },
+    ],
+    driverNotes: [note25],
+    activeSites,
+  });
+  assert.equal(wzOtherDate, null, 'WZ z 2026-11-09 nie może dostać nagrania z 2026-11-25 (poza oknem ±2 dni)');
+
+  // 5c. Test KSeFReconciler (faktura Brico bez WZ z 2026-12-03)
+  const bricoInvoice = {
+    invoice_number: 'FA/BRICO/2026/001',
+    invoice_date: '2026-12-03',
+    vendor_nip: '5250000000',
+    vendor_name: 'BRICOMAN POLSKA',
+    target_site_hint: 'CZP TUCHÓW',
+    site_candidate_ids: ['SITE_TUCHOW'],
+    items: [
+      { name: 'PŁYTA OSB 22MM', quantity: 10, unit: 'szt', unit_price_net: 80, total_net: 800 },
+    ],
+    total_net: 800,
+  };
+  const bricoNoteOk = {
+    id: 'brico-note-ok',
+    wz_ref: 'DIRECT_KSEF',
+    purchase_mode: 'DIRECT_KSEF',
+    raw_text: '3 pozycje, w tym 10 płyt OSB, faktura na KSeF',
+    vendor_hint: 'Bricoman',
+    site_id: 'SITE_TUCHOW',
+    site_hint: 'CZP TUCHÓW',
+    event_date: '2026-12-03',
+    created_at_iso: '2026-12-04T19:00:00Z',
+    items: [{ name: 'płyt OSB', quantity: 10, unit: 'szt' }],
+  };
+  const bricoNoteStale = {
+    ...bricoNoteOk,
+    id: 'brico-note-stale',
+    event_date: '2026-11-28', // 5 dni przed 2026-12-03 -> poza oknem ±2 dni
+  };
+
+  const resBricoOk = KSeFReconciler.reconcileInvoice({
+    ksefInvoice: bricoInvoice,
+    deliveries: [],
+    driverNotes: [bricoNoteOk],
+  });
+  assert.equal(resBricoOk.overall_status, 'DIRECT_INVOICE_VOICE_CONFIRMED');
+
+  const resBricoStale = KSeFReconciler.reconcileInvoice({
+    ksefInvoice: bricoInvoice,
+    deliveries: [],
+    driverNotes: [bricoNoteStale],
+  });
+  assert.equal(resBricoStale.overall_status, 'MISSING_WZ_ITEMS', 'Nagranie starsze o 5 dni nie może być powiązane z fakturą');
+
+  console.log('✓ Test 5 (Okno czasowe ±2 dni dla WZ i faktur KSeF + doprecyzowanie TC) OK');
+}
+
 console.log('\nWszystkie testy verify_biuro.mjs przeszły pomyślnie.');

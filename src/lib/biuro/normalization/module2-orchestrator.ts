@@ -34,6 +34,8 @@ export interface Module2ExecutionParams {
     text: string;
     audioRef?: string;
     driverName?: string;
+    siteId?: string | null;
+    siteHint?: string | null;
   };
   policy?: BiuroMatchingPolicy;
   persistToFirestore?: boolean;
@@ -98,28 +100,58 @@ export class Module2Orchestrator {
       siteMatchMethod = 'REPEATER';
     }
 
-    if (siteMatch.status !== 'MATCHED' && driverAudioNote?.text) {
-      const parsedVoice = VoiceAnchorMatcher.parseDeclaration(driverAudioNote.text);
-      if (parsedVoice.siteHint) {
-        let voiceSiteMatch: SiteMatchResult | null = null;
-        if (siteMatch.status === 'AMBIGUOUS' && siteMatch.candidates.length > 0) {
-          voiceSiteMatch = matchSiteFromHint(parsedVoice.siteHint, siteMatch.candidates, siteAliases);
-          if (voiceSiteMatch.status !== 'MATCHED') {
-            voiceSiteMatch = matchSiteFromHint(parsedVoice.siteHint, activeSites, siteAliases);
-          }
-        } else {
-          voiceSiteMatch = matchSiteFromHint(parsedVoice.siteHint, activeSites, siteAliases);
-        }
+    if (siteMatch.status !== 'MATCHED' && driverAudioNote) {
+      let voiceSiteMatch: SiteMatchResult | null = null;
 
-        if (voiceSiteMatch && voiceSiteMatch.status === 'MATCHED') {
-          matchedSiteId = voiceSiteMatch.matchedSiteId;
-          targetSite = voiceSiteMatch.matchedSiteName;
-          resolvedSiteStatus = 'MATCHED';
-          resolvedCandidates = voiceSiteMatch.candidates;
-          siteResolutionSource = 'DRIVER_VOICE_ANCHOR';
-          siteMatchConfidence = 100;
-          siteMatchMethod = 'DRIVER_VOICE_ANCHOR';
+      // 1) Najwyższy priorytet: jawnie wybrana budowa `siteId` z kreatora kierowcy
+      if (driverAudioNote.siteId) {
+        const exactSite = activeSites.find(s => s.id === driverAudioNote.siteId);
+        if (exactSite) {
+          const isCompatibleWithAmbiguous =
+            siteMatch.status !== 'AMBIGUOUS' ||
+            siteMatch.candidates.length === 0 ||
+            siteMatch.candidates.some(c => c.id === exactSite.id);
+          if (isCompatibleWithAmbiguous) {
+            const exactName = exactSite.name || exactSite.id;
+            voiceSiteMatch = {
+              status: 'MATCHED',
+              rawSiteHint: driverAudioNote.siteHint || exactName,
+              matchedSiteId: exactSite.id,
+              matchedSiteName: exactName,
+              candidates: [{ id: exactSite.id, name: exactName, location: exactSite.location }],
+              confidence: 100,
+              match_method: 'EXACT',
+            };
+          }
         }
+      }
+
+      // 2) Fallback: `siteHint` z kreatora lub parsowanie z tekstu nagrania
+      if (!voiceSiteMatch) {
+        const parsedVoice = driverAudioNote.text
+          ? VoiceAnchorMatcher.parseDeclaration(driverAudioNote.text)
+          : {};
+        const effectiveVoiceHint = driverAudioNote.siteHint || parsedVoice.siteHint;
+        if (effectiveVoiceHint) {
+          if (siteMatch.status === 'AMBIGUOUS' && siteMatch.candidates.length > 0) {
+            voiceSiteMatch = matchSiteFromHint(effectiveVoiceHint, siteMatch.candidates, siteAliases);
+            if (voiceSiteMatch.status !== 'MATCHED') {
+              voiceSiteMatch = matchSiteFromHint(effectiveVoiceHint, activeSites, siteAliases);
+            }
+          } else {
+            voiceSiteMatch = matchSiteFromHint(effectiveVoiceHint, activeSites, siteAliases);
+          }
+        }
+      }
+
+      if (voiceSiteMatch && voiceSiteMatch.status === 'MATCHED') {
+        matchedSiteId = voiceSiteMatch.matchedSiteId;
+        targetSite = voiceSiteMatch.matchedSiteName;
+        resolvedSiteStatus = 'MATCHED';
+        resolvedCandidates = voiceSiteMatch.candidates;
+        siteResolutionSource = 'DRIVER_VOICE_ANCHOR';
+        siteMatchConfidence = 100;
+        siteMatchMethod = 'DRIVER_VOICE_ANCHOR';
       }
     }
 

@@ -128,14 +128,14 @@ export default function PlacPage() {
             <div>
               <div className="text-4xl mb-2" aria-hidden="true">🎙️</div>
               <h3 className="text-lg font-black text-emerald-400 group-hover:text-emerald-300 transition">
-                Meldunek Kierowcy & Odbiór WZ
+                Nagraj Zakup / Odbiór WZ
               </h3>
               <p className="mt-1 text-xs text-slate-300 leading-relaxed">
-                Nagraj głosem zakup (na WZ lub faktura KSeF), zrób zdjęcie WZ aparatem albo potwierdź odbiór dostawy na placu
+                Szybki kreator krok po kroku: kliknij budowę i hurtownię z listy albo dopowiedz głosem do mikrofonu
               </p>
             </div>
             <div className="mt-4 inline-flex items-center gap-1.5 self-start rounded-xl bg-emerald-500 hover:bg-emerald-400 px-3.5 py-2 text-xs font-black text-slate-950 shadow">
-              <span>Nagraj meldunek / Odbierz WZ</span>
+              <span>Uruchom kreator meldunku</span>
               <span>→</span>
             </div>
           </Link>

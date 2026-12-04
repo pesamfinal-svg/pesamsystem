@@ -73,8 +73,10 @@ export class VoiceAnchorMatcher {
     }
 
     // 2. Wykrycie towaru kotwiczącego: np. "w tym 6 płyt OSB", "6 płyt osb", "w tym 27 profili"
-    const anchorMatch = raw.match(/(?:w tym|w tym jest|oraz|głównie|glownie)?\s*(\d+(?:[.,]\d+)?)\s*(?:szt\.?|sztuk|płyt|plyt|opakowań|opak|paczek|metrów|mb|rolek)?\s+([A-Za-z0-9ąćęłńóśźżĄĆĘŁŃÓŚŹŻ -]{3,35})/i)
-      || raw.match(/(\d+(?:[.,]\d+)?)\s+([A-Za-z0-9ąćęłńóśźżĄĆĘŁŃÓŚŹŻ -]{3,35})/i);
+    // Usuwamy frazę z liczbą pozycji (np. "2 pozycje"), aby nie została mylnie uznana za towar kotwiczący
+    const rawForAnchor = raw.replace(/\b\d+\s*(?:pozycji|pozycje|pozycja|wierszy|wiersze|wiersz|sztuk pozycji)\b[,.\s]*/gi, ' ');
+    const anchorMatch = rawForAnchor.match(/(?:w tym|w tym jest|oraz|głównie|glownie)\s*(\d+(?:[.,]\d+)?)\s*(?:szt\.?|sztuk|płyt|plyt|opakowań|opak|paczek|metrów|mb|rolek)?\s+([A-Za-z0-9ąćęłńóśźżĄĆĘŁŃÓŚŹŻ -]{3,35})/i)
+      || rawForAnchor.match(/(\d+(?:[.,]\d+)?)\s*(?:szt\.?|sztuk|płyt|plyt|opakowań|opak|paczek|metrów|mb|rolek)?\s+([A-Za-z0-9ąćęłńóśźżĄĆĘŁŃÓŚŹŻ -]{3,35})/i);
 
     if (anchorMatch) {
       const qtyStr = anchorMatch[1].replace(',', '.');
@@ -88,8 +90,8 @@ export class VoiceAnchorMatcher {
       result.siteHint = siteMatch[1].trim();
     }
 
-    // 4. Wykrycie dostawcy: np. "CMB", "SIG", "Castorama"
-    const vendorMatch = raw.match(/\b(CMB|SIG|Castorama|Leroy|Bricoman|MFO|Dębica)\b/i);
+    // 4. Wykrycie dostawcy: np. "CMB", "CMB Dębica", "SIG", "Castorama", "Ogrodnik"
+    const vendorMatch = raw.match(/\b(CMB(?:\s+D[ęe]bica)?|SIG|Castorama|Leroy|Bricoman|Brico|MFO|Ogrodnik(?:\s+Ruciak)?)\b/i);
     if (vendorMatch) {
       result.vendorHint = vendorMatch[1].trim();
     }

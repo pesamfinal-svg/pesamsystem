@@ -17,6 +17,7 @@ import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 import { matchSiteFromHint, type SiteRecord } from '@/lib/biuro/site-matcher';
 import { loadSiteAliases } from '@/lib/biuro/site-aliases';
+import { findBestDriverNoteForWz } from './driver-note-matcher';
 
 export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Promise<number> {
   const sanitizedNip = (vendorNip || '').replace(/\D/g, '');
@@ -31,9 +32,33 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
   }
   const siteAliases = await loadSiteAliases();
 
+  let policy = DEFAULT_BIURO_MATCHING_POLICY;
+  try {
+    const policySnap = await adminDb.doc('settings/biuro_matching_policy').get();
+    if (policySnap.exists) policy = policySnap.data() as BiuroMatchingPolicy;
+  } catch {
+    // ignore
+  }
+
+  let driverNotes: DriverNoteCandidate[] = [];
+  try {
+    const notesSnap = await adminDb
+      .collection('driver_wz_notes')
+      .orderBy('created_at_iso', 'desc')
+      .limit(200)
+      .get()
+      .catch(() => adminDb.collection('driver_wz_notes').limit(200).get());
+    driverNotes = notesSnap.docs.map(d => ({
+      id: d.id,
+      ...(d.data() as Omit<DriverNoteCandidate, 'id'>),
+    }));
+  } catch {
+    // ignore
+  }
+
   let updatedCount = 0;
 
-  // ── KROK A: Odświeżenie nieprzypisanych / niejednoznacznych WZ w reconciled_deliveries ──
+  // ── KROK A: Odświeżenie nieprzypisanych / niejednoznacznych / PENDING_HITL_VOICE WZ w reconciled_deliveries ──
   try {
     const delRefreshQuery = sanitizedNip
       ? adminDb.collection('reconciled_deliveries').where('parties.vendor.nip', '==', sanitizedNip).limit(300)
@@ -42,34 +67,108 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
 
     for (const delDoc of delRefreshSnap.docs) {
       const d = delDoc.data() as ReconciledDelivery;
-      const needsSiteRefresh = !d.parties?.target_site_id || d.parties?.site_match_status !== 'MATCHED';
-      if (!needsSiteRefresh) continue;
+      let currentTargetSiteId = d.parties?.target_site_id || null;
+      let currentTargetSite = d.parties?.target_site || 'NIE PRZYPISANO';
+      let currentSiteStatus = d.parties?.site_match_status || 'UNMATCHED';
+      let currentSiteCandidates = d.parties?.site_candidates || [];
+      const needsSiteRefresh = !currentTargetSiteId || currentSiteStatus !== 'MATCHED';
+      const needsVoiceCheck = d.metadata?.status === 'PENDING_HITL_VOICE' || needsSiteRefresh;
 
-      const rawHint = (d.parties?.raw_site_hint || (d.parties as any)?.target_site_hint || '').trim();
-      if (!rawHint || rawHint.toUpperCase() === 'NIE PRZYPISANO') continue;
+      if (!needsVoiceCheck) continue;
 
-      const freshWzSite = matchSiteFromHint(rawHint, activeSites, siteAliases);
-      const prevCandIds = (d.parties?.site_candidates || []).map(c => c.id).join(',');
-      const nextCandIds = freshWzSite.candidates.map(c => c.id).join(',');
-      const changed =
-        freshWzSite.status === 'MATCHED' ||
-        (freshWzSite.status === 'AMBIGUOUS' && prevCandIds !== nextCandIds);
+      const updatePayload: Record<string, any> = {};
 
-      if (changed) {
-        await delDoc.ref.update({
-          'parties.target_site_id': freshWzSite.matchedSiteId,
-          'parties.target_site': freshWzSite.matchedSiteName,
-          'parties.site_match_status': freshWzSite.status,
-          'parties.site_candidates': freshWzSite.candidates,
-          'parties.site_resolution_source':
-            freshWzSite.status === 'MATCHED'
-              ? freshWzSite.matchedByAlias
-                ? 'MANUAL'
-                : 'DOCUMENT'
-              : null,
-          'parties.site_match_confidence': freshWzSite.confidence ?? 0,
-          'parties.site_match_method': freshWzSite.match_method ?? 'UNMATCHED',
+      if (needsSiteRefresh) {
+        const rawHint = (d.parties?.raw_site_hint || (d.parties as any)?.target_site_hint || '').trim();
+        if (rawHint && rawHint.toUpperCase() !== 'NIE PRZYPISANO') {
+          const freshWzSite = matchSiteFromHint(rawHint, activeSites, siteAliases);
+          const prevCandIds = currentSiteCandidates.map(c => c.id).join(',');
+          const nextCandIds = freshWzSite.candidates.map(c => c.id).join(',');
+          const changed =
+            freshWzSite.status === 'MATCHED' ||
+            (freshWzSite.status === 'AMBIGUOUS' && prevCandIds !== nextCandIds);
+
+          if (changed) {
+            currentTargetSiteId = freshWzSite.matchedSiteId;
+            currentTargetSite = freshWzSite.matchedSiteName;
+            currentSiteStatus = freshWzSite.status;
+            currentSiteCandidates = freshWzSite.candidates;
+            updatePayload['parties.target_site_id'] = freshWzSite.matchedSiteId;
+            updatePayload['parties.target_site'] = freshWzSite.matchedSiteName;
+            updatePayload['parties.site_match_status'] = freshWzSite.status;
+            updatePayload['parties.site_candidates'] = freshWzSite.candidates;
+            updatePayload['parties.site_resolution_source'] =
+              freshWzSite.status === 'MATCHED'
+                ? freshWzSite.matchedByAlias
+                  ? 'MANUAL'
+                  : 'DOCUMENT'
+                : null;
+            updatePayload['parties.site_match_confidence'] = freshWzSite.confidence ?? 0;
+            updatePayload['parties.site_match_method'] = freshWzSite.match_method ?? 'UNMATCHED';
+          }
+        }
+      }
+
+      // Sprawdź nowo dodane nagrania kierowców z okna ±2 dni
+      if (driverNotes.length > 0 && (d.metadata?.status === 'PENDING_HITL_VOICE' || !currentTargetSiteId || currentSiteStatus !== 'MATCHED')) {
+        const bestNote = findBestDriverNoteForWz({
+          wzNumber: d.metadata?.source_wz_id,
+          documentDate: d.metadata?.document_date,
+          createdAt: d.metadata?.created_at,
+          vendorName: d.parties?.vendor?.name,
+          vendorNip: d.parties?.vendor?.nip,
+          targetSiteId: currentTargetSiteId,
+          targetSiteName: currentTargetSite,
+          siteMatchStatus: currentSiteStatus,
+          siteCandidates: currentSiteCandidates,
+          items: (d.items || []).map((it, idx) => ({
+            lp: it.lp || idx + 1,
+            name: it.raw?.name || '',
+            quantity: it.raw?.quantity ?? 0,
+            unit: it.raw?.unit,
+            total_net: it.raw?.total_net,
+          })),
+          driverNotes,
+          policy,
+          activeSites,
+          siteAliases,
         });
+
+        if (bestNote) {
+          if (bestNote.resolvedSite && (!currentTargetSiteId || currentSiteStatus !== 'MATCHED')) {
+            updatePayload['parties.target_site_id'] = bestNote.resolvedSite.siteId;
+            updatePayload['parties.target_site'] = bestNote.resolvedSite.siteName;
+            updatePayload['parties.site_match_status'] = 'MATCHED';
+            updatePayload['parties.site_candidates'] = bestNote.resolvedSite.candidates;
+            updatePayload['parties.site_resolution_source'] = 'DRIVER_VOICE_ANCHOR';
+            updatePayload['parties.site_match_confidence'] = 100;
+            updatePayload['parties.site_match_method'] = 'DRIVER_VOICE_ANCHOR';
+          }
+          if (d.metadata?.status === 'PENDING_HITL_VOICE') {
+            updatePayload['driver_audit'] = bestNote.verification;
+            if (bestNote.verification.is_physically_confirmed) {
+              updatePayload['metadata.status'] = 'AUTO_RECONCILED';
+            }
+          }
+          if (bestNote.note.id) {
+            await adminDb
+              .collection('driver_wz_notes')
+              .doc(bestNote.note.id)
+              .set(
+                {
+                  matched_document_no: d.metadata?.source_wz_id || d.reconciliation_id,
+                  matched_document_type: 'WZ',
+                  matched_at: new Date().toISOString(),
+                },
+                { merge: true }
+              )
+              .catch(() => {});
+          }
+        }
+      }
+
+      if (Object.keys(updatePayload).length > 0) {
+        await delDoc.ref.update(updatePayload);
         updatedCount++;
       }
     }
@@ -101,25 +200,6 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
   });
 
   if (pendingDocs.length === 0) return updatedCount;
-
-  let policy = DEFAULT_BIURO_MATCHING_POLICY;
-  try {
-    const policySnap = await adminDb.doc('settings/biuro_matching_policy').get();
-    if (policySnap.exists) policy = policySnap.data() as BiuroMatchingPolicy;
-  } catch {
-    // ignore
-  }
-
-  let driverNotes: DriverNoteCandidate[] = [];
-  try {
-    const notesSnap = await adminDb.collection('driver_wz_notes').limit(50).get();
-    driverNotes = notesSnap.docs.map(d => ({
-      id: d.id,
-      ...(d.data() as Omit<DriverNoteCandidate, 'id'>),
-    }));
-  } catch {
-    // ignore
-  }
 
   let vendorRules: VendorNaturalRule[] = [];
   try {
@@ -257,6 +337,21 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
       updated_at: new Date().toISOString(),
     });
     updatedCount++;
+
+    if (newResult.matched_driver_note?.note_id) {
+      await adminDb
+        .collection('driver_wz_notes')
+        .doc(newResult.matched_driver_note.note_id)
+        .set(
+          {
+            matched_document_no: prev.invoice_number,
+            matched_document_type: 'FAKTURA',
+            matched_at: new Date().toISOString(),
+          },
+          { merge: true }
+        )
+        .catch(() => {});
+    }
 
     const resolvedInvoiceSite = resolveInvoiceSiteForAllocation(newResult);
     await applyInvoiceAllocationsToDeliveries(
