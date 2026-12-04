@@ -10,6 +10,7 @@ import BiuroLogsPanel from '@/components/biuro/BiuroLogsPanel';
 import BiuroVendorRulesPanel from '@/components/biuro/BiuroVendorRulesPanel';
 import BiuroWzModal from '@/components/biuro/BiuroWzModal';
 import BiuroInvoiceModal from '@/components/biuro/BiuroInvoiceModal';
+import BiuroOriginalViewer, { type OriginalViewerTarget } from '@/components/biuro/BiuroOriginalViewer';
 import BiuroSitesTreePanel from '@/components/biuro/BiuroSitesTreePanel';
 import InvoiceReconciliationCard from '@/components/biuro/InvoiceReconciliationCard';
 import BiuroInvoicesPanel, { SavedInvoiceRecord } from '@/components/biuro/BiuroInvoicesPanel';
@@ -17,7 +18,7 @@ import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { sanitizePolishErpArtifacts } from '@/lib/pdf/polish-erp-sanitizer';
-import { getDocumentNatureMeta } from '@/lib/biuro/document-labels';
+import { getDocumentNatureMeta, getSiteConfidenceMeta } from '@/lib/biuro/document-labels';
 
 interface IngestHistoryRecord {
   id: string;
@@ -112,6 +113,7 @@ export default function BiuroPage() {
   const [newCanonicalName, setNewCanonicalName] = useState('');
   const [newMultiplier, setNewMultiplier] = useState(1);
   const [newUnit, setNewUnit] = useState('m2');
+  const [originalViewer, setOriginalViewer] = useState<OriginalViewerTarget | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -1265,8 +1267,23 @@ export default function BiuroPage() {
                           <td className="p-3.5" onClick={(e) => e.stopPropagation()}>
                             {hasSite && !isEditingSite ? (
                               <div className="space-y-0.5">
-                                <div className="flex items-center gap-2">
+                                <div className="flex flex-wrap items-center gap-2">
                                   <span className="font-semibold text-slate-900">{del.parties.target_site}</span>
+                                  {(() => {
+                                    const cm = getSiteConfidenceMeta(
+                                      del.parties.site_match_confidence,
+                                      del.parties.site_match_method,
+                                      del.parties.site_resolution_source
+                                    );
+                                    return cm ? (
+                                      <span
+                                        title={cm.tooltip}
+                                        className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${cm.badgeClass}`}
+                                      >
+                                        {cm.label}
+                                      </span>
+                                    ) : null;
+                                  })()}
                                   <button
                                     type="button"
                                     onClick={() => setEditingWzSiteId(del.reconciliation_id)}
@@ -1344,13 +1361,33 @@ export default function BiuroPage() {
 
                           {/* 6. Akcje */}
                           <td className="p-3.5 text-right" onClick={(e) => e.stopPropagation()}>
-                            <button
-                              type="button"
-                              onClick={() => setModalWzId(del.reconciliation_id)}
-                              className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-[11px] font-bold text-slate-700 cursor-pointer transition"
-                            >
-                              Otwórz WZ
-                            </button>
+                            <div className="inline-flex items-center gap-1.5">
+                              {del.metadata.source_file?.storage_path && !del.metadata.source_file.deleted_at && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setOriginalViewer({
+                                      storagePath: del.metadata.source_file!.storage_path,
+                                      fileName: del.metadata.source_file!.file_name,
+                                      mimeType: del.metadata.source_file!.mime_type,
+                                      title: `WZ ${del.metadata.source_wz_id}`,
+                                    });
+                                  }}
+                                  className="px-2.5 py-1.5 bg-white hover:bg-blue-50 border border-blue-200 rounded-lg text-[11px] font-bold text-blue-700 cursor-pointer transition"
+                                  title="Podgląd oryginalnego pliku"
+                                >
+                                  👁️ Oryginał
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setModalWzId(del.reconciliation_id)}
+                                className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-[11px] font-bold text-slate-700 cursor-pointer transition"
+                              >
+                                Otwórz WZ
+                              </button>
+                            </div>
                           </td>
                         </tr>
                       );
@@ -1369,6 +1406,7 @@ export default function BiuroPage() {
           invoices={savedInvoices}
           sites={sites}
           onRefresh={loadAppData}
+          onOpenOriginal={(target) => setOriginalViewer(target)}
           onGoToUpload={() => {
             setActiveTab('ingest_lab');
             setIsAdvMenuOpen(false);
@@ -1744,6 +1782,7 @@ export default function BiuroPage() {
           onChangeSite={(recId, siteId) => handleChangeWzSite(recId, siteId)}
           onApproveQuick={(recId) => handleApproveWzQuick(recId)}
           onDelete={(recId) => handleDeleteWz(recId)}
+          onOpenOriginal={(target) => setOriginalViewer(target)}
           onOpenInvoice={(invNo, fromWzId) => {
             setModalWzId(null);
             setModalReturnWzId(fromWzId);
@@ -1757,6 +1796,7 @@ export default function BiuroPage() {
         <BiuroInvoiceModal
           invoice={modalInvoice}
           sites={sites}
+          onOpenOriginal={(target) => setOriginalViewer(target)}
           backToWzLabel={
             modalReturnWzId
               ? savedDeliveries.find(d => d.reconciliation_id === modalReturnWzId)?.metadata.source_wz_id || modalReturnWzId
@@ -1786,6 +1826,12 @@ export default function BiuroPage() {
           }}
         />
       )}
+
+      {/* ── NIEZALEŻNY PODGLĄD ORYGINAŁU PDF / SKANU ── */}
+      <BiuroOriginalViewer
+        target={originalViewer}
+        onClose={() => setOriginalViewer(null)}
+      />
 
       {/* ── MODAL WKLEJANIA JSON ── */}
       {isPasteModalOpen && (

@@ -5,11 +5,13 @@ import React, { useMemo, useState } from 'react';
 import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import {
   getInvoiceStatusMeta,
+  getSiteConfidenceMeta,
   isDirectNoWzInvoice,
   isNeedsClassificationInvoice,
   isSubcontractorInvoice,
   isWithWzInvoice,
 } from '@/lib/biuro/document-labels';
+import type { OriginalViewerTarget } from './BiuroOriginalViewer';
 
 export interface SavedInvoiceRecord extends KSeFMatchResult {
   id?: string;
@@ -21,6 +23,7 @@ interface Props {
   sites: Array<{ id: string; name: string; location?: string }>;
   onRefresh: () => void;
   onOpenInvoice: (invoice: SavedInvoiceRecord) => void;
+  onOpenOriginal?: (target: OriginalViewerTarget) => void;
   onGoToUpload?: () => void;
 }
 
@@ -30,6 +33,7 @@ export default function BiuroInvoicesPanel({
   invoices,
   onRefresh,
   onOpenInvoice,
+  onOpenOriginal,
   onGoToUpload,
 }: Props) {
   const [segment, setSegment] = useState<InvoiceSegment>('ALL');
@@ -255,7 +259,23 @@ export default function BiuroInvoicesPanel({
 
                     <td className="p-3.5">
                       {inv.target_site ? (
-                        <span className="font-semibold text-slate-800">{inv.target_site}</span>
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-semibold text-slate-800">{inv.target_site}</span>
+                          {(() => {
+                            const cm = getSiteConfidenceMeta(
+                              inv.site_match_confidence,
+                              inv.site_match_method
+                            );
+                            return cm ? (
+                              <span
+                                title={cm.tooltip}
+                                className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${cm.badgeClass}`}
+                              >
+                                {cm.label}
+                              </span>
+                            ) : null;
+                          })()}
+                        </div>
                       ) : (
                         <span className="text-amber-700 font-semibold">Do wyboru</span>
                       )}
@@ -314,6 +334,24 @@ export default function BiuroInvoicesPanel({
 
                     <td className="p-3.5 text-right" onClick={(e) => e.stopPropagation()}>
                       <div className="inline-flex items-center gap-1.5 flex-wrap justify-end">
+                        {inv.source_file?.storage_path && !inv.source_file.deleted_at && onOpenOriginal && (
+                          <button
+                            type="button"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              onOpenOriginal({
+                                storagePath: inv.source_file!.storage_path,
+                                fileName: inv.source_file!.file_name,
+                                mimeType: inv.source_file!.mime_type,
+                                title: `Faktura ${inv.invoice_number}`,
+                              });
+                            }}
+                            className="px-2.5 py-1 bg-white hover:bg-blue-50 border border-blue-200 rounded-lg text-[11px] font-bold text-blue-700 cursor-pointer transition"
+                            title="Podgląd oryginalnego pliku"
+                          >
+                            👁️ Oryginał
+                          </button>
+                        )}
                         {(isWaitingForWz || needsClass) && onGoToUpload && (
                           <button
                             type="button"

@@ -5,6 +5,7 @@ import React from 'react';
 import type { SavedInvoiceRecord } from './BiuroInvoicesPanel';
 import InvoiceReconciliationCard from './InvoiceReconciliationCard';
 import { isDirectNoWzInvoice } from '@/lib/biuro/document-labels';
+import type { OriginalViewerTarget } from './BiuroOriginalViewer';
 
 interface SiteOption {
   id: string;
@@ -20,6 +21,7 @@ interface Props {
   onClose: () => void;
   onUpdated: () => void;
   onDelete: (id: string) => void;
+  onOpenOriginal?: (target: OriginalViewerTarget) => void;
 }
 
 export default function BiuroInvoiceModal({
@@ -30,7 +32,9 @@ export default function BiuroInvoiceModal({
   onClose,
   onUpdated,
   onDelete,
+  onOpenOriginal,
 }: Props) {
+  const sourceFile = invoice.source_file;
   return (
     <div
       className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
@@ -85,6 +89,29 @@ export default function BiuroInvoiceModal({
           </div>
 
           <div className="flex items-center gap-4">
+            {sourceFile?.storage_path && onOpenOriginal && (
+              sourceFile.deleted_at ? (
+                <span className="px-3 py-1.5 rounded-xl bg-slate-100 border border-slate-200 text-[11px] font-semibold text-slate-400">
+                  Skany usunięto po 60 dniach
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() =>
+                    onOpenOriginal({
+                      storagePath: sourceFile.storage_path,
+                      fileName: sourceFile.file_name,
+                      mimeType: sourceFile.mime_type,
+                      title: `Faktura ${invoice.invoice_number}`,
+                    })
+                  }
+                  className="px-3.5 py-2 rounded-xl bg-white hover:bg-blue-50 border border-blue-200 text-xs font-bold text-blue-700 shadow-xs cursor-pointer inline-flex items-center gap-1.5"
+                >
+                  <span>👁️</span>
+                  <span>Podgląd oryginału</span>
+                </button>
+              )
+            )}
             <div className="text-right font-mono">
               <div className="text-base font-black text-slate-900">
                 {(invoice.total_net_ksef || 0).toFixed(2)} zł{' '}

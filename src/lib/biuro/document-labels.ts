@@ -149,3 +149,60 @@ export function getInvoiceStatusMeta(
       };
   }
 }
+
+export function getSiteConfidenceMeta(
+  confidence?: number,
+  method?: string,
+  resolutionSource?: string
+): { label: string; badgeClass: string; tooltip: string } | null {
+  if (confidence === undefined || confidence === null) {
+    if (resolutionSource === 'MANUAL' || resolutionSource === 'DRIVER_VOICE_ANCHOR') {
+      return {
+        label: '100%',
+        badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+        tooltip: 'Pewne przypisanie (ręczne lub z nagrania kierowcy)',
+      };
+    }
+    return null;
+  }
+
+  if (confidence <= 0) return null;
+
+  if (confidence >= 90) {
+    return {
+      label: `${Math.round(confidence)}%`,
+      badgeClass: 'bg-emerald-50 text-emerald-700 border-emerald-200',
+      tooltip:
+        resolutionSource === 'MANUAL'
+          ? 'Przypisano ręcznie'
+          : resolutionSource === 'DRIVER_VOICE_ANCHOR'
+          ? 'Potwierdzono z nagrania kierowcy'
+          : 'Dokładne dopasowanie nazwy budowy',
+    };
+  }
+
+  if (confidence >= 75) {
+    const suffix = method === 'ALIAS' ? 'Alias' : 'Odmiana';
+    return {
+      label: `${Math.round(confidence)}% · ${suffix}`,
+      badgeClass: 'bg-sky-50 text-sky-700 border-sky-200',
+      tooltip:
+        method === 'ALIAS'
+          ? 'Dopasowano na podstawie zapamiętanego aliasu budowy'
+          : 'Dopasowano przez polską odmianę lub przedrostek nazwy',
+    };
+  }
+
+  const reason =
+    method === 'REPEATER'
+      ? 'Odzyskano w II przebiegu przez SiteRepeaterAgent — warto zweryfikować oryginał'
+      : method === 'AMBIGUOUS'
+      ? 'Niejednoznaczna nazwa budowy — wymaga wskazania z listy'
+      : 'Dopasowano z literówki OCR — warto sprawdzić oryginał';
+
+  return {
+    label: `${Math.round(confidence)}% · Warto sprawdzić`,
+    badgeClass: 'bg-amber-50 text-amber-800 border-amber-300',
+    tooltip: reason,
+  };
+}

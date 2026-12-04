@@ -169,7 +169,7 @@ ZASADY EKSTRAKCJI:
 - Odczytaj wszystkie pozycje tabeli materiałowej dla każdego dokumentu.
 - Liczby: separator dziesiętny to kropka.
 - NIP: same cyfry bez kresek.
-- target_site_hint: szukaj nazwy budowy/miejsca dostawy w polach "Komentarz", "Opis", "Budowa" lub dopiskach ręcznych (np. "RYGLICE", "Kielce", "MAGAZYN").
+- target_site_hint: szukaj nazwy budowy/miejsca dostawy oraz krótkich kodów (np. "TC") w polach "Komentarz", "Dodatkowy opis", "Treść informacji", "Uwagi", "Miejsce dostawy", "Opis", "Budowa" lub dopiskach ręcznych (np. "RYGLICE", "Kielce", "MAGAZYN", "TC").
 - invoice_category: "MATERIAL_PURCHASE" (materiały/towary) lub "SUBCONTRACTOR_SERVICE" (usługi/robocizna).${
       options?.vendorRulesContext
         ? `\n\nDODATKOWE REGUŁY DOSTAWCÓW OD BIURA:\n${options.vendorRulesContext}`

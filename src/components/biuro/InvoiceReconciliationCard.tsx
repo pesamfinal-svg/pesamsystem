@@ -3,7 +3,7 @@
 
 import React, { useState } from 'react';
 import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
-import { getDocumentNatureMeta, getInvoiceStatusMeta } from '@/lib/biuro/document-labels';
+import { getDocumentNatureMeta, getInvoiceStatusMeta, getSiteConfidenceMeta } from '@/lib/biuro/document-labels';
 
 interface SiteOption {
   id: string;
@@ -186,8 +186,22 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
             <span>Data: {result.invoice_date}</span>
             {result.ksef_id && <span>KSeF: {result.ksef_id}</span>}
             {approvedSiteName && (
-              <span className="px-2 py-0.5 bg-white/80 rounded border border-emerald-300 font-bold text-emerald-900">
-                📍 Budowa: {approvedSiteName}
+              <span className="px-2 py-0.5 bg-white/80 rounded border border-emerald-300 font-bold text-emerald-900 inline-flex items-center gap-1.5">
+                <span>📍 Budowa: {approvedSiteName}</span>
+                {(() => {
+                  const cm = getSiteConfidenceMeta(
+                    result.site_match_confidence,
+                    result.site_match_method
+                  );
+                  return cm ? (
+                    <span
+                      title={cm.tooltip}
+                      className={`px-1.5 py-0.2 rounded-full text-[10px] font-bold border ${cm.badgeClass}`}
+                    >
+                      {cm.label}
+                    </span>
+                  ) : null;
+                })()}
               </span>
             )}
           </div>

@@ -6,8 +6,11 @@ import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
+import { cleanupExpiredBiuroOriginals } from '@/lib/biuro/storage-cleanup';
 import { rollbackInvoiceAllocationsFromDeliveries } from '@/lib/biuro/normalization/delivery-allocations';
 import { VendorMemoryAgent } from '@/lib/biuro/normalization/vendor-memory.agent';
+import { saveSiteAliasIfSpecific } from '@/lib/biuro/site-aliases';
+import type { SiteRecord } from '@/lib/biuro/site-matcher';
 import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
 
@@ -15,6 +18,7 @@ export const runtime = 'nodejs';
 
 export async function POST() {
   try {
+    void cleanupExpiredBiuroOriginals().catch(() => {});
     const updated = await reconcilePendingInvoicesForVendor();
     return NextResponse.json({ success: true, updated });
   } catch (err: any) {
@@ -207,7 +211,31 @@ export async function PATCH(req: Request) {
       if (target_site !== undefined) updates.target_site = target_site ?? 'Nie przypisano';
     }
 
+    if (updates.target_site_id) {
+      updates.site_match_status = 'MATCHED';
+      updates.site_match_confidence = 100;
+      updates.site_match_method = 'MANUAL';
+    }
+
     await invRef.set(updates, { merge: true });
+
+    if (updates.target_site_id && existingData?.target_site_hint) {
+      try {
+        const sitesSnap = await adminDb.collection('sites').get();
+        const activeSites: SiteRecord[] = sitesSnap.docs.map(d => ({
+          id: d.id,
+          ...(d.data() as any),
+        }));
+        await saveSiteAliasIfSpecific(
+          existingData.target_site_hint,
+          updates.target_site_id,
+          updates.target_site || existingData.target_site || '',
+          activeSites
+        );
+      } catch (aliasErr) {
+        console.warn('[API /api/biuro/reconciled-invoices PATCH] Site alias save warning:', aliasErr);
+      }
+    }
 
     let savedDirectVendorRule = false;
     if (remember_vendor_as_direct && (approve_direct_invoice || mark_as_direct_exception)) {

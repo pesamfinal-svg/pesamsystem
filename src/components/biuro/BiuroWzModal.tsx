@@ -3,7 +3,8 @@
 
 import React from 'react';
 import type { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
-import { getDocumentNatureMeta } from '@/lib/biuro/document-labels';
+import { getDocumentNatureMeta, getSiteConfidenceMeta } from '@/lib/biuro/document-labels';
+import type { OriginalViewerTarget } from './BiuroOriginalViewer';
 
 interface SiteOption {
   id: string;
@@ -19,6 +20,7 @@ interface Props {
   onApproveQuick: (reconciliationId: string) => void;
   onDelete: (reconciliationId: string) => void;
   onOpenInvoice: (invoiceNo: string, fromWzId: string) => void;
+  onOpenOriginal?: (target: OriginalViewerTarget) => void;
 }
 
 export default function BiuroWzModal({
@@ -29,8 +31,15 @@ export default function BiuroWzModal({
   onApproveQuick,
   onDelete,
   onOpenInvoice,
+  onOpenOriginal,
 }: Props) {
   const hasSite = Boolean(delivery.parties.target_site_id);
+  const confidenceMeta = getSiteConfidenceMeta(
+    delivery.parties.site_match_confidence,
+    delivery.parties.site_match_method,
+    delivery.parties.site_resolution_source
+  );
+  const sourceFile = delivery.metadata.source_file;
   const hasAudio = Boolean(
     delivery.driver_audit?.is_physically_confirmed || delivery.driver_audit?.driver_audio_text
   );
@@ -110,8 +119,18 @@ export default function BiuroWzModal({
               </div>
               <div className="text-xs text-slate-700 mt-0.5 space-y-0.5">
                 {hasSite ? (
-                  <div>
-                    Budowa: <b className="text-slate-900">{delivery.parties.target_site}</b>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span>
+                      Budowa: <b className="text-slate-900">{delivery.parties.target_site}</b>
+                    </span>
+                    {confidenceMeta && (
+                      <span
+                        title={confidenceMeta.tooltip}
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${confidenceMeta.badgeClass}`}
+                      >
+                        {confidenceMeta.label}
+                      </span>
+                    )}
                   </div>
                 ) : (
                   <span className="text-amber-900 font-semibold">
@@ -130,6 +149,33 @@ export default function BiuroWzModal({
                 )}
               </div>
             </div>
+
+            {sourceFile?.storage_path && onOpenOriginal && (
+              <div className="flex items-center justify-center shrink-0">
+                {sourceFile.deleted_at ? (
+                  <span className="px-3 py-1.5 rounded-xl bg-slate-100 border border-slate-200 text-[11px] font-semibold text-slate-400">
+                    Skany usunięto po 60 dniach
+                  </span>
+                ) : (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      onOpenOriginal({
+                        storagePath: sourceFile.storage_path,
+                        fileName: sourceFile.file_name,
+                        mimeType: sourceFile.mime_type,
+                        title: `WZ ${delivery.metadata.source_wz_id}`,
+                      })
+                    }
+                    className="px-3.5 py-2 rounded-xl bg-white hover:bg-blue-50 border border-blue-200 text-xs font-bold text-blue-700 shadow-xs cursor-pointer inline-flex items-center gap-1.5"
+                  >
+                    <span>👁️</span>
+                    <span>Podgląd oryginału</span>
+                  </button>
+                )}
+              </div>
+            )}
+
             <select
               value={delivery.parties.target_site_id || ''}
               onChange={(e) => onChangeSite(delivery.reconciliation_id, e.target.value)}

@@ -187,4 +187,63 @@ const { isDeliveryCompatibleWithInvoiceSite, scoreProductNameMatch } = reconcile
   console.log('✓ Test 3 (3-stronicowe scalanie z total_net: 0 na stronie QR) OK');
 }
 
+// 4. Test Części O: matchSiteFromHint (odmiany, przedrostki, literówki, krótkie kody AMBIGUOUS, aliasy)
+{
+  const siteMatcher = loadTsModule('src/lib/biuro/site-matcher.ts');
+  const { matchSiteFromHint } = siteMatcher;
+
+  const sites = [
+    { id: 'SITE_MAG', name: 'MAGAZYN' },
+    { id: 'SITE_TUCHOW', name: 'CZP TUCHÓW' },
+    { id: 'SITE_RYG', name: 'SIM RYGLICE' },
+    { id: 'SITE_TC_1', name: 'TC DĘBICA H400 ŚCIANA' },
+    { id: 'SITE_TC_2', name: 'TC DĘBICA H200 DACH' },
+  ];
+
+  const magExact = matchSiteFromHint('MAGAZYN', sites);
+  assert.equal(magExact.status, 'MATCHED');
+  assert.equal(magExact.matchedSiteName, 'MAGAZYN');
+  assert.equal(magExact.confidence, 100);
+
+  const magPrep = matchSiteFromHint('na Magazyn', sites);
+  assert.equal(magPrep.status, 'MATCHED');
+  assert.equal(magPrep.matchedSiteName, 'MAGAZYN');
+  assert.ok((magPrep.confidence || 0) >= 85);
+
+  const tuchowPrefix = matchSiteFromHint('Budowa Tuchów', sites);
+  assert.equal(tuchowPrefix.status, 'MATCHED');
+  assert.equal(tuchowPrefix.matchedSiteName, 'CZP TUCHÓW');
+  assert.ok((tuchowPrefix.confidence || 0) >= 85);
+
+  const tuchowInflected = matchSiteFromHint('na Tuchowa', sites);
+  assert.equal(tuchowInflected.status, 'MATCHED');
+  assert.equal(tuchowInflected.matchedSiteName, 'CZP TUCHÓW');
+  assert.ok((tuchowInflected.confidence || 0) >= 85);
+
+  const rygTypo = matchSiteFromHint('na Ryglce', sites);
+  assert.equal(rygTypo.status, 'MATCHED');
+  assert.equal(rygTypo.matchedSiteName, 'SIM RYGLICE');
+  assert.ok((rygTypo.confidence || 0) < 75, `Oczekiwano confidence < 75, otrzymano ${rygTypo.confidence}`);
+  assert.equal(rygTypo.match_method, 'FUZZY_TYPO');
+
+  const tcAmbiguous = matchSiteFromHint('TC', sites);
+  assert.equal(tcAmbiguous.status, 'AMBIGUOUS');
+  assert.equal(tcAmbiguous.candidates.length, 2);
+
+  const stomilAlias = matchSiteFromHint('STOMIL SOŁTYS', sites, [
+    {
+      id: 'STOMIL_SOLTYS',
+      raw_hint: 'STOMIL SOŁTYS',
+      canonical_hint: 'STOMIL SOLTYS',
+      target_site_id: 'SITE_TC_1',
+      target_site_name: 'TC DĘBICA H400 ŚCIANA',
+    },
+  ]);
+  assert.equal(stomilAlias.status, 'MATCHED');
+  assert.equal(stomilAlias.matchedSiteName, 'TC DĘBICA H400 ŚCIANA');
+  assert.equal(stomilAlias.match_method, 'ALIAS');
+
+  console.log('✓ Test 4 (matchSiteFromHint: MAGAZYN, odmiany, literówka Ryglce, TC AMBIGUOUS, alias STOMIL SOŁTYS) OK');
+}
+
 console.log('\nWszystkie testy verify_biuro.mjs przeszły pomyślnie.');

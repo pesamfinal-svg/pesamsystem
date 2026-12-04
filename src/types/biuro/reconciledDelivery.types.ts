@@ -96,6 +96,14 @@ export interface ReconciledDelivery {
     document_category?: 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE' | 'MIXED' | 'UNKNOWN';
     document_date?: string | null;
     processing_time_ms?: number;
+    source_file?: {
+      storage_path: string;
+      file_name: string;
+      mime_type: string;
+      uploaded_at: string;
+      expires_at: string; // uploaded_at + 60 dni
+      deleted_at?: string;
+    };
   };
   parties: {
     vendor: {
@@ -112,6 +120,8 @@ export interface ReconciledDelivery {
     site_match_status?: 'MATCHED' | 'AMBIGUOUS' | 'UNMATCHED';
     site_candidates?: Array<{ id: string; name: string; location?: string }>;
     site_resolution_source?: 'DOCUMENT' | 'DRIVER_VOICE_ANCHOR' | 'INVOICE_SETTLED' | 'MANUAL';
+    site_match_confidence?: number; // 0–100
+    site_match_method?: string;
   };
   manager_signature?: {
     is_signed: boolean;
@@ -214,6 +224,16 @@ export interface KSeFMatchResult {
   suggested_site_id?: string | null;
   suggested_site_name?: string | null;
   site_candidates?: Array<{ id: string; name: string; location?: string }>;
+  site_match_confidence?: number; // 0–100
+  site_match_method?: string;
+  source_file?: {
+    storage_path: string;
+    file_name: string;
+    mime_type: string;
+    uploaded_at: string;
+    expires_at: string; // uploaded_at + 60 dni
+    deleted_at?: string;
+  };
   billing_bucket?: 'WITH_WZ' | 'DIRECT_NO_WZ' | 'SUBCONTRACTOR' | 'NEEDS_CLASSIFICATION';
   has_vendor_wz_history?: boolean;
   manager_signature?: {

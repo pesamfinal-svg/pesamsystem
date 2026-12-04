@@ -5,6 +5,8 @@
 import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
+import { saveSiteAliasIfSpecific } from '@/lib/biuro/site-aliases';
+import type { SiteRecord } from '@/lib/biuro/site-matcher';
 
 export const runtime = 'nodejs';
 
@@ -55,6 +57,8 @@ export async function PATCH(req: Request) {
       updates['parties.target_site'] = target_site;
       updates['parties.site_match_status'] = target_site_id ? 'MATCHED' : 'UNMATCHED';
       updates['parties.site_resolution_source'] = target_site_id ? 'MANUAL' : null;
+      updates['parties.site_match_confidence'] = target_site_id ? 100 : 0;
+      updates['parties.site_match_method'] = target_site_id ? 'MANUAL' : 'UNMATCHED';
     }
     if (approve_hitl) {
       updates['metadata.status'] = 'AUTO_RECONCILED';
@@ -65,7 +69,33 @@ export async function PATCH(req: Request) {
       };
     }
 
-    await adminDb.collection('reconciled_deliveries').doc(reconciliation_id).update(updates);
+    const docRef = adminDb.collection('reconciled_deliveries').doc(reconciliation_id);
+    if (target_site_id) {
+      try {
+        const [wzSnap, sitesSnap] = await Promise.all([
+          docRef.get(),
+          adminDb.collection('sites').get(),
+        ]);
+        const wzData = wzSnap.exists ? (wzSnap.data() as ReconciledDelivery) : undefined;
+        const rawHint = wzData?.parties?.raw_site_hint;
+        if (rawHint) {
+          const activeSites: SiteRecord[] = sitesSnap.docs.map(d => ({
+            id: d.id,
+            ...(d.data() as any),
+          }));
+          await saveSiteAliasIfSpecific(
+            rawHint,
+            target_site_id,
+            target_site || wzData?.parties?.target_site || '',
+            activeSites
+          );
+        }
+      } catch (aliasErr) {
+        console.warn('[API /api/biuro/reconciled-deliveries PATCH] Site alias save warning:', aliasErr);
+      }
+    }
+
+    await docRef.update(updates);
 
     return NextResponse.json({
       success: true,

@@ -35,10 +35,14 @@ import { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDel
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
-import { adminDb } from '@/lib/firebase/admin';
+import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
-import { splitPdfIntoPageBuffers } from '@/lib/pdf/pdf-page-splitter';
-import { matchSiteFromHint, type SiteRecord } from '@/lib/biuro/site-matcher';
+import { splitPdfIntoPageBuffers, mergePdfPageBuffers } from '@/lib/pdf/pdf-page-splitter';
+import { matchSiteFromHint, type SiteAliasRule, type SiteRecord } from '@/lib/biuro/site-matcher';
+import { loadSiteAliases } from '@/lib/biuro/site-aliases';
+import { SiteRepeaterAgent } from '@/lib/biuro/ingestion/workers/site-repeater.agent';
+import { extractFullTextFromPdf } from '@/lib/pdf/pdf-fast-extractor';
+import { cleanupExpiredBiuroOriginals } from '@/lib/biuro/storage-cleanup';
 import { DeterministicMathEngine } from '@/lib/biuro/normalization/deterministic-math.engine';
 
 function resolveEffectiveTotalNet(payload: CanonicalIngestPayload): number {
@@ -69,6 +73,55 @@ interface ProcessedDocResult {
   status: string;
 }
 
+async function uploadBiuroOriginal(params: {
+  buffer: Buffer;
+  docType: string;
+  docNumber: string;
+  fileName: string;
+  mimeType: string;
+  runId: string;
+}): Promise<ReconciledDelivery['metadata']['source_file'] | undefined> {
+  try {
+    const now = new Date();
+    const yyyyMm = now.toISOString().slice(0, 7);
+    const expiresAt = new Date(now.getTime() + 60 * 24 * 60 * 60 * 1000).toISOString();
+    const prefix = params.docType === 'FAKTURA' ? 'FV' : 'WZ';
+    const cleanId = (params.docNumber || `DOC-${Date.now()}`).replace(/[^A-Za-z0-9]/g, '_');
+    const lowerName = (params.fileName || '').toLowerCase();
+    let ext = 'pdf';
+    if (params.mimeType === 'image/png' || lowerName.endsWith('.png')) ext = 'png';
+    else if (params.mimeType?.startsWith('image/') || lowerName.endsWith('.jpg') || lowerName.endsWith('.jpeg')) ext = 'jpg';
+
+    const storagePath = `biuro_originals/${yyyyMm}/${prefix}_${cleanId}.${ext}`;
+    const bucketName = process.env.STORAGE_BUCKET || 'pesam-system-81165.firebasestorage.app';
+    const effectiveMime =
+      ext === 'png' ? 'image/png' : ext === 'jpg' ? 'image/jpeg' : 'application/pdf';
+
+    await adminStorage.bucket(bucketName).file(storagePath).save(params.buffer, {
+      contentType: effectiveMime,
+      resumable: false,
+    });
+
+    return {
+      storage_path: storagePath,
+      file_name: params.fileName,
+      mime_type: effectiveMime,
+      uploaded_at: now.toISOString(),
+      expires_at: expiresAt,
+    };
+  } catch (err: any) {
+    console.warn('[uploadBiuroOriginal] Błąd zapisu oryginału do Storage:', err);
+    await BiuroLogger.log({
+      run_id: params.runId,
+      file_name: params.fileName,
+      step: 'STORAGE_UPLOAD_WARN',
+      level: 'WARN',
+      message: `Nie udało się zapisać oryginału w Storage (dokument zaksięgowano normalnie): ${err?.message || String(err)}`,
+    });
+    return undefined;
+  }
+}
+
 async function processCanonicalDocument(
   payload: CanonicalIngestPayload,
   opts: {
@@ -79,9 +132,25 @@ async function processCanonicalDocument(
     policy: BiuroMatchingPolicy;
     driverNotes: DriverNoteCandidate[];
     sites: SiteRecord[];
+    siteAliases: SiteAliasRule[];
+    usedSiteRepeater?: boolean;
+    repeaterConfidence?: number;
+    sourceFile?: ReconciledDelivery['metadata']['source_file'];
   }
 ): Promise<ProcessedDocResult> {
-  const { runId, fileNameForLog, driverNoteText, vendorRules, policy, driverNotes, sites } = opts;
+  const {
+    runId,
+    fileNameForLog,
+    driverNoteText,
+    vendorRules,
+    policy,
+    driverNotes,
+    sites,
+    siteAliases,
+    usedSiteRepeater,
+    repeaterConfidence,
+    sourceFile,
+  } = opts;
   let reconciledDelivery: ReconciledDelivery | null = null;
   let invoiceReconciliation: KSeFMatchResult | null = null;
 
@@ -100,7 +169,14 @@ async function processCanonicalDocument(
         ? 'SUBCONTRACTOR_SERVICE'
         : payload.document.invoice_category || 'MATERIAL_PURCHASE';
 
-    const siteMatch = matchSiteFromHint(payload.document.target_site_hint, sites);
+    const siteMatch = matchSiteFromHint(payload.document.target_site_hint, sites, siteAliases);
+    let siteMatchConfidence = siteMatch.confidence ?? 0;
+    let siteMatchMethod: string = siteMatch.match_method ?? 'UNMATCHED';
+    if (usedSiteRepeater && siteMatch.status === 'MATCHED') {
+      const repPct = Math.round((repeaterConfidence ?? 0.7) * 100);
+      siteMatchConfidence = Math.min(siteMatchConfidence, repPct);
+      siteMatchMethod = 'REPEATER';
+    }
     const invDocRef = adminDb.collection('reconciled_invoices').doc(cleanInvId);
     let existingManagerSig: KSeFMatchResult['manager_signature'] | undefined;
     try {
@@ -150,6 +226,9 @@ async function processCanonicalDocument(
         suggested_site_id: siteMatch.matchedSiteId,
         suggested_site_name: siteMatch.matchedSiteId ? siteMatch.matchedSiteName : null,
         site_candidates: siteMatch.candidates,
+        site_match_confidence: siteMatchConfidence,
+        site_match_method: siteMatchMethod,
+        ...(sourceFile ? { source_file: sourceFile } : {}),
         manager_signature: existingManagerSig ?? { is_signed: false },
       };
 
@@ -225,6 +304,11 @@ async function processCanonicalDocument(
       invoiceReconciliation.suggested_site_id = siteMatch.matchedSiteId;
       invoiceReconciliation.suggested_site_name = siteMatch.matchedSiteId ? siteMatch.matchedSiteName : null;
       invoiceReconciliation.site_candidates = siteMatch.candidates;
+      invoiceReconciliation.site_match_confidence = siteMatchConfidence;
+      invoiceReconciliation.site_match_method = siteMatchMethod;
+      if (sourceFile) {
+        invoiceReconciliation.source_file = sourceFile;
+      }
       invoiceReconciliation.manager_signature = existingManagerSig ?? { is_signed: false };
       if (
         !invoiceReconciliation.target_site_id &&
@@ -288,6 +372,10 @@ async function processCanonicalDocument(
         } : undefined,
         policy,
         persistToFirestore: true,
+        siteAliases,
+        usedSiteRepeater,
+        repeaterConfidence,
+        sourceFile,
       });
 
       await BiuroLogger.log({
@@ -344,6 +432,8 @@ export async function POST(req: Request) {
   const runStart = performance.now();
   let fileNameForLog = 'nieznany_plik';
 
+  void cleanupExpiredBiuroOriginals().catch(() => {});
+
   try {
     let finalPayload: CanonicalIngestPayload;
     let extraPayloads: CanonicalIngestPayload[] = [];
@@ -352,6 +442,10 @@ export async function POST(req: Request) {
     let gatekeeperVerdict: any = null;
     let fileHash: string | null = null;
     let fileSize = 0;
+    let originalFileBuffer: Buffer | null = null;
+    let originalMimeType = '';
+    const docSourceBuffers = new Map<CanonicalIngestPayload, Buffer>();
+    const docPageBuffers = new Map<CanonicalIngestPayload, Buffer[]>();
 
     let vendorRules: VendorNaturalRule[] = [];
     try {
@@ -407,6 +501,8 @@ export async function POST(req: Request) {
       const forceReprocess = formData.get('force') === 'true';
       const arrayBuffer = await file.arrayBuffer();
       const buffer = Buffer.from(arrayBuffer);
+      originalFileBuffer = buffer;
+      originalMimeType = mimeType;
       fileSize = buffer.length;
       fileHash = crypto.createHash('sha256').update(buffer).digest('hex');
 
@@ -539,7 +635,8 @@ export async function POST(req: Request) {
         const mergedDocs: CanonicalIngestPayload[] = [];
         const byDocKey = new Map<string, CanonicalIngestPayload>();
 
-        for (const pr of pageResults) {
+        for (let pIdx = 0; pIdx < pageResults.length; pIdx++) {
+          const pr = pageResults[pIdx];
           const doc = pr.payload;
           const docNo = (doc.document?.number || '').trim().toUpperCase();
           const docType = doc.document?.type || 'WZ';
@@ -566,6 +663,9 @@ export async function POST(req: Request) {
           }
 
           if (targetDoc) {
+            const arr = docPageBuffers.get(targetDoc) || [];
+            if (pageBuffers[pIdx]) arr.push(pageBuffers[pIdx]);
+            docPageBuffers.set(targetDoc, arr);
             const offset = targetDoc.items.length;
             if (hasItems) {
               targetDoc.items.push(
@@ -631,11 +731,19 @@ export async function POST(req: Request) {
             };
             if (key) byDocKey.set(key, cloned);
             mergedDocs.push(cloned);
+            if (pageBuffers[pIdx]) {
+              docSourceBuffers.set(cloned, pageBuffers[pIdx]);
+              docPageBuffers.set(cloned, [pageBuffers[pIdx]]);
+            }
           }
         }
 
         if (mergedDocs.length === 0 && pageResults.length > 0) {
           mergedDocs.push(pageResults[0].payload);
+          if (pageBuffers[0]) {
+            docSourceBuffers.set(pageResults[0].payload, pageBuffers[0]);
+            docPageBuffers.set(pageResults[0].payload, [pageBuffers[0]]);
+          }
         }
 
         // Walidacja kwotowa GatekeeperAgent dopiero po scaleniu stron dokumentu
@@ -726,12 +834,93 @@ export async function POST(req: Request) {
       // ignore
     }
 
+    const siteAliases = await loadSiteAliases();
+
     const allPayloads = [finalPayload, ...extraPayloads];
     const processedResults: ProcessedDocResult[] = [];
 
     for (let docIdx = 0; docIdx < allPayloads.length; docIdx++) {
       const docPayload = allPayloads[docIdx];
       try {
+        const currentHint = (docPayload.document?.target_site_hint || '').trim();
+        const missingSiteHint = !currentHint || currentHint.toUpperCase() === 'NIE PRZYPISANO';
+        let usedSiteRepeater = false;
+        let repeaterConfidence = 0;
+        const docBuf = docSourceBuffers.get(docPayload) || originalFileBuffer || undefined;
+
+        if (missingSiteHint) {
+          let extractedText: string | undefined;
+          if (routeDecision?.sourceType === 'KSEF_JSON' || !docBuf) {
+            extractedText = JSON.stringify({
+              document: docPayload.document,
+              meta: docPayload.meta,
+            });
+          } else if (routeDecision?.sourceType === 'PDF_DIGITAL') {
+            try {
+              const txt = await extractFullTextFromPdf(docBuf);
+              if (txt.fullText?.trim()) extractedText = txt.fullText;
+            } catch {
+              // fallback do bufora poniżej
+            }
+          }
+
+          const repRes = await SiteRepeaterAgent.findSiteHint({
+            buffer: extractedText ? undefined : docBuf,
+            mimeType: originalMimeType || 'application/pdf',
+            extractedText,
+            documentNumber: docPayload.document?.number || null,
+            documentType: docPayload.document?.type || 'WZ',
+            activeSites: sitesList,
+            siteAliases,
+          });
+
+          if (repRes.found && repRes.target_site_hint) {
+            docPayload.document.target_site_hint = repRes.target_site_hint;
+            usedSiteRepeater = true;
+            repeaterConfidence = repRes.confidence;
+            await BiuroLogger.log({
+              run_id: runId,
+              file_name: fileNameForLog,
+              step: 'SITE_REPEATER',
+              level: 'SUCCESS',
+              message: `SiteRepeaterAgent odzyskał budowę dla ${docPayload.document?.number || `#${docIdx + 1}`}: "${repRes.target_site_hint}" (${Math.round(repRes.confidence * 100)}%)`,
+              details: repRes.evidence || undefined,
+            });
+          } else {
+            await BiuroLogger.log({
+              run_id: runId,
+              file_name: fileNameForLog,
+              step: 'SITE_REPEATER',
+              level: 'INFO',
+              message: `SiteRepeaterAgent: brak dopisku budowy na dokumencie ${docPayload.document?.number || `#${docIdx + 1}`}.`,
+            });
+          }
+        }
+
+        let sourceFile: ReconciledDelivery['metadata']['source_file'] | undefined;
+        if (originalFileBuffer) {
+          const isInvoice = docPayload.document?.type === 'FAKTURA';
+          let uploadBuf = originalFileBuffer;
+          if (!isInvoice) {
+            const pagesForDoc = docPageBuffers.get(docPayload);
+            if (pagesForDoc && pagesForDoc.length > 1) {
+              uploadBuf = await mergePdfPageBuffers(pagesForDoc);
+            } else if (pagesForDoc && pagesForDoc.length === 1) {
+              uploadBuf = pagesForDoc[0];
+            } else if (docBuf) {
+              uploadBuf = docBuf;
+            }
+          }
+          sourceFile = await uploadBiuroOriginal({
+            buffer: uploadBuf,
+            docType: docPayload.document?.type || 'WZ',
+            docNumber: docPayload.document?.number || `DOC-${docIdx + 1}`,
+            fileName: fileNameForLog,
+            mimeType: originalMimeType || 'application/pdf',
+            runId,
+          });
+        }
+
         const res = await processCanonicalDocument(docPayload, {
           runId,
           fileNameForLog,
@@ -740,6 +929,10 @@ export async function POST(req: Request) {
           policy,
           driverNotes,
           sites: sitesList,
+          siteAliases,
+          usedSiteRepeater,
+          repeaterConfidence,
+          sourceFile,
         });
         processedResults.push(res);
       } catch (docErr: any) {

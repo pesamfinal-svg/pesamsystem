@@ -20,7 +20,13 @@ import { VoiceAnchorMatcher } from './voice-anchor.matcher';
 import { DualUnitEngine } from './dual-unit.engine';
 import { DeterministicMathEngine } from './deterministic-math.engine';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
-import { matchSiteFromHint, type SiteMatchResult, type SiteRecord } from '@/lib/biuro/site-matcher';
+import {
+  matchSiteFromHint,
+  type SiteAliasRule,
+  type SiteMatchResult,
+  type SiteRecord,
+} from '@/lib/biuro/site-matcher';
+import { loadSiteAliases } from '@/lib/biuro/site-aliases';
 
 export interface Module2ExecutionParams {
   canonicalPayload: CanonicalIngestPayload;
@@ -31,6 +37,10 @@ export interface Module2ExecutionParams {
   };
   policy?: BiuroMatchingPolicy;
   persistToFirestore?: boolean;
+  siteAliases?: SiteAliasRule[];
+  usedSiteRepeater?: boolean;
+  repeaterConfidence?: number;
+  sourceFile?: ReconciledDelivery['metadata']['source_file'];
 }
 
 export class Module2Orchestrator {
@@ -70,25 +80,35 @@ export class Module2Orchestrator {
       console.warn('[Module2Orchestrator] Sites lookup warning:', err);
     }
 
-    const siteMatch: SiteMatchResult = matchSiteFromHint(rawSiteHint, activeSites);
+    const siteAliases = params.siteAliases ?? (await loadSiteAliases());
+
+    const siteMatch: SiteMatchResult = matchSiteFromHint(rawSiteHint, activeSites, siteAliases);
     let matchedSiteId = siteMatch.matchedSiteId;
     let targetSite = siteMatch.matchedSiteName;
     let resolvedSiteStatus = siteMatch.status;
     let resolvedCandidates = siteMatch.candidates;
     let siteResolutionSource: ReconciledDelivery['parties']['site_resolution_source'] =
       siteMatch.status === 'MATCHED' ? 'DOCUMENT' : undefined;
+    let siteMatchConfidence = siteMatch.confidence ?? 0;
+    let siteMatchMethod: string = siteMatch.match_method ?? 'UNMATCHED';
+
+    if (params.usedSiteRepeater && siteMatch.status === 'MATCHED') {
+      const repPct = Math.round((params.repeaterConfidence ?? 0.7) * 100);
+      siteMatchConfidence = Math.min(siteMatchConfidence, repPct);
+      siteMatchMethod = 'REPEATER';
+    }
 
     if (siteMatch.status !== 'MATCHED' && driverAudioNote?.text) {
       const parsedVoice = VoiceAnchorMatcher.parseDeclaration(driverAudioNote.text);
       if (parsedVoice.siteHint) {
         let voiceSiteMatch: SiteMatchResult | null = null;
         if (siteMatch.status === 'AMBIGUOUS' && siteMatch.candidates.length > 0) {
-          voiceSiteMatch = matchSiteFromHint(parsedVoice.siteHint, siteMatch.candidates);
+          voiceSiteMatch = matchSiteFromHint(parsedVoice.siteHint, siteMatch.candidates, siteAliases);
           if (voiceSiteMatch.status !== 'MATCHED') {
-            voiceSiteMatch = matchSiteFromHint(parsedVoice.siteHint, activeSites);
+            voiceSiteMatch = matchSiteFromHint(parsedVoice.siteHint, activeSites, siteAliases);
           }
         } else {
-          voiceSiteMatch = matchSiteFromHint(parsedVoice.siteHint, activeSites);
+          voiceSiteMatch = matchSiteFromHint(parsedVoice.siteHint, activeSites, siteAliases);
         }
 
         if (voiceSiteMatch && voiceSiteMatch.status === 'MATCHED') {
@@ -97,6 +117,8 @@ export class Module2Orchestrator {
           resolvedSiteStatus = 'MATCHED';
           resolvedCandidates = voiceSiteMatch.candidates;
           siteResolutionSource = 'DRIVER_VOICE_ANCHOR';
+          siteMatchConfidence = 100;
+          siteMatchMethod = 'DRIVER_VOICE_ANCHOR';
         }
       }
     }
@@ -231,6 +253,7 @@ export class Module2Orchestrator {
         document_category: canonicalPayload.document?.invoice_category || 'MATERIAL_PURCHASE',
         document_date: canonicalPayload.document?.issue_date || null,
         processing_time_ms: executionTimeMs,
+        ...(params.sourceFile ? { source_file: params.sourceFile } : {}),
       },
       parties: {
         vendor: {
@@ -243,10 +266,12 @@ export class Module2Orchestrator {
         },
         target_site: targetSite,
         target_site_id: matchedSiteId,
-        raw_site_hint: siteMatch.rawSiteHint,
+        raw_site_hint: siteMatch.rawSiteHint || rawSiteHint || null,
         site_match_status: resolvedSiteStatus,
         site_candidates: resolvedCandidates,
         ...(siteResolutionSource ? { site_resolution_source: siteResolutionSource } : {}),
+        site_match_confidence: siteMatchConfidence,
+        site_match_method: siteMatchMethod,
       },
       manager_signature: {
         is_signed: false,

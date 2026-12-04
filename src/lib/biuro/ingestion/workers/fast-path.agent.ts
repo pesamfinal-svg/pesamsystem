@@ -43,7 +43,7 @@ WAŻNE ZASADY PARSOWANIA TABELI:
 - Wyciągnij WSZYSTKIE pozycje tabeli. Zwróć szczególną uwagę na sumę nagłówka dokumentu (Suma netto i brutto na dole). Suma wartości netto wszystkich pozycji MUSI być równa sumie netto dokumentu!
 - NIP: same cyfry bez kresek (np. "8722410651").
 - Liczby: separator dziesiętny to kropka.
-- target_site_hint: szukaj w polach "Opis", "Budowa", "Miejsce dostawy", "Plac budowy" (np. "Kielce Przychodnia").
+- target_site_hint: szukaj w polach "Komentarz", "Dodatkowy opis", "Treść informacji", "Uwagi", "Opis", "Budowa", "Miejsce dostawy", "Plac budowy" (np. "MAGAZYN", "TUCHÓW", "RYGLICE", "TC", "Kielce Przychodnia").
 - is_continuation: ustaw true, jeśli strona NIE zaczyna nowego dokumentu (brak własnego nagłówka i numeru nowego dokumentu), lecz jest dalszą częścią tabeli pozycji, podsumowaniem „Razem” lub podpisami z poprzedniej strony. Jeśli na stronie nie ma nazwy sprzedawcy/nabywcy, zwróć null/pusty ciąg (NIE zgaduj nazwy firmy).
 - Jeśli dokument jest FAKTURĄ lub WZ:
   * invoice_category: sklasyfikuj jako "MATERIAL_PURCHASE" (zakup/wydanie materiałów lub towarów budowlanych, np. płyty, profile, papa, wkręty, beton) LUB "SUBCONTRACTOR_SERVICE" (usługa podwykonawcy, robocizna, montaż, instalacje, prace ziemne, najem sprzętu/rusztowań, transport — bez fizycznych pozycji materiałowych).
