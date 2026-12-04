@@ -7,11 +7,13 @@ import { adminDb } from '@/lib/firebase/admin';
 import { KSeFReconciler, DriverNoteCandidate } from './ksef-reconciler';
 import {
   applyInvoiceAllocationsToDeliveries,
+  resolveInvoiceSiteForAllocation,
   rollbackInvoiceAllocationsFromDeliveries,
 } from './delivery-allocations';
 import { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
+import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 
 export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Promise<number> {
@@ -31,6 +33,7 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
     return (
       status === 'PARTIAL_MATCH' ||
       status === 'MISSING_WZ_ITEMS' ||
+      data.billing_bucket === 'NEEDS_CLASSIFICATION' ||
       (status === 'PRICE_DISCREPANCY' && (hasUnmatchedItems || !data.target_site)) ||
       (!data.target_site && status === 'FULLY_MATCHED')
     );
@@ -57,12 +60,28 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
     // ignore
   }
 
+  let vendorRules: VendorNaturalRule[] = [];
+  try {
+    const vrSnap = await adminDb.collection('biuro_vendor_rules').limit(50).get();
+    vendorRules = vrSnap.docs
+      .map(d => ({ id: d.id, ...(d.data() as Omit<VendorNaturalRule, 'id'>) }))
+      .filter(r => r.is_active !== false);
+  } catch {
+    vendorRules = [];
+  }
+
   let updatedCount = 0;
 
   for (const invDoc of pendingDocs) {
     const prev = invDoc.data() as KSeFMatchResult;
     const nip = (prev.vendor_nip || '').replace(/\D/g, '');
     if (!nip) continue;
+
+    const sellerUpper = (prev.vendor_name || '').toUpperCase();
+    const matchedVendorRule = vendorRules.find(r =>
+      (r.vendor_nip && r.vendor_nip.replace(/\D/g, '') === nip) ||
+      (r.vendor_name_pattern && sellerUpper.includes(r.vendor_name_pattern.toUpperCase()))
+    );
 
     // Cofnij stare alokacje tej faktury z dokumentów WZ przed ponownym przeliczeniem
     const prevDeliveryIds = Array.from(
@@ -111,13 +130,25 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
       deliveries: openDeliveries,
       driverNotes,
       policy,
+      vendorRuleMode: matchedVendorRule?.wz_mode,
       vendorAliases,
+      hasVendorWzHistory: openDeliveries.length > 0,
     });
     newResult.invoice_category = prev.invoice_category || 'MATERIAL_PURCHASE';
     newResult.site_match_status = prev.site_match_status;
     newResult.suggested_site_id = prev.suggested_site_id;
     newResult.suggested_site_name = prev.suggested_site_name;
     newResult.site_candidates = prev.site_candidates;
+    newResult.manager_signature = prev.manager_signature ?? { is_signed: false };
+    if (
+      !newResult.target_site_id &&
+      newResult.site_match_status === 'MATCHED' &&
+      newResult.suggested_site_id &&
+      newResult.suggested_site_name
+    ) {
+      newResult.target_site_id = newResult.suggested_site_id;
+      newResult.target_site = newResult.suggested_site_name;
+    }
 
     await adminDb.collection('reconciled_invoices').doc(invDoc.id).set({
       ...newResult,
@@ -125,7 +156,12 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
     });
     updatedCount++;
 
-    await applyInvoiceAllocationsToDeliveries(prev.invoice_number, newResult.item_matches);
+    const resolvedInvoiceSite = resolveInvoiceSiteForAllocation(newResult);
+    await applyInvoiceAllocationsToDeliveries(
+      prev.invoice_number,
+      newResult.item_matches,
+      resolvedInvoiceSite
+    );
 
     if (newResult.overall_status !== prev.overall_status) {
       await BiuroLogger.log({

@@ -108,15 +108,25 @@ export default function BiuroWzModal({
               <div className="text-[11px] font-bold uppercase tracking-wide text-slate-500">
                 Przypisana budowa (PESAM)
               </div>
-              <div className="text-xs text-slate-700 mt-0.5">
+              <div className="text-xs text-slate-700 mt-0.5 space-y-0.5">
                 {hasSite ? (
-                  <>
+                  <div>
                     Budowa: <b className="text-slate-900">{delivery.parties.target_site}</b>
-                  </>
+                  </div>
                 ) : (
                   <span className="text-amber-900 font-semibold">
                     Wymaga wskazania budowy (na WZ wykryto: {delivery.parties.target_site || 'brak dopisku'})
                   </span>
+                )}
+                {delivery.parties.site_resolution_source === 'DRIVER_VOICE_ANCHOR' && (
+                  <div className="text-[11px] font-semibold text-blue-700">
+                    Przypisano z nagrania kierowcy
+                  </div>
+                )}
+                {delivery.parties.site_resolution_source === 'INVOICE_SETTLED' && (
+                  <div className="text-[11px] font-semibold text-sky-700">
+                    Przypisano z rozliczonej faktury
+                  </div>
                 )}
               </div>
             </div>
@@ -130,11 +140,22 @@ export default function BiuroWzModal({
                   ? `${delivery.parties.target_site} (Wykryto)`
                   : '-- Wybierz budowę --'}
               </option>
-              {sites.map((site) => (
-                <option key={site.id} value={site.id}>
-                  {site.name} {site.location ? `(${site.location})` : ''}
-                </option>
-              ))}
+              {delivery.parties.site_candidates && delivery.parties.site_candidates.length > 0 && (
+                <optgroup label="Pasujące z dokumentu">
+                  {delivery.parties.site_candidates.map((cand) => (
+                    <option key={`cand-${cand.id}`} value={cand.id}>
+                      ⭐ {cand.name} {cand.location ? `(${cand.location})` : ''}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              <optgroup label="Wszystkie budowy PESAM">
+                {sites.map((site) => (
+                  <option key={site.id} value={site.id}>
+                    {site.name} {site.location ? `(${site.location})` : ''}
+                  </option>
+                ))}
+              </optgroup>
             </select>
           </div>
 

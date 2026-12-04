@@ -73,9 +73,42 @@ function recomputeDeliveryBillingState(
   };
 }
 
+export interface ResolvedInvoiceSite {
+  siteId: string;
+  siteName: string;
+  siteCandidateIds?: string[];
+}
+
+export function resolveInvoiceSiteForAllocation(
+  invoice: KSeFMatchResult | null | undefined
+): ResolvedInvoiceSite | null {
+  if (!invoice) return null;
+  const siteCandidateIds = (invoice.site_candidates || []).map(c => c.id).filter(Boolean);
+  if (invoice.target_site_id && invoice.target_site && invoice.target_site !== 'Nie przypisano') {
+    return {
+      siteId: invoice.target_site_id,
+      siteName: invoice.target_site,
+      siteCandidateIds,
+    };
+  }
+  if (
+    invoice.site_match_status === 'MATCHED' &&
+    invoice.suggested_site_id &&
+    invoice.suggested_site_name
+  ) {
+    return {
+      siteId: invoice.suggested_site_id,
+      siteName: invoice.suggested_site_name,
+      siteCandidateIds,
+    };
+  }
+  return null;
+}
+
 export async function applyInvoiceAllocationsToDeliveries(
   invoiceNumber: string,
-  itemMatches: KSeFMatchResult['item_matches']
+  itemMatches: KSeFMatchResult['item_matches'],
+  resolvedInvoiceSite?: ResolvedInvoiceSite | null
 ): Promise<void> {
   const nowIso = new Date().toISOString();
   // Zbierz nowe alokacje pogrupowane po reconciliation_id -> lp
@@ -124,10 +157,30 @@ export async function applyInvoiceAllocationsToDeliveries(
       });
 
       const patch = recomputeDeliveryBillingState({ ...delivery, items: updatedItems }, nowIso);
-      await ref.update({
+      const updatePayload: Record<string, any> = {
         items: patch.items,
         financial_summary: patch.financial_summary,
-      });
+      };
+
+      if (!delivery.parties?.target_site_id && resolvedInvoiceSite?.siteId) {
+        const candIds = (delivery.parties?.site_candidates || []).map(c => c.id);
+        const noCandidates = candIds.length === 0;
+        const inCandidates = candIds.includes(resolvedInvoiceSite.siteId);
+        const rawHint = (delivery.parties?.raw_site_hint || '').trim();
+        const rawHintConflicts =
+          delivery.parties?.site_match_status === 'MATCHED' &&
+          Boolean(rawHint) &&
+          !inCandidates;
+
+        if ((noCandidates || inCandidates) && !rawHintConflicts) {
+          updatePayload['parties.target_site_id'] = resolvedInvoiceSite.siteId;
+          updatePayload['parties.target_site'] = resolvedInvoiceSite.siteName;
+          updatePayload['parties.site_match_status'] = 'MATCHED';
+          updatePayload['parties.site_resolution_source'] = 'INVOICE_SETTLED';
+        }
+      }
+
+      await ref.update(updatePayload);
     })
   );
 }
@@ -172,10 +225,30 @@ export async function rollbackInvoiceAllocationsFromDeliveries(
       }));
 
       const patch = recomputeDeliveryBillingState({ ...delivery, items: updatedItems }, nowIso);
-      await ref.update({
+      const updatePayload: Record<string, any> = {
         items: patch.items,
         financial_summary: patch.financial_summary,
-      });
+      };
+
+      if (!delivery.parties?.target_site_id && resolvedInvoiceSite?.siteId) {
+        const candIds = (delivery.parties?.site_candidates || []).map(c => c.id);
+        const noCandidates = candIds.length === 0;
+        const inCandidates = candIds.includes(resolvedInvoiceSite.siteId);
+        const rawHint = (delivery.parties?.raw_site_hint || '').trim();
+        const rawHintConflicts =
+          delivery.parties?.site_match_status === 'MATCHED' &&
+          Boolean(rawHint) &&
+          !inCandidates;
+
+        if ((noCandidates || inCandidates) && !rawHintConflicts) {
+          updatePayload['parties.target_site_id'] = resolvedInvoiceSite.siteId;
+          updatePayload['parties.target_site'] = resolvedInvoiceSite.siteName;
+          updatePayload['parties.site_match_status'] = 'MATCHED';
+          updatePayload['parties.site_resolution_source'] = 'INVOICE_SETTLED';
+        }
+      }
+
+      await ref.update(updatePayload);
     })
   );
 }

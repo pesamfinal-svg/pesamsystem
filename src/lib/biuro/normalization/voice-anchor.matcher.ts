@@ -10,7 +10,13 @@
 import { DriverAuditInfo } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 import { DeterministicMathEngine } from './deterministic-math.engine';
-import { canonicalizeSiteText } from '@/lib/biuro/site-matcher';
+import {
+  canonicalizeSiteText,
+  matchSiteFromHint,
+  tokenizeSiteText,
+  type SiteCandidate,
+  type SiteMatchStatus,
+} from '@/lib/biuro/site-matcher';
 
 export interface VoiceAnchorInput {
   driverText: string;
@@ -26,6 +32,8 @@ export interface VoiceAnchorInput {
   wzVendorName?: string;
   wzVendorNip?: string;
   wzTargetSite?: string;
+  wzSiteMatchStatus?: SiteMatchStatus;
+  wzSiteCandidates?: SiteCandidate[];
   policy?: BiuroMatchingPolicy;
 }
 
@@ -74,8 +82,8 @@ export class VoiceAnchorMatcher {
       result.anchorItemName = anchorMatch[2].trim().replace(/\s+(na|dla|budowa|kielce|debica).*$/i, '');
     }
 
-    // 3. Wykrycie budowy: np. "na Kielce", "dla Kielce Przychodnia"
-    const siteMatch = raw.match(/(?:na|do|budowa|plac)\s+([A-Za-z0-9ąćęłńóśźżĄĆĘŁŃÓŚŹŻ ]+?)(?:,|\.|\b\d|\bw tym|$)/i);
+    // 3. Wykrycie budowy: np. "na Kielce", "dla Kielce Przychodnia", "na TC H400"
+    const siteMatch = raw.match(/(?:na\s+budow[ęeia]|na|do|budow[aęe]|plac)\s+([A-Za-z0-9ąćęłńóśźżĄĆĘŁŃÓŚŹŻ -]+?)(?:,|\.|\b\d|\bw tym|$)/i);
     if (siteMatch) {
       result.siteHint = siteMatch[1].trim();
     }
@@ -93,7 +101,17 @@ export class VoiceAnchorMatcher {
    * Główna procedura weryfikacji sumy kontrolnej i kotwicy z uwzględnieniem konfigurowalnych tolerancji
    */
   static verify(input: VoiceAnchorInput): DriverAuditInfo {
-    const { driverText, driverAudioRef, driverName, wzItems, wzVendorName, wzTargetSite, policy = DEFAULT_BIURO_MATCHING_POLICY } = input;
+    const {
+      driverText,
+      driverAudioRef,
+      driverName,
+      wzItems,
+      wzVendorName,
+      wzTargetSite,
+      wzSiteMatchStatus,
+      wzSiteCandidates,
+      policy = DEFAULT_BIURO_MATCHING_POLICY,
+    } = input;
 
     if (!driverText || driverText.trim().length === 0) {
       return {
@@ -124,7 +142,32 @@ export class VoiceAnchorMatcher {
     if (parsed.siteHint && wzTargetSite) {
       const siteHintCan = canonicalizeSiteText(parsed.siteHint);
       const wzSiteCan = canonicalizeSiteText(wzTargetSite);
-      if (!wzSiteCan.includes(siteHintCan) && !siteHintCan.includes(wzSiteCan)) {
+      const directSubMatch = wzSiteCan.includes(siteHintCan) || siteHintCan.includes(wzSiteCan);
+
+      const hintTokens = tokenizeSiteText(parsed.siteHint);
+      const wzTokens = tokenizeSiteText(wzTargetSite);
+      const allHintTokensInWz =
+        hintTokens.length > 0 &&
+        hintTokens.every(ht => wzTokens.includes(ht) || wzTokens.some(wt => wt.includes(ht)));
+
+      let candidateOrAmbiguousMatch = false;
+      if (
+        !directSubMatch &&
+        !allHintTokensInWz &&
+        (wzSiteMatchStatus === 'AMBIGUOUS' || wzSiteMatchStatus === 'UNMATCHED')
+      ) {
+        if (wzSiteCandidates && wzSiteCandidates.length > 0) {
+          const candMatch = matchSiteFromHint(parsed.siteHint, wzSiteCandidates);
+          if (candMatch.status === 'MATCHED' || candMatch.candidates.length > 0) {
+            candidateOrAmbiguousMatch = true;
+          }
+        }
+        if (!candidateOrAmbiguousMatch && hintTokens.some(ht => wzTokens.includes(ht))) {
+          candidateOrAmbiguousMatch = true;
+        }
+      }
+
+      if (!directSubMatch && !allHintTokensInWz && !candidateOrAmbiguousMatch) {
         contextMatched = false;
         contextMismatchReason += `Niezgodność budowy: meldunek "${parsed.siteHint}" vs WZ "${wzTargetSite}". `;
       }

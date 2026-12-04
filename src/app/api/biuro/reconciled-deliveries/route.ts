@@ -54,6 +54,7 @@ export async function PATCH(req: Request) {
       updates['parties.target_site_id'] = target_site_id ?? null;
       updates['parties.target_site'] = target_site;
       updates['parties.site_match_status'] = target_site_id ? 'MATCHED' : 'UNMATCHED';
+      updates['parties.site_resolution_source'] = target_site_id ? 'MANUAL' : null;
     }
     if (approve_hitl) {
       updates['metadata.status'] = 'AUTO_RECONCILED';

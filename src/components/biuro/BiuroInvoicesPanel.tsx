@@ -3,7 +3,13 @@
 
 import React, { useMemo, useState } from 'react';
 import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
-import { getInvoiceStatusMeta } from '@/lib/biuro/document-labels';
+import {
+  getInvoiceStatusMeta,
+  isDirectNoWzInvoice,
+  isNeedsClassificationInvoice,
+  isSubcontractorInvoice,
+  isWithWzInvoice,
+} from '@/lib/biuro/document-labels';
 
 export interface SavedInvoiceRecord extends KSeFMatchResult {
   id?: string;
@@ -15,54 +21,43 @@ interface Props {
   sites: Array<{ id: string; name: string; location?: string }>;
   onRefresh: () => void;
   onOpenInvoice: (invoice: SavedInvoiceRecord) => void;
+  onGoToUpload?: () => void;
 }
 
-type InvoiceSegment = 'ALL' | 'DIRECT_KSEF' | 'WITH_WZ' | 'SUBCONTRACTOR';
+type InvoiceSegment = 'ALL' | 'DIRECT_KSEF' | 'WITH_WZ' | 'NEEDS_CLASSIFICATION' | 'SUBCONTRACTOR';
 
 export default function BiuroInvoicesPanel({
   invoices,
   onRefresh,
   onOpenInvoice,
+  onGoToUpload,
 }: Props) {
   const [segment, setSegment] = useState<InvoiceSegment>('ALL');
   const [onlyNeedsDecision, setOnlyNeedsDecision] = useState(false);
   const [search, setSearch] = useState('');
   const [recalculating, setRecalculating] = useState(false);
-
-  const isSubcontractor = (inv: SavedInvoiceRecord) =>
-    inv.overall_status === 'SUBCONTRACTOR_SERVICE_PENDING' ||
-    inv.overall_status === 'SUBCONTRACTOR_SERVICE_APPROVED' ||
-    inv.invoice_category === 'SUBCONTRACTOR_SERVICE';
-
-  const isWithWz = (inv: SavedInvoiceRecord) =>
-    !isSubcontractor(inv) &&
-    (inv.overall_status === 'FULLY_MATCHED' ||
-      inv.overall_status === 'PARTIAL_MATCH' ||
-      inv.overall_status === 'PRICE_DISCREPANCY');
-
-  const isDirectNoWz = (inv: SavedInvoiceRecord) =>
-    !isSubcontractor(inv) &&
-    (inv.overall_status === 'DIRECT_INVOICE_VOICE_CONFIRMED' ||
-      inv.overall_status === 'DIRECT_INVOICE_APPROVED' ||
-      inv.overall_status === 'MISSING_WZ_ITEMS');
+  const [markingDirectNo, setMarkingDirectNo] = useState<string | null>(null);
 
   const needsDecision = (inv: SavedInvoiceRecord) =>
     inv.overall_status === 'PARTIAL_MATCH' ||
     inv.overall_status === 'PRICE_DISCREPANCY' ||
     inv.overall_status === 'MISSING_WZ_ITEMS' ||
+    inv.billing_bucket === 'NEEDS_CLASSIFICATION' ||
     inv.overall_status === 'SUBCONTRACTOR_SERVICE_PENDING';
 
-  const countDirect = useMemo(() => invoices.filter(isDirectNoWz).length, [invoices]);
-  const countWithWz = useMemo(() => invoices.filter(isWithWz).length, [invoices]);
-  const countSub = useMemo(() => invoices.filter(isSubcontractor).length, [invoices]);
+  const countDirect = useMemo(() => invoices.filter(isDirectNoWzInvoice).length, [invoices]);
+  const countWithWz = useMemo(() => invoices.filter(isWithWzInvoice).length, [invoices]);
+  const countNeedsClass = useMemo(() => invoices.filter(isNeedsClassificationInvoice).length, [invoices]);
+  const countSub = useMemo(() => invoices.filter(isSubcontractorInvoice).length, [invoices]);
   const countDecision = useMemo(() => invoices.filter(needsDecision).length, [invoices]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
     return invoices.filter((inv) => {
-      if (segment === 'DIRECT_KSEF' && !isDirectNoWz(inv)) return false;
-      if (segment === 'WITH_WZ' && !isWithWz(inv)) return false;
-      if (segment === 'SUBCONTRACTOR' && !isSubcontractor(inv)) return false;
+      if (segment === 'DIRECT_KSEF' && !isDirectNoWzInvoice(inv)) return false;
+      if (segment === 'WITH_WZ' && !isWithWzInvoice(inv)) return false;
+      if (segment === 'NEEDS_CLASSIFICATION' && !isNeedsClassificationInvoice(inv)) return false;
+      if (segment === 'SUBCONTRACTOR' && !isSubcontractorInvoice(inv)) return false;
       if (onlyNeedsDecision && !needsDecision(inv)) return false;
       if (q) {
         const hay = `${inv.invoice_number} ${inv.vendor_name || ''} ${inv.vendor_nip || ''} ${inv.target_site || ''}`.toLowerCase();
@@ -71,6 +66,24 @@ export default function BiuroInvoicesPanel({
       return true;
     });
   }, [invoices, segment, onlyNeedsDecision, search]);
+
+  const handleMarkDirectException = async (inv: SavedInvoiceRecord, e: React.MouseEvent) => {
+    e.stopPropagation();
+    setMarkingDirectNo(inv.invoice_number);
+    try {
+      await fetch('/api/biuro/reconciled-invoices', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          invoice_number: inv.invoice_number,
+          mark_as_direct_exception: true,
+        }),
+      });
+      onRefresh();
+    } finally {
+      setMarkingDirectNo(null);
+    }
+  };
 
   const handleDelete = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -120,6 +133,15 @@ export default function BiuroInvoicesPanel({
             }`}
           >
             Faktury z WZ ({countWithWz})
+          </button>
+          <button
+            type="button"
+            onClick={() => setSegment('NEEDS_CLASSIFICATION')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+              segment === 'NEEDS_CLASSIFICATION' ? 'bg-white text-rose-800 shadow-xs' : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Do wyjaśnienia ({countNeedsClass})
           </button>
           <button
             type="button"
@@ -195,9 +217,12 @@ export default function BiuroInvoicesPanel({
             <tbody className="divide-y divide-slate-100">
               {filtered.map((inv) => {
                 const key = inv.id || inv.invoice_number;
-                const statusMeta = getInvoiceStatusMeta(inv.overall_status);
-                const sub = isSubcontractor(inv);
-                const direct = isDirectNoWz(inv);
+                const statusMeta = getInvoiceStatusMeta(inv.overall_status, inv.billing_bucket);
+                const sub = isSubcontractorInvoice(inv);
+                const direct = isDirectNoWzInvoice(inv);
+                const withWz = isWithWzInvoice(inv);
+                const needsClass = isNeedsClassificationInvoice(inv);
+                const isWaitingForWz = withWz && inv.overall_status === 'MISSING_WZ_ITEMS';
                 const linkedWzs = Array.from(
                   new Set(
                     (inv.item_matches || [])
@@ -248,9 +273,17 @@ export default function BiuroInvoicesPanel({
                           ) : (
                             <div className="text-slate-500">Brak meldunku kierowcy</div>
                           )}
-                          {inv.overall_status !== 'DIRECT_INVOICE_APPROVED' && (
-                            <div className="text-slate-400">Czeka na kierownika budowy</div>
+                          {inv.manager_signature?.is_signed ? (
+                            <div className="text-emerald-700 font-semibold">
+                              ✓ Potwierdził kierownik{inv.manager_signature.signed_by ? ` (${inv.manager_signature.signed_by})` : ''}
+                            </div>
+                          ) : (
+                            <div className="text-amber-700">Czeka na kierownika budowy</div>
                           )}
+                        </div>
+                      ) : needsClass ? (
+                        <div className="text-rose-700 font-semibold">
+                          Do wyjaśnienia trybu (brak WZ i nagrania)
                         </div>
                       ) : linkedWzs.length > 0 ? (
                         <div className="font-mono text-slate-700">
@@ -258,7 +291,7 @@ export default function BiuroInvoicesPanel({
                           {linkedWzs.length > 3 ? ` (+${linkedWzs.length - 3})` : ''}
                         </div>
                       ) : (
-                        <span className="text-rose-600 font-semibold">Brak dopasowanych WZ</span>
+                        <span className="text-amber-700 font-semibold">0 WZ w systemie · oczekuje na WZ</span>
                       )}
                     </td>
 
@@ -280,7 +313,26 @@ export default function BiuroInvoicesPanel({
                     </td>
 
                     <td className="p-3.5 text-right" onClick={(e) => e.stopPropagation()}>
-                      <div className="inline-flex items-center gap-1.5">
+                      <div className="inline-flex items-center gap-1.5 flex-wrap justify-end">
+                        {(isWaitingForWz || needsClass) && onGoToUpload && (
+                          <button
+                            type="button"
+                            onClick={onGoToUpload}
+                            className="px-2.5 py-1 bg-amber-50 hover:bg-amber-100 border border-amber-300 rounded-lg text-[11px] font-bold text-amber-900 cursor-pointer transition"
+                          >
+                            Wgraj WZ
+                          </button>
+                        )}
+                        {needsClass && (
+                          <button
+                            type="button"
+                            disabled={markingDirectNo === inv.invoice_number}
+                            onClick={(e) => handleMarkDirectException(inv, e)}
+                            className="px-2.5 py-1 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-50 border border-emerald-300 rounded-lg text-[11px] font-bold text-emerald-800 cursor-pointer transition"
+                          >
+                            {markingDirectNo === inv.invoice_number ? 'Zapisywanie...' : 'Bez WZ (wyjątek)'}
+                          </button>
+                        )}
                         <button
                           type="button"
                           onClick={() => onOpenInvoice(inv)}

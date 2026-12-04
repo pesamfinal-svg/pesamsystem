@@ -371,13 +371,27 @@ export class KSeFReconciler {
     driverNotes?: DriverNoteCandidate[];
     policy?: BiuroMatchingPolicy;
     vendorRuleMode?: VendorBillingMode;
+    hasVendorWzHistory?: boolean;
   }): KSeFMatchResult {
-    const { ksefInvoice, deliveries, driverNotes = [], policy = DEFAULT_BIURO_MATCHING_POLICY, vendorRuleMode } = params;
+    const {
+      ksefInvoice,
+      deliveries,
+      driverNotes = [],
+      policy = DEFAULT_BIURO_MATCHING_POLICY,
+      vendorRuleMode,
+      hasVendorWzHistory,
+    } = params;
     const maxVariance = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 5.0;
     const autoDiscounts = policy.ksef_reconciliation_rules?.auto_approve_discounts ?? true;
     const dateWindowDays = policy.ksef_reconciliation_rules?.date_window_tolerance_days ?? 35;
 
     const sanitizedVendorNip = (ksefInvoice.vendor_nip || '').replace(/\D/g, '');
+    const effectiveHasWzHistory =
+      hasVendorWzHistory !== undefined
+        ? hasVendorWzHistory
+        : sanitizedVendorNip
+        ? deliveries.some(d => (d.parties?.vendor?.nip || '').replace(/\D/g, '') === sanitizedVendorNip)
+        : deliveries.length > 0;
     const referencedWzNumbers = (ksefInvoice.referenced_wz_numbers || []).filter(Boolean);
 
     // 1. Wybierz otwarte WZ tego dostawcy (nieprzypisane jeszcze do innej faktury, z izolacją budów)
@@ -652,6 +666,7 @@ export class KSeFReconciler {
     }
 
     let overallStatus: KSeFMatchResult['overall_status'] = 'FULLY_MATCHED';
+    let billingBucket: NonNullable<KSeFMatchResult['billing_bucket']> = 'WITH_WZ';
     let matchedDriverNote: KSeFMatchResult['matched_driver_note'];
     let targetSite: string | null = null;
     let targetSiteId: string | null = null;
@@ -690,11 +705,13 @@ export class KSeFReconciler {
     if (matchedItemsCount === 0 && unmatchedItemsCount > 0) {
       if (vendorRuleMode === 'DIRECT_NO_WZ') {
         overallStatus = 'DIRECT_INVOICE_APPROVED';
+        billingBucket = 'DIRECT_NO_WZ';
       } else {
         // Brak WZ w bazie — sprawdź czy kierowca zostawił meldunek „zakup bezpośredni / faktura na KSeF”
         const matchedNote = this.findMatchingDriverNote(ksefInvoice, driverNotes, dateWindowDays);
         if (matchedNote) {
           overallStatus = 'DIRECT_INVOICE_VOICE_CONFIRMED';
+          billingBucket = 'DIRECT_NO_WZ';
           matchedDriverNote = {
             note_id: matchedNote.id,
             driver_name: matchedNote.driver_name || 'Kierowca',
@@ -706,12 +723,23 @@ export class KSeFReconciler {
           targetSiteId = matchedNote.site_id || null;
         } else {
           overallStatus = 'MISSING_WZ_ITEMS';
+          if (
+            vendorRuleMode === 'REQUIRE_WZ_REF' ||
+            vendorRuleMode === 'AGGREGATE_WZ_NO_REF' ||
+            effectiveHasWzHistory === true
+          ) {
+            billingBucket = 'WITH_WZ';
+          } else {
+            billingBucket = 'NEEDS_CLASSIFICATION';
+          }
         }
       }
     } else if (hasPriceAlert) {
       overallStatus = 'PRICE_DISCREPANCY';
+      billingBucket = 'WITH_WZ';
     } else if (hasPartial || unmatchedItemsCount > 0 || missingWzNumbers.length > 0) {
       overallStatus = 'PARTIAL_MATCH';
+      billingBucket = 'WITH_WZ';
     }
 
     return {
@@ -727,6 +755,8 @@ export class KSeFReconciler {
       total_net_ksef: ksefInvoice.total_net,
       total_net_wz_matched: matchedTotalNet,
       overall_status: overallStatus,
+      billing_bucket: billingBucket,
+      has_vendor_wz_history: effectiveHasWzHistory,
       reconciliation_mode: 'TIER1_PRIMARY',
       matched_driver_note: matchedDriverNote,
       target_site: targetSite,
@@ -747,6 +777,7 @@ export class KSeFReconciler {
     policy?: BiuroMatchingPolicy;
     vendorRuleMode?: VendorBillingMode;
     vendorAliases?: VendorCatalogItem[];
+    hasVendorWzHistory?: boolean;
   }): KSeFMatchResult {
     const tier1 = this.reconcileInvoice(params);
 
@@ -1131,6 +1162,11 @@ export class KSeFReconciler {
       item_matches: tier2Improved ? matchedResults : tier1.item_matches,
       total_net_wz_matched: tier2Improved ? matchedTotalNet : tier1.total_net_wz_matched,
       overall_status: tier2Improved ? overallStatus : tier1.overall_status,
+      billing_bucket:
+        tier2Improved && overallStatus !== 'MISSING_WZ_ITEMS'
+          ? 'WITH_WZ'
+          : tier1.billing_bucket,
+      has_vendor_wz_history: tier1.has_vendor_wz_history,
       reconciliation_mode: tier2Improved ? 'TIER2_FALLBACK_BALANCE' : 'TIER1_PRIMARY',
       tier1_initial_status: tier1.overall_status,
       tier2_summary_note: tier2Improved

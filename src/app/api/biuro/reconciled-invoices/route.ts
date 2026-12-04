@@ -9,6 +9,7 @@ import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/rec
 import { rollbackInvoiceAllocationsFromDeliveries } from '@/lib/biuro/normalization/delivery-allocations';
 import { VendorMemoryAgent } from '@/lib/biuro/normalization/vendor-memory.agent';
 import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
+import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
 
 export const runtime = 'nodejs';
 
@@ -49,14 +50,26 @@ export async function PATCH(req: Request) {
     const {
       invoice_number,
       approve_direct_invoice,
+      mark_as_direct_exception,
+      remember_vendor_as_direct,
       approve_subcontractor_invoice,
+      approve_manager_invoice,
+      signed_by,
+      vendor_nip,
+      vendor_name,
       link_alias,
       target_site_id,
       target_site,
     } = body as {
       invoice_number: string;
       approve_direct_invoice?: boolean;
+      mark_as_direct_exception?: boolean;
+      remember_vendor_as_direct?: boolean;
       approve_subcontractor_invoice?: boolean;
+      approve_manager_invoice?: boolean;
+      signed_by?: string;
+      vendor_nip?: string;
+      vendor_name?: string;
       link_alias?: {
         vendor_nip: string;
         vendor_name?: string;
@@ -136,40 +149,151 @@ export async function PATCH(req: Request) {
     }
 
     const cleanInvId = invoice_number.replace(/[^A-Za-z0-9]/g, '_');
+    const invRef = adminDb.collection('reconciled_invoices').doc(cleanInvId);
+    const existingSnap = await invRef.get();
+    const existingData = existingSnap.exists ? (existingSnap.data() as KSeFMatchResult) : undefined;
+    const nowIso = new Date().toISOString();
+
     const updates: Record<string, any> = {
-      updated_at: new Date().toISOString(),
+      updated_at: nowIso,
     };
 
     if (approve_subcontractor_invoice) {
       updates.overall_status = 'SUBCONTRACTOR_SERVICE_APPROVED';
       updates.invoice_category = 'SUBCONTRACTOR_SERVICE';
-      updates.target_site_id = target_site_id ?? null;
-      updates.target_site = target_site ?? 'Nie przypisano';
-      updates.approved_at = new Date().toISOString();
-    } else if (approve_direct_invoice) {
+      updates.billing_bucket = 'SUBCONTRACTOR';
+      updates.target_site_id = target_site_id !== undefined ? (target_site_id ?? null) : (existingData?.target_site_id ?? null);
+      updates.target_site = target_site !== undefined ? (target_site ?? 'Nie przypisano') : (existingData?.target_site ?? 'Nie przypisano');
+      updates.approved_at = nowIso;
+    } else if (approve_direct_invoice || mark_as_direct_exception) {
       updates.overall_status = 'DIRECT_INVOICE_APPROVED';
+      updates.billing_bucket = 'DIRECT_NO_WZ';
       updates.approved_as_direct_invoice = true;
-      updates.target_site_id = target_site_id ?? null;
-      updates.target_site = target_site ?? 'Nie przypisano';
-      updates.approved_at = new Date().toISOString();
+      if (mark_as_direct_exception) {
+        updates.direct_exception = true;
+      }
+      if (target_site_id !== undefined) {
+        updates.target_site_id = target_site_id ?? null;
+      } else if (approve_direct_invoice && existingData?.target_site_id === undefined) {
+        updates.target_site_id = null;
+      }
+      if (target_site !== undefined) {
+        updates.target_site = target_site ?? 'Nie przypisano';
+      } else if (approve_direct_invoice && !existingData?.target_site) {
+        updates.target_site = 'Nie przypisano';
+      }
+      updates.approved_at = nowIso;
     }
 
-    await adminDb.collection('reconciled_invoices').doc(cleanInvId).set(updates, { merge: true });
+    if (approve_manager_invoice) {
+      updates.manager_signature = {
+        is_signed: true,
+        signed_at: nowIso,
+        signed_by: (signed_by && signed_by.trim()) || 'Kierownik Budowy',
+      };
+      if (target_site_id !== undefined) {
+        updates.target_site_id = target_site_id ?? null;
+      }
+      if (target_site !== undefined && target_site !== null) {
+        updates.target_site = target_site;
+      }
+    } else if (
+      !approve_subcontractor_invoice &&
+      !approve_direct_invoice &&
+      !mark_as_direct_exception &&
+      (target_site_id !== undefined || target_site !== undefined)
+    ) {
+      if (target_site_id !== undefined) updates.target_site_id = target_site_id ?? null;
+      if (target_site !== undefined) updates.target_site = target_site ?? 'Nie przypisano';
+    }
 
-    await BiuroLogger.log({
-      run_id: `INV-${cleanInvId}`,
-      file_name: invoice_number,
-      step: approve_subcontractor_invoice ? 'SUBCONTRACTOR_APPROVED' : 'DIRECT_INVOICE_APPROVED',
-      level: 'SUCCESS',
-      message: approve_subcontractor_invoice
-        ? `Zatwierdzono fakturę usługową podwykonawcy ${invoice_number} na budowę: ${target_site || 'Nie przypisano'}`
-        : `Zatwierdzono fakturę ${invoice_number} jako zakup bezpośredni (bez WZ) na budowę: ${target_site || 'Nie przypisano'}`,
-    });
+    await invRef.set(updates, { merge: true });
+
+    let savedDirectVendorRule = false;
+    if (remember_vendor_as_direct && (approve_direct_invoice || mark_as_direct_exception)) {
+      const ruleNip = (vendor_nip || existingData?.vendor_nip || '').replace(/\D/g, '') || null;
+      const ruleVendorName = (vendor_name || existingData?.vendor_name || '').trim();
+      const pattern = (ruleVendorName || ruleNip || 'DOSTAWCA').toUpperCase();
+
+      if (ruleNip || ruleVendorName) {
+        try {
+          const existingRulesSnap = await adminDb.collection('biuro_vendor_rules').limit(50).get();
+          const matchingRuleDoc = existingRulesSnap.docs.find(d => {
+            const r = d.data() as VendorNaturalRule;
+            const rNip = (r.vendor_nip || '').replace(/\D/g, '');
+            if (ruleNip && rNip && rNip === ruleNip) return true;
+            return Boolean(
+              !ruleNip &&
+                r.vendor_name_pattern &&
+                pattern.includes(r.vendor_name_pattern.toUpperCase())
+            );
+          });
+
+          if (matchingRuleDoc) {
+            await matchingRuleDoc.ref.update({
+              wz_mode: 'DIRECT_NO_WZ',
+              is_active: true,
+              split_by_site: false,
+              rule_text_pl: `Zakup bezpośredni bez WZ (zapamiętano z faktury ${invoice_number})`,
+              updated_at: nowIso,
+            });
+          } else {
+            const newRule: VendorNaturalRule = {
+              vendor_name_pattern: pattern,
+              vendor_nip: ruleNip,
+              rule_text_pl: `Zakup bezpośredni bez WZ (zapamiętano z faktury ${invoice_number})`,
+              wz_mode: 'DIRECT_NO_WZ',
+              split_by_site: false,
+              is_active: true,
+              created_at: nowIso,
+              updated_at: nowIso,
+            };
+            await adminDb.collection('biuro_vendor_rules').add(newRule);
+          }
+          savedDirectVendorRule = true;
+        } catch (ruleErr) {
+          console.warn('[API /api/biuro/reconciled-invoices PATCH] Vendor rule save warning:', ruleErr);
+        }
+      }
+    }
+
+    const finalSiteLabel = updates.target_site ?? existingData?.target_site ?? 'Nie przypisano';
+
+    if (approve_manager_invoice) {
+      await BiuroLogger.log({
+        run_id: `MGR-${cleanInvId}`,
+        file_name: invoice_number,
+        step: 'MANAGER_INVOICE_SIGNED',
+        level: 'SUCCESS',
+        message: `Kierownik budowy (${updates.manager_signature.signed_by}) potwierdził fakturę ${invoice_number} na budowę: ${finalSiteLabel}`,
+      });
+    }
+
+    if (approve_subcontractor_invoice || approve_direct_invoice || mark_as_direct_exception) {
+      await BiuroLogger.log({
+        run_id: `INV-${cleanInvId}`,
+        file_name: invoice_number,
+        step: approve_subcontractor_invoice
+          ? 'SUBCONTRACTOR_APPROVED'
+          : mark_as_direct_exception
+          ? 'DIRECT_INVOICE_EXCEPTION'
+          : 'DIRECT_INVOICE_APPROVED',
+        level: 'SUCCESS',
+        message: approve_subcontractor_invoice
+          ? `Zatwierdzono fakturę usługową podwykonawcy ${invoice_number} na budowę: ${finalSiteLabel}`
+          : mark_as_direct_exception
+          ? `Oznaczono fakturę ${invoice_number} jako wyjątek bez WZ na budowę: ${finalSiteLabel}${savedDirectVendorRule ? ' (zapamiętano dostawcę jako bez WZ)' : ''}`
+          : `Zatwierdzono fakturę ${invoice_number} jako zakup bezpośredni (bez WZ) na budowę: ${finalSiteLabel}${savedDirectVendorRule ? ' (zapamiętano dostawcę jako bez WZ)' : ''}`,
+      });
+    }
 
     return NextResponse.json({
       success: true,
-      overall_status: updates.overall_status,
-      target_site: updates.target_site,
+      overall_status: updates.overall_status ?? existingData?.overall_status,
+      billing_bucket: updates.billing_bucket ?? existingData?.billing_bucket,
+      target_site: updates.target_site ?? existingData?.target_site,
+      manager_signature: updates.manager_signature ?? existingData?.manager_signature,
+      saved_direct_vendor_rule: savedDirectVendorRule,
     });
   } catch (err: any) {
     console.error('[API /api/biuro/reconciled-invoices PATCH] Error:', err);

@@ -71,8 +71,35 @@ export class Module2Orchestrator {
     }
 
     const siteMatch: SiteMatchResult = matchSiteFromHint(rawSiteHint, activeSites);
-    const matchedSiteId = siteMatch.matchedSiteId;
-    const targetSite = siteMatch.matchedSiteName;
+    let matchedSiteId = siteMatch.matchedSiteId;
+    let targetSite = siteMatch.matchedSiteName;
+    let resolvedSiteStatus = siteMatch.status;
+    let resolvedCandidates = siteMatch.candidates;
+    let siteResolutionSource: ReconciledDelivery['parties']['site_resolution_source'] =
+      siteMatch.status === 'MATCHED' ? 'DOCUMENT' : undefined;
+
+    if (siteMatch.status !== 'MATCHED' && driverAudioNote?.text) {
+      const parsedVoice = VoiceAnchorMatcher.parseDeclaration(driverAudioNote.text);
+      if (parsedVoice.siteHint) {
+        let voiceSiteMatch: SiteMatchResult | null = null;
+        if (siteMatch.status === 'AMBIGUOUS' && siteMatch.candidates.length > 0) {
+          voiceSiteMatch = matchSiteFromHint(parsedVoice.siteHint, siteMatch.candidates);
+          if (voiceSiteMatch.status !== 'MATCHED') {
+            voiceSiteMatch = matchSiteFromHint(parsedVoice.siteHint, activeSites);
+          }
+        } else {
+          voiceSiteMatch = matchSiteFromHint(parsedVoice.siteHint, activeSites);
+        }
+
+        if (voiceSiteMatch && voiceSiteMatch.status === 'MATCHED') {
+          matchedSiteId = voiceSiteMatch.matchedSiteId;
+          targetSite = voiceSiteMatch.matchedSiteName;
+          resolvedSiteStatus = 'MATCHED';
+          resolvedCandidates = voiceSiteMatch.candidates;
+          siteResolutionSource = 'DRIVER_VOICE_ANCHOR';
+        }
+      }
+    }
 
     // ── 1. PODAGENT WERYFIKACJI KOTWICY (VoiceAnchorMatcher) ──
     const driverAudit = VoiceAnchorMatcher.verify({
@@ -88,6 +115,8 @@ export class Module2Orchestrator {
       wzVendorName: vendorName,
       wzVendorNip: vendorNip,
       wzTargetSite: targetSite,
+      wzSiteMatchStatus: resolvedSiteStatus,
+      wzSiteCandidates: resolvedCandidates,
       policy,
     });
 
@@ -215,8 +244,9 @@ export class Module2Orchestrator {
         target_site: targetSite,
         target_site_id: matchedSiteId,
         raw_site_hint: siteMatch.rawSiteHint,
-        site_match_status: siteMatch.status,
-        site_candidates: siteMatch.candidates,
+        site_match_status: resolvedSiteStatus,
+        site_candidates: resolvedCandidates,
+        ...(siteResolutionSource ? { site_resolution_source: siteResolutionSource } : {}),
       },
       manager_signature: {
         is_signed: false,

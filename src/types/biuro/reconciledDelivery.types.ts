@@ -111,6 +111,7 @@ export interface ReconciledDelivery {
     raw_site_hint?: string | null;
     site_match_status?: 'MATCHED' | 'AMBIGUOUS' | 'UNMATCHED';
     site_candidates?: Array<{ id: string; name: string; location?: string }>;
+    site_resolution_source?: 'DOCUMENT' | 'DRIVER_VOICE_ANCHOR' | 'INVOICE_SETTLED' | 'MANUAL';
   };
   manager_signature?: {
     is_signed: boolean;
@@ -213,4 +214,11 @@ export interface KSeFMatchResult {
   suggested_site_id?: string | null;
   suggested_site_name?: string | null;
   site_candidates?: Array<{ id: string; name: string; location?: string }>;
+  billing_bucket?: 'WITH_WZ' | 'DIRECT_NO_WZ' | 'SUBCONTRACTOR' | 'NEEDS_CLASSIFICATION';
+  has_vendor_wz_history?: boolean;
+  manager_signature?: {
+    is_signed: boolean;
+    signed_at?: string;
+    signed_by?: string;
+  };
 }

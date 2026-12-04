@@ -5,6 +5,51 @@ import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 
 export type DocumentNature = 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE' | 'MIXED' | 'UNKNOWN';
 
+type InvoiceClassifyInput = Pick<
+  KSeFMatchResult,
+  'overall_status' | 'invoice_category' | 'billing_bucket'
+>;
+
+export function isSubcontractorInvoice(inv: InvoiceClassifyInput): boolean {
+  return (
+    inv.billing_bucket === 'SUBCONTRACTOR' ||
+    inv.overall_status === 'SUBCONTRACTOR_SERVICE_PENDING' ||
+    inv.overall_status === 'SUBCONTRACTOR_SERVICE_APPROVED' ||
+    inv.invoice_category === 'SUBCONTRACTOR_SERVICE'
+  );
+}
+
+export function isWithWzInvoice(inv: InvoiceClassifyInput): boolean {
+  if (isSubcontractorInvoice(inv)) return false;
+  if (inv.billing_bucket === 'WITH_WZ') return true;
+  if (inv.billing_bucket === 'DIRECT_NO_WZ' || inv.billing_bucket === 'NEEDS_CLASSIFICATION') {
+    return false;
+  }
+  return (
+    inv.overall_status === 'FULLY_MATCHED' ||
+    inv.overall_status === 'PARTIAL_MATCH' ||
+    inv.overall_status === 'PRICE_DISCREPANCY'
+  );
+}
+
+export function isDirectNoWzInvoice(inv: InvoiceClassifyInput): boolean {
+  if (isSubcontractorInvoice(inv)) return false;
+  if (inv.billing_bucket === 'DIRECT_NO_WZ') return true;
+  if (inv.billing_bucket === 'WITH_WZ' || inv.billing_bucket === 'NEEDS_CLASSIFICATION') {
+    return false;
+  }
+  return (
+    inv.overall_status === 'DIRECT_INVOICE_VOICE_CONFIRMED' ||
+    inv.overall_status === 'DIRECT_INVOICE_APPROVED'
+  );
+}
+
+export function isNeedsClassificationInvoice(inv: InvoiceClassifyInput): boolean {
+  if (isSubcontractorInvoice(inv)) return false;
+  if (isWithWzInvoice(inv) || isDirectNoWzInvoice(inv)) return false;
+  return inv.billing_bucket === 'NEEDS_CLASSIFICATION' || inv.overall_status === 'MISSING_WZ_ITEMS';
+}
+
 export function getDocumentNatureMeta(category?: DocumentNature | string | null) {
   if (category === 'SUBCONTRACTOR_SERVICE') {
     return {
@@ -24,7 +69,10 @@ export function getDocumentNatureMeta(category?: DocumentNature | string | null)
   };
 }
 
-export function getInvoiceStatusMeta(status: KSeFMatchResult['overall_status'] | string) {
+export function getInvoiceStatusMeta(
+  status: KSeFMatchResult['overall_status'] | string,
+  billingBucket?: KSeFMatchResult['billing_bucket']
+) {
   switch (status) {
     case 'FULLY_MATCHED':
       return {
@@ -83,9 +131,18 @@ export function getInvoiceStatusMeta(status: KSeFMatchResult['overall_status'] |
         badgeClass: 'bg-rose-600 text-white',
       };
     default:
+      if (billingBucket === 'WITH_WZ') {
+        return {
+          shortLabel: '⏳ Oczekuje na WZ',
+          bannerLabel: '⏳ Dostawca wystawia WZ — w bazie brak jeszcze skanów WZ dla tej faktury',
+          pillClass: 'bg-amber-100 text-amber-900 border-amber-300',
+          bannerClass: 'bg-amber-50 border-amber-300 text-amber-950',
+          badgeClass: 'bg-amber-600 text-white',
+        };
+      }
       return {
-        shortLabel: '❌ Brak WZ',
-        bannerLabel: '❌ Brak pasujących WZ i brak meldunku kierowcy w bazie',
+        shortLabel: '❓ Do wyjaśnienia',
+        bannerLabel: '❓ Do wyjaśnienia trybu (brak WZ i brak nagrania kierowcy)',
         pillClass: 'bg-rose-100 text-rose-800 border-rose-300',
         bannerClass: 'bg-rose-50 border-rose-300 text-rose-900',
         badgeClass: 'bg-rose-700 text-white',

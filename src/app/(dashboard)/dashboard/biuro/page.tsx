@@ -1275,6 +1275,16 @@ export default function BiuroPage() {
                                     Zmień
                                   </button>
                                 </div>
+                                {del.parties.site_resolution_source === 'DRIVER_VOICE_ANCHOR' && (
+                                  <div className="text-[10px] font-semibold text-blue-700">
+                                    Przypisano z nagrania kierowcy
+                                  </div>
+                                )}
+                                {del.parties.site_resolution_source === 'INVOICE_SETTLED' && (
+                                  <div className="text-[10px] font-semibold text-sky-700">
+                                    Przypisano z rozliczonej faktury
+                                  </div>
+                                )}
                                 {del.parties.raw_site_hint && del.parties.raw_site_hint !== del.parties.target_site && (
                                   <div className="text-[10px] text-slate-400">
                                     Na WZ: {del.parties.raw_site_hint}
@@ -1359,6 +1369,10 @@ export default function BiuroPage() {
           invoices={savedInvoices}
           sites={sites}
           onRefresh={loadAppData}
+          onGoToUpload={() => {
+            setActiveTab('ingest_lab');
+            setIsAdvMenuOpen(false);
+          }}
           onOpenInvoice={(inv) => {
             setModalReturnWzId(null);
             setModalInvoiceKey(inv.id || inv.invoice_number);

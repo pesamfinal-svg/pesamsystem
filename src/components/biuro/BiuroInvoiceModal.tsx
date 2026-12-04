@@ -4,6 +4,7 @@
 import React from 'react';
 import type { SavedInvoiceRecord } from './BiuroInvoicesPanel';
 import InvoiceReconciliationCard from './InvoiceReconciliationCard';
+import { isDirectNoWzInvoice } from '@/lib/biuro/document-labels';
 
 interface SiteOption {
   id: string;
@@ -58,6 +59,19 @@ export default function BiuroInvoiceModal({
               {invoice.ksef_id && (
                 <span className="px-2 py-0.5 rounded bg-slate-200/80 text-slate-700 font-mono text-[11px] font-semibold">
                   KSeF: {invoice.ksef_id}
+                </span>
+              )}
+              {isDirectNoWzInvoice(invoice) && (
+                <span
+                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                    invoice.manager_signature?.is_signed
+                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                      : 'bg-amber-50 text-amber-800 border-amber-200'
+                  }`}
+                >
+                  {invoice.manager_signature?.is_signed
+                    ? `✓ Potwierdził kierownik${invoice.manager_signature.signed_by ? ` (${invoice.manager_signature.signed_by})` : ''}`
+                    : 'Czeka na kierownika budowy'}
                 </span>
               )}
             </div>

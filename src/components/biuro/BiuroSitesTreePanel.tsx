@@ -4,6 +4,11 @@
 import React, { useMemo, useState } from 'react';
 import type { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import type { SavedInvoiceRecord } from './BiuroInvoicesPanel';
+import {
+  isDirectNoWzInvoice,
+  isSubcontractorInvoice,
+  isWithWzInvoice,
+} from '@/lib/biuro/document-labels';
 
 interface SiteOption {
   id: string;
@@ -36,17 +41,6 @@ export default function BiuroSitesTreePanel({
     return map;
   }, [deliveries]);
 
-  const isSubcontractor = (inv: SavedInvoiceRecord) =>
-    inv.overall_status === 'SUBCONTRACTOR_SERVICE_PENDING' ||
-    inv.overall_status === 'SUBCONTRACTOR_SERVICE_APPROVED' ||
-    inv.invoice_category === 'SUBCONTRACTOR_SERVICE';
-
-  const isWithWz = (inv: SavedInvoiceRecord) =>
-    !isSubcontractor(inv) &&
-    (inv.overall_status === 'FULLY_MATCHED' ||
-      inv.overall_status === 'PARTIAL_MATCH' ||
-      inv.overall_status === 'PRICE_DISCREPANCY');
-
   // Grupowanie per siteId (lub 'UNASSIGNED')
   const siteStats = useMemo(() => {
     const byKey = new Map<
@@ -58,6 +52,7 @@ export default function BiuroSitesTreePanel({
         wzList: ReconciledDelivery[];
         invWithWz: SavedInvoiceRecord[];
         invDirect: SavedInvoiceRecord[];
+        invNeedsClass: SavedInvoiceRecord[];
         invSub: SavedInvoiceRecord[];
         openWz: ReconciledDelivery[];
         totalNet: number;
@@ -74,6 +69,7 @@ export default function BiuroSitesTreePanel({
           wzList: [],
           invWithWz: [],
           invDirect: [],
+          invNeedsClass: [],
           invSub: [],
           openWz: [],
           totalNet: 0,
@@ -108,15 +104,17 @@ export default function BiuroSitesTreePanel({
       const rawSiteId = inv.target_site_id || (inv as any).suggested_site_id || null;
       const key = rawSiteId && byKey.has(rawSiteId) ? rawSiteId : 'UNASSIGNED';
       const bucket = byKey.get(key)!;
-      if (isSubcontractor(inv)) {
+      if (isSubcontractorInvoice(inv)) {
         bucket.invSub.push(inv);
         if (inv.overall_status === 'SUBCONTRACTOR_SERVICE_PENDING') bucket.needsDecisionCount++;
-      } else if (isWithWz(inv)) {
+      } else if (isWithWzInvoice(inv)) {
         bucket.invWithWz.push(inv);
         if (inv.overall_status !== 'FULLY_MATCHED') bucket.needsDecisionCount++;
-      } else {
+      } else if (isDirectNoWzInvoice(inv)) {
         bucket.invDirect.push(inv);
-        if (inv.overall_status === 'MISSING_WZ_ITEMS') bucket.needsDecisionCount++;
+      } else {
+        bucket.invNeedsClass.push(inv);
+        bucket.needsDecisionCount++;
       }
       bucket.totalNet += inv.total_net_ksef || 0;
     }
@@ -192,7 +190,8 @@ export default function BiuroSitesTreePanel({
         <div className="space-y-1.5 max-h-[600px] overflow-y-auto pr-1">
           {filteredSites.map((s) => {
             const isSelected = activeBucket?.key === s.key;
-            const totalInvCount = s.invWithWz.length + s.invDirect.length + s.invSub.length;
+            const totalInvCount =
+              s.invWithWz.length + s.invDirect.length + s.invNeedsClass.length + s.invSub.length;
             const isUnassigned = s.key === 'UNASSIGNED';
             return (
               <button
@@ -295,11 +294,18 @@ export default function BiuroSitesTreePanel({
                                 {inv.vendor_name || inv.vendor_nip} · {inv.invoice_date}
                               </span>
                             </div>
-                            <div className="text-[11px] text-emerald-700 font-semibold mt-0.5">
-                              Pokryto z {linkedWzs.length} dokumentów WZ ·{' '}
-                              {inv.overall_status === 'FULLY_MATCHED'
-                                ? '100% zgodności ilościowej i cenowej'
-                                : inv.overall_status}
+                            <div
+                              className={`text-[11px] font-semibold mt-0.5 ${
+                                inv.overall_status === 'MISSING_WZ_ITEMS' ? 'text-amber-700' : 'text-emerald-700'
+                              }`}
+                            >
+                              {inv.overall_status === 'MISSING_WZ_ITEMS'
+                                ? '0 WZ w systemie · oczekuje na WZ'
+                                : `Pokryto z ${linkedWzs.length} dokumentów WZ · ${
+                                    inv.overall_status === 'FULLY_MATCHED'
+                                      ? '100% zgodności ilościowej i cenowej'
+                                      : inv.overall_status
+                                  }`}
                             </div>
                           </div>
                         </div>
@@ -343,9 +349,15 @@ export default function BiuroSitesTreePanel({
                                       ✓ Potwierdził kierownik
                                     </span>
                                   )}
-                                  {del.driver_audit?.is_physically_confirmed && (
+                                  {(del.parties?.site_resolution_source === 'DRIVER_VOICE_ANCHOR' ||
+                                    (!del.parties?.site_resolution_source && del.driver_audit?.is_physically_confirmed)) && (
                                     <span className="text-[11px] font-semibold text-blue-700">
                                       · Przypisano z nagrania kierowcy
+                                    </span>
+                                  )}
+                                  {del.parties?.site_resolution_source === 'INVOICE_SETTLED' && (
+                                    <span className="text-[11px] font-semibold text-sky-700">
+                                      · Przypisano z rozliczonej faktury
                                     </span>
                                   )}
                                 </div>
@@ -406,12 +418,17 @@ export default function BiuroSitesTreePanel({
                           {inv.vendor_name || inv.vendor_nip} · {inv.invoice_date}
                         </span>
                       </div>
-                      <div className="text-[11px] mt-0.5 font-semibold text-emerald-700">
-                        {inv.overall_status === 'SUBCONTRACTOR_SERVICE_PENDING'
-                          ? 'Usługa podwykonawcy — oczekuje na zatwierdzenie'
-                          : inv.overall_status === 'MISSING_WZ_ITEMS'
-                          ? 'Brak WZ i meldunku kierowcy — wymaga decyzji'
-                          : 'Zatwierdzona do kosztów budowy'}
+                      <div className="text-[11px] mt-0.5 font-semibold text-emerald-700 flex flex-wrap items-center gap-2">
+                        <span>
+                          {inv.overall_status === 'SUBCONTRACTOR_SERVICE_PENDING'
+                            ? 'Usługa podwykonawcy — oczekuje na zatwierdzenie'
+                            : 'Zatwierdzona do kosztów budowy'}
+                        </span>
+                        {!isSubcontractorInvoice(inv) && (
+                          <span className={inv.manager_signature?.is_signed ? 'text-emerald-700' : 'text-amber-700'}>
+                            · {inv.manager_signature?.is_signed ? '✓ Potwierdził kierownik' : 'Czeka na kierownika budowy'}
+                          </span>
+                        )}
                       </div>
                     </div>
                     <div className="flex items-center gap-3">
@@ -434,6 +451,55 @@ export default function BiuroSitesTreePanel({
               </div>
             )}
           </div>
+
+          {/* Gałąź 2b: Do wyjaśnienia trybu (brak WZ i nagrania) */}
+          {activeBucket.invNeedsClass.length > 0 && (
+            <div className="space-y-3">
+              <div className="flex items-center justify-between">
+                <h3 className="text-xs font-extrabold text-rose-800">
+                  Do wyjaśnienia trybu (brak WZ i nagrania) ({activeBucket.invNeedsClass.length})
+                </h3>
+                <span className="text-[11px] text-slate-400">
+                  Nieznany tryb dostawcy — wgraj WZ lub zatwierdź wyjątek bez WZ
+                </span>
+              </div>
+              <div className="space-y-2">
+                {activeBucket.invNeedsClass.map((inv) => (
+                  <div
+                    key={inv.id || inv.invoice_number}
+                    className="p-3.5 border border-rose-200 bg-rose-50/30 rounded-xl flex flex-wrap items-center justify-between gap-3"
+                  >
+                    <div>
+                      <div className="flex flex-wrap items-center gap-2 text-xs">
+                        <span className="font-mono font-black text-blue-700">{inv.invoice_number}</span>
+                        <span className="text-slate-700">
+                          {inv.vendor_name || inv.vendor_nip} · {inv.invoice_date}
+                        </span>
+                      </div>
+                      <div className="text-[11px] mt-0.5 font-semibold text-rose-700">
+                        Do wyjaśnienia trybu (brak WZ i nagrania)
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-3">
+                      <div className="text-right font-mono">
+                        <div className="text-xs font-black text-slate-900">
+                          {(inv.total_net_ksef || 0).toFixed(2)} zł
+                        </div>
+                        <div className="text-[10px] text-slate-500">{inv.item_matches?.length || 0} poz.</div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onOpenInvoice(inv)}
+                        className="px-3 py-1.5 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-xs font-bold text-slate-700 cursor-pointer transition"
+                      >
+                        Otwórz fakturę
+                      </button>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </div>
+          )}
 
           {/* Gałąź 3: Otwarte WZ oczekujące na fakturę */}
           <div className="space-y-3">

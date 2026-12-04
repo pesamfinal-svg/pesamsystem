@@ -6,6 +6,7 @@ import { NextResponse } from 'next/server';
 import { KSeFReconciler, KSeFInvoiceInput, DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
 import {
   applyInvoiceAllocationsToDeliveries,
+  resolveInvoiceSiteForAllocation,
   rollbackInvoiceAllocationsFromDeliveries,
 } from '@/lib/biuro/normalization/delivery-allocations';
 import { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
@@ -70,6 +71,7 @@ export async function POST(req: Request) {
       deliveries: deliveriesToMatch,
       driverNotes,
       policy,
+      hasVendorWzHistory: deliveriesToMatch.length > 0,
     });
 
     // Zapisz wynik rozliczenia faktury w kolekcji `reconciled_invoices`
@@ -84,7 +86,12 @@ export async function POST(req: Request) {
 
     if (ksefInvoice.invoice_number) {
       await rollbackInvoiceAllocationsFromDeliveries(ksefInvoice.invoice_number);
-      await applyInvoiceAllocationsToDeliveries(ksefInvoice.invoice_number, matchResult.item_matches);
+      const resolvedInvoiceSite = resolveInvoiceSiteForAllocation(matchResult);
+      await applyInvoiceAllocationsToDeliveries(
+        ksefInvoice.invoice_number,
+        matchResult.item_matches,
+        resolvedInvoiceSite
+      );
     }
 
     return NextResponse.json({

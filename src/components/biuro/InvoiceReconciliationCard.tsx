@@ -24,6 +24,9 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
   );
   const [approvedSiteName, setApprovedSiteName] = useState<string | null>(result.target_site || null);
   const [isApproving, setIsApproving] = useState(false);
+  const [rememberVendorAsDirect, setRememberVendorAsDirect] = useState(false);
+  const [isSigningManager, setIsSigningManager] = useState(false);
+  const [managerSigOverride, setManagerSigOverride] = useState<KSeFMatchResult['manager_signature'] | null>(null);
   const [approveError, setApproveError] = useState<string | null>(null);
   const [selectedWzCandByItem, setSelectedWzCandByItem] = useState<Record<number, string>>({});
   const [linkingAliasIdx, setLinkingAliasIdx] = useState<number | null>(null);
@@ -47,7 +50,15 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
           invoice_number: result.invoice_number,
           ...(isSubcontractor
             ? { approve_subcontractor_invoice: true }
-            : { approve_direct_invoice: true }),
+            : result.billing_bucket === 'WITH_WZ'
+            ? {
+                mark_as_direct_exception: true,
+                remember_vendor_as_direct: rememberVendorAsDirect,
+              }
+            : {
+                approve_direct_invoice: true,
+                remember_vendor_as_direct: rememberVendorAsDirect,
+              }),
           target_site_id: selectedSiteId || null,
           target_site: siteName,
         }),
@@ -58,10 +69,47 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
       }
       setStatusOverride(isSubcontractor ? 'SUBCONTRACTOR_SERVICE_APPROVED' : 'DIRECT_INVOICE_APPROVED');
       setApprovedSiteName(siteName);
+      if (onUpdated) onUpdated();
     } catch (err: any) {
       setApproveError(err?.message || 'Błąd połączenia z serwerem.');
     } finally {
       setIsApproving(false);
+    }
+  };
+
+  const handleManagerSign = async () => {
+    setIsSigningManager(true);
+    setApproveError(null);
+    const chosenSite = sites.find(s => s.id === selectedSiteId);
+    const siteName = chosenSite ? chosenSite.name : approvedSiteName || result.target_site || undefined;
+    try {
+      const res = await fetch('/api/biuro/reconciled-invoices', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          invoice_number: result.invoice_number,
+          approve_manager_invoice: true,
+          signed_by: 'Kierownik Budowy',
+          ...(selectedSiteId ? { target_site_id: selectedSiteId } : {}),
+          ...(siteName ? { target_site: siteName } : {}),
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się zapisać podpisu kierownika.');
+      }
+      setManagerSigOverride(
+        json.manager_signature || {
+          is_signed: true,
+          signed_at: new Date().toISOString(),
+          signed_by: 'Kierownik Budowy',
+        }
+      );
+      if (onUpdated) onUpdated();
+    } catch (err: any) {
+      setApproveError(err?.message || 'Błąd połączenia z serwerem.');
+    } finally {
+      setIsSigningManager(false);
     }
   };
 
@@ -99,7 +147,12 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
     }
   };
 
-  const statusMeta = getInvoiceStatusMeta(currentStatus);
+  const statusMeta = getInvoiceStatusMeta(currentStatus, result.billing_bucket);
+  const effectiveManagerSig = managerSigOverride || result.manager_signature;
+  const isDirectInvoice =
+    currentStatus === 'DIRECT_INVOICE_VOICE_CONFIRMED' ||
+    currentStatus === 'DIRECT_INVOICE_APPROVED' ||
+    result.billing_bucket === 'DIRECT_NO_WZ';
 
   const isSubcontractor =
     currentStatus === 'SUBCONTRACTOR_SERVICE_PENDING' ||
@@ -181,6 +234,17 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
                 💡 Podpowiedziano z dokumentu ({result.target_site_hint || result.suggested_site_name})
               </p>
             )}
+            {!isSubcontractor && (
+              <label className="inline-flex items-center gap-2 text-[11px] font-semibold text-amber-950 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={rememberVendorAsDirect}
+                  onChange={(e) => setRememberVendorAsDirect(e.target.checked)}
+                  className="rounded border-amber-400"
+                />
+                <span>Zapamiętaj tego dostawcę jako zakup bezpośredni (bez WZ)</span>
+              </label>
+            )}
             {approveError && <p className="text-xs font-bold text-rose-700">❌ {approveError}</p>}
           </div>
 
@@ -217,9 +281,45 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
                 ? 'Zatwierdzanie...'
                 : isSubcontractor
                 ? '✅ Zatwierdź fakturę usługową'
+                : result.billing_bucket === 'WITH_WZ'
+                ? 'Bez WZ (wyjątek)'
                 : '✅ Zatwierdź jako zakup bezpośredni (bez WZ)'}
             </button>
           </div>
+        </div>
+      )}
+
+      {/* Potwierdzenie kierownika budowy dla faktury bezpośredniej (bez WZ) */}
+      {isDirectInvoice && !isSubcontractor && (
+        <div className="p-4 bg-slate-50 border-b border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="space-y-0.5">
+            <div className="text-xs font-extrabold text-slate-800">
+              Potwierdzenie kierownika budowy (zakup bezpośredni bez WZ)
+            </div>
+            {effectiveManagerSig?.is_signed ? (
+              <div className="text-xs font-bold text-emerald-700">
+                ✓ Potwierdził kierownik{' '}
+                {effectiveManagerSig.signed_by ? `(${effectiveManagerSig.signed_by})` : ''}
+                {effectiveManagerSig.signed_at
+                  ? ` · ${new Date(effectiveManagerSig.signed_at).toLocaleString('pl-PL')}`
+                  : ''}
+              </div>
+            ) : (
+              <div className="text-xs font-semibold text-amber-700">
+                Czeka na kierownika budowy
+              </div>
+            )}
+          </div>
+          {!effectiveManagerSig?.is_signed && (
+            <button
+              type="button"
+              disabled={isSigningManager}
+              onClick={handleManagerSign}
+              className="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-xs rounded-xl shadow transition cursor-pointer shrink-0"
+            >
+              {isSigningManager ? 'Zapisywanie...' : '✓ Potwierdź odbiór (Kierownik)'}
+            </button>
+          )}
         </div>
       )}
 

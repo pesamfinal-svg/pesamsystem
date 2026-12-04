@@ -27,6 +27,7 @@ import { KSeFReconciler, DriverNoteCandidate } from '@/lib/biuro/normalization/k
 import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
 import {
   applyInvoiceAllocationsToDeliveries,
+  resolveInvoiceSiteForAllocation,
   rollbackInvoiceAllocationsFromDeliveries,
 } from '@/lib/biuro/normalization/delivery-allocations';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
@@ -84,6 +85,16 @@ async function processCanonicalDocument(
         : payload.document.invoice_category || 'MATERIAL_PURCHASE';
 
     const siteMatch = matchSiteFromHint(payload.document.target_site_hint, sites);
+    const invDocRef = adminDb.collection('reconciled_invoices').doc(cleanInvId);
+    let existingManagerSig: KSeFMatchResult['manager_signature'] | undefined;
+    try {
+      const existingInvSnap = await invDocRef.get();
+      if (existingInvSnap.exists) {
+        existingManagerSig = (existingInvSnap.data() as KSeFMatchResult)?.manager_signature;
+      }
+    } catch {
+      existingManagerSig = undefined;
+    }
 
     if (invoiceCategory === 'SUBCONTRACTOR_SERVICE') {
       const matchedSiteId = siteMatch.matchedSiteId;
@@ -96,6 +107,7 @@ async function processCanonicalDocument(
         vendor_name: payload.document.seller?.name || undefined,
         ksef_id: payload.document.ksef_id || null,
         invoice_category: 'SUBCONTRACTOR_SERVICE',
+        billing_bucket: 'SUBCONTRACTOR',
         item_matches: payload.items.map(it => ({
           ksef_item_name: it.raw_name,
           ksef_quantity: it.quantity,
@@ -122,11 +134,12 @@ async function processCanonicalDocument(
         suggested_site_id: siteMatch.matchedSiteId,
         suggested_site_name: siteMatch.matchedSiteId ? siteMatch.matchedSiteName : null,
         site_candidates: siteMatch.candidates,
+        manager_signature: existingManagerSig ?? { is_signed: false },
       };
 
       await rollbackInvoiceAllocationsFromDeliveries(invoiceNumber);
 
-      await adminDb.collection('reconciled_invoices').doc(cleanInvId).set({
+      await invDocRef.set({
         ...invoiceReconciliation,
         updated_at: new Date().toISOString(),
       });
@@ -189,19 +202,35 @@ async function processCanonicalDocument(
         policy,
         vendorRuleMode: matchedVendorRule?.wz_mode,
         vendorAliases,
+        hasVendorWzHistory: openDeliveries.length > 0,
       });
       invoiceReconciliation.invoice_category = 'MATERIAL_PURCHASE';
       invoiceReconciliation.site_match_status = siteMatch.status;
       invoiceReconciliation.suggested_site_id = siteMatch.matchedSiteId;
       invoiceReconciliation.suggested_site_name = siteMatch.matchedSiteId ? siteMatch.matchedSiteName : null;
       invoiceReconciliation.site_candidates = siteMatch.candidates;
+      invoiceReconciliation.manager_signature = existingManagerSig ?? { is_signed: false };
+      if (
+        !invoiceReconciliation.target_site_id &&
+        invoiceReconciliation.site_match_status === 'MATCHED' &&
+        invoiceReconciliation.suggested_site_id &&
+        invoiceReconciliation.suggested_site_name
+      ) {
+        invoiceReconciliation.target_site_id = invoiceReconciliation.suggested_site_id;
+        invoiceReconciliation.target_site = invoiceReconciliation.suggested_site_name;
+      }
 
-      await adminDb.collection('reconciled_invoices').doc(cleanInvId).set({
+      await invDocRef.set({
         ...invoiceReconciliation,
         updated_at: new Date().toISOString(),
       });
 
-      await applyInvoiceAllocationsToDeliveries(invoiceNumber, invoiceReconciliation.item_matches);
+      const resolvedInvoiceSite = resolveInvoiceSiteForAllocation(invoiceReconciliation);
+      await applyInvoiceAllocationsToDeliveries(
+        invoiceNumber,
+        invoiceReconciliation.item_matches,
+        resolvedInvoiceSite
+      );
 
       if (invoiceReconciliation.reconciliation_mode === 'TIER2_FALLBACK_BALANCE') {
         await BiuroLogger.log({
