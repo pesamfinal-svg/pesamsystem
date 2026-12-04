@@ -225,30 +225,10 @@ export async function rollbackInvoiceAllocationsFromDeliveries(
       }));
 
       const patch = recomputeDeliveryBillingState({ ...delivery, items: updatedItems }, nowIso);
-      const updatePayload: Record<string, any> = {
+      await ref.update({
         items: patch.items,
         financial_summary: patch.financial_summary,
-      };
-
-      if (!delivery.parties?.target_site_id && resolvedInvoiceSite?.siteId) {
-        const candIds = (delivery.parties?.site_candidates || []).map(c => c.id);
-        const noCandidates = candIds.length === 0;
-        const inCandidates = candIds.includes(resolvedInvoiceSite.siteId);
-        const rawHint = (delivery.parties?.raw_site_hint || '').trim();
-        const rawHintConflicts =
-          delivery.parties?.site_match_status === 'MATCHED' &&
-          Boolean(rawHint) &&
-          !inCandidates;
-
-        if ((noCandidates || inCandidates) && !rawHintConflicts) {
-          updatePayload['parties.target_site_id'] = resolvedInvoiceSite.siteId;
-          updatePayload['parties.target_site'] = resolvedInvoiceSite.siteName;
-          updatePayload['parties.site_match_status'] = 'MATCHED';
-          updatePayload['parties.site_resolution_source'] = 'INVOICE_SETTLED';
-        }
-      }
-
-      await ref.update(updatePayload);
+      });
     })
   );
 }
