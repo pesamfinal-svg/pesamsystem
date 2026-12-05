@@ -1440,6 +1440,19 @@ export default function PlacMeldunekPage() {
           isSyncingQueue={isSyncingQueue}
           onSyncQueue={() => void syncPendingQueue()}
           recentNotes={recentNotes}
+          onDeleteNote={async (noteId: string) => {
+            if (!confirm('Usunąć ten meldunek z historii?')) return;
+            try {
+              const res = await fetch(`/api/biuro/driver-note?id=${encodeURIComponent(noteId)}`, {
+                method: 'DELETE',
+              });
+              if (res.ok) {
+                setRecentNotes(prev => prev.filter(n => n.id !== noteId));
+              }
+            } catch {
+              // ignore
+            }
+          }}
         />
       )}
 

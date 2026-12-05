@@ -134,3 +134,38 @@ export async function PATCH(req: Request) {
     );
   }
 }
+
+export async function DELETE(req: Request) {
+  try {
+    const { searchParams } = new URL(req.url);
+    const id = searchParams.get('id');
+
+    if (!id) {
+      return NextResponse.json(
+        { success: false, error: 'Wymagany parametr query: id.' },
+        { status: 400 }
+      );
+    }
+
+    const ref = adminDb.collection('site_expenses').doc(id);
+    const snap = await ref.get();
+    if (!snap.exists) {
+      return NextResponse.json(
+        { success: false, error: 'Nie znaleziono wpisu wydatku.' },
+        { status: 404 }
+      );
+    }
+
+    await ref.delete();
+    return NextResponse.json({
+      success: true,
+      message: `Usunięto paragon / wydatek (${id}).`,
+    });
+  } catch (err: any) {
+    console.error('[API /api/site-expenses DELETE] Error:', err);
+    return NextResponse.json(
+      { success: false, error: err?.message || 'Błąd usuwania wydatku.' },
+      { status: 500 }
+    );
+  }
+}

@@ -134,6 +134,25 @@ export default function SiteExpensesApprovalsPage() {
     }
   };
 
+  const handleDelete = async (exp: SiteExpenseRecord) => {
+    if (!confirm(`Czy na pewno chcesz trwale usunąć wpis "${exp.title}"?`)) return;
+    setProcessingId(exp.id);
+    try {
+      const res = await fetch(`/api/site-expenses?id=${encodeURIComponent(exp.id)}`, {
+        method: 'DELETE',
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się usunąć wpisu.');
+      }
+      await fetchExpenses();
+    } catch (err: any) {
+      alert(err?.message || 'Błąd usuwania wpisu.');
+    } finally {
+      setProcessingId(null);
+    }
+  };
+
   if (!canAccess) {
     return <div className="p-8 text-center text-slate-500">Sprawdzanie uprawnień...</div>;
   }
@@ -417,6 +436,15 @@ export default function SiteExpensesApprovalsPage() {
                       className="px-4 py-2.5 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black shadow cursor-pointer disabled:opacity-50"
                     >
                       ❌ Odrzuć
+                    </button>
+                    <button
+                      type="button"
+                      disabled={processingId === exp.id}
+                      onClick={() => void handleDelete(exp)}
+                      className="px-3 py-2.5 rounded-xl bg-slate-100 hover:bg-rose-50 text-rose-700 border border-rose-200 text-xs font-black cursor-pointer disabled:opacity-50"
+                      title="Usuń trwale z bazy"
+                    >
+                      🗑️ Usuń
                     </button>
                   </div>
                 </div>

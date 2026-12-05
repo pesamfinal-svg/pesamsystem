@@ -1533,6 +1533,7 @@ export default function BiuroPage() {
                       <th className="p-3.5">Źródło</th>
                       <th className="p-3.5 text-right">Kwota</th>
                       <th className="p-3.5">Status Konserwatora</th>
+                      <th className="p-3.5 text-right">Akcje</th>
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
@@ -1604,6 +1605,30 @@ export default function BiuroPage() {
                                 ? '❌ Odrzucono'
                                 : '✅ Zaakceptowano'}
                             </span>
+                          </td>
+                          <td className="p-3.5 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                if (!confirm(`Czy na pewno chcesz trwale usunąć wpis "${exp.title}"?`)) return;
+                                try {
+                                  const res = await fetch(`/api/site-expenses?id=${encodeURIComponent(exp.id)}`, {
+                                    method: 'DELETE',
+                                  });
+                                  const json = await res.json();
+                                  if (!res.ok || !json.success) {
+                                    throw new Error(json.error || 'Nie udało się usunąć wpisu.');
+                                  }
+                                  setSiteExpenses(prev => prev.filter(item => item.id !== exp.id));
+                                } catch (err: any) {
+                                  alert(err?.message || 'Błąd usuwania wpisu.');
+                                }
+                              }}
+                              className="px-2.5 py-1 rounded-lg bg-rose-50 hover:bg-rose-100 text-rose-700 border border-rose-200 text-[11px] font-bold cursor-pointer transition"
+                              title="Usuń paragon / wydatek"
+                            >
+                              🗑️ Usuń
+                            </button>
                           </td>
                         </tr>
                       );

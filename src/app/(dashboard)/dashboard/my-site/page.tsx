@@ -154,7 +154,9 @@ function MySiteHubContent() {
             try {
                 const expQ = query(collection(db, "site_expenses"), where("siteId", "==", selectedSiteId));
                 const expSnap = await getDocs(expQ);
-                const expList = expSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+                const expList = expSnap.docs
+                    .map(d => ({ id: d.id, ...d.data() }))
+                    .filter((e: any) => e.approval_status !== "REJECTED");
                 expList.sort((a: any, b: any) => (b.date || "").localeCompare(a.date || ""));
                 setSiteExpenses(expList);
             } catch (expErr) {

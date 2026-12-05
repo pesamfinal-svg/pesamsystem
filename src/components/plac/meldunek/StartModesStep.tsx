@@ -13,6 +13,7 @@ interface StartModesStepProps {
   isSyncingQueue: boolean;
   onSyncQueue: () => void;
   recentNotes: DriverNoteItem[];
+  onDeleteNote?: (noteId: string) => void;
 }
 
 export function StartModesStep({
@@ -24,6 +25,7 @@ export function StartModesStep({
   isSyncingQueue,
   onSyncQueue,
   recentNotes,
+  onDeleteNote,
 }: StartModesStepProps) {
   return (
     <main className="max-w-md mx-auto w-full flex-1 flex flex-col p-4 space-y-6">
@@ -143,15 +145,27 @@ export function StartModesStep({
                     <span className="text-xs font-black text-slate-100 truncate">
                       {n.site_hint || 'Brak budowy'} • {n.vendor_hint || 'Sklep ?'}
                     </span>
-                    <span
-                      className={`shrink-0 rounded-full px-2.5 py-0.5 text-[10px] font-black ${
-                        isMatched
-                          ? 'bg-[#34d399]/20 text-[#34d399] border border-[#34d399]/40'
-                          : 'bg-[#fbbf24]/15 text-[#fbbf24] border border-[#fbbf24]/40'
-                      }`}
-                    >
-                      {isMatched ? `Powiązano: ${n.matched_document_no}` : 'Czeka na WZ/FV'}
-                    </span>
+                    <div className="flex items-center gap-1.5 shrink-0">
+                      <span
+                        className={`rounded-full px-2.5 py-0.5 text-[10px] font-black ${
+                          isMatched
+                            ? 'bg-[#34d399]/20 text-[#34d399] border border-[#34d399]/40'
+                            : 'bg-[#fbbf24]/15 text-[#fbbf24] border border-[#fbbf24]/40'
+                        }`}
+                      >
+                        {isMatched ? `Powiązano: ${n.matched_document_no}` : 'Czeka na WZ/FV'}
+                      </span>
+                      {onDeleteNote && (
+                        <button
+                          type="button"
+                          onClick={() => onDeleteNote(n.id)}
+                          title="Usuń meldunek"
+                          className="rounded-full px-2 py-0.5 text-[10px] font-black text-rose-300 hover:bg-rose-500/20 border border-rose-500/30 transition"
+                        >
+                          ✕
+                        </button>
+                      )}
+                    </div>
                   </div>
                   <p className="text-xs text-[#9fb3d1] line-clamp-1">{n.raw_text}</p>
                 </div>

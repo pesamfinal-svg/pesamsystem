@@ -21,17 +21,66 @@ export const runtime = 'nodejs';
 
 export async function GET() {
   try {
-    const snap = await adminDb
-      .collection('driver_wz_notes')
-      .orderBy('created_at_iso', 'desc')
-      .limit(30)
-      .get();
+    const [snap, delSnap] = await Promise.all([
+      adminDb
+        .collection('driver_wz_notes')
+        .orderBy('created_at_iso', 'desc')
+        .limit(30)
+        .get(),
+      adminDb
+        .collection('reconciled_deliveries')
+        .select('metadata.source_wz_id')
+        .get(),
+    ]);
 
-    const data = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+    const existingWzKeys = new Set<string>();
+    for (const d of delSnap.docs) {
+      existingWzKeys.add(d.id);
+      const sourceWzId = (d.data() as any)?.metadata?.source_wz_id;
+      if (sourceWzId) existingWzKeys.add(String(sourceWzId));
+    }
+
+    const data: any[] = [];
+    for (const d of snap.docs) {
+      const note = d.data() as any;
+      if (
+        note.matched_document_type === 'WZ' &&
+        note.matched_document_no &&
+        !existingWzKeys.has(String(note.matched_document_no))
+      ) {
+        if (note.source === 'DRIVER_APP_PHOTO') {
+          // Osierocony meldunek po usuniętej WZ ze zdjęcia — nie pokazuj i posprzątaj w tle
+          d.ref.delete().catch(() => {});
+          continue;
+        }
+        note.matched_document_no = null;
+        note.matched_document_type = null;
+      }
+      data.push({ id: d.id, ...note });
+    }
+
     return NextResponse.json({ success: true, count: data.length, data });
   } catch (err: any) {
     return NextResponse.json(
       { success: false, data: [], error: err?.message || 'Błąd odczytu meldunków kierowcy.' },
+      { status: 500 }
+    );
+  }
+}
+
+export async function DELETE(req: Request) {
+  try {
+    const { searchParams } = new URL(req.url);
+    const id = searchParams.get('id');
+    if (!id) {
+      return NextResponse.json({ success: false, error: 'Wymagany parametr: id' }, { status: 400 });
+    }
+
+    await adminDb.collection('driver_wz_notes').doc(id).delete();
+    return NextResponse.json({ success: true, message: `Usunięto meldunek (${id}).` });
+  } catch (err: any) {
+    return NextResponse.json(
+      { success: false, error: err?.message || 'Błąd usuwania meldunku.' },
       { status: 500 }
     );
   }

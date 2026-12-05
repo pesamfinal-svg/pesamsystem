@@ -118,7 +118,37 @@ export async function DELETE(req: Request) {
       return NextResponse.json({ error: 'Wymagany parametr query: id' }, { status: 400 });
     }
 
-    await adminDb.collection('reconciled_deliveries').doc(id).delete();
+    const docRef = adminDb.collection('reconciled_deliveries').doc(id);
+    const docSnap = await docRef.get();
+    const sourceWzId = docSnap.exists ? (docSnap.data() as ReconciledDelivery)?.metadata?.source_wz_id : null;
+
+    await docRef.delete();
+
+    // Posprzątaj powiązane meldunki kierowcy (driver_wz_notes), aby usunięta WZ nie wisiała w "Ostatnich meldunkach"
+    const matchKeys = Array.from(new Set([id, sourceWzId].filter((v): v is string => Boolean(v))));
+    for (const key of matchKeys) {
+      try {
+        const notesSnap = await adminDb
+          .collection('driver_wz_notes')
+          .where('matched_document_no', '==', key)
+          .get();
+
+        for (const noteDoc of notesSnap.docs) {
+          const noteData = noteDoc.data();
+          if (noteData?.source === 'DRIVER_APP_PHOTO') {
+            await noteDoc.ref.delete();
+          } else {
+            await noteDoc.ref.update({
+              matched_document_no: null,
+              matched_document_type: null,
+              matched_at: null,
+            });
+          }
+        }
+      } catch (cleanupErr) {
+        console.warn('[API /api/biuro/reconciled-deliveries DELETE] driver_wz_notes cleanup warning:', cleanupErr);
+      }
+    }
 
     return NextResponse.json({
       success: true,

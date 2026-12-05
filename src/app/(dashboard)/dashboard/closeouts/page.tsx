@@ -218,7 +218,9 @@ export default function ProjectCloseoutsPage() {
             try {
                 const expensesQ = query(collection(db, "site_expenses"), where("siteId", "==", site.id));
                 const expensesSnap = await getDocs(expensesQ);
-                const expList = expensesSnap.docs.map(d => ({ id: d.id, ...d.data() }));
+                const expList = expensesSnap.docs
+                    .map(d => ({ id: d.id, ...d.data() }))
+                    .filter((e: any) => e.approval_status !== "REJECTED");
                 expList.sort((a: any, b: any) => (b.date || "").localeCompare(a.date || ""));
                 setSiteExpenses(expList);
             } catch (err) {
@@ -383,7 +385,7 @@ export default function ProjectCloseoutsPage() {
                             setManualItems(draftData.manualItems);
                         }
                         if (draftData.siteExpenses && Array.isArray(draftData.siteExpenses)) {
-                            setSiteExpenses(draftData.siteExpenses);
+                            setSiteExpenses(draftData.siteExpenses.filter((e: any) => e.approval_status !== "REJECTED"));
                         }
                         if (draftData.siteDamages && Array.isArray(draftData.siteDamages)) {
                             setSiteDamages(draftData.siteDamages);
@@ -886,7 +888,7 @@ export default function ProjectCloseoutsPage() {
                 debtsList: debtsList,
                 excludedItems: excludedItems,
                 siteDamagesList: siteDamages,
-                siteExpensesList: siteExpenses,
+                siteExpensesList: siteExpenses.filter((e: any) => e.approval_status !== "REJECTED"),
                 claimsList: siteClaims,
                 detectiveList: detectivePayload,
                 managerSignedAt: null,
