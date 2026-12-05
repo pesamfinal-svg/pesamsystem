@@ -78,10 +78,11 @@ function isNetworkFailure(err: unknown): boolean {
 async function fetchWithQuickRetry(
   url: string,
   init: RequestInit,
-  timeoutMs = 20000
+  timeoutMs = 20000,
+  maxRetries = 1
 ): Promise<Response> {
   let lastError: unknown;
-  for (let attempt = 0; attempt < 2; attempt++) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
@@ -91,7 +92,7 @@ async function fetchWithQuickRetry(
     } catch (err) {
       clearTimeout(timer);
       lastError = err;
-      if (attempt === 0 && typeof navigator !== 'undefined' && navigator.onLine) {
+      if (attempt < maxRetries && typeof navigator !== 'undefined' && navigator.onLine) {
         await new Promise(r => setTimeout(r, 600));
         continue;
       }
@@ -642,10 +643,15 @@ export default function PlacMeldunekPage() {
       if (eventDate) fd.append('explicitEventDate', eventDate);
       if (wzRef.trim()) fd.append('explicitWzRef', wzRef.trim());
 
-      const res = await fetchWithQuickRetry('/api/biuro/process-document', {
-        method: 'POST',
-        body: fd,
-      });
+      const res = await fetchWithQuickRetry(
+        '/api/biuro/process-document',
+        {
+          method: 'POST',
+          body: fd,
+        },
+        120000,
+        0
+      );
       const json = await res.json();
       if (!res.ok || !json.success || !json.data) {
         throw new Error(json.error || 'Nie udało się odczytać dokumentu.');
@@ -662,10 +668,16 @@ export default function PlacMeldunekPage() {
       if (payload.document.number) setWzRef(payload.document.number);
       pushStep('DOC_PREVIEW');
     } catch (err: any) {
-      if (isNetworkFailure(err)) {
+      const actuallyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (actuallyOffline) {
         setOfflineFallbackReady(offlineMode);
         setErrorMsg(
-          'Brak zasięgu lub zerwane połączenie. Zdjęcia zostały zachowane — możesz zapisać je w kolejce offline.'
+          'Brak zasięgu. Zdjęcia zostały zachowane — zapisz je w kolejce offline, a wyślą się po powrocie sieci.'
+        );
+      } else if (isNetworkFailure(err)) {
+        setOfflineFallbackReady(offlineMode);
+        setErrorMsg(
+          'Odczyt AI trwa dłużej niż zwykle lub przerwano połączenie. Możesz zapisać paczkę do kolejki albo spróbować ponownie.'
         );
       } else {
         setErrorMsg(err?.message || 'Błąd odczytu dokumentu.');
@@ -675,9 +687,9 @@ export default function PlacMeldunekPage() {
     }
   };
 
-  // Zatwierdzenie i wysyłka odczytanego WZ / Faktury do Biura
+  // Zatwierdzenie i wysyłka odczytanego WZ / Faktury do Biura (lub bez podglądu AI)
   const handleConfirmDocumentToBiuro = async (skipNote = false) => {
-    if (!docPayload || !selectedSiteId) return;
+    if (!selectedSiteId || photoPages.length === 0) return;
     const offlineMode: OfflineMeldunekMode = docPreviewType === 'WZ' ? 'WZ_PHOTO' : 'INVOICE_PHOTO';
 
     if (!isOnline) {
@@ -693,27 +705,32 @@ export default function PlacMeldunekPage() {
     const effectiveComment = skipNote ? '' : driverNoteComment.trim();
 
     try {
-      const updatedPayload: CanonicalIngestPayload = {
-        ...docPayload,
-        document: {
-          ...docPayload.document,
-          type: docPreviewType,
-          number: wzRef.trim() || docPayload.document?.number || null,
-          target_site_hint: displaySiteName,
-        },
-      };
+      const updatedPayload: CanonicalIngestPayload | null = docPayload
+        ? {
+            ...docPayload,
+            document: {
+              ...docPayload.document,
+              type: docPreviewType,
+              number: wzRef.trim() || docPayload.document?.number || null,
+              target_site_hint: displaySiteName,
+            },
+          }
+        : null;
 
       const fd = new FormData();
       photoPages.forEach((p, idx) => {
         fd.append('files', p.file, `strona_${idx + 1}.jpg`);
       });
-      fd.append('preParsedPayload', JSON.stringify(updatedPayload));
+      if (updatedPayload) {
+        fd.append('preParsedPayload', JSON.stringify(updatedPayload));
+      }
       fd.append('explicitSiteId', selectedSiteId);
       fd.append('explicitSiteName', displaySiteName);
       fd.append('explicitDocType', docPreviewType);
       if (eventDate) fd.append('explicitEventDate', eventDate);
-      if (updatedPayload.document.number) {
-        fd.append('explicitWzRef', updatedPayload.document.number);
+      const effectiveWzRef = wzRef.trim() || updatedPayload?.document.number || '';
+      if (effectiveWzRef) {
+        fd.append('explicitWzRef', effectiveWzRef);
       }
       fd.append('driverConfirmedPhoto', 'true');
       fd.append('driverName', driverName);
@@ -721,10 +738,15 @@ export default function PlacMeldunekPage() {
         fd.append('driverNoteComment', effectiveComment);
       }
 
-      const res = await fetchWithQuickRetry('/api/biuro/process-document', {
-        method: 'POST',
-        body: fd,
-      });
+      const res = await fetchWithQuickRetry(
+        '/api/biuro/process-document',
+        {
+          method: 'POST',
+          body: fd,
+        },
+        120000,
+        0
+      );
       const json = await res.json();
       if (!res.ok || !json.success) {
         throw new Error(json.error || 'Nie udało się wysłać dokumentu do Biura.');
@@ -732,26 +754,31 @@ export default function PlacMeldunekPage() {
 
       setSubmittedSummary({
         title: `${docPreviewType === 'WZ' ? 'WZ' : 'Faktura'} wysłana do Biura (100% budowa)`,
-        date: updatedPayload.document.issue_date || eventDate,
+        date: updatedPayload?.document.issue_date || eventDate,
         site: displaySiteName,
-        vendor: updatedPayload.document.seller?.name || 'Rozpoznany na dokumencie',
+        vendor: updatedPayload?.document.seller?.name || 'Rozpoznawany przez Biuro AI',
         modeLabel:
           docPreviewType === 'WZ'
             ? `WZ (${photoPages.length} str.)`
             : `Faktura papierowa (${photoPages.length} str.)`,
-        wzRef: updatedPayload.document.number || undefined,
-        itemsText: `${updatedPayload.items.length} poz. • Suma netto: ${(
-          updatedPayload.totals?.total_net ?? 0
-        ).toFixed(2)} zł`,
+        wzRef: effectiveWzRef || undefined,
+        itemsText: updatedPayload
+          ? `${updatedPayload.items.length} poz. • Suma netto: ${(
+              updatedPayload.totals?.total_net ?? 0
+            ).toFixed(2)} zł`
+          : `${photoPages.length} str. wysłane do przetworzenia w Biurze`,
         extraNote: effectiveComment || undefined,
       });
       setStep('DONE');
       await loadData();
     } catch (err: any) {
-      if (isNetworkFailure(err)) {
+      const actuallyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (actuallyOffline || isNetworkFailure(err)) {
         setOfflineFallbackReady(offlineMode);
         setErrorMsg(
-          'Zerwano połączenie podczas wysyłki. Zdjęcia są bezpieczne — zapisz je w kolejce offline.'
+          actuallyOffline
+            ? 'Brak zasięgu podczas wysyłki. Zdjęcia są bezpieczne — zapisz je w kolejce offline.'
+            : 'Wysyłka trwała zbyt długo lub przerwano połączenie. Możesz zapisać paczkę w kolejce offline.'
         );
       } else {
         setErrorMsg(err?.message || 'Błąd wysyłki do Biura.');
@@ -1470,6 +1497,14 @@ export default function PlacMeldunekPage() {
                 : 'WZ_PHOTO';
             void handleSaveToOfflineQueue(mode);
           }}
+          onSkipPreview={
+            track !== 'PARAGON'
+              ? () => {
+                  setDocPayload(null);
+                  pushStep('DOC_VOICE_NOTE');
+                }
+              : undefined
+          }
         />
       )}
 

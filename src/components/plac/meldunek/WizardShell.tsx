@@ -1,6 +1,6 @@
 'use client';
 
-import React from 'react';
+import React, { useEffect } from 'react';
 import Link from 'next/link';
 import type { OfflineMeldunekMode, PendingMeldunek } from '@/lib/db/plac-offline-db';
 
@@ -64,6 +64,12 @@ export function WizardShell({
   onSaveOfflineFallback,
   children,
 }: WizardShellProps) {
+  useEffect(() => {
+    if (errorMsg && typeof window !== 'undefined') {
+      window.scrollTo({ top: 0, behavior: 'smooth' });
+    }
+  }, [errorMsg]);
+
   return (
     <div className="min-h-[100dvh] bg-[#0B1220] text-slate-100 flex flex-col">
       {/* Górny pasek */}

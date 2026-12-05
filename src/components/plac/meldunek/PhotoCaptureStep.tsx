@@ -17,6 +17,7 @@ interface PhotoCaptureStepProps {
   onRemovePage: (idx: number) => void;
   onSubmitOnline: () => void;
   onSaveOffline: () => void;
+  onSkipPreview?: () => void;
 }
 
 export function PhotoCaptureStep({
@@ -32,6 +33,7 @@ export function PhotoCaptureStep({
   onRemovePage,
   onSubmitOnline,
   onSaveOffline,
+  onSkipPreview,
 }: PhotoCaptureStepProps) {
   const accentBorder =
     accent === 'sky'
@@ -160,6 +162,17 @@ export function PhotoCaptureStep({
             </div>
           </div>
         )}
+
+        {isParsingAi && (
+          <div className="rounded-2xl border border-[#34d399]/50 bg-[#111b2e] p-4 text-center space-y-1">
+            <div className="text-sm font-black text-[#34d399] animate-pulse">
+              ✨ AI odczytuje dokument ({photoPages.length} str.)…
+            </div>
+            <div className="text-xs text-[#9fb3d1]">
+              Przy kilku stronach może to potrwać do kilkudziesięciu sekund.
+            </div>
+          </div>
+        )}
       </div>
 
       {photoPages.length > 0 && (
@@ -169,6 +182,11 @@ export function PhotoCaptureStep({
             disabled={isParsingAi || isCompressingPhoto}
             onClick={onSubmitOnline}
             variant={accent}
+            secondaryLabel={
+              onSkipPreview && allowMultiple ? 'Przejdź dalej bez podglądu AI' : undefined
+            }
+            onSecondaryClick={onSkipPreview}
+            secondaryDisabled={isCompressingPhoto}
           />
         ) : (
           <BottomCta
