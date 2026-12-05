@@ -9,6 +9,7 @@ import { GoogleGenAI, Type } from '@google/genai';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { createPendingSiteExpense, detectRepairIntentFromNote } from '@/lib/biuro/site-expense-sync';
+import { generateBatchEmbeddings } from '@/lib/biuro/normalization/item-embedding.service';
 
 const ai = new GoogleGenAI({
   vertexai: true,
@@ -242,11 +243,15 @@ Wyciągnij dokładnie:
       ? 'DIRECT_KSEF'
       : 'WZ_PENDING';
 
+    const noteEmbMap = finalText ? await generateBatchEmbeddings([finalText]) : null;
+    const noteEmbedding = noteEmbMap?.get(finalText.trim());
+
     const docRef = await adminDb.collection('driver_wz_notes').add({
       wz_ref: effectiveWzRef,
       purchase_mode: finalMode,
       declared_line_count: declaredLineCount || null,
       raw_text: finalText,
+      ...(noteEmbedding ? { note_embedding: noteEmbedding } : {}),
       vendor_hint: vendorHint,
       vendor_nip_hint: explicitVendorNipHint || null,
       site_hint: siteHint,

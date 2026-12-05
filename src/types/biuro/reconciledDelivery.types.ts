@@ -29,6 +29,7 @@ export interface DriverAuditInfo {
   driver_audio_ref?: string;
   driver_audio_text?: string;
   driver_note_comment?: string | null;
+  driver_note_embedding?: number[];
   verdict_reason?: string;
   driver_name?: string;
 }

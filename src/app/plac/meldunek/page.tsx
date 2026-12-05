@@ -62,6 +62,13 @@ function formatShortDateChip(dateStr: string, todayStr: string): string {
   return dateStr;
 }
 
+function getPageUploadName(file: Blob, idx: number): string {
+  const mime = (file.type || '').toLowerCase();
+  const origName = file instanceof File ? file.name.toLowerCase() : '';
+  const isPdf = mime === 'application/pdf' || origName.endsWith('.pdf');
+  return isPdf ? `strona_${idx + 1}.pdf` : `strona_${idx + 1}.jpg`;
+}
+
 function isNetworkFailure(err: unknown): boolean {
   if (typeof navigator !== 'undefined' && navigator.onLine === false) return true;
   if (err instanceof TypeError) return true;
@@ -147,6 +154,7 @@ export default function PlacMeldunekPage() {
   const [docPayloads, setDocPayloads] = useState<CanonicalIngestPayload[]>([]);
   const [activeDocIdx, setActiveDocIdx] = useState(0);
   const [driverNoteComment, setDriverNoteComment] = useState('');
+  const [noteTargetDocNo, setNoteTargetDocNo] = useState('');
 
   // Paragon
   const [receiptPreview, setReceiptPreview] = useState<ReceiptPreviewData | null>(null);
@@ -276,7 +284,7 @@ export default function PlacMeldunekPage() {
       if (item.mode === 'WZ_PHOTO' || item.mode === 'INVOICE_PHOTO') {
         const fd = new FormData();
         item.image_blobs.forEach((blob, idx) => {
-          fd.append('files', blob, `strona_${idx + 1}.jpg`);
+          fd.append('files', blob, getPageUploadName(blob, idx));
         });
         fd.append('explicitSiteId', item.site_id);
         fd.append('explicitSiteName', item.site_name);
@@ -488,6 +496,7 @@ export default function PlacMeldunekPage() {
     setDocPayloads([]);
     setActiveDocIdx(0);
     setDriverNoteComment('');
+    setNoteTargetDocNo('');
     setReceiptPreview(null);
     setReceiptVoiceBlob(null);
     setRawText('');
@@ -636,7 +645,7 @@ export default function PlacMeldunekPage() {
     try {
       const fd = new FormData();
       photoPages.forEach((p, idx) => {
-        fd.append('files', p.file, `strona_${idx + 1}.jpg`);
+        fd.append('files', p.file, getPageUploadName(p.file, idx));
       });
       fd.append('previewOnly', 'true');
       fd.append('explicitSiteId', selectedSiteId);
@@ -729,7 +738,7 @@ export default function PlacMeldunekPage() {
 
       const fd = new FormData();
       photoPages.forEach((p, idx) => {
-        fd.append('files', p.file, `strona_${idx + 1}.jpg`);
+        fd.append('files', p.file, getPageUploadName(p.file, idx));
       });
       if (updatedPayloads.length > 0) {
         fd.append('preParsedPayloads', JSON.stringify(updatedPayloads));
@@ -749,6 +758,9 @@ export default function PlacMeldunekPage() {
       fd.append('driverName', driverName);
       if (effectiveComment) {
         fd.append('driverNoteComment', effectiveComment);
+        if (noteTargetDocNo) {
+          fd.append('driverNoteTargetDocNo', noteTargetDocNo);
+        }
       }
 
       const res = await fetchWithQuickRetry(
@@ -1605,6 +1617,11 @@ export default function PlacMeldunekPage() {
         <VoiceNoteStep
           driverNoteComment={driverNoteComment}
           onChangeComment={setDriverNoteComment}
+          availableDocNumbers={docPayloads
+            .map(d => d.document?.number || '')
+            .filter(Boolean)}
+          selectedDocNumber={noteTargetDocNo}
+          onSelectDocNumber={setNoteTargetDocNo}
           recordingContext={recordingContext}
           recordingSec={recordingSec}
           isParsingAi={isParsingAi}

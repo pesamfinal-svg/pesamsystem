@@ -7,6 +7,9 @@ import type { RecordingContext } from './types';
 interface VoiceNoteStepProps {
   driverNoteComment: string;
   onChangeComment: (val: string) => void;
+  availableDocNumbers?: string[];
+  selectedDocNumber?: string;
+  onSelectDocNumber?: (docNo: string) => void;
   recordingContext: RecordingContext;
   recordingSec: number;
   isParsingAi: boolean;
@@ -20,6 +23,9 @@ interface VoiceNoteStepProps {
 export function VoiceNoteStep({
   driverNoteComment,
   onChangeComment,
+  availableDocNumbers = [],
+  selectedDocNumber = '',
+  onSelectDocNumber,
   recordingContext,
   recordingSec,
   isParsingAi,
@@ -40,6 +46,42 @@ export function VoiceNoteStep({
             Nagraj krótką wiadomość dla biura (opcjonalnie)
           </p>
         </div>
+
+        {availableDocNumbers.length > 1 && onSelectDocNumber && (
+          <div className="space-y-1.5">
+            <div className="text-xs font-bold text-[#9fb3d1]">Którego dokumentu dotyczy opis?</div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => onSelectDocNumber('')}
+                className={`min-h-[44px] rounded-xl border px-3 py-1.5 text-xs font-black transition ${
+                  !selectedDocNumber
+                    ? 'border-[#34d399] bg-[#34d399]/20 text-[#34d399]'
+                    : 'border-[#33415c] bg-[#111b2e] text-[#9fb3d1]'
+                }`}
+              >
+                Wszystkie ({availableDocNumbers.length})
+              </button>
+              {availableDocNumbers.map(num => {
+                const active = selectedDocNumber === num;
+                return (
+                  <button
+                    key={num}
+                    type="button"
+                    onClick={() => onSelectDocNumber(num)}
+                    className={`min-h-[44px] rounded-xl border px-3 py-1.5 text-xs font-black transition ${
+                      active
+                        ? 'border-[#34d399] bg-[#34d399]/20 text-[#34d399]'
+                        : 'border-[#33415c] bg-[#111b2e] text-[#9fb3d1]'
+                    }`}
+                  >
+                    {num}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
 
         {isParsingAi ? (
           <div className="w-full min-h-[160px] rounded-3xl border border-[#34d399]/50 bg-[#111b2e] flex flex-col items-center justify-center gap-2 p-6 text-center">

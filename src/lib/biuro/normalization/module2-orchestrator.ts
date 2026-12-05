@@ -189,6 +189,10 @@ export class Module2Orchestrator {
 
     // ── 1. PODAGENT WERYFIKACJI KOTWICY (VoiceAnchorMatcher) ──
     const docNumForVerdict = canonicalPayload.document.number || 'brak';
+    const noteTextForEmb = (params.driverNoteComment || driverAudioNote?.text || '').trim();
+    const noteEmbMap = noteTextForEmb ? await generateBatchEmbeddings([noteTextForEmb]) : null;
+    const driverNoteEmbedding = noteEmbMap?.get(noteTextForEmb);
+
     const driverAudit = params.driverConfirmedPhoto
       ? {
           verification_method: 'DRIVER_APP_PHOTO_CONFIRMED' as const,
@@ -199,6 +203,7 @@ export class Module2Orchestrator {
           anchor_quantity_matched: true,
           driver_audio_text: driverAudioNote?.text || params.driverNoteComment || undefined,
           driver_note_comment: params.driverNoteComment || null,
+          ...(driverNoteEmbedding ? { driver_note_embedding: driverNoteEmbedding } : {}),
           verdict_reason: `✅ AUTO_VERIFIED: Dokument sfotografowany i zatwierdzony przez kierowcę w aplikacji (Nr WZ: ${docNumForVerdict}).`,
           driver_name: driverAudioNote?.driverName || 'Kierowca',
         }

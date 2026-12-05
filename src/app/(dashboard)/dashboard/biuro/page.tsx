@@ -51,6 +51,7 @@ type MainTab =
   | 'saved_wz'
   | 'invoices'
   | 'sites_tree'
+  | 'expenses'
   | 'vendors'
   | 'materials_catalog'
   | 'settings'
@@ -652,6 +653,24 @@ export default function BiuroPage() {
             }`}
           >
             <span>Budowy i dopasowania</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => { setActiveTab('expenses'); setIsAdvMenuOpen(false); }}
+            className={`px-4 py-3 text-xs font-bold border-b-2 transition cursor-pointer flex items-center gap-2 ${
+              activeTab === 'expenses'
+                ? 'border-blue-600 text-blue-700'
+                : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+            }`}
+          >
+            <span>Paragony i Naprawy</span>
+            <span className="font-mono text-[11px] text-slate-500">{siteExpenses.length}</span>
+            {siteExpenses.filter(e => e.approval_status === 'PENDING_CONSERVATOR').length > 0 && (
+              <span className="font-mono text-[11px] font-bold text-amber-600">
+                · {siteExpenses.filter(e => e.approval_status === 'PENDING_CONSERVATOR').length} do akceptacji
+              </span>
+            )}
           </button>
         </div>
 
@@ -1264,6 +1283,37 @@ export default function BiuroPage() {
                                 <span className="text-slate-400">Czeka na kierownika budowy</span>
                               )}
                             </div>
+                            {(() => {
+                              const linkedExp = siteExpenses.find(
+                                e =>
+                                  e.linked_doc_id === del.reconciliation_id ||
+                                  (e.linked_doc_no &&
+                                    del.metadata.source_wz_id &&
+                                    e.linked_doc_no.toUpperCase() ===
+                                      del.metadata.source_wz_id.toUpperCase())
+                              );
+                              if (!linkedExp) return null;
+                              const st = linkedExp.approval_status || 'APPROVED';
+                              return (
+                                <div className="pt-0.5">
+                                  <span
+                                    className={`inline-block rounded-full px-2 py-0.5 text-[10px] font-bold border ${
+                                      st === 'PENDING_CONSERVATOR'
+                                        ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                        : st === 'REJECTED'
+                                        ? 'bg-rose-50 text-rose-700 border-rose-300'
+                                        : 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                                    }`}
+                                  >
+                                    {st === 'PENDING_CONSERVATOR'
+                                      ? '🔧 Do akceptacji konserwatora'
+                                      : st === 'REJECTED'
+                                      ? '🔧 Konserwator: Odrzucono'
+                                      : '🔧 Konserwator: Zaakceptowano'}
+                                  </span>
+                                </div>
+                              );
+                            })()}
                           </td>
 
                           {/* 2. Dostawca */}
@@ -1448,6 +1498,122 @@ export default function BiuroPage() {
           }}
           onOpenOriginal={(target) => setOriginalViewer(target)}
         />
+      )}
+
+      {/* ── WIDOK 4B: PARAGONY I NAPRAWY (PODGLĄD KSIĘGOWEJ BEZ AKCEPTACJI) ── */}
+      {activeTab === 'expenses' && (
+        <div className="space-y-4">
+          <div className="bg-white p-5 rounded-2xl border border-slate-200 shadow-sm flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-sm font-black text-slate-900">
+                Paragony i koszty napraw zgłoszone przez kierowców
+              </h2>
+              <p className="text-xs text-slate-500 mt-0.5">
+                Podgląd dla księgowości z przekształconymi notatkami głosowymi. Akceptacją zarządza Konserwator lub audytor w Rozliczeniach Projektów.
+              </p>
+            </div>
+            <span className="text-xs font-bold text-slate-600 bg-slate-100 px-3 py-1.5 rounded-xl">
+              Łącznie: {siteExpenses.length} poz.
+            </span>
+          </div>
+
+          {siteExpenses.length === 0 ? (
+            <div className="bg-white p-10 rounded-2xl border border-dashed border-slate-300 text-center text-sm text-slate-500">
+              Brak paragonów i zgłoszonych kosztów napraw.
+            </div>
+          ) : (
+            <div className="bg-white rounded-2xl border border-slate-200 shadow-sm overflow-hidden">
+              <div className="overflow-x-auto">
+                <table className="w-full text-left text-xs">
+                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 uppercase text-[10px] font-black">
+                    <tr>
+                      <th className="p-3.5">Data / Budowa</th>
+                      <th className="p-3.5">Pozycja / Sklep</th>
+                      <th className="p-3.5">Przekształcona notatka głosowa kierowcy</th>
+                      <th className="p-3.5">Źródło</th>
+                      <th className="p-3.5 text-right">Kwota</th>
+                      <th className="p-3.5">Status Konserwatora</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {siteExpenses.map(exp => {
+                      const st = exp.approval_status || 'APPROVED';
+                      return (
+                        <tr key={exp.id} className="hover:bg-slate-50/70 align-top">
+                          <td className="p-3.5 whitespace-nowrap">
+                            <div className="font-bold text-slate-900">{exp.siteName || exp.siteId}</div>
+                            <div className="text-[11px] text-slate-500">{exp.date}</div>
+                          </td>
+                          <td className="p-3.5">
+                            <div className="font-bold text-slate-900">{exp.title}</div>
+                            <div className="text-[11px] text-slate-500">
+                              {exp.vendor_name ? `${exp.vendor_name} • ` : ''}
+                              {exp.category}
+                              {exp.reportedByName ? ` • ${exp.reportedByName}` : ''}
+                            </div>
+                          </td>
+                          <td className="p-3.5 max-w-xs">
+                            {exp.notes ? (
+                              <p className="text-xs text-slate-700 bg-slate-50 border border-slate-200 rounded-lg p-2">
+                                💬 {exp.notes}
+                              </p>
+                            ) : (
+                              <span className="text-slate-400 italic">Brak dodatkowego opisu</span>
+                            )}
+                          </td>
+                          <td className="p-3.5 whitespace-nowrap space-y-1">
+                            <div className="font-mono text-[11px] font-bold text-slate-700">
+                              {exp.linked_doc_type || 'PARAGON'}
+                              {exp.linked_doc_no ? `: ${exp.linked_doc_no}` : ''}
+                            </div>
+                            {exp.source_file?.storage_path && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setOriginalViewer({
+                                    title: `${exp.linked_doc_type || 'Paragon'} • ${exp.title}`,
+                                    storagePath: exp.source_file!.storage_path,
+                                    mimeType: exp.source_file!.mime_type,
+                                    fileName: exp.source_file!.file_name,
+                                  })
+                                }
+                                className="text-[11px] font-bold text-blue-700 hover:underline cursor-pointer"
+                              >
+                                Podgląd oryginału
+                              </button>
+                            )}
+                          </td>
+                          <td className="p-3.5 text-right whitespace-nowrap font-mono font-black text-slate-900">
+                            {exp.awaiting_amount
+                              ? 'Czeka na FV'
+                              : `${Number(exp.amount || 0).toFixed(2)} zł`}
+                          </td>
+                          <td className="p-3.5 whitespace-nowrap">
+                            <span
+                              className={`inline-block rounded-full px-2.5 py-0.5 text-[10px] font-black border ${
+                                st === 'PENDING_CONSERVATOR'
+                                  ? 'bg-amber-50 text-amber-800 border-amber-300'
+                                  : st === 'REJECTED'
+                                  ? 'bg-rose-50 text-rose-700 border-rose-300'
+                                  : 'bg-emerald-50 text-emerald-700 border-emerald-300'
+                              }`}
+                            >
+                              {st === 'PENDING_CONSERVATOR'
+                                ? '⏳ Do akceptacji'
+                                : st === 'REJECTED'
+                                ? '❌ Odrzucono'
+                                : '✅ Zaakceptowano'}
+                            </span>
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+        </div>
       )}
 
       {/* ── WIDOK 3: BAZA DOSTAWCÓW & DIALEKTÓW PER NIP (CZYSTA BAZA) ── */}

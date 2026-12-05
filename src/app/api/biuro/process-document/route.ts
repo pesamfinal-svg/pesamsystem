@@ -38,6 +38,7 @@ import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
+import { generateBatchEmbeddings } from '@/lib/biuro/normalization/item-embedding.service';
 import { splitPdfIntoPageBuffers, mergePdfPageBuffers, mergeImagesToPdfBuffer } from '@/lib/pdf/pdf-page-splitter';
 import {
   createPendingSiteExpense,
@@ -630,6 +631,7 @@ export async function POST(req: Request) {
     let explicitEventDate: string | null = null;
     let driverConfirmedPhoto = false;
     let driverNoteComment: string | null = null;
+    let driverNoteTargetDocNo: string | null = null;
     let driverNameFromReq: string | null = null;
     let explicitIsRepairExpense: boolean | null = null;
     let explicitPurposeNote: string | null = null;
@@ -733,6 +735,8 @@ export async function POST(req: Request) {
       }
       driverConfirmedPhoto = formData.get('driverConfirmedPhoto') === 'true';
       driverNoteComment = ((formData.get('driverNoteComment') as string) || '').trim() || null;
+      driverNoteTargetDocNo =
+        ((formData.get('driverNoteTargetDocNo') as string) || '').trim() || null;
       driverNameFromReq = ((formData.get('driverName') as string) || '').trim() || null;
       const isRepairRaw = formData.get('isRepairExpense');
       if (isRepairRaw === 'true') explicitIsRepairExpense = true;
@@ -1255,6 +1259,12 @@ export async function POST(req: Request) {
           });
         }
 
+        const thisDocNo = (docPayload.document?.number || '').trim();
+        const noteAppliesToThisDoc =
+          !driverNoteTargetDocNo ||
+          (Boolean(thisDocNo) && thisDocNo.toUpperCase() === driverNoteTargetDocNo.toUpperCase());
+        const effectiveDocComment = noteAppliesToThisDoc ? driverNoteComment : null;
+
         const res = await processCanonicalDocument(docPayload, {
           runId,
           fileNameForLog,
@@ -1270,27 +1280,34 @@ export async function POST(req: Request) {
           explicitSiteId,
           explicitSiteName,
           driverConfirmedPhoto,
-          driverNoteComment,
+          driverNoteComment: effectiveDocComment,
           driverName: driverNameFromReq,
         });
         processedResults.push(res);
 
         // Gdy kierowca zatwierdził dokument ze zdjęcia: zapisz powiązany wpis w driver_wz_notes (dla WZ)
         // oraz utwórz oczekujący wpis w site_expenses, jeśli notatka wskazuje na naprawę/wymianę sprzętu
-        if (driverConfirmedPhoto && docIdx === 0) {
+        if (driverConfirmedPhoto) {
           const isInvoiceDoc = docPayload.document?.type === 'FAKTURA';
           const docNo = res.documentNumber || docPayload.document?.number || null;
           let createdNoteId: string | null = null;
 
           if (!isInvoiceDoc && res.reconciledDelivery) {
             try {
+              const noteRawText =
+                effectiveDocComment ||
+                `Zdjęcie WZ ${docNo || ''} na ${explicitSiteName || res.reconciledDelivery.parties.target_site}`;
+              const noteEmbMap = effectiveDocComment
+                ? await generateBatchEmbeddings([noteRawText])
+                : null;
+              const noteEmbedding = noteEmbMap?.get(noteRawText.trim());
+
               const noteRef = await adminDb.collection('driver_wz_notes').add({
                 wz_ref: docNo || res.reconciledDelivery.metadata.source_wz_id,
                 purchase_mode: 'WZ_DELIVERY',
                 declared_line_count: docPayload.items?.length || null,
-                raw_text:
-                  driverNoteComment ||
-                  `Zdjęcie WZ ${docNo || ''} na ${explicitSiteName || res.reconciledDelivery.parties.target_site}`,
+                raw_text: noteRawText,
+                ...(noteEmbedding ? { note_embedding: noteEmbedding } : {}),
                 vendor_hint: docPayload.document?.seller?.name || null,
                 vendor_nip_hint: (docPayload.document?.seller?.nip || '').replace(/\D/g, '') || null,
                 site_hint: explicitSiteName || res.reconciledDelivery.parties.target_site || null,
@@ -1315,14 +1332,14 @@ export async function POST(req: Request) {
             }
           }
 
-          if (driverNoteComment || explicitIsRepairExpense === true) {
+          if (noteAppliesToThisDoc && (effectiveDocComment || explicitIsRepairExpense === true)) {
             const repairEval =
               explicitIsRepairExpense !== null
                 ? {
                     is_repair_expense: explicitIsRepairExpense,
-                    purpose_note: explicitPurposeNote || driverNoteComment,
+                    purpose_note: explicitPurposeNote || effectiveDocComment,
                   }
-                : await detectRepairIntentFromNote(driverNoteComment || '');
+                : await detectRepairIntentFromNote(effectiveDocComment || '');
 
             if (repairEval.is_repair_expense && (explicitSiteId || res.reconciledDelivery?.parties.target_site_id || res.invoiceReconciliation?.target_site_id)) {
               const expSiteId =

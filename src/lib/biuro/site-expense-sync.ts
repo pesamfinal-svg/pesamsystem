@@ -5,6 +5,7 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { adminDb } from '@/lib/firebase/admin';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
+import { generateBatchEmbeddings } from '@/lib/biuro/normalization/item-embedding.service';
 import type { SiteExpenseSourceFile, SiteExpenseSourceType } from '@/types/biuro/siteExpense.types';
 
 const ai = new GoogleGenAI({
@@ -103,6 +104,10 @@ export async function createPendingSiteExpense(params: CreatePendingSiteExpenseP
   const awaiting =
     params.awaitingAmount !== undefined ? params.awaitingAmount : numericAmount <= 0;
 
+  const noteTextForEmb = [params.title, params.notes].filter(Boolean).join(' — ').trim();
+  const noteEmbMap = noteTextForEmb ? await generateBatchEmbeddings([noteTextForEmb]) : null;
+  const noteEmbedding = noteEmbMap?.get(noteTextForEmb);
+
   const docRef = await adminDb.collection('site_expenses').add({
     siteId: params.siteId,
     siteName: params.siteName || params.siteId,
@@ -112,6 +117,7 @@ export async function createPendingSiteExpense(params: CreatePendingSiteExpenseP
     awaiting_amount: awaiting,
     date: params.date || new Date().toISOString().slice(0, 10),
     notes: (params.notes || '').trim(),
+    ...(noteEmbedding ? { note_embedding: noteEmbedding } : {}),
     approval_status: 'PENDING_CONSERVATOR',
     source_type: params.sourceType,
     linked_doc_type: params.linkedDocType,

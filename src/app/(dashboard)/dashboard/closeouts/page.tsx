@@ -1549,6 +1549,15 @@ export default function ProjectCloseoutsPage() {
                                                                             ✅ Zaakceptowane
                                                                         </span>
                                                                     )}
+                                                                     {exp.linked_doc_type && (
+                                                                        <span className="text-[10px] bg-blue-50 text-blue-700 border border-blue-200 px-2 py-0.5 rounded font-bold font-mono">
+                                                                            {exp.linked_doc_type === 'WZ'
+                                                                                ? `🔧 Z WZ${exp.linked_doc_no ? `: ${exp.linked_doc_no}` : ''}`
+                                                                                : exp.linked_doc_type === 'FAKTURA'
+                                                                                ? `🧾 Z Faktury${exp.linked_doc_no ? `: ${exp.linked_doc_no}` : ''}`
+                                                                                : `🧾 ${exp.linked_doc_type}`}
+                                                                        </span>
+                                                                    )}
                                                                     {exp.isManual && (
                                                                         <span className="text-[9px] bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded font-black uppercase">
                                                                             Wpis ręczny
@@ -1575,6 +1584,66 @@ export default function ProjectCloseoutsPage() {
                                                                     />
                                                                     <span className={`text-[10px] font-bold ${isApproved ? "text-emerald-700" : "text-slate-500"}`}>zł</span>
                                                                 </div>
+                                                                {expStatus === "PENDING_CONSERVATOR" && !exp.isManual && (
+                                                                    <div className="flex items-center gap-1.5">
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={async () => {
+                                                                                const nowIso = new Date().toISOString();
+                                                                                const approverName = [user?.firstName, user?.lastName].filter(Boolean).join(" ") || user?.email || "Audytor";
+                                                                                const numericAmt = Math.max(0, Number(exp.amount) || 0);
+                                                                                setSiteExpenses(prev =>
+                                                                                    prev.map(item =>
+                                                                                        item.id === exp.id
+                                                                                            ? { ...item, approval_status: "APPROVED", amount: numericAmt }
+                                                                                            : item
+                                                                                    )
+                                                                                );
+                                                                                try {
+                                                                                    await updateDoc(doc(db, "site_expenses", exp.id), {
+                                                                                        approval_status: "APPROVED",
+                                                                                        amount: numericAmt,
+                                                                                        approvedAt: nowIso,
+                                                                                        approvedByUid: user?.uid || null,
+                                                                                        approvedByName: approverName,
+                                                                                    });
+                                                                                } catch (e) {
+                                                                                    console.warn("Błąd akceptacji site_expense:", e);
+                                                                                }
+                                                                            }}
+                                                                            className="rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white px-2.5 py-1.5 text-[11px] font-black transition cursor-pointer"
+                                                                        >
+                                                                            ✅ Akceptuj i dopisz
+                                                                        </button>
+                                                                        <button
+                                                                            type="button"
+                                                                            onClick={async () => {
+                                                                                const nowIso = new Date().toISOString();
+                                                                                const rejectorName = [user?.firstName, user?.lastName].filter(Boolean).join(" ") || user?.email || "Audytor";
+                                                                                setSiteExpenses(prev =>
+                                                                                    prev.map(item =>
+                                                                                        item.id === exp.id
+                                                                                            ? { ...item, approval_status: "REJECTED" }
+                                                                                            : item
+                                                                                    )
+                                                                                );
+                                                                                try {
+                                                                                    await updateDoc(doc(db, "site_expenses", exp.id), {
+                                                                                        approval_status: "REJECTED",
+                                                                                        rejectedAt: nowIso,
+                                                                                        rejectedByUid: user?.uid || null,
+                                                                                        rejectedByName: rejectorName,
+                                                                                    });
+                                                                                } catch (e) {
+                                                                                    console.warn("Błąd odrzucenia site_expense:", e);
+                                                                                }
+                                                                            }}
+                                                                            className="rounded-xl border border-rose-300 bg-rose-50 hover:bg-rose-100 text-rose-700 px-2.5 py-1.5 text-[11px] font-black transition cursor-pointer"
+                                                                        >
+                                                                            ❌ Odrzuć
+                                                                        </button>
+                                                                    </div>
+                                                                )}
                                                                 {exp.isManual && (
                                                                     <button
                                                                         onClick={() => handleRemoveExpenseItem(exp.id)}
