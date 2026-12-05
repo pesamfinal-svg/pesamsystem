@@ -627,16 +627,22 @@ export default function PlacMeldunekPage() {
         <main className="max-w-md mx-auto w-full flex-1 flex flex-col">
           <section className="min-h-[calc(100dvh-72px)] flex flex-col justify-between p-4">
             {/* Góra: krótka, czytelna instrukcja w aucie */}
-            <div className="pt-2 text-center space-y-2">
+            <div className="pt-2 text-center space-y-2.5">
               <p className="text-lg font-black leading-snug text-slate-100">
-                Powiedz na jaką <span className="text-emerald-400">budowę</span>, w{' '}
-                <span className="text-emerald-400">jakim sklepie</span>, czy{' '}
-                <span className="text-emerald-400">WZ czy KSeF</span> i chociaż{' '}
-                <span className="text-emerald-400">1 rzecz</span>, którą kupiłeś.
+                Powiedz na jaką <span className="text-emerald-400">budowę</span>, z{' '}
+                <span className="text-emerald-400">jakiego sklepu</span>, czy{' '}
+                <span className="text-emerald-400">WZ (nr i ile pozycji)</span> czy{' '}
+                <span className="text-emerald-400">KSeF</span>, oraz{' '}
+                <span className="text-emerald-400">1 rzecz z ilością</span>.
               </p>
-              <p className="text-xs text-slate-400">
-                (np. „Brico na Tuchów, faktura KSeF, płyty OSB”)
-              </p>
+              <div className="space-y-1 text-xs text-slate-400">
+                <p>
+                  <span className="font-bold text-slate-300">📦 Na WZ:</span> „Tuchów z CMB, WZ nr 123, 7 pozycji, w tym 7 płyt gips-karton”
+                </p>
+                <p>
+                  <span className="font-bold text-slate-300">🧾 Na KSeF:</span> „Ryglice z Maluxa, faktura na KSeF, 4 farby”
+                </p>
+              </div>
             </div>
 
             {/* Środek: ogromny przycisk mikrofonu */}
