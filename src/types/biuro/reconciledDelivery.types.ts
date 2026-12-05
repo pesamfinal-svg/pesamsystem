@@ -15,7 +15,11 @@ export type ReconciledStatus =
   | 'REJECTED';
 
 export interface DriverAuditInfo {
-  verification_method: 'CHECKSUM_AND_ANCHOR' | 'DIRECT_ITEM_MATCH' | 'NONE';
+  verification_method:
+    | 'CHECKSUM_AND_ANCHOR'
+    | 'DIRECT_ITEM_MATCH'
+    | 'DRIVER_APP_PHOTO_CONFIRMED'
+    | 'NONE';
   is_physically_confirmed: boolean;
   declared_line_count?: number;
   actual_line_count?: number;
@@ -24,6 +28,7 @@ export interface DriverAuditInfo {
   anchor_quantity_matched?: boolean;
   driver_audio_ref?: string;
   driver_audio_text?: string;
+  driver_note_comment?: string | null;
   verdict_reason?: string;
   driver_name?: string;
 }

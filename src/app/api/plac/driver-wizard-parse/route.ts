@@ -39,6 +39,8 @@ interface CurrentDraft {
   wz_ref?: string | null;
   declared_line_count?: number | null;
   items?: ParsedItem[];
+  is_repair_expense?: boolean;
+  purpose_note?: string | null;
 }
 
 export async function POST(req: Request) {
@@ -178,7 +180,9 @@ Zwróć JSON:
 - purchase_mode: "DIRECT_KSEF" (gdy mówi faktura, KSeF, bez WZ, od ręki) albo "WZ_DELIVERY" (gdy mówi WZ, wz-ka, kwit, podaje nr WZ) albo null jeśli nie określono.
 - wz_ref: numer WZ jeśli został podany (np. "WZP/1653"), w przeciwnym razie null.
 - declared_line_count: liczba pozycji na dokumencie lub null.
-- items: tablica pozycji towarowych (np. [{ name: "płyty OSB", quantity: null, unit: null }] lub [{ name: "paca hydrochłonna", quantity: 2, unit: "szt" }]).`,
+- items: tablica pozycji towarowych (np. [{ name: "płyty OSB", quantity: null, unit: null }] lub [{ name: "paca hydrochłonna", quantity: 2, unit: "szt" }]).
+- is_repair_expense: boolean — true WYŁĄCZNIE wtedy, gdy kierowca wspomina o naprawie, wymianie uszkodzonego/zepsutego sprzętu, częściach serwisowych lub zwrocie uszkodzonej rzeczy z budowy (np. "do zwróconej uszkodzonej lampy z budowy", "części do naprawy rozdzielni"), w przeciwnym razie false.
+- purpose_note: zwięzłe podsumowanie celu/powodu zakupu (jeśli kierowca podał kontekst naprawy/użycia), inaczej null.`,
     });
 
     const response = await generateContentWithRetry(
@@ -211,6 +215,8 @@ Zwróć JSON:
               purchase_mode: { type: Type.STRING, nullable: true },
               wz_ref: { type: Type.STRING, nullable: true },
               declared_line_count: { type: Type.INTEGER, nullable: true },
+              is_repair_expense: { type: Type.BOOLEAN },
+              purpose_note: { type: Type.STRING, nullable: true },
               items: {
                 type: Type.ARRAY,
                 items: {
@@ -344,6 +350,13 @@ Zwróć JSON:
       missingFields.push('items_hint');
     }
 
+    const isRepairExpense =
+      Boolean(parsed.is_repair_expense) || Boolean(currentDraft?.is_repair_expense);
+    const purposeNote =
+      (parsed.purpose_note ? String(parsed.purpose_note).trim() : null) ||
+      currentDraft?.purpose_note ||
+      null;
+
     return NextResponse.json({
       success: true,
       transcript,
@@ -356,6 +369,8 @@ Zwróć JSON:
       declared_line_count: declaredLineCount,
       items: finalItems,
       missing_fields: missingFields,
+      is_repair_expense: isRepairExpense,
+      purpose_note: purposeNote,
     });
   } catch (error: any) {
     console.error('[driver-wizard-parse] Błąd:', error);

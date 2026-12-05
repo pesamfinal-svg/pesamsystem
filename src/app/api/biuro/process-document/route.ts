@@ -38,7 +38,12 @@ import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
-import { splitPdfIntoPageBuffers, mergePdfPageBuffers } from '@/lib/pdf/pdf-page-splitter';
+import { splitPdfIntoPageBuffers, mergePdfPageBuffers, mergeImagesToPdfBuffer } from '@/lib/pdf/pdf-page-splitter';
+import {
+  createPendingSiteExpense,
+  detectRepairIntentFromNote,
+  syncLinkedSiteExpensesAmount,
+} from '@/lib/biuro/site-expense-sync';
 import { matchSiteFromHint, type SiteAliasRule, type SiteRecord } from '@/lib/biuro/site-matcher';
 import { loadSiteAliases } from '@/lib/biuro/site-aliases';
 import { SiteRepeaterAgent } from '@/lib/biuro/ingestion/workers/site-repeater.agent';
@@ -137,6 +142,11 @@ async function processCanonicalDocument(
     usedSiteRepeater?: boolean;
     repeaterConfidence?: number;
     sourceFile?: ReconciledDelivery['metadata']['source_file'];
+    explicitSiteId?: string | null;
+    explicitSiteName?: string | null;
+    driverConfirmedPhoto?: boolean;
+    driverNoteComment?: string | null;
+    driverName?: string | null;
   }
 ): Promise<ProcessedDocResult> {
   const {
@@ -151,6 +161,11 @@ async function processCanonicalDocument(
     usedSiteRepeater,
     repeaterConfidence,
     sourceFile,
+    explicitSiteId,
+    explicitSiteName,
+    driverConfirmedPhoto,
+    driverNoteComment,
+    driverName,
   } = opts;
   let reconciledDelivery: ReconciledDelivery | null = null;
   let invoiceReconciliation: KSeFMatchResult | null = null;
@@ -170,20 +185,33 @@ async function processCanonicalDocument(
         ? 'SUBCONTRACTOR_SERVICE'
         : payload.document.invoice_category || 'MATERIAL_PURCHASE';
 
-    const siteMatch = matchSiteFromHint(payload.document.target_site_hint, sites, siteAliases);
+    const siteMatch =
+      explicitSiteId && explicitSiteName
+        ? {
+            status: 'MATCHED' as const,
+            rawSiteHint: explicitSiteName,
+            matchedSiteId: explicitSiteId,
+            matchedSiteName: explicitSiteName,
+            candidates: [{ id: explicitSiteId, name: explicitSiteName }],
+            confidence: 100,
+            match_method: 'DRIVER_APP_SELECTED',
+          }
+        : matchSiteFromHint(payload.document.target_site_hint, sites, siteAliases);
     let siteMatchConfidence = siteMatch.confidence ?? 0;
     let siteMatchMethod: string = siteMatch.match_method ?? 'UNMATCHED';
-    if (usedSiteRepeater && siteMatch.status === 'MATCHED') {
+    if (!explicitSiteId && usedSiteRepeater && siteMatch.status === 'MATCHED') {
       const repPct = Math.round((repeaterConfidence ?? 0.7) * 100);
       siteMatchConfidence = Math.min(siteMatchConfidence, repPct);
       siteMatchMethod = 'REPEATER';
     }
     const invDocRef = adminDb.collection('reconciled_invoices').doc(cleanInvId);
+    let existingInvData: KSeFMatchResult | undefined;
     let existingManagerSig: KSeFMatchResult['manager_signature'] | undefined;
     try {
       const existingInvSnap = await invDocRef.get();
       if (existingInvSnap.exists) {
-        existingManagerSig = (existingInvSnap.data() as KSeFMatchResult)?.manager_signature;
+        existingInvData = existingInvSnap.data() as KSeFMatchResult;
+        existingManagerSig = existingInvData?.manager_signature;
       }
     } catch {
       existingManagerSig = undefined;
@@ -324,9 +352,27 @@ async function processCanonicalDocument(
       invoiceReconciliation.site_match_method = siteMatchMethod;
       if (sourceFile) {
         invoiceReconciliation.source_file = sourceFile;
+      } else if (existingInvData?.source_file) {
+        invoiceReconciliation.source_file = existingInvData.source_file;
       }
       invoiceReconciliation.manager_signature = existingManagerSig ?? { is_signed: false };
-      if (
+      if (explicitSiteId && explicitSiteName) {
+        invoiceReconciliation.target_site_id = explicitSiteId;
+        invoiceReconciliation.target_site = explicitSiteName;
+        invoiceReconciliation.site_match_status = 'MATCHED';
+        invoiceReconciliation.site_match_confidence = 100;
+        invoiceReconciliation.site_match_method = 'DRIVER_APP_SELECTED';
+      } else if (
+        existingInvData?.site_match_method === 'DRIVER_APP_SELECTED' &&
+        existingInvData?.target_site_id &&
+        existingInvData?.target_site
+      ) {
+        invoiceReconciliation.target_site_id = existingInvData.target_site_id;
+        invoiceReconciliation.target_site = existingInvData.target_site;
+        invoiceReconciliation.site_match_status = 'MATCHED';
+        invoiceReconciliation.site_match_confidence = 100;
+        invoiceReconciliation.site_match_method = 'DRIVER_APP_SELECTED';
+      } else if (
         !invoiceReconciliation.target_site_id &&
         invoiceReconciliation.site_match_status === 'MATCHED' &&
         invoiceReconciliation.suggested_site_id &&
@@ -336,10 +382,48 @@ async function processCanonicalDocument(
         invoiceReconciliation.target_site = invoiceReconciliation.suggested_site_name;
       }
 
+      if (driverConfirmedPhoto && invoiceReconciliation.overall_status === 'MISSING_WZ_ITEMS') {
+        invoiceReconciliation.overall_status = 'DIRECT_INVOICE_VOICE_CONFIRMED';
+        invoiceReconciliation.billing_bucket = 'DIRECT_NO_WZ';
+      }
+
       await invDocRef.set({
         ...invoiceReconciliation,
         updated_at: new Date().toISOString(),
       });
+
+      const matchedDeliveryIdsForExpenses = Array.from(
+        new Set(
+          (invoiceReconciliation.item_matches || [])
+            .flatMap(m => (m.matched_deliveries || []).map(d => d.reconciliation_id))
+            .filter(Boolean)
+        )
+      );
+      const matchedWzNosForExpenses = Array.from(
+        new Set([
+          ...(invoiceReconciliation.found_wz_numbers || []),
+          ...(invoiceReconciliation.item_matches || []).flatMap(m =>
+            (m.matched_deliveries || []).map(d => d.wz_number)
+          ),
+        ])
+      );
+      const matchedNoteIdsForExpenses = invoiceReconciliation.matched_driver_note?.note_id
+        ? [invoiceReconciliation.matched_driver_note.note_id]
+        : [];
+      if (
+        (matchedDeliveryIdsForExpenses.length > 0 ||
+          matchedWzNosForExpenses.length > 0 ||
+          matchedNoteIdsForExpenses.length > 0) &&
+        invoiceReconciliation.total_net_ksef > 0
+      ) {
+        void syncLinkedSiteExpensesAmount({
+          linkedDocIds: matchedDeliveryIdsForExpenses,
+          linkedDocNos: matchedWzNosForExpenses,
+          linkedNoteIds: matchedNoteIdsForExpenses,
+          amount: invoiceReconciliation.total_net_ksef,
+          invoiceNo: invoiceNumber,
+        }).catch(() => {});
+      }
 
       if (invoiceReconciliation.matched_driver_note?.note_id) {
         await adminDb
@@ -424,7 +508,7 @@ async function processCanonicalDocument(
       const effectiveDriverAudioNote = driverNoteText
         ? {
             text: driverNoteText,
-            driverName: undefined,
+            driverName: driverName || undefined,
           }
         : autoMatchedNoteResult
         ? {
@@ -433,11 +517,22 @@ async function processCanonicalDocument(
             siteId: autoMatchedNoteResult.note.site_id || autoMatchedNoteResult.resolvedSite?.siteId || null,
             siteHint: autoMatchedNoteResult.note.site_hint || autoMatchedNoteResult.resolvedSite?.siteName || null,
           }
+        : driverConfirmedPhoto
+        ? {
+            text: driverNoteComment || '',
+            driverName: driverName || 'Kierowca',
+            siteId: explicitSiteId || null,
+            siteHint: explicitSiteName || null,
+          }
         : undefined;
 
       reconciledDelivery = await Module2Orchestrator.process({
         canonicalPayload: payload,
         driverAudioNote: effectiveDriverAudioNote,
+        explicitSiteId,
+        explicitSiteName,
+        driverConfirmedPhoto,
+        driverNoteComment,
         policy,
         persistToFirestore: true,
         siteAliases,
@@ -527,6 +622,16 @@ export async function POST(req: Request) {
     let fileSize = 0;
     let originalFileBuffer: Buffer | null = null;
     let originalMimeType = '';
+    let previewOnly = false;
+    let explicitSiteId: string | null = null;
+    let explicitSiteName: string | null = null;
+    let explicitWzRef: string | null = null;
+    let driverConfirmedPhoto = false;
+    let driverNoteComment: string | null = null;
+    let driverNameFromReq: string | null = null;
+    let explicitIsRepairExpense: boolean | null = null;
+    let explicitPurposeNote: string | null = null;
+    let usedPreParsedPayload = false;
     const docSourceBuffers = new Map<CanonicalIngestPayload, Buffer>();
     const docPageBuffers = new Map<CanonicalIngestPayload, Buffer[]>();
 
@@ -548,8 +653,23 @@ export async function POST(req: Request) {
     // Obsługa JSON (wklejanie lub wywołanie bezpośrednie)
     if (contentType.includes('application/json')) {
       const jsonBody = await req.json();
-      finalPayload = jsonBody.canonicalPayload || jsonBody;
+      finalPayload = jsonBody.canonicalPayload || jsonBody.preParsedPayload || jsonBody;
+      if (jsonBody.preParsedPayload) usedPreParsedPayload = true;
       if (jsonBody.driverText) driverNoteText = jsonBody.driverText;
+      if (jsonBody.explicitSiteId) explicitSiteId = String(jsonBody.explicitSiteId);
+      if (jsonBody.explicitSiteName) explicitSiteName = String(jsonBody.explicitSiteName);
+      if (jsonBody.explicitWzRef) explicitWzRef = String(jsonBody.explicitWzRef).trim();
+      if (jsonBody.driverConfirmedPhoto) driverConfirmedPhoto = Boolean(jsonBody.driverConfirmedPhoto);
+      if (jsonBody.driverNoteComment) driverNoteComment = String(jsonBody.driverNoteComment).trim();
+      if (jsonBody.driverName) driverNameFromReq = String(jsonBody.driverName).trim();
+      if (typeof jsonBody.isRepairExpense === 'boolean') explicitIsRepairExpense = jsonBody.isRepairExpense;
+      if (jsonBody.purposeNote) explicitPurposeNote = String(jsonBody.purposeNote).trim();
+      if (explicitSiteName && finalPayload?.document) {
+        finalPayload.document.target_site_hint = explicitSiteName;
+      }
+      if (explicitWzRef && finalPayload?.document && !finalPayload.document.number) {
+        finalPayload.document.number = explicitWzRef;
+      }
       fileNameForLog = finalPayload.document?.number || 'json_payload';
       routeDecision = {
         targetAgent: finalPayload.meta?.processed_by_agent || 'Agent-KSeF',
@@ -565,326 +685,396 @@ export async function POST(req: Request) {
       });
       gatekeeperVerdict = GatekeeperAgent.validate(finalPayload);
     } else {
-      // Obsługa multipart FormData (upload pliku)
+      // Obsługa multipart FormData (upload pliku lub wielu zdjęć z apki kierowcy)
       const formData = await req.formData();
-      const file = formData.get('file') as File | null;
+      const multiFiles = formData.getAll('files').filter((f): f is File => f instanceof File && f.size > 0);
+      const singleFile = formData.get('file') as File | null;
+      const allUploadedFiles = multiFiles.length > 0 ? multiFiles : singleFile ? [singleFile] : [];
+
       const customDriverText = formData.get('driverText') as string | null;
       if (customDriverText) driverNoteText = customDriverText;
+      previewOnly = formData.get('previewOnly') === 'true';
+      explicitSiteId = ((formData.get('explicitSiteId') as string) || '').trim() || null;
+      explicitSiteName = ((formData.get('explicitSiteName') as string) || '').trim() || null;
+      explicitWzRef = ((formData.get('explicitWzRef') as string) || '').trim() || null;
+      driverConfirmedPhoto = formData.get('driverConfirmedPhoto') === 'true';
+      driverNoteComment = ((formData.get('driverNoteComment') as string) || '').trim() || null;
+      driverNameFromReq = ((formData.get('driverName') as string) || '').trim() || null;
+      const isRepairRaw = formData.get('isRepairExpense');
+      if (isRepairRaw === 'true') explicitIsRepairExpense = true;
+      else if (isRepairRaw === 'false') explicitIsRepairExpense = false;
+      explicitPurposeNote = ((formData.get('purposeNote') as string) || '').trim() || null;
 
-      if (!file) {
+      const preParsedRaw = formData.get('preParsedPayload') as string | null;
+
+      if (allUploadedFiles.length === 0 && !preParsedRaw) {
         return NextResponse.json(
-          { error: 'Nie przesłano pliku (wymagane pole "file" w formularzu multipart).' },
+          { error: 'Nie przesłano pliku (wymagane pole "file" lub "files" w formularzu multipart).' },
           { status: 400 }
         );
       }
 
-      const fileName = file.name || 'dokument.bin';
-      fileNameForLog = fileName;
-      const mimeType = file.type || '';
-      const forceReprocess = formData.get('force') === 'true';
-      const arrayBuffer = await file.arrayBuffer();
-      const buffer = Buffer.from(arrayBuffer);
-      originalFileBuffer = buffer;
-      originalMimeType = mimeType;
-      fileSize = buffer.length;
-      fileHash = crypto.createHash('sha256').update(buffer).digest('hex');
+      if (allUploadedFiles.length > 1) {
+        const imgBuffers = await Promise.all(
+          allUploadedFiles.map(async f => ({
+            buffer: Buffer.from(await f.arrayBuffer()),
+            mimeType: f.type || 'image/jpeg',
+          }))
+        );
+        const mergedPdf = await mergeImagesToPdfBuffer(imgBuffers);
+        originalFileBuffer = mergedPdf;
+        originalMimeType = 'application/pdf';
+        fileNameForLog = `${(explicitWzRef || allUploadedFiles[0].name || 'dokument').replace(/\.[^.]+$/, '')}_wielostronicowy.pdf`;
+        fileSize = mergedPdf.length;
+        fileHash = crypto.createHash('sha256').update(mergedPdf).digest('hex');
+      } else if (allUploadedFiles.length === 1) {
+        const file = allUploadedFiles[0];
+        fileNameForLog = file.name || 'dokument.jpg';
+        originalMimeType = file.type || 'image/jpeg';
+        const buffer = Buffer.from(await file.arrayBuffer());
+        originalFileBuffer = buffer;
+        fileSize = buffer.length;
+        fileHash = crypto.createHash('sha256').update(buffer).digest('hex');
+      }
 
-      // ── KROK 0: Ochrona przed duplikatami (`biuro_ingest_history`) ─────────
-      if (!forceReprocess) {
-        try {
-          const byHashSnap = await adminDb.collection('biuro_ingest_history').doc(fileHash).get();
-          let existingDup: any = byHashSnap.exists ? { id: byHashSnap.id, ...byHashSnap.data() } : null;
+      if (preParsedRaw) {
+        usedPreParsedPayload = true;
+        finalPayload = JSON.parse(preParsedRaw) as CanonicalIngestPayload;
+        if (explicitSiteName && finalPayload?.document) {
+          finalPayload.document.target_site_hint = explicitSiteName;
+        }
+        if (explicitWzRef && finalPayload?.document && !finalPayload.document.number) {
+          finalPayload.document.number = explicitWzRef;
+        }
+        if (!fileNameForLog || fileNameForLog === 'nieznany_plik') {
+          fileNameForLog = finalPayload.document?.number || 'driver_app_doc.jpg';
+        }
+        routeDecision = {
+          targetAgent: 'DriverApp-PreParsed',
+          sourceType: finalPayload.meta?.source_type || 'SCAN_VISION',
+          reason: 'Zatwierdzony przez kierowcę odczyt dokumentu (bez powtórnego OCR)',
+        };
+        gatekeeperVerdict = GatekeeperAgent.validate(finalPayload);
+      } else {
+        const fileName = fileNameForLog;
+        const mimeType = originalMimeType;
+        const buffer = originalFileBuffer!;
+        const forceReprocess = formData.get('force') === 'true' || previewOnly || driverConfirmedPhoto;
 
-          if (!existingDup) {
-            const byNameSnap = await adminDb
-              .collection('biuro_ingest_history')
-              .where('file_name', '==', fileName)
-              .limit(1)
-              .get();
-            if (!byNameSnap.empty) {
-              const d = byNameSnap.docs[0];
-              existingDup = { id: d.id, ...d.data() };
+        // ── KROK 0: Ochrona przed duplikatami (`biuro_ingest_history`) ─────────
+        if (!forceReprocess) {
+          try {
+            const byHashSnap = await adminDb.collection('biuro_ingest_history').doc(fileHash!).get();
+            let existingDup: any = byHashSnap.exists ? { id: byHashSnap.id, ...byHashSnap.data() } : null;
+
+            if (!existingDup) {
+              const byNameSnap = await adminDb
+                .collection('biuro_ingest_history')
+                .where('file_name', '==', fileName)
+                .limit(1)
+                .get();
+              if (!byNameSnap.empty) {
+                const d = byNameSnap.docs[0];
+                existingDup = { id: d.id, ...d.data() };
+              }
+            }
+
+            if (existingDup) {
+              await BiuroLogger.log({
+                run_id: runId,
+                file_name: fileName,
+                step: 'DUPLICATE_SKIPPED',
+                level: 'WARN',
+                message: `Pominięto duplikat pliku "${fileName}" (przetworzono wcześniej: ${existingDup.processed_at || 'brak daty'}, nr: ${existingDup.document_number || 'brak'}).`,
+              });
+              return NextResponse.json({
+                success: true,
+                duplicate: true,
+                run_id: runId,
+                status: 'DUPLICATE_SKIPPED',
+                existing: existingDup,
+                message: `Plik "${fileName}" został już wcześniej przetworzony (${existingDup.document_number || 'dokument w bazie'}).`,
+              });
+            }
+          } catch (dupErr) {
+            console.warn('[Process-Document] Duplicate check warning:', dupErr);
+          }
+        }
+
+        await BiuroLogger.log({
+          run_id: runId,
+          file_name: fileName,
+          step: 'START',
+          level: 'INFO',
+          message: `Rozpoczęto przetwarzanie pliku (${(buffer.length / 1024).toFixed(1)} KB, MIME: ${mimeType || 'brak'}${previewOnly ? ', previewOnly' : ''})`,
+        });
+
+        // ── KROK 1-4: Jeśli to wielostronicowy PDF, podziel na strony za pomocą pdf-lib ──
+        const isPdf = mimeType === 'application/pdf' || fileName.toLowerCase().endsWith('.pdf');
+        const pageBuffers = isPdf ? await splitPdfIntoPageBuffers(buffer) : [buffer];
+
+        const extractSinglePage = async (
+          pageBuf: Buffer,
+          pageLabel: string,
+          isMultiPage: boolean
+        ): Promise<{
+          payload: CanonicalIngestPayload;
+          route: any;
+          gatekeeper: any;
+        }> => {
+          const rd = await IngestionRouterAgent.inspect(pageBuf, fileName, mimeType);
+          let p: CanonicalIngestPayload;
+          switch (rd.targetAgent) {
+            case 'Agent-KSeF':
+              p = await KsefWorkerAgent.process(pageBuf, fileName);
+              break;
+            case 'Agent-Audio':
+              p = await AudioWorkerAgent.process(pageBuf, fileName, mimeType);
+              break;
+            case 'Agent-FastPath':
+              p = await FastPathWorkerAgent.process(pageBuf, pageLabel, vendorRulesContext);
+              break;
+            case 'Agent-Vision':
+            default:
+              p = await VisionWorkerAgent.process(pageBuf, pageLabel, mimeType, { vendorRulesContext });
+              break;
+          }
+
+          if (isMultiPage) {
+            const isEmptyTechnicalFastPath =
+              rd.targetAgent === 'Agent-FastPath' &&
+              !p.document?.is_continuation &&
+              !p.document?.number &&
+              (!p.items || p.items.length === 0) &&
+              (p.totals?.total_net === null || p.totals?.total_net === undefined);
+
+            if (isEmptyTechnicalFastPath) {
+              p = await VisionWorkerAgent.process(pageBuf, pageLabel, mimeType, {
+                fallbackFrom: 'Agent-FastPath',
+                fallbackReason: 'Pusty lub niekompletny odczyt FastPath na pojedynczej stronie PDF.',
+                vendorRulesContext,
+              });
+            }
+            return { payload: p, route: rd, gatekeeper: null };
+          }
+
+          let gv = GatekeeperAgent.validate(p);
+          if (!gv.isValid && gv.requiresFallback && rd.targetAgent === 'Agent-FastPath') {
+            p = await VisionWorkerAgent.process(pageBuf, pageLabel, mimeType, {
+              fallbackFrom: 'Agent-FastPath',
+              fallbackReason: gv.reason,
+              vendorRulesContext,
+            });
+            gv = GatekeeperAgent.validate(p);
+          }
+          return { payload: p, route: rd, gatekeeper: gv };
+        };
+
+        const workerStart = performance.now();
+        if (pageBuffers.length > 1) {
+          const pageResults: Array<{ payload: CanonicalIngestPayload; route: any; gatekeeper: any }> = [];
+          const CONCURRENCY = pageBuffers.length > 5 ? 1 : 2;
+          let idx = 0;
+          const worker = async () => {
+            while (idx < pageBuffers.length) {
+              const pIdx = idx++;
+              const res = await extractSinglePage(pageBuffers[pIdx], `${fileName}#str${pIdx + 1}`, true);
+              pageResults[pIdx] = res;
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(CONCURRENCY, pageBuffers.length) }, () => worker()));
+
+          const mergedDocs: CanonicalIngestPayload[] = [];
+          const byDocKey = new Map<string, CanonicalIngestPayload>();
+
+          for (let pIdx = 0; pIdx < pageResults.length; pIdx++) {
+            const pr = pageResults[pIdx];
+            const doc = pr.payload;
+            const docNo = (doc.document?.number || '').trim().toUpperCase();
+            const docType = doc.document?.type || 'WZ';
+            const key = docNo ? `${docType}::${docNo}` : '';
+            const hasItems = (doc.items?.length || 0) > 0;
+            const hasTotals =
+              (doc.totals?.total_net !== null && doc.totals?.total_net !== undefined && doc.totals.total_net > 0) ||
+              (doc.totals?.total_gross !== null && doc.totals?.total_gross !== undefined && doc.totals.total_gross > 0);
+            const isCont = Boolean(doc.document?.is_continuation);
+
+            if (!hasItems && !hasTotals) {
+              if (mergedDocs.length > 0 && doc.document?.ksef_id && !mergedDocs[mergedDocs.length - 1].document.ksef_id) {
+                mergedDocs[mergedDocs.length - 1].document.ksef_id = doc.document.ksef_id;
+              }
+              continue;
+            }
+
+            let targetDoc: CanonicalIngestPayload | undefined;
+            if (key && byDocKey.has(key)) {
+              targetDoc = byDocKey.get(key);
+            } else if ((isCont || (!docNo && (hasItems || hasTotals))) && mergedDocs.length > 0) {
+              targetDoc = mergedDocs[mergedDocs.length - 1];
+            }
+
+            if (targetDoc) {
+              const arr = docPageBuffers.get(targetDoc) || [];
+              if (pageBuffers[pIdx]) arr.push(pageBuffers[pIdx]);
+              docPageBuffers.set(targetDoc, arr);
+              const offset = targetDoc.items.length;
+              if (hasItems) {
+                targetDoc.items.push(
+                  ...doc.items.map((it, i) => ({ ...it, lp: offset + i + 1 }))
+                );
+              }
+              if (doc.totals) {
+                if (doc.totals.total_net !== null && doc.totals.total_net !== undefined && doc.totals.total_net > 0) {
+                  targetDoc.totals.total_net = doc.totals.total_net;
+                }
+                if (doc.totals.total_vat !== null && doc.totals.total_vat !== undefined && doc.totals.total_vat > 0) {
+                  targetDoc.totals.total_vat = doc.totals.total_vat;
+                }
+                if (doc.totals.total_gross !== null && doc.totals.total_gross !== undefined && doc.totals.total_gross > 0) {
+                  targetDoc.totals.total_gross = doc.totals.total_gross;
+                }
+                if (doc.totals.currency) {
+                  targetDoc.totals.currency = doc.totals.currency;
+                }
+              }
+              if (!targetDoc.document.number && doc.document?.number) {
+                targetDoc.document.number = doc.document.number;
+                const newKey = `${targetDoc.document.type || 'WZ'}::${doc.document.number.trim().toUpperCase()}`;
+                byDocKey.set(newKey, targetDoc);
+              }
+              if (!targetDoc.document.issue_date && doc.document?.issue_date) {
+                targetDoc.document.issue_date = doc.document.issue_date;
+              }
+              if (!targetDoc.document.seller?.name && doc.document?.seller?.name) {
+                targetDoc.document.seller.name = doc.document.seller.name;
+              }
+              if (!targetDoc.document.seller?.nip && doc.document?.seller?.nip) {
+                targetDoc.document.seller.nip = doc.document.seller.nip;
+              }
+              if (!targetDoc.document.buyer?.name && doc.document?.buyer?.name) {
+                targetDoc.document.buyer.name = doc.document.buyer.name;
+              }
+              if (!targetDoc.document.buyer?.nip && doc.document?.buyer?.nip) {
+                targetDoc.document.buyer.nip = doc.document.buyer.nip;
+              }
+              if (!targetDoc.document.target_site_hint && doc.document?.target_site_hint) {
+                targetDoc.document.target_site_hint = doc.document.target_site_hint;
+              }
+              if (!targetDoc.document.ksef_id && doc.document?.ksef_id) {
+                targetDoc.document.ksef_id = doc.document.ksef_id;
+              }
+              if (doc.document?.referenced_wz_numbers?.length) {
+                targetDoc.document.referenced_wz_numbers = Array.from(
+                  new Set([...(targetDoc.document.referenced_wz_numbers || []), ...doc.document.referenced_wz_numbers])
+                );
+              }
+            } else {
+              const cloned: CanonicalIngestPayload = {
+                ...doc,
+                document: {
+                  ...doc.document,
+                  seller: { ...doc.document.seller },
+                  buyer: { ...doc.document.buyer },
+                  referenced_wz_numbers: [...(doc.document.referenced_wz_numbers || [])],
+                },
+                items: doc.items.map((it, i) => ({ ...it, lp: i + 1 })),
+                totals: { ...doc.totals },
+              };
+              if (key) byDocKey.set(key, cloned);
+              mergedDocs.push(cloned);
+              if (pageBuffers[pIdx]) {
+                docSourceBuffers.set(cloned, pageBuffers[pIdx]);
+                docPageBuffers.set(cloned, [pageBuffers[pIdx]]);
+              }
             }
           }
 
-          if (existingDup) {
-            await BiuroLogger.log({
-              run_id: runId,
-              file_name: fileName,
-              step: 'DUPLICATE_SKIPPED',
-              level: 'WARN',
-              message: `Pominięto duplikat pliku "${fileName}" (przetworzono wcześniej: ${existingDup.processed_at || 'brak daty'}, nr: ${existingDup.document_number || 'brak'}).`,
-            });
-            return NextResponse.json({
-              success: true,
-              duplicate: true,
-              run_id: runId,
-              status: 'DUPLICATE_SKIPPED',
-              existing: existingDup,
-              message: `Plik "${fileName}" został już wcześniej przetworzony (${existingDup.document_number || 'dokument w bazie'}).`,
-            });
+          if (mergedDocs.length === 0 && pageResults.length > 0) {
+            mergedDocs.push(pageResults[0].payload);
+            if (pageBuffers[0]) {
+              docSourceBuffers.set(pageResults[0].payload, pageBuffers[0]);
+              docPageBuffers.set(pageResults[0].payload, [pageBuffers[0]]);
+            }
           }
-        } catch (dupErr) {
-          console.warn('[Process-Document] Duplicate check warning:', dupErr);
+
+          const gatekeeperVerdicts = mergedDocs.map(d => GatekeeperAgent.validate(d));
+          routeDecision = pageResults[0]?.route || (await IngestionRouterAgent.inspect(buffer, fileName, mimeType));
+          gatekeeperVerdict = gatekeeperVerdicts[0];
+          finalPayload = mergedDocs[0];
+          extraPayloads = mergedDocs.slice(1);
+
+          await BiuroLogger.log({
+            run_id: runId,
+            file_name: fileName,
+            step: 'MULTI_PAGE_PDF_SPLIT',
+            level: 'INFO',
+            duration_ms: Math.round(performance.now() - workerStart),
+            message: `Podzielono PDF (${pageBuffers.length} str., równoległość=${CONCURRENCY}) i scalono do ${mergedDocs.length} dokument(ów): ${mergedDocs
+              .map(d => d.document?.number || 'brak nr')
+              .join(', ')}`,
+          });
+          await BiuroLogger.log({
+            run_id: runId,
+            file_name: fileName,
+            step: 'GATEKEEPER',
+            level: gatekeeperVerdicts.every(v => v.isValid) ? 'INFO' : 'WARN',
+            message: gatekeeperVerdicts
+              .map((v, i) => `${mergedDocs[i]?.document?.number || `Dok ${i + 1}`}: ${v.isValid ? 'OK' : v.reason}`)
+              .join(' | '),
+          });
+        } else {
+          const single = await extractSinglePage(buffer, fileName, false);
+          routeDecision = single.route;
+          finalPayload = single.payload;
+          gatekeeperVerdict = single.gatekeeper;
+
+          await BiuroLogger.log({
+            run_id: runId,
+            file_name: fileName,
+            step: 'ROUTER',
+            level: 'INFO',
+            message: `Wybrano: ${routeDecision.targetAgent} (${routeDecision.sourceType})`,
+            details: routeDecision.reason,
+          });
+          await BiuroLogger.log({
+            run_id: runId,
+            file_name: fileName,
+            step: 'WORKER',
+            level: 'INFO',
+            duration_ms: Math.round(performance.now() - workerStart),
+            message: `${routeDecision.targetAgent} wyekstrahował ${finalPayload.items?.length || 0} pozycji (Nr: ${finalPayload.document?.number || 'brak'})`,
+          });
+          await BiuroLogger.log({
+            run_id: runId,
+            file_name: fileName,
+            step: 'GATEKEEPER',
+            level: gatekeeperVerdict.isValid ? 'INFO' : 'WARN',
+            message: gatekeeperVerdict.isValid
+              ? 'Walidacja Gatekeeper: OK'
+              : `Walidacja Gatekeeper: ${gatekeeperVerdict.reason}`,
+          });
         }
       }
 
-      await BiuroLogger.log({
-        run_id: runId,
-        file_name: fileName,
-        step: 'START',
-        level: 'INFO',
-        message: `Rozpoczęto przetwarzanie pliku (${(buffer.length / 1024).toFixed(1)} KB, MIME: ${mimeType || 'brak'})`,
-      });
+      if (explicitSiteName && finalPayload?.document) {
+        finalPayload.document.target_site_hint = explicitSiteName;
+      }
+      if (explicitWzRef && finalPayload?.document && !finalPayload.document.number) {
+        finalPayload.document.number = explicitWzRef;
+      }
 
-      // ── KROK 1-4: Jeśli to wielostronicowy PDF, podziel na strony za pomocą pdf-lib ──
-      const isPdf = mimeType === 'application/pdf' || fileName.toLowerCase().endsWith('.pdf');
-      const pageBuffers = isPdf ? await splitPdfIntoPageBuffers(buffer) : [buffer];
-
-      const extractSinglePage = async (
-        pageBuf: Buffer,
-        pageLabel: string,
-        isMultiPage: boolean
-      ): Promise<{
-        payload: CanonicalIngestPayload;
-        route: any;
-        gatekeeper: any;
-      }> => {
-        const rd = await IngestionRouterAgent.inspect(pageBuf, fileName, mimeType);
-        let p: CanonicalIngestPayload;
-        switch (rd.targetAgent) {
-          case 'Agent-KSeF':
-            p = await KsefWorkerAgent.process(pageBuf, fileName);
-            break;
-          case 'Agent-Audio':
-            p = await AudioWorkerAgent.process(pageBuf, fileName, mimeType);
-            break;
-          case 'Agent-FastPath':
-            p = await FastPathWorkerAgent.process(pageBuf, pageLabel, vendorRulesContext);
-            break;
-          case 'Agent-Vision':
-          default:
-            p = await VisionWorkerAgent.process(pageBuf, pageLabel, mimeType, { vendorRulesContext });
-            break;
-        }
-
-        if (isMultiPage) {
-          // Na poziomie pojedynczej strony przed scaleniem sprawdzamy tylko pusty / technicznie błędny wynik FastPath
-          const isEmptyTechnicalFastPath =
-            rd.targetAgent === 'Agent-FastPath' &&
-            !p.document?.is_continuation &&
-            !p.document?.number &&
-            (!p.items || p.items.length === 0) &&
-            (p.totals?.total_net === null || p.totals?.total_net === undefined);
-
-          if (isEmptyTechnicalFastPath) {
-            p = await VisionWorkerAgent.process(pageBuf, pageLabel, mimeType, {
-              fallbackFrom: 'Agent-FastPath',
-              fallbackReason: 'Pusty lub niekompletny odczyt FastPath na pojedynczej stronie PDF.',
-              vendorRulesContext,
-            });
-          }
-          return { payload: p, route: rd, gatekeeper: null };
-        }
-
-        let gv = GatekeeperAgent.validate(p);
-        if (!gv.isValid && gv.requiresFallback && rd.targetAgent === 'Agent-FastPath') {
-          p = await VisionWorkerAgent.process(pageBuf, pageLabel, mimeType, {
-            fallbackFrom: 'Agent-FastPath',
-            fallbackReason: gv.reason,
-            vendorRulesContext,
-          });
-          gv = GatekeeperAgent.validate(p);
-        }
-        return { payload: p, route: rd, gatekeeper: gv };
-      };
-
-      const workerStart = performance.now();
-      if (pageBuffers.length > 1) {
-        const pageResults: Array<{ payload: CanonicalIngestPayload; route: any; gatekeeper: any }> = [];
-        const CONCURRENCY = pageBuffers.length > 5 ? 1 : 2;
-        let idx = 0;
-        const worker = async () => {
-          while (idx < pageBuffers.length) {
-            const pIdx = idx++;
-            const res = await extractSinglePage(pageBuffers[pIdx], `${fileName}#str${pIdx + 1}`, true);
-            pageResults[pIdx] = res;
-          }
-        };
-        await Promise.all(Array.from({ length: Math.min(CONCURRENCY, pageBuffers.length) }, () => worker()));
-
-        // Scal strony mające ten sam numer dokumentu LUB oznaczone jako kontynuacja (is_continuation / brak numeru),
-        // ignorując puste strony techniczne (np. sama strona z kodem QR).
-        const mergedDocs: CanonicalIngestPayload[] = [];
-        const byDocKey = new Map<string, CanonicalIngestPayload>();
-
-        for (let pIdx = 0; pIdx < pageResults.length; pIdx++) {
-          const pr = pageResults[pIdx];
-          const doc = pr.payload;
-          const docNo = (doc.document?.number || '').trim().toUpperCase();
-          const docType = doc.document?.type || 'WZ';
-          const key = docNo ? `${docType}::${docNo}` : '';
-          const hasItems = (doc.items?.length || 0) > 0;
-          const hasTotals =
-            (doc.totals?.total_net !== null && doc.totals?.total_net !== undefined && doc.totals.total_net > 0) ||
-            (doc.totals?.total_gross !== null && doc.totals?.total_gross !== undefined && doc.totals.total_gross > 0);
-          const isCont = Boolean(doc.document?.is_continuation);
-
-          // Ignoruj puste strony techniczne (np. sama strona z kodem QR bez pozycji i bez sum)
-          if (!hasItems && !hasTotals) {
-            if (mergedDocs.length > 0 && doc.document?.ksef_id && !mergedDocs[mergedDocs.length - 1].document.ksef_id) {
-              mergedDocs[mergedDocs.length - 1].document.ksef_id = doc.document.ksef_id;
-            }
-            continue;
-          }
-
-          let targetDoc: CanonicalIngestPayload | undefined;
-          if (key && byDocKey.has(key)) {
-            targetDoc = byDocKey.get(key);
-          } else if ((isCont || (!docNo && (hasItems || hasTotals))) && mergedDocs.length > 0) {
-            targetDoc = mergedDocs[mergedDocs.length - 1];
-          }
-
-          if (targetDoc) {
-            const arr = docPageBuffers.get(targetDoc) || [];
-            if (pageBuffers[pIdx]) arr.push(pageBuffers[pIdx]);
-            docPageBuffers.set(targetDoc, arr);
-            const offset = targetDoc.items.length;
-            if (hasItems) {
-              targetDoc.items.push(
-                ...doc.items.map((it, i) => ({ ...it, lp: offset + i + 1 }))
-              );
-            }
-            if (doc.totals) {
-              if (doc.totals.total_net !== null && doc.totals.total_net !== undefined && doc.totals.total_net > 0) {
-                targetDoc.totals.total_net = doc.totals.total_net;
-              }
-              if (doc.totals.total_vat !== null && doc.totals.total_vat !== undefined && doc.totals.total_vat > 0) {
-                targetDoc.totals.total_vat = doc.totals.total_vat;
-              }
-              if (doc.totals.total_gross !== null && doc.totals.total_gross !== undefined && doc.totals.total_gross > 0) {
-                targetDoc.totals.total_gross = doc.totals.total_gross;
-              }
-              if (doc.totals.currency) {
-                targetDoc.totals.currency = doc.totals.currency;
-              }
-            }
-            if (!targetDoc.document.number && doc.document?.number) {
-              targetDoc.document.number = doc.document.number;
-              const newKey = `${targetDoc.document.type || 'WZ'}::${doc.document.number.trim().toUpperCase()}`;
-              byDocKey.set(newKey, targetDoc);
-            }
-            if (!targetDoc.document.issue_date && doc.document?.issue_date) {
-              targetDoc.document.issue_date = doc.document.issue_date;
-            }
-            if (!targetDoc.document.seller?.name && doc.document?.seller?.name) {
-              targetDoc.document.seller.name = doc.document.seller.name;
-            }
-            if (!targetDoc.document.seller?.nip && doc.document?.seller?.nip) {
-              targetDoc.document.seller.nip = doc.document.seller.nip;
-            }
-            if (!targetDoc.document.buyer?.name && doc.document?.buyer?.name) {
-              targetDoc.document.buyer.name = doc.document.buyer.name;
-            }
-            if (!targetDoc.document.buyer?.nip && doc.document?.buyer?.nip) {
-              targetDoc.document.buyer.nip = doc.document.buyer.nip;
-            }
-            if (!targetDoc.document.target_site_hint && doc.document?.target_site_hint) {
-              targetDoc.document.target_site_hint = doc.document.target_site_hint;
-            }
-            if (!targetDoc.document.ksef_id && doc.document?.ksef_id) {
-              targetDoc.document.ksef_id = doc.document.ksef_id;
-            }
-            if (doc.document?.referenced_wz_numbers?.length) {
-              targetDoc.document.referenced_wz_numbers = Array.from(
-                new Set([...(targetDoc.document.referenced_wz_numbers || []), ...doc.document.referenced_wz_numbers])
-              );
-            }
-          } else {
-            const cloned: CanonicalIngestPayload = {
-              ...doc,
-              document: {
-                ...doc.document,
-                seller: { ...doc.document.seller },
-                buyer: { ...doc.document.buyer },
-                referenced_wz_numbers: [...(doc.document.referenced_wz_numbers || [])],
-              },
-              items: doc.items.map((it, i) => ({ ...it, lp: i + 1 })),
-              totals: { ...doc.totals },
-            };
-            if (key) byDocKey.set(key, cloned);
-            mergedDocs.push(cloned);
-            if (pageBuffers[pIdx]) {
-              docSourceBuffers.set(cloned, pageBuffers[pIdx]);
-              docPageBuffers.set(cloned, [pageBuffers[pIdx]]);
-            }
-          }
-        }
-
-        if (mergedDocs.length === 0 && pageResults.length > 0) {
-          mergedDocs.push(pageResults[0].payload);
-          if (pageBuffers[0]) {
-            docSourceBuffers.set(pageResults[0].payload, pageBuffers[0]);
-            docPageBuffers.set(pageResults[0].payload, [pageBuffers[0]]);
-          }
-        }
-
-        // Walidacja kwotowa GatekeeperAgent dopiero po scaleniu stron dokumentu
-        const gatekeeperVerdicts = mergedDocs.map(d => GatekeeperAgent.validate(d));
-        routeDecision = pageResults[0]?.route || (await IngestionRouterAgent.inspect(buffer, fileName, mimeType));
-        gatekeeperVerdict = gatekeeperVerdicts[0];
-        finalPayload = mergedDocs[0];
-        extraPayloads = mergedDocs.slice(1);
-
-        await BiuroLogger.log({
+      if (previewOnly) {
+        return NextResponse.json({
+          success: true,
+          previewOnly: true,
           run_id: runId,
-          file_name: fileName,
-          step: 'MULTI_PAGE_PDF_SPLIT',
-          level: 'INFO',
-          duration_ms: Math.round(performance.now() - workerStart),
-          message: `Podzielono PDF (${pageBuffers.length} str., równoległość=${CONCURRENCY}) i scalono do ${mergedDocs.length} dokument(ów): ${mergedDocs
-            .map(d => d.document?.number || 'brak nr')
-            .join(', ')}`,
-        });
-        await BiuroLogger.log({
-          run_id: runId,
-          file_name: fileName,
-          step: 'GATEKEEPER',
-          level: gatekeeperVerdicts.every(v => v.isValid) ? 'INFO' : 'WARN',
-          message: gatekeeperVerdicts
-            .map((v, i) => `${mergedDocs[i]?.document?.number || `Dok ${i + 1}`}: ${v.isValid ? 'OK' : v.reason}`)
-            .join(' | '),
-        });
-      } else {
-        const single = await extractSinglePage(buffer, fileName, false);
-        routeDecision = single.route;
-        finalPayload = single.payload;
-        gatekeeperVerdict = single.gatekeeper;
-
-        await BiuroLogger.log({
-          run_id: runId,
-          file_name: fileName,
-          step: 'ROUTER',
-          level: 'INFO',
-          message: `Wybrano: ${routeDecision.targetAgent} (${routeDecision.sourceType})`,
-          details: routeDecision.reason,
-        });
-        await BiuroLogger.log({
-          run_id: runId,
-          file_name: fileName,
-          step: 'WORKER',
-          level: 'INFO',
-          duration_ms: Math.round(performance.now() - workerStart),
-          message: `${routeDecision.targetAgent} wyekstrahował ${finalPayload.items?.length || 0} pozycji (Nr: ${finalPayload.document?.number || 'brak'})`,
-        });
-        await BiuroLogger.log({
-          run_id: runId,
-          file_name: fileName,
-          step: 'GATEKEEPER',
-          level: gatekeeperVerdict.isValid ? 'INFO' : 'WARN',
-          message: gatekeeperVerdict.isValid
-            ? 'Walidacja Gatekeeper: OK'
-            : `Walidacja Gatekeeper: ${gatekeeperVerdict.reason}`,
+          page_count: allUploadedFiles.length,
+          data: finalPayload,
+          extra_payloads: extraPayloads,
+          a2a_meta: {
+            route_decision: routeDecision,
+            gatekeeper_verdict: gatekeeperVerdict,
+          },
         });
       }
     }
@@ -936,7 +1126,7 @@ export async function POST(req: Request) {
         let repeaterConfidence = 0;
         const docBuf = docSourceBuffers.get(docPayload) || originalFileBuffer || undefined;
 
-        if (missingSiteHint) {
+        if (missingSiteHint && !explicitSiteId && !usedPreParsedPayload) {
           let extractedText: string | undefined;
           if (routeDecision?.sourceType === 'KSEF_JSON' || !docBuf) {
             extractedText = JSON.stringify({
@@ -1021,8 +1211,116 @@ export async function POST(req: Request) {
           usedSiteRepeater,
           repeaterConfidence,
           sourceFile,
+          explicitSiteId,
+          explicitSiteName,
+          driverConfirmedPhoto,
+          driverNoteComment,
+          driverName: driverNameFromReq,
         });
         processedResults.push(res);
+
+        // Gdy kierowca zatwierdził dokument ze zdjęcia: zapisz powiązany wpis w driver_wz_notes (dla WZ)
+        // oraz utwórz oczekujący wpis w site_expenses, jeśli notatka wskazuje na naprawę/wymianę sprzętu
+        if (driverConfirmedPhoto && docIdx === 0) {
+          const isInvoiceDoc = docPayload.document?.type === 'FAKTURA';
+          const docNo = res.documentNumber || docPayload.document?.number || null;
+          let createdNoteId: string | null = null;
+
+          if (!isInvoiceDoc && res.reconciledDelivery) {
+            try {
+              const noteRef = await adminDb.collection('driver_wz_notes').add({
+                wz_ref: docNo || res.reconciledDelivery.metadata.source_wz_id,
+                purchase_mode: 'WZ_DELIVERY',
+                declared_line_count: docPayload.items?.length || null,
+                raw_text:
+                  driverNoteComment ||
+                  `Zdjęcie WZ ${docNo || ''} na ${explicitSiteName || res.reconciledDelivery.parties.target_site}`,
+                vendor_hint: docPayload.document?.seller?.name || null,
+                vendor_nip_hint: (docPayload.document?.seller?.nip || '').replace(/\D/g, '') || null,
+                site_hint: explicitSiteName || res.reconciledDelivery.parties.target_site || null,
+                site_id: explicitSiteId || res.reconciledDelivery.parties.target_site_id || null,
+                items: (docPayload.items || []).slice(0, 5).map(it => ({
+                  name: it.raw_name,
+                  quantity: it.quantity ?? null,
+                  unit: it.raw_unit || null,
+                })),
+                driver_name: driverNameFromReq || 'Kierowca',
+                source: 'DRIVER_APP_PHOTO',
+                event_date:
+                  docPayload.document?.issue_date || new Date().toISOString().slice(0, 10),
+                matched_document_no: res.reconciledDelivery.metadata.source_wz_id,
+                matched_document_type: 'WZ',
+                matched_at: new Date().toISOString(),
+                created_at_iso: new Date().toISOString(),
+              });
+              createdNoteId = noteRef.id;
+            } catch {
+              // ignore non-fatal note write error
+            }
+          }
+
+          if (driverNoteComment || explicitIsRepairExpense === true) {
+            const repairEval =
+              explicitIsRepairExpense !== null
+                ? {
+                    is_repair_expense: explicitIsRepairExpense,
+                    purpose_note: explicitPurposeNote || driverNoteComment,
+                  }
+                : await detectRepairIntentFromNote(driverNoteComment || '');
+
+            if (repairEval.is_repair_expense && (explicitSiteId || res.reconciledDelivery?.parties.target_site_id || res.invoiceReconciliation?.target_site_id)) {
+              const expSiteId =
+                explicitSiteId ||
+                res.reconciledDelivery?.parties.target_site_id ||
+                res.invoiceReconciliation?.target_site_id ||
+                '';
+              const expSiteName =
+                explicitSiteName ||
+                res.reconciledDelivery?.parties.target_site ||
+                res.invoiceReconciliation?.target_site ||
+                'Budowa';
+              const grossOrNet =
+                docPayload.totals?.total_gross ||
+                docPayload.totals?.total_net ||
+                res.reconciledDelivery?.financial_summary?.total_gross_wz ||
+                res.invoiceReconciliation?.total_net_ksef ||
+                0;
+              const itemsTitle =
+                (docPayload.items || []).slice(0, 2).map(i => i.raw_name).join(', ') ||
+                repairEval.purpose_note ||
+                `Zakup naprawczy (${docNo || (isInvoiceDoc ? 'FV' : 'WZ')})`;
+
+              await createPendingSiteExpense({
+                siteId: expSiteId,
+                siteName: expSiteName,
+                title: itemsTitle,
+                category: 'NAPRAWA',
+                amount: grossOrNet > 0 ? grossOrNet : 0,
+                awaitingAmount: grossOrNet <= 0,
+                date: docPayload.document?.issue_date || new Date().toISOString().slice(0, 10),
+                notes: repairEval.purpose_note || driverNoteComment || '',
+                sourceType: isInvoiceDoc ? 'FV_REPAIR' : 'WZ_REPAIR',
+                linkedDocType: isInvoiceDoc ? 'FAKTURA' : 'WZ',
+                linkedDocId: isInvoiceDoc
+                  ? (docNo || '').replace(/[^A-Za-z0-9]/g, '_')
+                  : res.reconciledDelivery?.reconciliation_id || null,
+                linkedDocNo: docNo,
+                linkedNoteId: createdNoteId,
+                vendorName: docPayload.document?.seller?.name || null,
+                sourceFile: sourceFile || null,
+                itemsPreview: (docPayload.items || []).map(it => ({
+                  name: it.raw_name,
+                  quantity: it.quantity,
+                  unit: it.raw_unit,
+                  total_net: it.total_net,
+                })),
+                reportedByName: driverNameFromReq || 'Kierowca',
+              }).catch(err => {
+                console.warn('[Process-Document] Błąd zapisu site_expenses:', err);
+              });
+            }
+          }
+        }
       } catch (docErr: any) {
         console.error(`[Process-Document] Błąd przetwarzania dokumentu #${docIdx + 1}:`, docErr);
         await BiuroLogger.log({

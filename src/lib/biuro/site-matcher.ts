@@ -35,6 +35,7 @@ export type SiteMatchMethod =
   | 'STEM_OR_PREFIX'
   | 'FUZZY_TYPO'
   | 'ALIAS'
+  | 'DRIVER_APP_SELECTED'
   | 'AMBIGUOUS'
   | 'UNMATCHED';
 

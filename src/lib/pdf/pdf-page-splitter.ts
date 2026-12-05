@@ -47,3 +47,35 @@ export async function mergePdfPageBuffers(buffers: Buffer[]): Promise<Buffer> {
     return buffers[0];
   }
 }
+
+export async function mergeImagesToPdfBuffer(
+  images: Array<{ buffer: Buffer; mimeType?: string }>
+): Promise<Buffer> {
+  const pdfDoc = await PDFDocument.create();
+  for (const item of images) {
+    const mime = (item.mimeType || '').toLowerCase();
+    if (mime === 'application/pdf') {
+      try {
+        const src = await PDFDocument.load(item.buffer, { ignoreEncryption: true });
+        const copied = await pdfDoc.copyPages(src, src.getPageIndices());
+        for (const p of copied) pdfDoc.addPage(p);
+      } catch {
+        // ignore invalid PDF page
+      }
+      continue;
+    }
+
+    const embedded = mime.includes('png')
+      ? await pdfDoc.embedPng(item.buffer)
+      : await pdfDoc.embedJpg(item.buffer);
+    const page = pdfDoc.addPage([embedded.width, embedded.height]);
+    page.drawImage(embedded, {
+      x: 0,
+      y: 0,
+      width: embedded.width,
+      height: embedded.height,
+    });
+  }
+  const bytes = await pdfDoc.save();
+  return Buffer.from(bytes);
+}

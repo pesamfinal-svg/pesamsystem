@@ -49,6 +49,7 @@ export default function DashboardPage() {
     const [sites, setSites] = useState<Site[]>([]);
     const [pendingProtocolsCount, setPendingProtocolsCount] = useState(0);
     const [pendingWzCount, setPendingWzCount] = useState(0);
+    const [pendingSiteExpensesCount, setPendingSiteExpensesCount] = useState(0);
     const [loading, setLoading] = useState(true);
 
     // Stan widoku Pulpitu: Kokpit Dyrekcji vs Widok Operacyjny Magazynu
@@ -158,6 +159,15 @@ export default function DashboardPage() {
                 const wzSnap = await getDocs(wzQ);
                 setPendingWzCount(wzSnap.size);
 
+                // Pobierz liczbę oczekujących paragonów i napraw konserwatora (`site_expenses`)
+                try {
+                    const expPendingQ = query(collection(db, "site_expenses"), where("approval_status", "==", "PENDING_CONSERVATOR"));
+                    const expPendingSnap = await getDocs(expPendingQ);
+                    setPendingSiteExpensesCount(expPendingSnap.size);
+                } catch {
+                    setPendingSiteExpensesCount(0);
+                }
+
                 // --- POPRAWIONE: GLOBALNY SĄD (Szukamy spraw, w których Kierownik jest OSKARŻONY/PRZYPISANY) ---
                 const claimsQ = query(collection(db, "claims"), where("assignedManagers", "array-contains", user.uid));
                 const claimsSnap = await getDocs(claimsQ);
@@ -203,6 +213,8 @@ export default function DashboardPage() {
     const isManager = user ? hasPermission("viewSiteState", user.rolePermissions, user.permissionOverrides) : false;
     const canManageCloseouts = user ? hasPermission("manageProjectCloseouts", user.rolePermissions, user.permissionOverrides) : false;
     const canApproveWz = user ? hasPermission("wzApproveDelivery", user.rolePermissions, user.permissionOverrides) : false;
+    const canManageSiteExpenses = user ? hasPermission("manageSiteExpenses", user.rolePermissions, user.permissionOverrides) : false;
+    const canApproveExpenses = canApproveWz || canManageSiteExpenses || canManageCloseouts;
     const canCreateWz = user ? hasPermission("wzCreateDelivery", user.rolePermissions, user.permissionOverrides) : false;
 
     // Sprawdzamy czy użytkownik ma dostęp do przeglądania katalogu sprzętu
@@ -502,6 +514,30 @@ export default function DashboardPage() {
                                 className="bg-white text-blue-700 hover:bg-blue-50 px-5 py-3 rounded-xl font-black text-xs uppercase tracking-wider shadow-md transition whitespace-nowrap"
                             >
                                 Zatwierdź pozycje WZ ➡️
+                            </Link>
+                        </div>
+                    )}
+
+                    {/* BANER ALERTO-NOTYFIKACJA DLA KONSERWATORA / MAGAZYNIERA O PARAGONACH I NAPRAWACH */}
+                    {pendingSiteExpensesCount > 0 && canApproveExpenses && (
+                        <div className="bg-gradient-to-r from-amber-600 to-orange-700 text-white p-6 rounded-3xl shadow-lg flex flex-col md:flex-row justify-between items-center gap-4 animate-fade-in">
+                            <div className="flex items-center gap-4">
+                                <div className="bg-white/20 p-3.5 rounded-2xl text-3xl">🧾</div>
+                                <div>
+                                    <h4 className="font-extrabold text-base uppercase tracking-wider flex items-center gap-2">
+                                        <span>Paragony i koszty napraw do akceptacji</span>
+                                        <span className="bg-white text-amber-800 text-xs px-2.5 py-0.5 rounded-full font-black animate-pulse">{pendingSiteExpensesCount}</span>
+                                    </h4>
+                                    <p className="text-xs text-amber-100 mt-1 leading-relaxed">
+                                        Kierowcy zgłosili nowe paragony lub zakupy naprawcze ze zdjęciem dokumentu. Zweryfikuj je z podglądem oryginału przed doliczeniem do kosztów budowy.
+                                    </p>
+                                </div>
+                            </div>
+                            <Link
+                                href="/dashboard/site-expenses-approvals"
+                                className="bg-white text-amber-800 hover:bg-amber-50 px-5 py-3 rounded-xl font-black text-xs uppercase tracking-wider shadow-md transition whitespace-nowrap"
+                            >
+                                Przejdź do akceptacji ➡️
                             </Link>
                         </div>
                     )}

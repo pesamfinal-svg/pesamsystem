@@ -17,6 +17,7 @@ import BiuroInvoicesPanel, { SavedInvoiceRecord } from '@/components/biuro/Biuro
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
+import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
 import { sanitizePolishErpArtifacts } from '@/lib/pdf/polish-erp-sanitizer';
 import { getDocumentNatureMeta, getSiteConfidenceMeta } from '@/lib/biuro/document-labels';
 
@@ -83,6 +84,7 @@ export default function BiuroPage() {
   // Rzeczywiste dane z Firestore (bez sztucznych baz)
   const [savedDeliveries, setSavedDeliveries] = useState<ReconciledDelivery[]>([]);
   const [savedInvoices, setSavedInvoices] = useState<SavedInvoiceRecord[]>([]);
+  const [siteExpenses, setSiteExpenses] = useState<SiteExpenseRecord[]>([]);
   const [ingestHistory, setIngestHistory] = useState<IngestHistoryRecord[]>([]);
   const [historySearch, setHistorySearch] = useState('');
   const [showHistory, setShowHistory] = useState(false);
@@ -145,6 +147,20 @@ export default function BiuroPage() {
       }
     } catch {
       setSavedInvoices([]);
+    }
+
+    // 1b2. Paragony i koszty napraw (`site_expenses`)
+    try {
+      const resExp = await fetch('/api/site-expenses');
+      const txtExp = await resExp.text();
+      if (txtExp.startsWith('{')) {
+        const jsonExp = JSON.parse(txtExp);
+        if (jsonExp.success && Array.isArray(jsonExp.data)) {
+          setSiteExpenses(jsonExp.data);
+        }
+      }
+    } catch {
+      setSiteExpenses([]);
     }
 
     // 1c. Historia przetworzonych plików
@@ -1424,11 +1440,13 @@ export default function BiuroPage() {
           sites={sites}
           deliveries={savedDeliveries}
           invoices={savedInvoices}
+          siteExpenses={siteExpenses}
           onOpenWz={(del) => setModalWzId(del.reconciliation_id)}
           onOpenInvoice={(inv) => {
             setModalReturnWzId(null);
             setModalInvoiceKey(inv.id || inv.invoice_number);
           }}
+          onOpenOriginal={(target) => setOriginalViewer(target)}
         />
       )}
 

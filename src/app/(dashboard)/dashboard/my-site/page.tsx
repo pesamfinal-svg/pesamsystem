@@ -684,7 +684,9 @@ function MySiteHubContent() {
                     </div>
                 );
             case "EXPENSES":
-                const totalExpensesAmount = siteExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+                const totalExpensesAmount = siteExpenses
+                    .filter((e: any) => !e.approval_status || e.approval_status === "APPROVED")
+                    .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
                 return (
                     <div className="bg-white rounded-3xl shadow-sm border border-slate-200 overflow-hidden animate-fade-in space-y-6">
                         <div className="bg-slate-900 text-white p-6 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">
@@ -723,14 +725,27 @@ function MySiteHubContent() {
                                 </div>
                             ) : (
                                 <div className="space-y-3">
-                                    {siteExpenses.map((exp: any) => (
-                                        <div key={exp.id} className="p-4 border rounded-2xl bg-white hover:bg-slate-50 transition shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+                                    {siteExpenses.map((exp: any) => {
+                                        const expStatus = exp.approval_status || "APPROVED";
+                                        const isApproved = expStatus === "APPROVED";
+                                        return (
+                                        <div key={exp.id} className={`p-4 border rounded-2xl bg-white hover:bg-slate-50 transition shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 ${expStatus === "REJECTED" ? "opacity-60 border-rose-200" : expStatus === "PENDING_CONSERVATOR" ? "border-amber-300" : ""}`}>
                                             <div>
-                                                <div className="flex items-center gap-2">
+                                                <div className="flex flex-wrap items-center gap-2">
                                                     <p className="font-bold text-slate-800 text-base">{exp.title}</p>
                                                     <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-slate-100 text-slate-600">
                                                         {exp.category || "OGÓLNE"}
                                                     </span>
+                                                    {expStatus === "PENDING_CONSERVATOR" && (
+                                                        <span className="text-[10px] font-black px-2 py-0.5 rounded bg-amber-100 text-amber-800">
+                                                            ⏳ Oczekuje na weryfikację konserwatora
+                                                        </span>
+                                                    )}
+                                                    {expStatus === "REJECTED" && (
+                                                        <span className="text-[10px] font-black px-2 py-0.5 rounded bg-rose-100 text-rose-800">
+                                                            ❌ Odrzucone przez konserwatora
+                                                        </span>
+                                                    )}
                                                 </div>
                                                 <p className="text-xs text-slate-500 mt-1">
                                                     📅 Data: <b>{exp.date || "-"}</b> • Dodał: <b>{exp.reportedByName || "Pracownik"}</b>
@@ -738,8 +753,8 @@ function MySiteHubContent() {
                                                 {exp.notes && <p className="text-xs text-slate-600 italic mt-1 bg-slate-50 p-2 rounded-lg border">💬 {exp.notes}</p>}
                                             </div>
                                             <div className="flex items-center gap-4">
-                                                <span className="text-xl font-black text-emerald-600 bg-emerald-50 px-3 py-1 rounded-xl border border-emerald-100">
-                                                    {exp.amount} zł
+                                                <span className={`text-xl font-black px-3 py-1 rounded-xl border ${isApproved ? "text-emerald-600 bg-emerald-50 border-emerald-100" : "text-slate-400 bg-slate-100 border-slate-200 line-through"}`}>
+                                                    {exp.awaiting_amount || !exp.amount ? "Oczekuje" : `${exp.amount} zł`}
                                                 </span>
                                                 {canManageExpenses && (
                                                     <button
@@ -752,7 +767,8 @@ function MySiteHubContent() {
                                                 )}
                                             </div>
                                         </div>
-                                    ))}
+                                        );
+                                    })}
                                 </div>
                             )}
                         </div>
@@ -795,7 +811,9 @@ function MySiteHubContent() {
                         <div onClick={() => setActiveView("EXPENSES")} className="bg-white hover:bg-emerald-50 border border-slate-200 p-8 rounded-3xl cursor-pointer transition shadow-sm hover:shadow-md group relative">
                             {siteExpenses.length > 0 && (
                                 <div className="absolute top-4 right-4 bg-emerald-600 text-white px-2 py-0.5 rounded-full flex items-center justify-center text-[10px] font-black shadow-sm">
-                                    {siteExpenses.reduce((sum, e) => sum + (Number(e.amount) || 0), 0)} zł
+                                    {siteExpenses
+                                        .filter((e: any) => !e.approval_status || e.approval_status === "APPROVED")
+                                        .reduce((sum, e) => sum + (Number(e.amount) || 0), 0)} zł
                                 </div>
                             )}
                             <div className="text-4xl mb-4 group-hover:scale-110 transition">💰</div>

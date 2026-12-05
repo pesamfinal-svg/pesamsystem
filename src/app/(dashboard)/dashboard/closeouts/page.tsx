@@ -495,9 +495,10 @@ export default function ProjectCloseoutsPage() {
             });
         });
 
-        // Dołączamy drobne wydatki budowy bez kwoty (AI oszacuje cenę usługi/materiału)
+        // Dołączamy drobne wydatki budowy bez kwoty (wyłącznie zaakceptowane / historyczne)
         siteExpenses.forEach(exp => {
-            if (!exp.amount || exp.amount === 0) {
+            const isApproved = !exp.approval_status || exp.approval_status === "APPROVED";
+            if (isApproved && (!exp.amount || exp.amount === 0)) {
                 activeItemsToPrice.push({
                     id: exp.id,
                     name: `Wydatek / naprawa budowy: ${exp.title} (${exp.category || "ogólne"})`,
@@ -714,9 +715,11 @@ export default function ProjectCloseoutsPage() {
             }
         });
 
-        // Suma drobnych bieżących wydatków i napraw na budowie
+        // Suma drobnych bieżących wydatków i napraw na budowie (wyłącznie zaakceptowane lub historyczne)
         siteExpenses.forEach(exp => {
-            totalExpenses += (Number(exp.amount) || 0);
+            if (!exp.approval_status || exp.approval_status === "APPROVED") {
+                totalExpenses += (Number(exp.amount) || 0);
+            }
         });
 
         return { totalLoss, totalDisputed, totalScrapped, totalRepairs, totalExpenses };
@@ -1520,14 +1523,32 @@ export default function ProjectCloseoutsPage() {
                                                 </div>
                                             ) : (
                                                 <div className="space-y-2.5">
-                                                    {siteExpenses.map((exp: any) => (
-                                                        <div key={exp.id} className="p-4 bg-white border rounded-2xl shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3">
+                                                    {siteExpenses.map((exp: any) => {
+                                                        const expStatus = exp.approval_status || "APPROVED";
+                                                        const isApproved = expStatus === "APPROVED";
+                                                        return (
+                                                        <div key={exp.id} className={`p-4 bg-white border rounded-2xl shadow-sm flex flex-col sm:flex-row justify-between items-start sm:items-center gap-3 ${expStatus === "REJECTED" ? "opacity-60 border-rose-200 bg-rose-50/30" : expStatus === "PENDING_CONSERVATOR" ? "border-amber-300 bg-amber-50/20" : ""}`}>
                                                             <div className="flex-1">
-                                                                <div className="flex items-center gap-2">
+                                                                <div className="flex flex-wrap items-center gap-2">
                                                                     <p className="font-bold text-slate-800 text-sm">{exp.title}</p>
                                                                     <span className="text-[10px] font-black uppercase px-2 py-0.5 rounded bg-slate-100 text-slate-600">
                                                                         {exp.category || "OGÓLNE"}
                                                                     </span>
+                                                                    {expStatus === "PENDING_CONSERVATOR" && (
+                                                                        <span className="text-[10px] bg-amber-100 text-amber-800 px-2 py-0.5 rounded font-black">
+                                                                            ⏳ Oczekuje na weryfikację konserwatora (nie wliczone jeszcze do sumy)
+                                                                        </span>
+                                                                    )}
+                                                                    {expStatus === "REJECTED" && (
+                                                                        <span className="text-[10px] bg-rose-100 text-rose-800 px-2 py-0.5 rounded font-black">
+                                                                            ❌ Odrzucone przez konserwatora (nie obciąża kosztu budowy)
+                                                                        </span>
+                                                                    )}
+                                                                    {exp.approval_status === "APPROVED" && (
+                                                                        <span className="text-[10px] bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded font-black">
+                                                                            ✅ Zaakceptowane
+                                                                        </span>
+                                                                    )}
                                                                     {exp.isManual && (
                                                                         <span className="text-[9px] bg-emerald-100 text-emerald-800 px-2 py-0.5 rounded font-black uppercase">
                                                                             Wpis ręczny
@@ -1540,8 +1561,8 @@ export default function ProjectCloseoutsPage() {
                                                                 {exp.notes && <p className="text-xs text-slate-600 italic mt-1 bg-slate-50 p-2 rounded-lg border">💬 {exp.notes}</p>}
                                                             </div>
                                                             <div className="flex items-center gap-3">
-                                                                <div className="flex items-center gap-1.5 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-1.5">
-                                                                    <span className="text-[10px] text-emerald-800 font-bold">Kwota:</span>
+                                                                <div className={`flex items-center gap-1.5 border rounded-xl px-3 py-1.5 ${isApproved ? "bg-emerald-50 border-emerald-200" : "bg-slate-100 border-slate-200"}`}>
+                                                                    <span className={`text-[10px] font-bold ${isApproved ? "text-emerald-800" : "text-slate-500"}`}>Kwota:</span>
                                                                     <input
                                                                         type="number"
                                                                         min="0"
@@ -1550,9 +1571,9 @@ export default function ProjectCloseoutsPage() {
                                                                             const val = Math.max(0, parseInt(e.target.value) || 0);
                                                                             setSiteExpenses(prev => prev.map(item => item.id === exp.id ? { ...item, amount: val } : item));
                                                                         }}
-                                                                        className="w-16 text-xs font-black text-emerald-900 text-center outline-none bg-transparent"
+                                                                        className={`w-16 text-xs font-black text-center outline-none bg-transparent ${isApproved ? "text-emerald-900" : "text-slate-500 line-through"}`}
                                                                     />
-                                                                    <span className="text-[10px] text-emerald-700 font-bold">zł</span>
+                                                                    <span className={`text-[10px] font-bold ${isApproved ? "text-emerald-700" : "text-slate-500"}`}>zł</span>
                                                                 </div>
                                                                 {exp.isManual && (
                                                                     <button
@@ -1565,7 +1586,8 @@ export default function ProjectCloseoutsPage() {
                                                                 )}
                                                             </div>
                                                         </div>
-                                                    ))}
+                                                        );
+                                                    })}
                                                 </div>
                                             )}
                                         </div>

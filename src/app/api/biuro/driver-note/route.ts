@@ -8,6 +8,7 @@ import { NextResponse } from 'next/server';
 import { GoogleGenAI, Type } from '@google/genai';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
+import { createPendingSiteExpense, detectRepairIntentFromNote } from '@/lib/biuro/site-expense-sync';
 
 const ai = new GoogleGenAI({
   vertexai: true,
@@ -51,6 +52,8 @@ export async function POST(req: Request) {
     let explicitDeclaredLineCount = 0;
     let preParsedItems: { name: string; quantity: number | null; unit: string | null }[] | null = null;
     let skipAi = false;
+    let explicitIsRepairExpense: boolean | null = null;
+    let explicitPurposeNote: string | null = null;
     let audioBuffer: Buffer | null = null;
     let audioMime = 'audio/webm';
 
@@ -77,6 +80,10 @@ export async function POST(req: Request) {
         }
       }
       skipAi = formData.get('skip_ai') === 'true';
+      const repairFlag = formData.get('is_repair_expense');
+      if (repairFlag === 'true') explicitIsRepairExpense = true;
+      else if (repairFlag === 'false') explicitIsRepairExpense = false;
+      explicitPurposeNote = ((formData.get('purpose_note') as string) || '').trim() || null;
 
       const audioFile = formData.get('audio') as File | null;
       if (audioFile && audioFile.size > 0) {
@@ -99,6 +106,10 @@ export async function POST(req: Request) {
         preParsedItems = body.pre_parsed_items;
       }
       skipAi = Boolean(body.skip_ai);
+      if (typeof body.is_repair_expense === 'boolean') {
+        explicitIsRepairExpense = body.is_repair_expense;
+      }
+      if (body.purpose_note) explicitPurposeNote = String(body.purpose_note).trim() || null;
     }
 
     if (!rawText && !audioBuffer && !(preParsedItems && preParsedItems.length > 0)) {
@@ -249,6 +260,46 @@ Wyciągnij dokładnie:
       created_at_iso: new Date().toISOString(),
       createdAt: FieldValue.serverTimestamp(),
     });
+
+    // Jeśli meldunek dotyczy zakupu naprawczego/serwisowego -> utwórz wpis PENDING_CONSERVATOR w site_expenses
+    try {
+      const repairEval =
+        explicitIsRepairExpense !== null
+          ? { is_repair_expense: explicitIsRepairExpense, purpose_note: explicitPurposeNote }
+          : await detectRepairIntentFromNote(finalText);
+
+      if (repairEval.is_repair_expense && (siteId || siteHint)) {
+        const titleFromItems =
+          parsedItems.length > 0
+            ? parsedItems.slice(0, 2).map(i => i.name).join(', ')
+            : repairEval.purpose_note || 'Zakup naprawczy (zgłoszenie kierowcy)';
+
+        await createPendingSiteExpense({
+          siteId: siteId || siteHint || 'UNASSIGNED',
+          siteName: siteHint || siteId || 'Budowa',
+          title: titleFromItems,
+          category: 'NAPRAWA',
+          amount: 0,
+          awaitingAmount: true,
+          date: eventDate,
+          notes: repairEval.purpose_note || finalText,
+          sourceType: finalMode === 'DIRECT_KSEF' ? 'KSEF_VOICE_REPAIR' : 'WZ_REPAIR',
+          linkedDocType: 'DRIVER_NOTE',
+          linkedDocId: docRef.id,
+          linkedDocNo: wzRef ? wzRef.toUpperCase() : null,
+          linkedNoteId: docRef.id,
+          vendorName: vendorHint,
+          itemsPreview: parsedItems.map(i => ({
+            name: i.name,
+            quantity: i.quantity ?? undefined,
+            unit: i.unit ?? undefined,
+          })),
+          reportedByName: driverName || 'Kierowca',
+        });
+      }
+    } catch (expErr) {
+      console.warn('[driver-note] Błąd tworzenia wpisu site_expenses:', expErr);
+    }
 
     return NextResponse.json({
       success: true,

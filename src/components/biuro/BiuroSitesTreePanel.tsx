@@ -4,6 +4,8 @@
 import React, { useMemo, useState } from 'react';
 import type { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import type { SavedInvoiceRecord } from './BiuroInvoicesPanel';
+import type { OriginalViewerTarget } from './BiuroOriginalViewer';
+import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
 import {
   isDirectNoWzInvoice,
   isSubcontractorInvoice,
@@ -20,16 +22,20 @@ interface Props {
   sites: SiteOption[];
   deliveries: ReconciledDelivery[];
   invoices: SavedInvoiceRecord[];
+  siteExpenses?: SiteExpenseRecord[];
   onOpenWz: (delivery: ReconciledDelivery) => void;
   onOpenInvoice: (invoice: SavedInvoiceRecord) => void;
+  onOpenOriginal?: (target: OriginalViewerTarget) => void;
 }
 
 export default function BiuroSitesTreePanel({
   sites,
   deliveries,
   invoices,
+  siteExpenses = [],
   onOpenWz,
   onOpenInvoice,
+  onOpenOriginal,
 }: Props) {
   const [siteSearch, setSiteSearch] = useState('');
   const [selectedSiteKey, setSelectedSiteKey] = useState<string>(sites[0]?.id || 'UNASSIGNED');
@@ -55,6 +61,7 @@ export default function BiuroSitesTreePanel({
         invNeedsClass: SavedInvoiceRecord[];
         invSub: SavedInvoiceRecord[];
         openWz: ReconciledDelivery[];
+        expenses: SiteExpenseRecord[];
         totalNet: number;
         needsDecisionCount: number;
       }
@@ -72,6 +79,7 @@ export default function BiuroSitesTreePanel({
           invNeedsClass: [],
           invSub: [],
           openWz: [],
+          expenses: [],
           totalNet: 0,
           needsDecisionCount: 0,
         });
@@ -119,8 +127,14 @@ export default function BiuroSitesTreePanel({
       bucket.totalNet += inv.total_net_ksef || 0;
     }
 
+    for (const exp of siteExpenses) {
+      const key = exp.siteId && byKey.has(exp.siteId) ? exp.siteId : 'UNASSIGNED';
+      const bucket = byKey.get(key)!;
+      bucket.expenses.push(exp);
+    }
+
     return Array.from(byKey.values());
-  }, [sites, deliveries, invoices]);
+  }, [sites, deliveries, invoices, siteExpenses]);
 
   const filteredSites = useMemo(() => {
     const q = siteSearch.trim().toLowerCase();
@@ -217,7 +231,7 @@ export default function BiuroSitesTreePanel({
                   )}
                 </div>
                 <div className="text-[11px] text-slate-500 font-mono mt-1">
-                  {totalInvCount} FV · {s.wzList.length} WZ · {s.totalNet.toFixed(2)} zł
+                  {totalInvCount} FV · {s.wzList.length} WZ · {s.expenses.length} par./napr. · {s.totalNet.toFixed(2)} zł
                 </div>
               </button>
             );
@@ -249,6 +263,10 @@ export default function BiuroSitesTreePanel({
               <div>
                 <div className="text-[10px] font-sans font-semibold text-slate-500">Otwarte WZ</div>
                 <div className="text-sm font-black text-blue-700">{sumOpenWz.toFixed(2)} zł</div>
+              </div>
+              <div>
+                <div className="text-[10px] font-sans font-semibold text-slate-500">Paragony i naprawy</div>
+                <div className="text-sm font-black text-amber-700">{activeBucket.expenses.length} poz.</div>
               </div>
             </div>
           </div>
@@ -543,6 +561,98 @@ export default function BiuroSitesTreePanel({
                     </div>
                   </div>
                 ))}
+              </div>
+            )}
+          </div>
+
+          {/* Gałąź 4: Paragony i koszty napraw (site_expenses) */}
+          <div className="space-y-3 pt-2 border-t border-slate-200">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1">
+              <h3 className="text-xs font-extrabold text-slate-900">
+                🧾 Paragony i koszty napraw ({activeBucket.expenses.length})
+              </h3>
+              <span className="text-[11px] text-slate-400">
+                Pozycje 🔧 Z WZ / Z FV rozliczają się normalnie wyżej i nie dublują sumy faktur
+              </span>
+            </div>
+
+            {activeBucket.expenses.length === 0 ? (
+              <div className="p-4 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-xs text-slate-500">
+                Brak paragonów i kosztów napraw dla tej budowy.
+              </div>
+            ) : (
+              <div className="space-y-2">
+                {activeBucket.expenses.map((exp) => {
+                  const status = exp.approval_status || 'APPROVED';
+                  const isFromDoc =
+                    exp.source_type === 'WZ_REPAIR' ||
+                    exp.source_type === 'FV_REPAIR' ||
+                    exp.source_type === 'KSEF_VOICE_REPAIR';
+
+                  return (
+                    <div
+                      key={exp.id}
+                      className="p-3.5 border border-slate-200 rounded-xl flex flex-col sm:flex-row sm:items-center justify-between gap-3 hover:bg-slate-50/70"
+                    >
+                      <div className="min-w-0 space-y-1">
+                        <div className="flex flex-wrap items-center gap-2 text-xs">
+                          <span className="font-bold text-slate-900">{exp.title}</span>
+                          <span
+                            className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                              status === 'PENDING_CONSERVATOR'
+                                ? 'bg-amber-100 text-amber-800 border border-amber-300'
+                                : status === 'REJECTED'
+                                ? 'bg-rose-100 text-rose-800 border border-rose-300'
+                                : 'bg-emerald-100 text-emerald-800 border border-emerald-300'
+                            }`}
+                          >
+                            {status === 'PENDING_CONSERVATOR'
+                              ? '⏳ Oczekuje na akceptację konserwatora'
+                              : status === 'REJECTED'
+                              ? '❌ Odrzucone przez konserwatora'
+                              : '✅ Zaakceptowane przez konserwatora'}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[10px] font-semibold border border-slate-200">
+                            {isFromDoc ? '🔧 Z WZ / Z FV' : '🧾 Paragon'}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500">
+                          {exp.date || '-'} · {exp.vendor_name || 'Sklep ?'}
+                          {exp.linked_doc_no ? ` · Dok: ${exp.linked_doc_no}` : ''}
+                        </div>
+                        {exp.notes && (
+                          <div className="text-[11px] text-slate-600 italic">
+                            💬 {exp.notes}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2.5 shrink-0">
+                        <span className="font-mono text-xs font-bold text-slate-900">
+                          {exp.awaiting_amount || !exp.amount
+                            ? 'Oczekuje na KSeF'
+                            : `${Number(exp.amount).toFixed(2)} zł`}
+                        </span>
+                        {exp.source_file?.storage_path && onOpenOriginal && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onOpenOriginal({
+                                storagePath: exp.source_file!.storage_path,
+                                fileName: exp.source_file!.file_name,
+                                mimeType: exp.source_file!.mime_type,
+                                title: `${activeBucket.name} — ${exp.linked_doc_no || exp.title}`,
+                              })
+                            }
+                            className="px-2.5 py-1 bg-white hover:bg-slate-100 border border-slate-300 rounded-lg text-[11px] font-bold text-slate-700 cursor-pointer transition"
+                          >
+                            👁️ Oryginał
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             )}
           </div>

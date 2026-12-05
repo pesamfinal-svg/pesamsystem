@@ -80,6 +80,12 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             icon: "📥",
             requiredPermission: "wzApproveDelivery"
         },
+        {
+            name: "Paragony i Naprawy (Akceptacja)",
+            path: "/dashboard/site-expenses-approvals",
+            icon: "🧾",
+            requiredPermission: ["manageSiteExpenses", "wzApproveDelivery", "manageProjectCloseouts"]
+        },
         { name: "Ustawienia Systemu", path: "/dashboard/admin/settings", icon: "⚙️", requiredPermission: "manageSettings" },
         { name: "Role i Uprawnienia", path: "/dashboard/admin/roles", icon: "🔑", requiredPermission: "manageRoles" },
         { name: "Centrum Spraw Budowy", path: "/dashboard/claims", icon: "⚖️", requiredPermission: ["viewClaims", "approveProjectCloseouts"] },

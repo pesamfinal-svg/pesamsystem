@@ -18,6 +18,7 @@ import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 import { matchSiteFromHint, type SiteRecord } from '@/lib/biuro/site-matcher';
 import { loadSiteAliases } from '@/lib/biuro/site-aliases';
 import { findBestDriverNoteForWz } from './driver-note-matcher';
+import { syncLinkedSiteExpensesAmount } from '@/lib/biuro/site-expense-sync';
 
 export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Promise<number> {
   const sanitizedNip = (vendorNip || '').replace(/\D/g, '');
@@ -359,6 +360,37 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
       newResult.item_matches,
       resolvedInvoiceSite
     );
+
+    if (newResult.total_net_ksef > 0) {
+      const linkedDelIds = Array.from(
+        new Set(
+          (newResult.item_matches || [])
+            .flatMap(m => (m.matched_deliveries || []).map(d => d.reconciliation_id))
+            .filter(Boolean)
+        )
+      );
+      const linkedWzNos = Array.from(
+        new Set([
+          ...(newResult.found_wz_numbers || []),
+          ...(newResult.item_matches || []).flatMap(m =>
+            (m.matched_deliveries || []).map(d => d.wz_number)
+          ),
+        ])
+      );
+      const linkedNoteIds = newResult.matched_driver_note?.note_id
+        ? [newResult.matched_driver_note.note_id]
+        : [];
+
+      if (linkedDelIds.length > 0 || linkedWzNos.length > 0 || linkedNoteIds.length > 0) {
+        void syncLinkedSiteExpensesAmount({
+          linkedDocIds: linkedDelIds,
+          linkedDocNos: linkedWzNos,
+          linkedNoteIds,
+          amount: newResult.total_net_ksef,
+          invoiceNo: prev.invoice_number,
+        }).catch(() => {});
+      }
+    }
 
     if (newResult.overall_status !== prev.overall_status) {
       await BiuroLogger.log({

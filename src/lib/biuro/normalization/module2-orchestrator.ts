@@ -37,6 +37,10 @@ export interface Module2ExecutionParams {
     siteId?: string | null;
     siteHint?: string | null;
   };
+  explicitSiteId?: string | null;
+  explicitSiteName?: string | null;
+  driverConfirmedPhoto?: boolean;
+  driverNoteComment?: string | null;
   policy?: BiuroMatchingPolicy;
   persistToFirestore?: boolean;
   siteAliases?: SiteAliasRule[];
@@ -84,20 +88,47 @@ export class Module2Orchestrator {
 
     const siteAliases = params.siteAliases ?? (await loadSiteAliases());
 
-    const siteMatch: SiteMatchResult = matchSiteFromHint(rawSiteHint, activeSites, siteAliases);
-    let matchedSiteId = siteMatch.matchedSiteId;
-    let targetSite = siteMatch.matchedSiteName;
-    let resolvedSiteStatus = siteMatch.status;
-    let resolvedCandidates = siteMatch.candidates;
-    let siteResolutionSource: ReconciledDelivery['parties']['site_resolution_source'] =
-      siteMatch.status === 'MATCHED' ? 'DOCUMENT' : undefined;
-    let siteMatchConfidence = siteMatch.confidence ?? 0;
-    let siteMatchMethod: string = siteMatch.match_method ?? 'UNMATCHED';
+    let siteMatch: SiteMatchResult;
+    let matchedSiteId: string | null = null;
+    let targetSite = 'NIE PRZYPISANO';
+    let resolvedSiteStatus: 'MATCHED' | 'AMBIGUOUS' | 'UNMATCHED' = 'UNMATCHED';
+    let resolvedCandidates: Array<{ id: string; name: string; location?: string }> = [];
+    let siteResolutionSource: ReconciledDelivery['parties']['site_resolution_source'] = undefined;
+    let siteMatchConfidence = 0;
+    let siteMatchMethod = 'UNMATCHED';
 
-    if (params.usedSiteRepeater && siteMatch.status === 'MATCHED') {
-      const repPct = Math.round((params.repeaterConfidence ?? 0.7) * 100);
-      siteMatchConfidence = Math.min(siteMatchConfidence, repPct);
-      siteMatchMethod = 'REPEATER';
+    if (params.explicitSiteId && params.explicitSiteName) {
+      siteMatch = {
+        status: 'MATCHED',
+        rawSiteHint: params.explicitSiteName,
+        matchedSiteId: params.explicitSiteId,
+        matchedSiteName: params.explicitSiteName,
+        candidates: [{ id: params.explicitSiteId, name: params.explicitSiteName }],
+        confidence: 100,
+        match_method: 'DRIVER_APP_SELECTED',
+      };
+      matchedSiteId = params.explicitSiteId;
+      targetSite = params.explicitSiteName;
+      resolvedSiteStatus = 'MATCHED';
+      resolvedCandidates = [{ id: params.explicitSiteId, name: params.explicitSiteName }];
+      siteResolutionSource = 'MANUAL';
+      siteMatchConfidence = 100;
+      siteMatchMethod = 'DRIVER_APP_SELECTED';
+    } else {
+      siteMatch = matchSiteFromHint(rawSiteHint, activeSites, siteAliases);
+      matchedSiteId = siteMatch.matchedSiteId;
+      targetSite = siteMatch.matchedSiteName;
+      resolvedSiteStatus = siteMatch.status;
+      resolvedCandidates = siteMatch.candidates;
+      siteResolutionSource = siteMatch.status === 'MATCHED' ? 'DOCUMENT' : undefined;
+      siteMatchConfidence = siteMatch.confidence ?? 0;
+      siteMatchMethod = siteMatch.match_method ?? 'UNMATCHED';
+
+      if (params.usedSiteRepeater && siteMatch.status === 'MATCHED') {
+        const repPct = Math.round((params.repeaterConfidence ?? 0.7) * 100);
+        siteMatchConfidence = Math.min(siteMatchConfidence, repPct);
+        siteMatchMethod = 'REPEATER';
+      }
     }
 
     if (siteMatch.status !== 'MATCHED' && driverAudioNote) {
@@ -156,23 +187,37 @@ export class Module2Orchestrator {
     }
 
     // ── 1. PODAGENT WERYFIKACJI KOTWICY (VoiceAnchorMatcher) ──
-    const driverAudit = VoiceAnchorMatcher.verify({
-      driverText: driverAudioNote?.text || '',
-      driverAudioRef: driverAudioNote?.audioRef,
-      driverName: driverAudioNote?.driverName,
-      wzItems: canonicalPayload.items.map(it => ({
-        lp: it.lp,
-        name: it.raw_name,
-        quantity: it.quantity,
-        unit: it.raw_unit
-      })),
-      wzVendorName: vendorName,
-      wzVendorNip: vendorNip,
-      wzTargetSite: targetSite,
-      wzSiteMatchStatus: resolvedSiteStatus,
-      wzSiteCandidates: resolvedCandidates,
-      policy,
-    });
+    const docNumForVerdict = canonicalPayload.document.number || 'brak';
+    const driverAudit = params.driverConfirmedPhoto
+      ? {
+          verification_method: 'DRIVER_APP_PHOTO_CONFIRMED' as const,
+          is_physically_confirmed: true,
+          declared_line_count: canonicalPayload.items.length,
+          actual_line_count: canonicalPayload.items.length,
+          line_count_matched: true,
+          anchor_quantity_matched: true,
+          driver_audio_text: driverAudioNote?.text || params.driverNoteComment || undefined,
+          driver_note_comment: params.driverNoteComment || null,
+          verdict_reason: `✅ AUTO_VERIFIED: Dokument sfotografowany i zatwierdzony przez kierowcę w aplikacji (Nr WZ: ${docNumForVerdict}).`,
+          driver_name: driverAudioNote?.driverName || 'Kierowca',
+        }
+      : VoiceAnchorMatcher.verify({
+          driverText: driverAudioNote?.text || '',
+          driverAudioRef: driverAudioNote?.audioRef,
+          driverName: driverAudioNote?.driverName,
+          wzItems: canonicalPayload.items.map(it => ({
+            lp: it.lp,
+            name: it.raw_name,
+            quantity: it.quantity,
+            unit: it.raw_unit,
+          })),
+          wzVendorName: vendorName,
+          wzVendorNip: vendorNip,
+          wzTargetSite: targetSite,
+          wzSiteMatchStatus: resolvedSiteStatus,
+          wzSiteCandidates: resolvedCandidates,
+          policy,
+        });
 
     // ── 2. PODAGENCI POZYCJI (RÓWNOLEGLE DLA MAKSYMALNEJ SZYBKOŚCI) ──
     let requiresHitlLearning = false;
@@ -242,7 +287,9 @@ export class Module2Orchestrator {
     const hasAudioText = Boolean(driverAudioNote?.text && driverAudioNote.text.trim().length > 0);
 
     // KRYTYCZNA ZASADA: brak fizycznego potwierdzenia głosowego → sprawdź politykę
-    if (!driverAudit.is_physically_confirmed) {
+    if (params.driverConfirmedPhoto) {
+      status = 'AUTO_RECONCILED';
+    } else if (!driverAudit.is_physically_confirmed) {
       if (!requireDriverNote) {
         // Admin wyłączył wymóg notatki w ustawieniach → auto-zatwierdź
         status = 'AUTO_RECONCILED';
@@ -273,58 +320,128 @@ export class Module2Orchestrator {
 
     const executionTimeMs = Math.round(performance.now() - startTime);
 
+    // ── 4b. Ochrona przed duplikatem WZ (np. zdjęcie od kierowcy + późniejszy PDF cyfrowy od Moniki) ──
+    let effectiveReconciliationId = reconciliationId;
+    let mergedDriverAudit = driverAudit;
+    let mergedParties: ReconciledDelivery['parties'] = {
+      vendor: {
+        nip: vendorNip,
+        name: vendorName,
+      },
+      buyer: {
+        nip: buyerNip,
+        name: buyerName,
+      },
+      target_site: targetSite,
+      target_site_id: matchedSiteId,
+      raw_site_hint: siteMatch.rawSiteHint || rawSiteHint || null,
+      site_match_status: resolvedSiteStatus,
+      site_candidates: resolvedCandidates,
+      ...(siteResolutionSource ? { site_resolution_source: siteResolutionSource } : {}),
+      site_match_confidence: siteMatchConfidence,
+      site_match_method: siteMatchMethod,
+    };
+    let mergedSourceFile = params.sourceFile;
+    let mergedFinancialSummary = financialSummary;
+    let mergedItems = reconciledItems;
+    let mergedStatus = status;
+
+    if (persistToFirestore && vendorNip && canonicalPayload.document.number) {
+      try {
+        const normIncomingWz = canonicalPayload.document.number.toUpperCase().replace(/[^A-Z0-9]/g, '');
+        if (normIncomingWz) {
+          const existingSnap = await adminDb
+            .collection('reconciled_deliveries')
+            .where('parties.vendor.nip', '==', vendorNip)
+            .limit(200)
+            .get();
+          const existingDoc = existingSnap.docs.find(d => {
+            const data = d.data() as ReconciledDelivery;
+            const normExisting = (data.metadata?.source_wz_id || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+            return normExisting === normIncomingWz;
+          });
+          if (existingDoc) {
+            const prev = existingDoc.data() as ReconciledDelivery;
+            effectiveReconciliationId = prev.reconciliation_id || existingDoc.id;
+
+            // Zachowaj 100% budowę i 100% potwierdzenie ze zdjęcia kierowcy, gdy później wchodzi cyfrowy PDF
+            if (prev.driver_audit?.verification_method === 'DRIVER_APP_PHOTO_CONFIRMED' && !params.driverConfirmedPhoto) {
+              mergedDriverAudit = prev.driver_audit;
+              mergedStatus = 'AUTO_RECONCILED';
+            }
+            if (prev.parties?.site_match_method === 'DRIVER_APP_SELECTED' && prev.parties?.target_site_id) {
+              mergedParties = {
+                ...mergedParties,
+                target_site: prev.parties.target_site,
+                target_site_id: prev.parties.target_site_id,
+                site_match_status: 'MATCHED',
+                site_candidates: prev.parties.site_candidates || [],
+                site_resolution_source: prev.parties.site_resolution_source || 'MANUAL',
+                site_match_confidence: 100,
+                site_match_method: 'DRIVER_APP_SELECTED',
+              };
+            }
+            if (prev.metadata?.source_file) {
+              mergedSourceFile = prev.metadata.source_file;
+            }
+            if (prev.financial_summary?.ksef_matched_invoice_no || (prev.financial_summary?.ksef_matched_invoice_nos?.length || 0) > 0) {
+              mergedFinancialSummary = {
+                ...financialSummary,
+                ksef_matched_invoice_no: prev.financial_summary.ksef_matched_invoice_no,
+                ksef_matched_invoice_nos: prev.financial_summary.ksef_matched_invoice_nos,
+                billing_status: prev.financial_summary.billing_status,
+              };
+            }
+            if (prev.items && prev.items.length === reconciledItems.length) {
+              mergedItems = reconciledItems.map((it, idx) => ({
+                ...it,
+                billed_raw_qty: prev.items[idx]?.billed_raw_qty,
+                billed_norm_qty: prev.items[idx]?.billed_norm_qty,
+                invoice_allocations: prev.items[idx]?.invoice_allocations,
+              }));
+            }
+          }
+        }
+      } catch (dupErr) {
+        console.warn('[Module2Orchestrator] WZ dedup lookup warning:', dupErr);
+      }
+    }
+
     const result: ReconciledDelivery = {
-      reconciliation_id: reconciliationId,
+      reconciliation_id: effectiveReconciliationId,
       metadata: {
         created_at: new Date().toISOString(),
-        status,
-        confidence_score: status === 'AUTO_RECONCILED' ? 1.0 : 0.85,
+        status: mergedStatus,
+        confidence_score: mergedStatus === 'AUTO_RECONCILED' ? 1.0 : 0.85,
         source_wz_id: canonicalPayload.document?.number || canonicalPayload.meta?.ingest_id || `ING-${cleanDocRef}`,
         ingest_id: canonicalPayload.meta?.ingest_id,
         source_type: canonicalPayload.meta.source_type,
         document_category: canonicalPayload.document?.invoice_category || 'MATERIAL_PURCHASE',
         document_date: canonicalPayload.document?.issue_date || null,
         processing_time_ms: executionTimeMs,
-        ...(params.sourceFile ? { source_file: params.sourceFile } : {}),
+        ...(mergedSourceFile ? { source_file: mergedSourceFile } : {}),
       },
-      parties: {
-        vendor: {
-          nip: vendorNip,
-          name: vendorName,
-        },
-        buyer: {
-          nip: buyerNip,
-          name: buyerName,
-        },
-        target_site: targetSite,
-        target_site_id: matchedSiteId,
-        raw_site_hint: siteMatch.rawSiteHint || rawSiteHint || null,
-        site_match_status: resolvedSiteStatus,
-        site_candidates: resolvedCandidates,
-        ...(siteResolutionSource ? { site_resolution_source: siteResolutionSource } : {}),
-        site_match_confidence: siteMatchConfidence,
-        site_match_method: siteMatchMethod,
-      },
+      parties: mergedParties,
       manager_signature: {
         is_signed: false,
       },
-      driver_audit: driverAudit,
-      items: reconciledItems,
-      financial_summary: financialSummary,
+      driver_audit: mergedDriverAudit,
+      items: mergedItems,
+      financial_summary: mergedFinancialSummary,
     };
 
     // ── 5. ZAPIS W FIRESTORE (reconciled_deliveries) ──
     if (persistToFirestore) {
       try {
-        await adminDb.collection('reconciled_deliveries').doc(reconciliationId).set(result, { merge: true });
+        await adminDb.collection('reconciled_deliveries').doc(effectiveReconciliationId).set(result, { merge: true });
       } catch (err: any) {
         console.warn('[Module2Orchestrator] Firestore delivery persistence warning:', err);
         await BiuroLogger.log({
-          run_id: canonicalPayload.meta?.ingest_id || reconciliationId,
+          run_id: canonicalPayload.meta?.ingest_id || effectiveReconciliationId,
           file_name: docNumber,
           step: 'FIRESTORE_SAVE',
           level: 'ERROR',
-          message: `Błąd zapisu WZ (${reconciliationId}) do Firestore: ${err?.message || String(err)}`,
+          message: `Błąd zapisu WZ (${effectiveReconciliationId}) do Firestore: ${err?.message || String(err)}`,
         });
       }
     }
