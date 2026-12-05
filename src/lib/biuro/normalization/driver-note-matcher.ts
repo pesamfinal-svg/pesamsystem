@@ -29,7 +29,7 @@ function canonicalizeVendorName(val: string | null | undefined): string {
       };
       return m[ch] || ch;
     })
-    .replace(/\b(SP\.?\s*Z\s*O\.?\s*O\.?|S\.?\s*A\.?|SP\.?\s*K\.?|SPÓŁKA|FIRMA|HURTOWNIA|P\.?\s*H\.?\s*U\.?|F\.?\s*H\.?\s*U\.?)\b/g, ' ')
+    .replace(/\b(SP\.?\s*Z\s*O\.?\s*O\.?|S\.?\s*A\.?|SP\.?\s*K\.?|SPÓŁKA|SPOLKA|FIRMA|HURTOWNIA|SKLAD|SKŁAD|BUDOWLANY|P\.?\s*H\.?\s*U\.?|F\.?\s*H\.?\s*U\.?)\b/g, ' ')
     .replace(/[^A-Z0-9]+/g, ' ')
     .trim();
 }
@@ -94,7 +94,11 @@ export function buildDriverNoteTextForVerification(note: DriverNoteCandidate): s
   if (Array.isArray(note.items) && note.items.length > 0) {
     const itemsStr = note.items
       .filter(it => it && it.name)
-      .map(it => `${it.quantity ?? 1} ${it.unit || 'szt'} ${it.name}`)
+      .map(it =>
+        typeof it.quantity === 'number' && Number.isFinite(it.quantity)
+          ? `${it.quantity} ${it.unit || 'szt'} ${it.name}`
+          : it.name
+      )
       .join(', ');
     if (itemsStr && !(note.raw_text || '').toLowerCase().includes(note.items[0].name.toLowerCase())) {
       parts.push(`w tym ${itemsStr}`);
@@ -127,7 +131,7 @@ function checkVendorCompatibility(
 
   const noteTokens = noteVendor.split(' ').filter(t => t.length >= 3);
   const wzTokens = new Set(wzVendor.split(' ').filter(t => t.length >= 3));
-  const common = noteTokens.filter(t => wzTokens.has(t));
+  const common = noteTokens.filter(t => wzTokens.has(t) || wzVendor.includes(t));
   if (common.length > 0) return 'MATCH';
 
   return 'MISMATCH';
@@ -299,6 +303,8 @@ export function findBestDriverNoteForWz(
       wzTargetSite: noteResolvedSite?.siteName || targetSiteName || undefined,
       wzSiteMatchStatus: noteResolvedSite ? 'MATCHED' : siteMatchStatus,
       wzSiteCandidates: noteResolvedSite ? noteResolvedSite.candidates : siteCandidates,
+      anchorItems: note.items,
+      matchedByExactWzRef,
       policy,
     });
 

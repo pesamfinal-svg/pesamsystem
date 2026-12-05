@@ -34,6 +34,8 @@ export interface VoiceAnchorInput {
   wzTargetSite?: string;
   wzSiteMatchStatus?: SiteMatchStatus;
   wzSiteCandidates?: SiteCandidate[];
+  anchorItems?: Array<{ name: string; quantity?: number | null; unit?: string | null }>;
+  matchedByExactWzRef?: boolean;
   policy?: BiuroMatchingPolicy;
 }
 
@@ -82,6 +84,11 @@ export class VoiceAnchorMatcher {
       const qtyStr = anchorMatch[1].replace(',', '.');
       result.anchorItemQuantity = parseFloat(qtyStr);
       result.anchorItemName = anchorMatch[2].trim().replace(/\s+(na|dla|budowa|kielce|debica).*$/i, '');
+    } else {
+      const nameOnlyMatch = rawForAnchor.match(/(?:w tym|w tym jest|oraz|głównie|glownie)\s+([A-Za-z0-9ąćęłńóśźżĄĆĘŁŃÓŚŹŻ -]{3,40})/i);
+      if (nameOnlyMatch) {
+        result.anchorItemName = nameOnlyMatch[1].trim().replace(/\s+(na|dla|budowa|kielce|debica).*$/i, '');
+      }
     }
 
     // 3. Wykrycie budowy: np. "na Kielce", "dla Kielce Przychodnia", "na TC H400"
@@ -112,6 +119,8 @@ export class VoiceAnchorMatcher {
       wzTargetSite,
       wzSiteMatchStatus,
       wzSiteCandidates,
+      anchorItems,
+      matchedByExactWzRef = false,
       policy = DEFAULT_BIURO_MATCHING_POLICY,
     } = input;
 
@@ -204,18 +213,9 @@ export class VoiceAnchorMatcher {
       lineCountMatched = allowMissingCount;
     }
 
-    if (policy.voice_rules.require_checksum_match && declaredLineCount !== undefined && !lineCountMatched) {
-      return {
-        verification_method: 'CHECKSUM_AND_ANCHOR',
-        is_physically_confirmed: false,
-        declared_line_count: declaredLineCount,
-        actual_line_count: actualLineCount,
-        line_count_matched: false,
-        driver_audio_ref: driverAudioRef,
-        driver_audio_text: driverText,
-        verdict_reason: `⚠️ ALERT HITL: Przekroczono dopuszczalną tolerancję wierszy. Kierowca podał ${declaredLineCount} pozycji, na WZ jest ${actualLineCount} (różnica: ${lineCountDifference} wierszy, dozwolone maks: ${maxDiscrepancy}).`,
-        driver_name: driverName,
-      };
+    let lineCountWarning: string | null = null;
+    if (declaredLineCount !== undefined && !lineCountMatched) {
+      lineCountWarning = `⚠️ UWAGA HITL: Przekroczono tolerancję wierszy (kierowca: ${declaredLineCount}, WZ: ${actualLineCount}, różnica: ${lineCountDifference}, maks: ${maxDiscrepancy}).`;
     }
 
     // ── KROK 2: Test Towaru Kotwiczącego z Tolerancją Ilościową ──
@@ -223,18 +223,49 @@ export class VoiceAnchorMatcher {
     let anchorMatched = false;
     let anchorItemFoundName: string | undefined;
 
-    if (parsed.anchorItemName && parsed.anchorItemQuantity !== undefined) {
-      const declaredAnchorUpper = parsed.anchorItemName.toUpperCase();
-      const anchorTokens = declaredAnchorUpper.split(/\s+/).filter(t => t.length > 2);
+    const firstStructuredAnchor = Array.isArray(anchorItems) && anchorItems.length > 0 ? anchorItems[0] : undefined;
+    const effectiveAnchorName = firstStructuredAnchor?.name || parsed.anchorItemName;
+    const effectiveAnchorQty =
+      firstStructuredAnchor !== undefined
+        ? (typeof firstStructuredAnchor.quantity === 'number' && Number.isFinite(firstStructuredAnchor.quantity)
+            ? firstStructuredAnchor.quantity
+            : undefined)
+        : parsed.anchorItemQuantity;
 
+    const matchAnchorStem = (wzItemName: string, anchorName: string): boolean => {
+      const norm = (s: string) =>
+        s
+          .toUpperCase()
+          .replace(/[ĄĆĘŁŃÓŚŹŻ]/g, ch => ({ 'Ą': 'A', 'Ć': 'C', 'Ę': 'E', 'Ł': 'L', 'Ń': 'N', 'Ó': 'O', 'Ś': 'S', 'Ź': 'Z', 'Ż': 'Z' }[ch] || ch))
+          .replace(/[^A-Z0-9]+/g, ' ')
+          .trim()
+          .split(/\s+/)
+          .filter(t => t.length >= 3);
+
+      const wzTokens = norm(wzItemName);
+      const aTokens = norm(anchorName);
+      if (wzTokens.length === 0 || aTokens.length === 0) return false;
+
+      return aTokens.some(at =>
+        wzTokens.some(wt => {
+          if (wt === at || wt.includes(at) || at.includes(wt)) return true;
+          const minLen = Math.min(wt.length, at.length);
+          return minLen >= 4 && wt.slice(0, 4) === at.slice(0, 4);
+        })
+      );
+    };
+
+    if (effectiveAnchorName) {
       for (const item of wzItems) {
-        const itemUpper = item.name.toUpperCase();
-        const isNameMatch = anchorTokens.some(token => itemUpper.includes(token));
-
-        if (isNameMatch) {
+        if (matchAnchorStem(item.name, effectiveAnchorName)) {
           anchorItemFoundName = item.name;
+          if (effectiveAnchorQty === undefined) {
+            // Kierowca podał tylko nazwę przykładowego towaru bez ilości — nie odrzucamy przez verifyQuantityMatch!
+            anchorMatched = true;
+            break;
+          }
           const isQtyMatch = DeterministicMathEngine.verifyQuantityMatch(
-            parsed.anchorItemQuantity,
+            effectiveAnchorQty,
             item.quantity,
             anchorTolerancePct
           );
@@ -245,18 +276,18 @@ export class VoiceAnchorMatcher {
         }
       }
 
-      if (policy.voice_rules.require_anchor_match && !anchorMatched) {
+      if (policy.voice_rules.require_anchor_match && !anchorMatched && !matchedByExactWzRef) {
         return {
           verification_method: 'CHECKSUM_AND_ANCHOR',
           is_physically_confirmed: false,
           declared_line_count: declaredLineCount,
           actual_line_count: actualLineCount,
           line_count_matched: lineCountMatched,
-          anchor_item: parsed.anchorItemName,
+          anchor_item: effectiveAnchorName,
           anchor_quantity_matched: false,
           driver_audio_ref: driverAudioRef,
           driver_audio_text: driverText,
-          verdict_reason: `⚠️ ALERT HITL: Rozbieżność Towaru Kotwiczącego. Kierowca zgłosił: "${parsed.anchorItemQuantity}x ${parsed.anchorItemName}", na kwicie WZ brak zgodnej pozycji w tolerancji ${anchorTolerancePct}%.`,
+          verdict_reason: `⚠️ ALERT HITL: Rozbieżność Towaru Kotwiczącego. Kierowca zgłosił: "${effectiveAnchorQty !== undefined ? `${effectiveAnchorQty}x ` : ''}${effectiveAnchorName}", na kwicie WZ brak zgodnej pozycji.`,
           driver_name: driverName,
         };
       }
@@ -269,15 +300,19 @@ export class VoiceAnchorMatcher {
     if (declaredLineCount !== undefined) {
       if (declaredLineCount === actualLineCount) {
         summaryNotes.push(`Suma wierszy zgodna co do sztuki (${actualLineCount})`);
-      } else {
+      } else if (lineCountMatched) {
         summaryNotes.push(`Różnica ${lineCountDifference} wierszy mieści się w tolerancji ±${maxDiscrepancy}`);
+      } else if (lineCountWarning) {
+        summaryNotes.push(lineCountWarning);
       }
     } else if (allowMissingCount) {
       summaryNotes.push('Pominięto brak liczby wierszy (zgodnie z polityką)');
     }
 
-    if (parsed.anchorItemName) {
-      summaryNotes.push(`Kotwica: ${parsed.anchorItemQuantity || ''} ${parsed.anchorItemName || ''} potwierdzona`);
+    if (effectiveAnchorName) {
+      summaryNotes.push(
+        `Kotwica: ${effectiveAnchorQty !== undefined ? `${effectiveAnchorQty} ` : ''}${effectiveAnchorName} potwierdzona`
+      );
     }
 
     return {
@@ -285,12 +320,14 @@ export class VoiceAnchorMatcher {
       is_physically_confirmed: true,
       declared_line_count: declaredLineCount,
       actual_line_count: actualLineCount,
-      line_count_matched: true,
-      anchor_item: anchorItemFoundName || parsed.anchorItemName,
-      anchor_quantity_matched: true,
+      line_count_matched: lineCountMatched,
+      anchor_item: anchorItemFoundName || effectiveAnchorName,
+      anchor_quantity_matched: effectiveAnchorQty !== undefined ? anchorMatched : true,
       driver_audio_ref: driverAudioRef,
       driver_audio_text: driverText,
-      verdict_reason: `✅ AUTO_VERIFIED: Przyjęcie towaru potwierdzone głosem (${summaryNotes.join(', ')}).`,
+      verdict_reason: lineCountWarning
+        ? `✅ AUTO_VERIFIED (z uwagą): ${summaryNotes.join(' • ')}`
+        : `✅ AUTO_VERIFIED: Przyjęcie towaru potwierdzone głosem (${summaryNotes.join(', ')}).`,
       driver_name: driverName,
     };
   }

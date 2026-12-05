@@ -120,7 +120,7 @@ export default function PlacPage() {
 
         {/* 4 Duże Kafelki Menu */}
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
-          {/* Kafelek 0: Meldunek Kierowcy & Odbiór WZ */}
+          {/* Kafelek 0: Meldunek Zakupu Kierowcy */}
           <Link
             href="/plac/meldunek"
             className="sm:col-span-2 group relative block rounded-3xl border border-emerald-500/50 bg-gradient-to-br from-emerald-500/20 via-slate-900 to-slate-950 p-5 shadow-lg hover:border-emerald-400 active:scale-[0.98] transition flex flex-col justify-between"
@@ -128,15 +128,14 @@ export default function PlacPage() {
             <div>
               <div className="text-4xl mb-2" aria-hidden="true">🎙️</div>
               <h3 className="text-lg font-black text-emerald-400 group-hover:text-emerald-300 transition">
-                Nagraj Zakup / Odbiór WZ
+                🎙️ Meldunek Zakupu
               </h3>
               <p className="mt-1 text-xs text-slate-300 leading-relaxed">
-                Szybki kreator krok po kroku: kliknij budowę i hurtownię z listy albo dopowiedz głosem do mikrofonu
+                Powiedz gdzie, co i na jaką budowę kupiłeś (WZ lub faktura KSeF)
               </p>
             </div>
             <div className="mt-4 inline-flex items-center gap-1.5 self-start rounded-xl bg-emerald-500 hover:bg-emerald-400 px-3.5 py-2 text-xs font-black text-slate-950 shadow">
-              <span>Uruchom kreator meldunku</span>
-              <span>→</span>
+              <span>Zgłoś zakup →</span>
             </div>
           </Link>
 

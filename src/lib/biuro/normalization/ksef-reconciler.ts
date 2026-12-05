@@ -56,7 +56,7 @@ export interface DriverNoteCandidate {
   matched_document_no?: string | null;
   matched_document_type?: 'WZ' | 'FAKTURA' | null;
   created_at_iso?: string;
-  items?: Array<{ name: string; quantity: number; unit: string }>;
+  items?: Array<{ name: string; quantity?: number | null; unit?: string | null }>;
 }
 
 function normalizeDocRef(val: string): string {
@@ -416,6 +416,64 @@ function normalizeUnit(u: string): string {
 
 function isNameMatching(invoiceName: string, candidateName: string): boolean {
   return scoreProductNameMatch(invoiceName, candidateName).matched;
+}
+
+function tokenizeVendorForMatch(val: string | null | undefined): string[] {
+  const cleaned = (val || '')
+    .toUpperCase()
+    .replace(/[ĄĆĘŁŃÓŚŹŻ]/g, ch => {
+      const m: Record<string, string> = {
+        'Ą': 'A', 'Ć': 'C', 'Ę': 'E', 'Ł': 'L', 'Ń': 'N',
+        'Ó': 'O', 'Ś': 'S', 'Ź': 'Z', 'Ż': 'Z',
+      };
+      return m[ch] || ch;
+    })
+    .replace(/\b(SP\.?\s*Z\s*O\.?\s*O\.?|S\.?\s*A\.?|SP\.?\s*K\.?|SPOLKA|FIRMA|HURTOWNIA|SKLAD|BUDOWLANY|P\.?\s*H\.?\s*U\.?|F\.?\s*H\.?\s*U\.?)\b/g, ' ')
+    .replace(/[^A-Z0-9]+/g, ' ')
+    .trim();
+
+  return cleaned.split(/\s+/).filter(t => t.length >= 3);
+}
+
+function isVendorHintMatching(vendorHint: string | null | undefined, invoiceVendorName: string | null | undefined): boolean {
+  const hintTokens = tokenizeVendorForMatch(vendorHint);
+  const invTokens = tokenizeVendorForMatch(invoiceVendorName);
+  if (hintTokens.length === 0 || invTokens.length === 0) return false;
+  const invJoined = invTokens.join(' ');
+  return hintTokens.some(ht => invTokens.includes(ht) || invJoined.includes(ht));
+}
+
+function isDriverItemApproxMatching(invoiceItemName: string, noteItemName: string): boolean {
+  if (!invoiceItemName || !noteItemName) return false;
+  if (isNameMatching(invoiceItemName, noteItemName)) return true;
+
+  const normTokens = (s: string) =>
+    canonicalizeTextForMatch(s)
+      .split(/\s+/)
+      .filter(t => t.length >= 3);
+
+  const invTokens = normTokens(invoiceItemName);
+  const noteTokens = normTokens(noteItemName);
+  if (invTokens.length === 0 || noteTokens.length === 0) return false;
+
+  return noteTokens.some(nt =>
+    invTokens.some(it => {
+      if (it === nt) return true;
+      const minStem = Math.min(it.length, nt.length);
+      if (minStem >= 4 && it.slice(0, 4) === nt.slice(0, 4)) return true;
+      return false;
+    })
+  );
+}
+
+function calendarDateDiffDays(dateA: string | null | undefined, dateB: string | null | undefined): number {
+  if (!dateA || !dateB) return 999;
+  const mA = dateA.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  const mB = dateB.trim().match(/^(\d{4})-(\d{2})-(\d{2})/);
+  if (!mA || !mB) return 999;
+  const tA = Date.UTC(+mA[1], +mA[2] - 1, +mA[3]);
+  const tB = Date.UTC(+mB[1], +mB[2] - 1, +mB[3]);
+  return Math.abs(tA - tB) / (1000 * 60 * 60 * 24);
 }
 
 export class KSeFReconciler {
@@ -1248,10 +1306,12 @@ export class KSeFReconciler {
     dateWindowDays: number
   ): DriverNoteCandidate | null {
     if (!driverNotes || driverNotes.length === 0) return null;
-    const vendorUpper = (invoice.vendor_name || '').toUpperCase();
     const invoiceNip = (invoice.vendor_nip || '').replace(/\D/g, '');
     const invCandidateIds = (invoice.site_candidate_ids || []).filter(Boolean);
     const invSiteHintCanon = canonicalizeTextForMatch(invoice.target_site_hint || '');
+
+    let bestNote: DriverNoteCandidate | null = null;
+    let bestScore = -1;
 
     for (const note of driverNotes) {
       const isDirectKsef =
@@ -1292,20 +1352,34 @@ export class KSeFReconciler {
         continue;
       }
 
-      const vHint = (note.vendor_hint || '').toUpperCase().trim();
       const vendorMatches =
         Boolean(noteNip && invoiceNip && noteNip === invoiceNip) ||
-        Boolean(vHint && vendorUpper && (vendorUpper.includes(vHint) || vHint.includes(vendorUpper)));
+        isVendorHintMatching(note.vendor_hint, invoice.vendor_name);
 
       const itemMatches = (note.items || []).some(ni =>
-        invoice.items.some(ii => isNameMatching(ii.name, ni.name))
+        invoice.items.some(ii => isDriverItemApproxMatching(ii.name, ni.name))
       );
 
       if (vendorMatches || itemMatches) {
-        return note;
+        const minDayDiff = Math.min(
+          calendarDateDiffDays(noteDate, invoice.invoice_date),
+          invoice.delivery_date ? calendarDateDiffDays(noteDate, invoice.delivery_date) : 999
+        );
+        const siteExactBonus =
+          note.site_id && invCandidateIds.includes(note.site_id) ? 30 : 0;
+        const score =
+          (itemMatches ? 100 : 0) +
+          (vendorMatches ? 50 : 0) +
+          siteExactBonus -
+          minDayDiff * 5;
+
+        if (score > bestScore) {
+          bestScore = score;
+          bestNote = note;
+        }
       }
     }
 
-    return null;
+    return bestNote;
   }
 }

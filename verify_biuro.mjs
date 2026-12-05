@@ -371,4 +371,88 @@ const { isDeliveryCompatibleWithInvoiceSite, scoreProductNameMatch } = reconcile
   console.log('✓ Test 5 (Okno czasowe ±2 dni dla WZ i faktur KSeF + doprecyzowanie TC) OK');
 }
 
+// 6. Test 6: Meldunek KSeF z kafelkiem "Bricoman / Brico", bez ilości i bez liczby pozycji + WZ bez ilości
+{
+  const { KSeFReconciler } = reconciler;
+  const matcher = loadTsModule('src/lib/biuro/normalization/driver-note-matcher.ts');
+  const { findBestDriverNoteForWz } = matcher;
+
+  const bricoInvoiceMulti = {
+    invoice_number: 'FA/BRICO/2026/001',
+    invoice_date: '2026-12-04',
+    vendor_nip: '5250000000',
+    vendor_name: 'BRICOMAN POLSKA SP. Z O.O.',
+    target_site_hint: null,
+    site_candidate_ids: [],
+    items: [
+      { name: 'KOŁEK ROZPOROWY 8X60', quantity: 2, unit: 'opak', unit_price_net: 25, total_net: 50 },
+      { name: 'PŁYTA OSB-3 18MM 2500X1250', quantity: 12, unit: 'szt', unit_price_net: 75, total_net: 900 },
+      { name: 'PIANKA MONTAŻOWA 750ML', quantity: 4, unit: 'szt', unit_price_net: 22, total_net: 88 },
+    ],
+    total_net: 1038,
+  };
+
+  const bricoTileNote = {
+    id: 'brico-tile-note-1',
+    wz_ref: 'DIRECT_KSEF',
+    purchase_mode: 'DIRECT_KSEF',
+    raw_text: 'Kupiłem w Brico na budowę Tuchów, faktura KSeF, jakieś płyty OSB',
+    vendor_hint: 'Bricoman / Brico',
+    vendor_nip_hint: null,
+    site_id: 'SITE_TUCHOW',
+    site_hint: 'CZP TUCHÓW',
+    event_date: '2026-12-03',
+    declared_line_count: null,
+    items: [{ name: 'płyty OSB', quantity: null, unit: null }],
+  };
+
+  const resBricoTile = KSeFReconciler.reconcileInvoice({
+    ksefInvoice: bricoInvoiceMulti,
+    deliveries: [],
+    driverNotes: [bricoTileNote],
+  });
+
+  assert.equal(
+    resBricoTile.overall_status,
+    'DIRECT_INVOICE_VOICE_CONFIRMED',
+    'Kafelek "Bricoman / Brico" + płyty OSB (quantity: null) powinno sparować fakturę BRICOMAN POLSKA SP. Z O.O.'
+  );
+  assert.equal(resBricoTile.target_site, 'CZP TUCHÓW');
+  assert.equal(resBricoTile.target_site_id, 'SITE_TUCHOW');
+
+  // Dodatkowo: WZ z towarem bez ilości (quantity: null) + przekroczona liczba pozycji (nie może odrzucić!)
+  const wzNoQtyMatch = findBestDriverNoteForWz({
+    wzNumber: 'WZP/9999/2026',
+    documentDate: '2026-12-04',
+    vendorName: 'BRICOMAN POLSKA SP. Z O.O.',
+    items: [
+      { lp: 1, name: 'PŁYTA OSB-3 18MM', quantity: 12, unit: 'szt', total_net: 900 },
+      { lp: 2, name: 'WKRĘTY DO DREWNA', quantity: 5, unit: 'opak', total_net: 100 },
+      { lp: 3, name: 'PIANKA MONTAŻOWA', quantity: 3, unit: 'szt', total_net: 66 },
+      { lp: 4, name: 'TAŚMA MALARSKA', quantity: 2, unit: 'szt', total_net: 24 },
+    ],
+    driverNotes: [
+      {
+        id: 'wz-note-no-qty',
+        wz_ref: 'WZ_PENDING',
+        purchase_mode: 'WZ_DELIVERY',
+        raw_text: 'Brico na Tuchów, płyty OSB, chyba 1 pozycja',
+        declared_line_count: 1,
+        vendor_hint: 'Bricoman / Brico',
+        site_id: 'SITE_TUCHOW',
+        site_hint: 'CZP TUCHÓW',
+        event_date: '2026-12-03',
+        items: [{ name: 'płyty OSB', quantity: null, unit: null }],
+      },
+    ],
+    activeSites: [{ id: 'SITE_TUCHOW', name: 'CZP TUCHÓW' }],
+  });
+
+  assert.ok(wzNoQtyMatch, 'WZ z towarem bez ilości i z przekroczoną liczbą pozycji musi zostać powiązane');
+  assert.equal(wzNoQtyMatch.verification.is_physically_confirmed, true);
+  assert.equal(wzNoQtyMatch.verification.line_count_matched, false);
+
+  console.log('✓ Test 6 (KSeF "Bricoman / Brico" bez ilości i liczby pozycji + WZ bez ilości) OK');
+}
+
 console.log('\nWszystkie testy verify_biuro.mjs przeszły pomyślnie.');

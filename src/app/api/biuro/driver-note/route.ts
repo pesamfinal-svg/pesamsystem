@@ -49,7 +49,7 @@ export async function POST(req: Request) {
     let explicitPurchaseMode: 'DIRECT_KSEF' | 'WZ_DELIVERY' | '' = '';
     let explicitEventDate = '';
     let explicitDeclaredLineCount = 0;
-    let preParsedItems: { name: string; quantity: number; unit: string }[] | null = null;
+    let preParsedItems: { name: string; quantity: number | null; unit: string | null }[] | null = null;
     let skipAi = false;
     let audioBuffer: Buffer | null = null;
     let audioMime = 'audio/webm';
@@ -112,7 +112,7 @@ export async function POST(req: Request) {
       ? explicitEventDate
       : new Date().toISOString().slice(0, 10);
 
-    let parsedItems: { name: string; quantity: number; unit: string }[] = preParsedItems || [];
+    let parsedItems: { name: string; quantity: number | null; unit: string | null }[] = preParsedItems || [];
     let vendorHint: string | null = explicitVendorHint;
     let siteHint: string | null = siteNameHint;
     let transcript = rawText;
@@ -149,7 +149,7 @@ Wyciągnij dokładnie:
 3. declared_line_count: liczba pozycji jeśli kierowca ją podał (np. "6 pozycji" -> 6). Jeśli brak -> 0.
 4. vendor_hint: nazwa sklepu / hurtowni (np. "CMB", "SIG", "Castorama", "Ogrodnik").
 5. site_hint: nazwa budowy / miejscowości (np. "Kielce", "Ryglice").
-6. items: lista wymienionych materiałów/pozycji kotwiczących (np. "w tym 30 płyt OSB" -> name: "płyty OSB", quantity: 30, unit: "szt").`,
+6. items: lista wymienionych materiałów/pozycji kotwiczących (np. "w tym 30 płyt OSB" -> name: "płyty OSB", quantity: 30, unit: "szt"; jeśli nie podano ilości -> quantity: null, unit: null).`,
       });
 
       const response = await ai.models.generateContent({
@@ -172,10 +172,10 @@ Wyciągnij dokładnie:
                   type: Type.OBJECT,
                   properties: {
                     name: { type: Type.STRING },
-                    quantity: { type: Type.NUMBER },
-                    unit: { type: Type.STRING },
+                    quantity: { type: Type.NUMBER, nullable: true },
+                    unit: { type: Type.STRING, nullable: true },
                   },
-                  required: ['name', 'quantity', 'unit'],
+                  required: ['name'],
                 },
               },
             },
@@ -210,7 +210,14 @@ Wyciągnij dokładnie:
       }
     }
 
-    const finalText = transcript || rawText || (parsedItems.length > 0 ? parsedItems.map(i => `${i.quantity} ${i.unit} ${i.name}`).join(', ') : '[Nagranie audio kierowcy]');
+    const finalText =
+      transcript ||
+      rawText ||
+      (parsedItems.length > 0
+        ? parsedItems
+            .map(i => (i.quantity != null ? `${i.quantity} ${i.unit || 'szt'} ${i.name}` : i.name))
+            .join(', ')
+        : '[Nagranie audio kierowcy]');
     const finalMode: 'DIRECT_KSEF' | 'WZ_DELIVERY' =
       explicitPurchaseMode === 'DIRECT_KSEF' || explicitPurchaseMode === 'WZ_DELIVERY'
         ? explicitPurchaseMode
