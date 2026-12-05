@@ -346,20 +346,41 @@ export class Module2Orchestrator {
     let mergedItems = reconciledItems;
     let mergedStatus = status;
 
-    if (persistToFirestore && vendorNip && canonicalPayload.document.number) {
+    if (persistToFirestore && canonicalPayload.document.number) {
       try {
         const normIncomingWz = canonicalPayload.document.number.toUpperCase().replace(/[^A-Z0-9]/g, '');
         if (normIncomingWz) {
-          const existingSnap = await adminDb
-            .collection('reconciled_deliveries')
-            .where('parties.vendor.nip', '==', vendorNip)
-            .limit(200)
-            .get();
-          const existingDoc = existingSnap.docs.find(d => {
-            const data = d.data() as ReconciledDelivery;
-            const normExisting = (data.metadata?.source_wz_id || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-            return normExisting === normIncomingWz;
-          });
+          let existingDoc: FirebaseFirestore.QueryDocumentSnapshot | undefined;
+
+          if (vendorNip) {
+            const existingSnap = await adminDb
+              .collection('reconciled_deliveries')
+              .where('parties.vendor.nip', '==', vendorNip)
+              .limit(200)
+              .get();
+            existingDoc = existingSnap.docs.find(d => {
+              const data = d.data() as ReconciledDelivery;
+              const normExisting = (data.metadata?.source_wz_id || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+              return normExisting === normIncomingWz;
+            });
+          }
+
+          // Fallback: jeśli zdjęcie kierowcy nie miało odczytanego NIP-u (lub bieżący dokument nie ma NIP-u),
+          // szukamy po znormalizowanym numerze WZ wśród ostatnich dostaw, o ile nie ma konfliktu dwóch różnych NIP-ów.
+          if (!existingDoc) {
+            const recentSnap = await adminDb
+              .collection('reconciled_deliveries')
+              .orderBy('metadata.created_at', 'desc')
+              .limit(200)
+              .get();
+            existingDoc = recentSnap.docs.find(d => {
+              const data = d.data() as ReconciledDelivery;
+              const normExisting = (data.metadata?.source_wz_id || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+              if (normExisting !== normIncomingWz) return false;
+              const existingNip = (data.parties?.vendor?.nip || '').trim();
+              return !vendorNip || !existingNip || existingNip === vendorNip;
+            });
+          }
           if (existingDoc) {
             const prev = existingDoc.data() as ReconciledDelivery;
             effectiveReconciliationId = prev.reconciliation_id || existingDoc.id;

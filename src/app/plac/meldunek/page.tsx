@@ -333,6 +333,8 @@ export default function PlacMeldunekPage() {
       });
       fd.append('explicitSiteId', item.site_id);
       fd.append('explicitSiteName', item.site_name);
+      fd.append('explicitDocType', item.mode === 'INVOICE_PHOTO' ? 'FAKTURA' : 'WZ');
+      if (item.event_date) fd.append('explicitEventDate', item.event_date);
       if (item.wz_ref) fd.append('explicitWzRef', item.wz_ref);
       fd.append('driverConfirmedPhoto', 'true');
       fd.append('driverName', item.driver_name);
@@ -667,6 +669,8 @@ export default function PlacMeldunekPage() {
       fd.append('previewOnly', 'true');
       fd.append('explicitSiteId', selectedSiteId);
       fd.append('explicitSiteName', displaySiteName);
+      fd.append('explicitDocType', docType);
+      if (eventDate) fd.append('explicitEventDate', eventDate);
       if (wzRef.trim()) fd.append('explicitWzRef', wzRef.trim());
 
       const res = await fetchWithQuickRetry('/api/biuro/process-document', {
@@ -733,6 +737,8 @@ export default function PlacMeldunekPage() {
       fd.append('preParsedPayload', JSON.stringify(updatedPayload));
       fd.append('explicitSiteId', selectedSiteId);
       fd.append('explicitSiteName', displaySiteName);
+      fd.append('explicitDocType', docPreviewType);
+      if (eventDate) fd.append('explicitEventDate', eventDate);
       if (updatedPayload.document.number) {
         fd.append('explicitWzRef', updatedPayload.document.number);
       }

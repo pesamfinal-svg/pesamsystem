@@ -626,6 +626,8 @@ export async function POST(req: Request) {
     let explicitSiteId: string | null = null;
     let explicitSiteName: string | null = null;
     let explicitWzRef: string | null = null;
+    let explicitDocType: 'WZ' | 'FAKTURA' | null = null;
+    let explicitEventDate: string | null = null;
     let driverConfirmedPhoto = false;
     let driverNoteComment: string | null = null;
     let driverNameFromReq: string | null = null;
@@ -659,6 +661,12 @@ export async function POST(req: Request) {
       if (jsonBody.explicitSiteId) explicitSiteId = String(jsonBody.explicitSiteId);
       if (jsonBody.explicitSiteName) explicitSiteName = String(jsonBody.explicitSiteName);
       if (jsonBody.explicitWzRef) explicitWzRef = String(jsonBody.explicitWzRef).trim();
+      if (jsonBody.explicitDocType === 'WZ' || jsonBody.explicitDocType === 'FAKTURA') {
+        explicitDocType = jsonBody.explicitDocType;
+      }
+      if (typeof jsonBody.explicitEventDate === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(jsonBody.explicitEventDate.trim())) {
+        explicitEventDate = jsonBody.explicitEventDate.trim();
+      }
       if (jsonBody.driverConfirmedPhoto) driverConfirmedPhoto = Boolean(jsonBody.driverConfirmedPhoto);
       if (jsonBody.driverNoteComment) driverNoteComment = String(jsonBody.driverNoteComment).trim();
       if (jsonBody.driverName) driverNameFromReq = String(jsonBody.driverName).trim();
@@ -669,6 +677,24 @@ export async function POST(req: Request) {
       }
       if (explicitWzRef && finalPayload?.document && !finalPayload.document.number) {
         finalPayload.document.number = explicitWzRef;
+      }
+      if (explicitDocType && finalPayload?.document) {
+        finalPayload.document.type = explicitDocType;
+      }
+      if (explicitEventDate && finalPayload?.document && !finalPayload.document.issue_date) {
+        finalPayload.document.issue_date = explicitEventDate;
+      }
+      for (const extra of extraPayloads) {
+        if (explicitDocType && extra?.document) extra.document.type = explicitDocType;
+        if (explicitEventDate && extra?.document && !extra.document.issue_date) {
+          extra.document.issue_date = explicitEventDate;
+        }
+      }
+      if (explicitDocType && finalPayload?.document) {
+        finalPayload.document.type = explicitDocType;
+      }
+      if (explicitEventDate && finalPayload?.document && !finalPayload.document.issue_date) {
+        finalPayload.document.issue_date = explicitEventDate;
       }
       fileNameForLog = finalPayload.document?.number || 'json_payload';
       routeDecision = {
@@ -697,6 +723,14 @@ export async function POST(req: Request) {
       explicitSiteId = ((formData.get('explicitSiteId') as string) || '').trim() || null;
       explicitSiteName = ((formData.get('explicitSiteName') as string) || '').trim() || null;
       explicitWzRef = ((formData.get('explicitWzRef') as string) || '').trim() || null;
+      const explicitDocTypeRaw = ((formData.get('explicitDocType') as string) || '').trim();
+      if (explicitDocTypeRaw === 'WZ' || explicitDocTypeRaw === 'FAKTURA') {
+        explicitDocType = explicitDocTypeRaw;
+      }
+      const explicitEventDateRaw = ((formData.get('explicitEventDate') as string) || '').trim();
+      if (/^\d{4}-\d{2}-\d{2}$/.test(explicitEventDateRaw)) {
+        explicitEventDate = explicitEventDateRaw;
+      }
       driverConfirmedPhoto = formData.get('driverConfirmedPhoto') === 'true';
       driverNoteComment = ((formData.get('driverNoteComment') as string) || '').trim() || null;
       driverNameFromReq = ((formData.get('driverName') as string) || '').trim() || null;
@@ -1061,6 +1095,18 @@ export async function POST(req: Request) {
       }
       if (explicitWzRef && finalPayload?.document && !finalPayload.document.number) {
         finalPayload.document.number = explicitWzRef;
+      }
+      if (explicitDocType && finalPayload?.document) {
+        finalPayload.document.type = explicitDocType;
+      }
+      if (explicitEventDate && finalPayload?.document && !finalPayload.document.issue_date) {
+        finalPayload.document.issue_date = explicitEventDate;
+      }
+      for (const extra of extraPayloads) {
+        if (explicitDocType && extra?.document) extra.document.type = explicitDocType;
+        if (explicitEventDate && extra?.document && !extra.document.issue_date) {
+          extra.document.issue_date = explicitEventDate;
+        }
       }
 
       if (previewOnly) {
