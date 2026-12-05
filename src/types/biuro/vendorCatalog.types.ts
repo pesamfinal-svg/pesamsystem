@@ -27,6 +27,9 @@ export interface VendorCatalogItem {
   // Twarda reguła konwersji jednostek
   conversion_rule: VendorConversionRule;
 
+  // Wektor semantyczny (256d, generowany raz dla unikalnej nazwy)
+  name_embedding?: number[];
+
   // Metadane zaufania i pętli samouczenia
   confidence_score: number;           // 0.0 do 1.0 (1.0 = zatwierdzony przez człowieka)
   learned_source: 'AUTO_GEOMETRY_DISCOVERY' | 'HUMAN_VERIFIED' | 'HISTORICAL_IMPORT' | 'PRESEEDED';

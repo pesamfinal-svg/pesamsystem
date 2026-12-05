@@ -17,9 +17,11 @@ import type { VendorBillingMode } from '@/types/biuro/vendorRule.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { DeterministicMathEngine } from './deterministic-math.engine';
 import { isCalendarDateInWindow } from './driver-note-matcher';
+import { cosineSimilarity } from './item-embedding.service';
 
 export interface KSeFInvoiceInputItem {
   name: string;
+  name_embedding?: number[];
   quantity: number;
   unit: string;
   unit_price_net: number;
@@ -288,7 +290,9 @@ function matchTokenOrErpPrefix(a: string, b: string): number {
 export function scoreProductNameMatch(
   invoiceName: string,
   candidateName: string,
-  vendorAliases: VendorCatalogItem[] = []
+  vendorAliases: VendorCatalogItem[] = [],
+  invoiceEmbedding?: number[] | null,
+  candidateEmbedding?: number[] | null
 ): { matched: boolean; score: number } {
   const kCan = canonicalizeTextForMatch(invoiceName);
   const cCan = canonicalizeTextForMatch(candidateName);
@@ -359,6 +363,10 @@ export function scoreProductNameMatch(
   }
 
   if (distinctMatchCount === 0) {
+    const cos = cosineSimilarity(invoiceEmbedding, candidateEmbedding);
+    if (cos >= 0.84) {
+      return { matched: true, score: Math.round(520 + (cos - 0.84) * 1000) };
+    }
     return { matched: false, score: 0 };
   }
 
@@ -372,6 +380,10 @@ export function scoreProductNameMatch(
     (kDistinct.length === 1 && cDistinct.length === 1 && distinctMatchCount === 1);
 
   if (!passesThreshold) {
+    const cos = cosineSimilarity(invoiceEmbedding, candidateEmbedding);
+    if (cos >= 0.84) {
+      return { matched: true, score: Math.round(520 + (cos - 0.84) * 1000) };
+    }
     return { matched: false, score: 0 };
   }
 
@@ -613,11 +625,23 @@ export class KSeFReconciler {
       for (const cand of candidatePool) {
         const rawEval =
           cand.remainingRawQty > 0.001
-            ? scoreProductNameMatch(kItem.name, cand.item.raw.name)
+            ? scoreProductNameMatch(
+                kItem.name,
+                cand.item.raw.name,
+                [],
+                kItem.name_embedding,
+                cand.item.raw.name_embedding
+              )
             : { matched: false, score: 0 };
         const normEval =
           !rawEval.matched && cand.remainingNormQty > 0.001
-            ? scoreProductNameMatch(kItem.name, cand.item.normalized.standard_name)
+            ? scoreProductNameMatch(
+                kItem.name,
+                cand.item.normalized.standard_name,
+                [],
+                kItem.name_embedding,
+                cand.item.raw.name_embedding
+              )
             : { matched: false, score: 0 };
 
         if (!rawEval.matched && !normEval.matched) continue;
@@ -1040,9 +1064,21 @@ export class KSeFReconciler {
       }> = [];
 
       for (const cand of pool) {
-        const rawEval = scoreProductNameMatch(kItem.name, cand.item.raw.name, vendorAliases);
+        const rawEval = scoreProductNameMatch(
+          kItem.name,
+          cand.item.raw.name,
+          vendorAliases,
+          kItem.name_embedding,
+          cand.item.raw.name_embedding
+        );
         const normEval = !rawEval.matched
-          ? scoreProductNameMatch(kItem.name, cand.item.normalized.standard_name, vendorAliases)
+          ? scoreProductNameMatch(
+              kItem.name,
+              cand.item.normalized.standard_name,
+              vendorAliases,
+              kItem.name_embedding,
+              cand.item.raw.name_embedding
+            )
           : { matched: false, score: 0 };
         if (!rawEval.matched && !normEval.matched) continue;
 

@@ -246,11 +246,29 @@ export class VoiceAnchorMatcher {
       const aTokens = norm(anchorName);
       if (wzTokens.length === 0 || aTokens.length === 0) return false;
 
+      const lev1 = (a: string, b: string): boolean => {
+        if (Math.abs(a.length - b.length) > 1) return false;
+        const m = a.length;
+        const n = b.length;
+        const dp = Array.from({ length: n + 1 }, (_, j) => j);
+        for (let i = 1; i <= m; i++) {
+          let prev = dp[0];
+          dp[0] = i;
+          for (let j = 1; j <= n; j++) {
+            const temp = dp[j];
+            dp[j] = a[i - 1] === b[j - 1] ? prev : 1 + Math.min(prev, dp[j], dp[j - 1]);
+            prev = temp;
+          }
+        }
+        return dp[n] <= 1;
+      };
+
       return aTokens.some(at =>
         wzTokens.some(wt => {
           if (wt === at || wt.includes(at) || at.includes(wt)) return true;
           const minLen = Math.min(wt.length, at.length);
-          return minLen >= 4 && wt.slice(0, 4) === at.slice(0, 4);
+          if (minLen >= 4 && wt.slice(0, 4) === at.slice(0, 4)) return true;
+          return minLen >= 5 && lev1(wt, at);
         })
       );
     };

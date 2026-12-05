@@ -14,6 +14,8 @@ import { DiscoveredGeometryResult } from './dimensional-discovery.agent';
 export interface RawInputItem {
   lp: number;
   raw_name: string;
+  ocr_raw_name?: string;
+  name_embedding?: number[];
   quantity: number;
   raw_unit: string;
   unit_price_net?: number | null;
@@ -38,6 +40,12 @@ export class DualUnitEngine {
     // ── Tor 1: Dane Surowe z Papieru (RAW) ──
     const torRaw: TorRawItem = {
       name: raw.raw_name,
+      ...(raw.ocr_raw_name && raw.ocr_raw_name !== raw.raw_name
+        ? { ocr_raw_name: raw.ocr_raw_name }
+        : {}),
+      ...(Array.isArray(raw.name_embedding) && raw.name_embedding.length > 0
+        ? { name_embedding: raw.name_embedding }
+        : {}),
       quantity: raw.quantity,
       unit: raw.raw_unit || 'szt',
       unit_price_net: rawUnitPrice,

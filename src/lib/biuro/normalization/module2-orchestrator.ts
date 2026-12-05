@@ -19,6 +19,7 @@ import { DimensionalDiscoveryAgent } from './dimensional-discovery.agent';
 import { VoiceAnchorMatcher } from './voice-anchor.matcher';
 import { DualUnitEngine } from './dual-unit.engine';
 import { DeterministicMathEngine } from './deterministic-math.engine';
+import { generateBatchEmbeddings } from './item-embedding.service';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 import {
   matchSiteFromHint,
@@ -222,10 +223,27 @@ export class Module2Orchestrator {
     // ── 2. PODAGENCI POZYCJI (RÓWNOLEGLE DLA MAKSYMALNEJ SZYBKOŚCI) ──
     let requiresHitlLearning = false;
 
-    const reconciledItems: ReconciledItem[] = await Promise.all(
+    const itemLookups = await Promise.all(
       canonicalPayload.items.map(async (rawItem) => {
-        let vendorRule = await VendorMemoryAgent.lookupItem(vendorNip, rawItem.raw_name);
+        const vendorRule = await VendorMemoryAgent.lookupItem(vendorNip, rawItem.raw_name);
+        return { rawItem, vendorRule };
+      })
+    );
+
+    const textsNeedingEmbedding = itemLookups
+      .filter(entry => !entry.vendorRule?.name_embedding?.length)
+      .map(entry => entry.rawItem.raw_name);
+
+    const generatedEmbeddings =
+      textsNeedingEmbedding.length > 0
+        ? await generateBatchEmbeddings(textsNeedingEmbedding)
+        : new Map<string, number[]>();
+
+    const reconciledItems: ReconciledItem[] = await Promise.all(
+      itemLookups.map(async ({ rawItem, vendorRule }) => {
         let discoveredGeometry = null;
+        const itemEmbedding =
+          vendorRule?.name_embedding || generatedEmbeddings.get(rawItem.raw_name.trim());
 
         if (!vendorRule) {
           discoveredGeometry = await DimensionalDiscoveryAgent.discover({
@@ -245,6 +263,7 @@ export class Module2Orchestrator {
               canonical_name: discoveredGeometry.canonical_name,
               pesam_accounting_unit: discoveredGeometry.pesam_accounting_unit,
               conversion_rule: discoveredGeometry.conversion_rule,
+              ...(itemEmbedding ? { name_embedding: itemEmbedding } : {}),
               confidence_score: discoveredGeometry.confidence_score,
               learned_source: 'AUTO_GEOMETRY_DISCOVERY',
               usage_count: 1,
@@ -256,7 +275,10 @@ export class Module2Orchestrator {
         }
 
         return DualUnitEngine.processItem({
-          raw: rawItem,
+          raw: {
+            ...rawItem,
+            ...(itemEmbedding ? { name_embedding: itemEmbedding } : {}),
+          },
           vendorRule,
           discoveredGeometry,
         });

@@ -120,7 +120,45 @@ export function applyDeterministicNameCorrection(
     next = next.replace(pattern, replacement);
   }
 
-  // Dopasowanie do znanych nazw z katalogu tego dostawcy (tylko przy bardzo wysokim podobieństwie i identycznych liczbach!)
+  // 1. Korekta per-token (pojedyncze słowa z literówką OCR wobec słownika tego dostawcy)
+  if (knownVendorNames.length > 0) {
+    const knownWordMap = new Map<string, string>();
+    for (const cand of knownVendorNames) {
+      for (const w of cand.split(/\s+/)) {
+        const cleanW = normalizeForSimilarity(w);
+        if (cleanW.length >= 5 && !/\d/.test(cleanW) && !knownWordMap.has(cleanW)) {
+          knownWordMap.set(cleanW, w);
+        }
+      }
+    }
+
+    if (knownWordMap.size > 0) {
+      const knownKeys = Array.from(knownWordMap.keys());
+      next = next
+        .split(/(\s+)/)
+        .map(tok => {
+          const cleanTok = normalizeForSimilarity(tok);
+          if (cleanTok.length < 5 || /\d/.test(cleanTok) || knownWordMap.has(cleanTok)) {
+            return tok;
+          }
+          let bestWord: string | null = null;
+          let bestDist = 2;
+          for (const kw of knownKeys) {
+            if (Math.abs(kw.length - cleanTok.length) > 1) continue;
+            const d = levenshtein(cleanTok, kw);
+            if (d === 1 && d < bestDist) {
+              bestDist = d;
+              bestWord = knownWordMap.get(kw)!;
+            }
+          }
+          return bestWord || tok;
+        })
+        .join('');
+    }
+  }
+
+  // 2. Dopasowanie całonazwowe do znanych nazw z katalogu tego dostawcy
+  //    (tylko przy bardzo wysokim podobieństwie >= 0.86 i identycznych liczbach wymiarowych!)
   if (knownVendorNames.length > 0) {
     let bestName: string | null = null;
     let bestScore = 0;

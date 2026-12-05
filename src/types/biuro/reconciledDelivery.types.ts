@@ -35,6 +35,8 @@ export interface DriverAuditInfo {
 
 export interface TorRawItem {
   name: string;
+  ocr_raw_name?: string;
+  name_embedding?: number[];
   quantity: number;
   unit: string;
   unit_price_net: number;
