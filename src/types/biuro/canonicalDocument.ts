@@ -43,6 +43,7 @@ export interface CanonicalIngestPayload {
   items: Array<{
     lp: number;
     raw_name: string;             // np. "regipsy" lub "PROFIL C-50/3 MB"
+    ocr_raw_name?: string;        // Oryginał z OCR przed korektą deterministyczną (jeśli skorygowano)
     quantity: number;
     raw_unit: string;             // np. "szt", "m2", "op"
     unit_price_net: number | null;

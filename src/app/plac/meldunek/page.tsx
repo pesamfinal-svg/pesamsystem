@@ -144,7 +144,8 @@ export default function PlacMeldunekPage() {
   const [photoPages, setPhotoPages] = useState<PhotoPage[]>([]);
   const [isCompressingPhoto, setIsCompressingPhoto] = useState(false);
   const [docPreviewType, setDocPreviewType] = useState<'WZ' | 'FAKTURA'>('WZ');
-  const [docPayload, setDocPayload] = useState<CanonicalIngestPayload | null>(null);
+  const [docPayloads, setDocPayloads] = useState<CanonicalIngestPayload[]>([]);
+  const [activeDocIdx, setActiveDocIdx] = useState(0);
   const [driverNoteComment, setDriverNoteComment] = useState('');
 
   // Paragon
@@ -484,7 +485,8 @@ export default function PlacMeldunekPage() {
     setWzRef('');
     photoPages.forEach(p => URL.revokeObjectURL(p.previewUrl));
     setPhotoPages([]);
-    setDocPayload(null);
+    setDocPayloads([]);
+    setActiveDocIdx(0);
     setDriverNoteComment('');
     setReceiptPreview(null);
     setReceiptVoiceBlob(null);
@@ -597,7 +599,7 @@ export default function PlacMeldunekPage() {
       site: effectiveSiteName,
       vendor:
         vendorHint.trim() ||
-        docPayload?.document?.seller?.name ||
+        docPayloads[0]?.document?.seller?.name ||
         'Zostanie odczytany po powrocie sieci',
       modeLabel: `Kolejka offline (${mode})`,
       wzRef: wzRef.trim() || undefined,
@@ -657,15 +659,22 @@ export default function PlacMeldunekPage() {
         throw new Error(json.error || 'Nie udało się odczytać dokumentu.');
       }
 
-      const payload = json.data as CanonicalIngestPayload;
-      payload.document = {
-        ...payload.document,
-        type: docType,
-        number: wzRef.trim() || payload.document?.number || null,
-        target_site_hint: displaySiteName,
-      };
-      setDocPayload(payload);
-      if (payload.document.number) setWzRef(payload.document.number);
+      const rawDocs: CanonicalIngestPayload[] = [
+        json.data as CanonicalIngestPayload,
+        ...(Array.isArray(json.extra_payloads) ? (json.extra_payloads as CanonicalIngestPayload[]) : []),
+      ];
+      const normalizedDocs = rawDocs.map((p, idx) => ({
+        ...p,
+        document: {
+          ...p.document,
+          type: docType,
+          number: (idx === 0 && wzRef.trim()) ? wzRef.trim() : p.document?.number || null,
+          target_site_hint: displaySiteName,
+        },
+      }));
+      setDocPayloads(normalizedDocs);
+      setActiveDocIdx(0);
+      if (normalizedDocs[0]?.document?.number) setWzRef(normalizedDocs[0].document.number);
       pushStep('DOC_PREVIEW');
     } catch (err: any) {
       const actuallyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
@@ -705,31 +714,35 @@ export default function PlacMeldunekPage() {
     const effectiveComment = skipNote ? '' : driverNoteComment.trim();
 
     try {
-      const updatedPayload: CanonicalIngestPayload | null = docPayload
-        ? {
-            ...docPayload,
-            document: {
-              ...docPayload.document,
-              type: docPreviewType,
-              number: wzRef.trim() || docPayload.document?.number || null,
-              target_site_hint: displaySiteName,
-            },
-          }
-        : null;
+      const updatedPayloads: CanonicalIngestPayload[] = docPayloads.map((p, idx) => ({
+        ...p,
+        document: {
+          ...p.document,
+          type: docPreviewType,
+          number:
+            idx === 0 && docPayloads.length === 1
+              ? wzRef.trim() || p.document?.number || null
+              : p.document?.number || null,
+          target_site_hint: displaySiteName,
+        },
+      }));
 
       const fd = new FormData();
       photoPages.forEach((p, idx) => {
         fd.append('files', p.file, `strona_${idx + 1}.jpg`);
       });
-      if (updatedPayload) {
-        fd.append('preParsedPayload', JSON.stringify(updatedPayload));
+      if (updatedPayloads.length > 0) {
+        fd.append('preParsedPayloads', JSON.stringify(updatedPayloads));
       }
       fd.append('explicitSiteId', selectedSiteId);
       fd.append('explicitSiteName', displaySiteName);
       fd.append('explicitDocType', docPreviewType);
       if (eventDate) fd.append('explicitEventDate', eventDate);
-      const effectiveWzRef = wzRef.trim() || updatedPayload?.document.number || '';
-      if (effectiveWzRef) {
+      const effectiveWzRef =
+        updatedPayloads.length === 1
+          ? wzRef.trim() || updatedPayloads[0]?.document.number || ''
+          : updatedPayloads.map(d => d.document.number).filter(Boolean).join(', ');
+      if (effectiveWzRef && updatedPayloads.length <= 1) {
         fd.append('explicitWzRef', effectiveWzRef);
       }
       fd.append('driverConfirmedPhoto', 'true');
@@ -752,21 +765,29 @@ export default function PlacMeldunekPage() {
         throw new Error(json.error || 'Nie udało się wysłać dokumentu do Biura.');
       }
 
+      const totalItemsCount = updatedPayloads.reduce((sum, d) => sum + d.items.length, 0);
+      const totalNetSum = updatedPayloads.reduce(
+        (sum, d) => sum + (d.totals?.total_net ?? 0),
+        0
+      );
+
       setSubmittedSummary({
-        title: `${docPreviewType === 'WZ' ? 'WZ' : 'Faktura'} wysłana do Biura (100% budowa)`,
-        date: updatedPayload?.document.issue_date || eventDate,
+        title:
+          updatedPayloads.length > 1
+            ? `${updatedPayloads.length} dokumenty (${docPreviewType}) wysłane do Biura`
+            : `${docPreviewType === 'WZ' ? 'WZ' : 'Faktura'} wysłana do Biura (100% budowa)`,
+        date: updatedPayloads[0]?.document.issue_date || eventDate,
         site: displaySiteName,
-        vendor: updatedPayload?.document.seller?.name || 'Rozpoznawany przez Biuro AI',
+        vendor: updatedPayloads[0]?.document.seller?.name || 'Rozpoznawany przez Biuro AI',
         modeLabel:
           docPreviewType === 'WZ'
             ? `WZ (${photoPages.length} str.)`
             : `Faktura papierowa (${photoPages.length} str.)`,
         wzRef: effectiveWzRef || undefined,
-        itemsText: updatedPayload
-          ? `${updatedPayload.items.length} poz. • Suma netto: ${(
-              updatedPayload.totals?.total_net ?? 0
-            ).toFixed(2)} zł`
-          : `${photoPages.length} str. wysłane do przetworzenia w Biurze`,
+        itemsText:
+          updatedPayloads.length > 0
+            ? `${totalItemsCount} poz. • Suma netto: ${totalNetSum.toFixed(2)} zł`
+            : `${photoPages.length} str. wysłane do przetworzenia w Biurze`,
         extraNote: effectiveComment || undefined,
       });
       setStep('DONE');
@@ -999,11 +1020,12 @@ export default function PlacMeldunekPage() {
         const extractedNo = json.wz_ref || json.transcript?.toUpperCase().trim() || '';
         if (extractedNo) {
           setWzRef(extractedNo);
-          if (opts.stepMode === 'DOC_NUMBER_VOICE' && docPayload) {
-            setDocPayload({
-              ...docPayload,
-              document: { ...docPayload.document, number: extractedNo },
-            });
+          if (opts.stepMode === 'DOC_NUMBER_VOICE' && docPayloads.length > 0) {
+            setDocPayloads(prev =>
+              prev.map((d, i) =>
+                i === activeDocIdx ? { ...d, document: { ...d.document, number: extractedNo } } : d
+              )
+            );
           }
         }
         return;
@@ -1500,7 +1522,8 @@ export default function PlacMeldunekPage() {
           onSkipPreview={
             track !== 'PARAGON'
               ? () => {
-                  setDocPayload(null);
+                  setDocPayloads([]);
+                  setActiveDocIdx(0);
                   pushStep('DOC_VOICE_NOTE');
                 }
               : undefined
@@ -1508,19 +1531,25 @@ export default function PlacMeldunekPage() {
         />
       )}
 
-      {step === 'DOC_PREVIEW' && docPayload && (
+      {step === 'DOC_PREVIEW' && docPayloads.length > 0 && (
         <DocPreviewStep
           docType={docPreviewType}
-          docPayload={docPayload}
+          docPayloads={docPayloads}
+          activeDocIdx={activeDocIdx}
+          onSelectDocIdx={setActiveDocIdx}
           wzRef={wzRef}
           eventDate={eventDate}
           recordingContext={recordingContext}
           recordingSec={recordingSec}
           accent={docPreviewType === 'FAKTURA' ? 'sky' : 'emerald'}
           onChangeWzRef={val => {
-            setWzRef(val);
-            setDocPayload(prev =>
-              prev ? { ...prev, document: { ...prev.document, number: val || null } } : prev
+            if (docPayloads.length === 1) setWzRef(val);
+            setDocPayloads(prev =>
+              prev.map((d, i) =>
+                i === activeDocIdx
+                  ? { ...d, document: { ...d.document, number: val || null } }
+                  : d
+              )
             );
           }}
           onToggleRecordDocNumber={() =>
@@ -1529,33 +1558,43 @@ export default function PlacMeldunekPage() {
               : void startRecording('DOC_NUMBER_VOICE')
           }
           onChangeSeller={val =>
-            setDocPayload(prev =>
-              prev
-                ? {
-                    ...prev,
-                    document: { ...prev.document, seller: { ...prev.document.seller, name: val } },
-                  }
-                : prev
+            setDocPayloads(prev =>
+              prev.map((d, i) =>
+                i === activeDocIdx
+                  ? {
+                      ...d,
+                      document: { ...d.document, seller: { ...d.document.seller, name: val } },
+                    }
+                  : d
+              )
             )
           }
           onChangeIssueDate={val =>
-            setDocPayload(prev =>
-              prev ? { ...prev, document: { ...prev.document, issue_date: val } } : prev
+            setDocPayloads(prev =>
+              prev.map((d, i) =>
+                i === activeDocIdx ? { ...d, document: { ...d.document, issue_date: val } } : d
+              )
             )
           }
           onChangeTotalNet={val =>
-            setDocPayload(prev =>
-              prev ? { ...prev, totals: { ...prev.totals, total_net: val } } : prev
+            setDocPayloads(prev =>
+              prev.map((d, i) =>
+                i === activeDocIdx ? { ...d, totals: { ...d.totals, total_net: val } } : d
+              )
             )
           }
           onChangeItem={(idx, patch) =>
-            setDocPayload(prev =>
-              prev
-                ? {
-                    ...prev,
-                    items: prev.items.map((item, i) => (i === idx ? { ...item, ...patch } : item)),
-                  }
-                : prev
+            setDocPayloads(prev =>
+              prev.map((d, i) =>
+                i === activeDocIdx
+                  ? {
+                      ...d,
+                      items: d.items.map((item, itemIdx) =>
+                        itemIdx === idx ? { ...item, ...patch } : item
+                      ),
+                    }
+                  : d
+              )
             )
           }
           onNext={() => pushStep('DOC_VOICE_NOTE')}

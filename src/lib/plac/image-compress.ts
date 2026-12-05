@@ -1,13 +1,13 @@
 // src/lib/plac/image-compress.ts
 // Kompresja zdjęć z aparatu telefonu przed wysłaniem do API Biura i Paragonów.
-// - WZ / Faktura papierowa: dłuższy bok max 1600px, image/jpeg, jakość 0.74 (~200-350 KB)
-// - Paragon: dłuższy bok max 1280px, image/jpeg, jakość 0.72 (~150-250 KB)
+// - WZ / Faktura papierowa: dłuższy bok max 2000px, image/jpeg, jakość 0.80 (~300-500 KB)
+// - Paragon: dłuższy bok max 1600px, image/jpeg, jakość 0.80 (~200-350 KB)
 
 export type CompressPreset = 'DOCUMENT' | 'RECEIPT';
 
 const PRESET_CONFIG: Record<CompressPreset, { maxSide: number; quality: number }> = {
-  DOCUMENT: { maxSide: 1600, quality: 0.74 },
-  RECEIPT: { maxSide: 1280, quality: 0.72 },
+  DOCUMENT: { maxSide: 2000, quality: 0.80 },
+  RECEIPT: { maxSide: 1600, quality: 0.80 },
 };
 
 async function loadBitmapOrImage(
@@ -80,6 +80,8 @@ export async function compressPlacImage(
     }
 
     // Białe tło dla ewentualnych obrazów z kanałem alfa (PNG)
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, targetW, targetH);
     loaded.draw(ctx, targetW, targetH);

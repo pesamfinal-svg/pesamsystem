@@ -7,6 +7,7 @@
 import { GoogleGenAI, Type } from '@google/genai';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
+import { correctOcrItemNames } from '@/lib/biuro/normalization/ocr-name-corrector';
 
 const ai = new GoogleGenAI({
   vertexai: true,
@@ -166,7 +167,8 @@ WAŻNA ZASADA DLA WIELOSTRONICOWYCH PDF:
 - Jeśli na stronie kontynuacji brak nazwy sprzedawcy lub nabywcy, NIE zgaduj ich — zwróć pusty ciąg/null.
 
 ZASADY EKSTRAKCJI:
-- Odczytaj wszystkie pozycje tabeli materiałowej dla każdego dokumentu.
+- Odczytaj wszystkie pozycje tabeli materiałowej dla każdego dokumentu (kontekst: polskie hurtownie budowlane, elektryczne, sanitarne, śrubowe).
+- Zachowaj dokładne wymiary, przekroje i liczby z dokumentu (nie zgaduj wymiarów), ale unikaj typowych literówek OCR w polskich słowach (np. "0" zamiast "O", "1" zamiast "l").
 - Liczby: separator dziesiętny to kropka.
 - NIP: same cyfry bez kresek.
 - target_site_hint: szukaj nazwy budowy/miejsca dostawy oraz krótkich kodów (np. "TC") w polach "Komentarz", "Dodatkowy opis", "Treść informacji", "Uwagi", "Miejsce dostawy", "Opis", "Budowa" lub dopiskach ręcznych (np. "RYGLICE", "Kielce", "MAGAZYN", "TC").
@@ -221,7 +223,10 @@ ZASADY EKSTRAKCJI:
       return [mapRawToCanonical({}, executionTimeMs, totalCostUsd, options)];
     }
 
-    return docsRaw.map(rawDoc => mapRawToCanonical(rawDoc, executionTimeMs, perDocCost, options));
+    const mappedDocs = docsRaw.map(rawDoc =>
+      mapRawToCanonical(rawDoc, executionTimeMs, perDocCost, options)
+    );
+    return Promise.all(mappedDocs.map(doc => correctOcrItemNames(doc)));
   }
 
   static async process(

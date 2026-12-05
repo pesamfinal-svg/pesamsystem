@@ -740,8 +740,9 @@ export async function POST(req: Request) {
       explicitPurposeNote = ((formData.get('purposeNote') as string) || '').trim() || null;
 
       const preParsedRaw = formData.get('preParsedPayload') as string | null;
+      const preParsedListRaw = formData.get('preParsedPayloads') as string | null;
 
-      if (allUploadedFiles.length === 0 && !preParsedRaw) {
+      if (allUploadedFiles.length === 0 && !preParsedRaw && !preParsedListRaw) {
         return NextResponse.json(
           { error: 'Nie przesłano pliku (wymagane pole "file" lub "files" w formularzu multipart).' },
           { status: 400 }
@@ -771,22 +772,31 @@ export async function POST(req: Request) {
         fileHash = crypto.createHash('sha256').update(buffer).digest('hex');
       }
 
-      if (preParsedRaw) {
+      if (preParsedListRaw || preParsedRaw) {
         usedPreParsedPayload = true;
-        finalPayload = JSON.parse(preParsedRaw) as CanonicalIngestPayload;
-        if (explicitSiteName && finalPayload?.document) {
-          finalPayload.document.target_site_hint = explicitSiteName;
-        }
-        if (explicitWzRef && finalPayload?.document && !finalPayload.document.number) {
-          finalPayload.document.number = explicitWzRef;
-        }
+        const parsedArray: CanonicalIngestPayload[] = preParsedListRaw
+          ? (JSON.parse(preParsedListRaw) as CanonicalIngestPayload[])
+          : [JSON.parse(preParsedRaw!) as CanonicalIngestPayload];
+
+        const normalizedArray = parsedArray.map(p => {
+          if (explicitSiteName && p?.document) {
+            p.document.target_site_hint = explicitSiteName;
+          }
+          if (explicitWzRef && p?.document && !p.document.number && parsedArray.length === 1) {
+            p.document.number = explicitWzRef;
+          }
+          return p;
+        });
+
+        finalPayload = normalizedArray[0];
+        extraPayloads = normalizedArray.slice(1);
         if (!fileNameForLog || fileNameForLog === 'nieznany_plik') {
-          fileNameForLog = finalPayload.document?.number || 'driver_app_doc.jpg';
+          fileNameForLog = finalPayload?.document?.number || 'driver_app_doc.jpg';
         }
         routeDecision = {
           targetAgent: 'DriverApp-PreParsed',
-          sourceType: finalPayload.meta?.source_type || 'SCAN_VISION',
-          reason: 'Zatwierdzony przez kierowcę odczyt dokumentu (bez powtórnego OCR)',
+          sourceType: finalPayload?.meta?.source_type || 'SCAN_VISION',
+          reason: `Zatwierdzony przez kierowcę odczyt dokumentów (${normalizedArray.length} szt., bez powtórnego OCR)`,
         };
         gatekeeperVerdict = GatekeeperAgent.validate(finalPayload);
       } else {
