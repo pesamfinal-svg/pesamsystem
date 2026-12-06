@@ -362,19 +362,42 @@ OBOWIĄZKOWO UŻYJ NARZĘDZIA PYTHON (codeExecution):
 DANE WEJŚCIOWE (JSON):
 ${JSON.stringify(payload)}`;
 
-  // ETAP 1: Sandbox Python (gemini-2.5-pro + codeExecution)
-  const stage1Response = await generateContentWithRetry(
-    ai,
-    {
-      model: 'gemini-4-neon',
-      contents: [{ role: 'user', parts: [{ text: solverPrompt }] }],
-      config: {
-        temperature: 0.15,
-        tools: [{ codeExecution: {} }],
-      },
-    },
-    { label: `final-audit-deep:${dataset.monthKey}:sandbox` }
+  // ETAP 1: Sandbox Python (codeExecution) z automatycznym fallbackiem modelu w razie 404 w locations/global
+  const candidateModels = Array.from(
+    new Set([process.env.BIURO_DEEP_SOLVE_MODEL, 'gemini-4-neon', 'gemini-2.5-flash'].filter(Boolean) as string[])
   );
+  let stage1Response: Awaited<ReturnType<typeof generateContentWithRetry>> | null = null;
+  let lastStage1Err: unknown = null;
+
+  for (const modelName of candidateModels) {
+    try {
+      stage1Response = await generateContentWithRetry(
+        ai,
+        {
+          model: modelName,
+          contents: [{ role: 'user', parts: [{ text: solverPrompt }] }],
+          config: {
+            temperature: 0.15,
+            tools: [{ codeExecution: {} }],
+          },
+        },
+        { label: `final-audit-deep:${dataset.monthKey}:sandbox:${modelName}` }
+      );
+      break;
+    } catch (err) {
+      lastStage1Err = err;
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('404') || msg.includes('NOT_FOUND')) {
+        console.warn(`[DeepAuditSolver] Model ${modelName} niedostępny (404), próbuję kolejnego...`);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  if (!stage1Response) {
+    throw lastStage1Err instanceof Error ? lastStage1Err : new Error('Żaden model Vertex AI nie odpowiedział.');
+  }
 
   const parts = stage1Response.candidates?.[0]?.content?.parts || [];
   const textChunks: string[] = [];
