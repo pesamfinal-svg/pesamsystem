@@ -59,7 +59,7 @@ const ai = new GoogleGenAI({
     location: process.env.VERTEX_AI_LOCATION || 'us-central1',
 });
 
-const PLANNER_MODEL = 'gemini-2.5-pro';
+const PLANNER_MODEL = 'gemini-3.5-flash';
 const JUDGE_MODEL = 'gemini-2.5-flash';
 
 const VALID_CATEGORIES = new Set<AiTestCaseCategory>([
