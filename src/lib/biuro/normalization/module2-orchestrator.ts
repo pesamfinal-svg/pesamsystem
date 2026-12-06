@@ -290,6 +290,27 @@ export class Module2Orchestrator {
       })
     );
 
+    // Wygeneruj embedding także dla znormalizowanych nazw PESAM (Tor 2), jeśli różnią się od Toru 1
+    const normNamesNeedingEmb = reconciledItems
+      .map(it => it.normalized?.standard_name?.trim())
+      .filter((name): name is string => Boolean(name))
+      .filter((name, idx) => name !== reconciledItems[idx]?.raw?.name?.trim());
+    if (normNamesNeedingEmb.length > 0) {
+      const normEmbMap = await generateBatchEmbeddings(normNamesNeedingEmb);
+      for (const it of reconciledItems) {
+        const stdName = it.normalized?.standard_name?.trim();
+        const rawName = it.raw?.name?.trim();
+        if (stdName && stdName !== rawName) {
+          const emb = normEmbMap.get(stdName);
+          if (emb && emb.length > 0) {
+            it.normalized.name_embedding = emb;
+          }
+        } else if (stdName && stdName === rawName && it.raw?.name_embedding?.length) {
+          it.normalized.name_embedding = it.raw.name_embedding;
+        }
+      }
+    }
+
     // ── 3. PODSUMOWANIE FINANSOWE (Agent Matematyk) ──
     const mathTotals = DeterministicMathEngine.calculateTotals(
       reconciledItems.map(it => ({ total_net: it.raw.total_net, vat_rate: it.raw.vat_rate }))

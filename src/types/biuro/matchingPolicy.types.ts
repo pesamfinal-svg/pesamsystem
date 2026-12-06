@@ -22,7 +22,7 @@ export interface BiuroMatchingPolicy {
   ksef_reconciliation_rules: {
     max_price_variance_pct: number;              // np. 5.0% (odchyłka ceny do +5% przechodzi, powyżej -> blokada)
     auto_approve_discounts: boolean;             // Jeśli hurtownia dała niższą cenę niż na WZ -> auto-akceptacja
-    date_window_tolerance_days: number;          // np. 35 dni (maksymalny rozstęp między datą WZ a fakturą KSeF)
+    date_window_tolerance_days: number;          // np. 45 dni (obejmuje WZ od 1. dnia miesiąca do faktur zbiorczych z 10. dnia kolejnego miesiąca)
   };
 
   // Uprawnienia do zatwierdzania HITL
@@ -52,7 +52,7 @@ export const DEFAULT_BIURO_MATCHING_POLICY: BiuroMatchingPolicy = {
   ksef_reconciliation_rules: {
     max_price_variance_pct: 5.0,
     auto_approve_discounts: true,
-    date_window_tolerance_days: 35,
+    date_window_tolerance_days: 45,
   },
   approvals: {
     require_director_above_pln: 5000.0,

@@ -47,6 +47,7 @@ export interface TorRawItem {
 
 export interface TorNormalizedItem {
   standard_name: string;
+  name_embedding?: number[];
   quantity: number;
   unit: PesamAccountingUnit;
   unit_price_net: number;

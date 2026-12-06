@@ -510,7 +510,7 @@ export class KSeFReconciler {
     } = params;
     const maxVariance = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 5.0;
     const autoDiscounts = policy.ksef_reconciliation_rules?.auto_approve_discounts ?? true;
-    const dateWindowDays = policy.ksef_reconciliation_rules?.date_window_tolerance_days ?? 35;
+    const dateWindowDays = policy.ksef_reconciliation_rules?.date_window_tolerance_days ?? 45;
     const voiceDateWindowDays = policy.voice_rules?.driver_note_date_window_days ?? 2;
 
     const sanitizedVendorNip = (ksefInvoice.vendor_nip || '').replace(/\D/g, '');
@@ -530,7 +530,10 @@ export class KSeFReconciler {
         const isNotMatchedYet =
           !d.financial_summary?.ksef_matched_invoice_no ||
           d.financial_summary.ksef_matched_invoice_no === ksefInvoice.invoice_number;
-        const inWindow = isWithinDateWindow(d.metadata?.created_at, ksefInvoice.invoice_date, dateWindowDays);
+        const dDate = d.metadata?.document_date || d.metadata?.created_at;
+        const inWindow =
+          referencedWzNumbers.length > 0 ||
+          isWithinDateWindow(dDate, ksefInvoice.invoice_date, dateWindowDays);
         const siteCompat =
           referencedWzNumbers.length > 0 ||
           isDeliveryCompatibleWithInvoiceSite(d, ksefInvoice.target_site_hint, ksefInvoice.site_candidate_ids).compatible;
@@ -640,7 +643,7 @@ export class KSeFReconciler {
                 cand.item.normalized.standard_name,
                 [],
                 kItem.name_embedding,
-                cand.item.raw.name_embedding
+                cand.item.normalized.name_embedding || cand.item.raw.name_embedding
               )
             : { matched: false, score: 0 };
 
@@ -931,7 +934,7 @@ export class KSeFReconciler {
     const { ksefInvoice, deliveries, policy = DEFAULT_BIURO_MATCHING_POLICY, vendorAliases = [] } = params;
     const maxVariance = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 5.0;
     const autoDiscounts = policy.ksef_reconciliation_rules?.auto_approve_discounts ?? true;
-    const dateWindowDays = policy.ksef_reconciliation_rules?.date_window_tolerance_days ?? 35;
+    const dateWindowDays = policy.ksef_reconciliation_rules?.date_window_tolerance_days ?? 45;
     const voiceDateWindowDays = policy.voice_rules?.driver_note_date_window_days ?? 2;
     const sanitizedVendorNip = (ksefInvoice.vendor_nip || '').replace(/\D/g, '');
     const siteHintUpper = (ksefInvoice.target_site_hint || '').toUpperCase().trim();
@@ -966,6 +969,15 @@ export class KSeFReconciler {
       const inWindow = isWithinDateWindow(dDate, ksefInvoice.invoice_date, dateWindowDays);
       const siteCompat = isDeliveryCompatibleWithInvoiceSite(d, ksefInvoice.target_site_hint, ksefInvoice.site_candidate_ids).compatible;
       return isSameVendor && inWindow && !siteCompat;
+    });
+
+    // 1c. WZ tego samego dostawcy spoza okna czasowego (do diagnostyki późnego fakturowania)
+    const outOfWindowDeliveries = deliveries.filter(d => {
+      const dNip = (d.parties?.vendor?.nip || '').replace(/\D/g, '');
+      const isSameVendor = !sanitizedVendorNip || dNip === sanitizedVendorNip;
+      const dDate = d.metadata?.document_date || d.metadata?.created_at;
+      const inWindow = isWithinDateWindow(dDate, ksefInvoice.invoice_date, dateWindowDays);
+      return isSameVendor && !inWindow;
     });
 
     // 2. Zbuduj pulę pozostałych wolnych ilości per pozycja (odejmując alokacje INNYCH faktur we wspólnej puli RAW/NORMALIZED)
@@ -1087,7 +1099,7 @@ export class KSeFReconciler {
               cand.item.normalized.standard_name,
               vendorAliases,
               kItem.name_embedding,
-              cand.item.raw.name_embedding
+              cand.item.normalized.name_embedding || cand.item.raw.name_embedding
             )
           : { matched: false, score: 0 };
         if (!rawEval.matched && !normEval.matched) continue;
@@ -1227,12 +1239,51 @@ export class KSeFReconciler {
                     oItem.normalized.standard_name,
                     vendorAliases,
                     kItem.name_embedding,
-                    oItem.raw.name_embedding
+                    oItem.normalized.name_embedding || oItem.raw.name_embedding
                   )
                 : { matched: false, score: 0 };
 
               if (rawHit.matched || normHit.matched) {
                 crossSiteHintReason = `⚠️ Znaleziono na WZ ${odWzNo} (budowa: ${odSite}, wolne: ${remOther} ${oItem.raw.unit}) — kliknij pozycję, aby przepiąć budowę.`;
+                break;
+              }
+            }
+            if (crossSiteHintReason) break;
+          }
+        }
+
+        // Diagnostyka okna czasowego: czy ta pozycja jest na starszej WZ poza oknem dat?
+        if (!unitMismatchReason && !crossSiteHintReason && outOfWindowDeliveries.length > 0) {
+          for (const owd of outOfWindowDeliveries) {
+            const owdWzNo = extractWzLabel(owd);
+            const owdDate = (owd.metadata?.document_date || owd.metadata?.created_at || '').slice(0, 10) || '?';
+            for (const oItem of owd.items || []) {
+              const otherAllocs = (oItem.invoice_allocations || []).filter(
+                a => a.invoice_number !== ksefInvoice.invoice_number
+              );
+              const usedOther = otherAllocs.reduce((s, a) => s + a.quantity, 0);
+              const remOther = oItem.raw.quantity - usedOther;
+              if (remOther <= 0.001) continue;
+
+              const rawHit = scoreProductNameMatch(
+                kItem.name,
+                oItem.raw.name,
+                vendorAliases,
+                kItem.name_embedding,
+                oItem.raw.name_embedding
+              );
+              const normHit = !rawHit.matched
+                ? scoreProductNameMatch(
+                    kItem.name,
+                    oItem.normalized.standard_name,
+                    vendorAliases,
+                    kItem.name_embedding,
+                    oItem.normalized.name_embedding || oItem.raw.name_embedding
+                  )
+                : { matched: false, score: 0 };
+
+              if (rawHit.matched || normHit.matched) {
+                crossSiteHintReason = `⚠️ Znaleziono na starszej WZ ${owdWzNo} z dnia ${owdDate} (poza oknem ${dateWindowDays} dni, wolne: ${remOther} ${oItem.raw.unit}).`;
                 break;
               }
             }

@@ -63,8 +63,8 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
   // ── KROK A: Odświeżenie nieprzypisanych / niejednoznacznych / PENDING_HITL_VOICE WZ w reconciled_deliveries ──
   try {
     const delRefreshQuery = sanitizedNip
-      ? adminDb.collection('reconciled_deliveries').where('parties.vendor.nip', '==', sanitizedNip).limit(300)
-      : adminDb.collection('reconciled_deliveries').limit(300);
+      ? adminDb.collection('reconciled_deliveries').where('parties.vendor.nip', '==', sanitizedNip).limit(500)
+      : adminDb.collection('reconciled_deliveries').limit(500);
     const delRefreshSnap = await delRefreshQuery.get();
 
     for (const delDoc of delRefreshSnap.docs) {
@@ -180,26 +180,32 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
 
   // ── KROK B: Rozszerzenie pendingDocs dla faktur w reconciled_invoices ──
   const invQuery = sanitizedNip
-    ? adminDb.collection('reconciled_invoices').where('vendor_nip', '==', sanitizedNip).limit(100)
-    : adminDb.collection('reconciled_invoices').limit(100);
+    ? adminDb.collection('reconciled_invoices').where('vendor_nip', '==', sanitizedNip).limit(500)
+    : adminDb.collection('reconciled_invoices').limit(500);
 
   const invSnap = await invQuery.get();
-  const pendingDocs = invSnap.docs.filter(d => {
-    const data = d.data() as KSeFMatchResult;
-    const status = data.overall_status;
-    const hasUnmatchedItems = (data.item_matches || []).some(
-      m => m.status === 'UNMATCHED' || m.status === 'PARTIAL_MATCH' || m.status === 'UNIT_MISMATCH'
-    );
-    const missingSite = !data.target_site_id || data.site_match_status !== 'MATCHED';
-    return (
-      missingSite ||
-      status === 'PARTIAL_MATCH' ||
-      status === 'MISSING_WZ_ITEMS' ||
-      data.billing_bucket === 'NEEDS_CLASSIFICATION' ||
-      (status === 'PRICE_DISCREPANCY' && (hasUnmatchedItems || !data.target_site)) ||
-      (!data.target_site && status === 'FULLY_MATCHED')
-    );
-  });
+  const pendingDocs = invSnap.docs
+    .filter(d => {
+      const data = d.data() as KSeFMatchResult;
+      const status = data.overall_status;
+      const hasUnmatchedItems = (data.item_matches || []).some(
+        m => m.status === 'UNMATCHED' || m.status === 'PARTIAL_MATCH' || m.status === 'UNIT_MISMATCH'
+      );
+      const missingSite = !data.target_site_id || data.site_match_status !== 'MATCHED';
+      return (
+        missingSite ||
+        status === 'PARTIAL_MATCH' ||
+        status === 'MISSING_WZ_ITEMS' ||
+        data.billing_bucket === 'NEEDS_CLASSIFICATION' ||
+        (status === 'PRICE_DISCREPANCY' && (hasUnmatchedItems || !data.target_site)) ||
+        (!data.target_site && status === 'FULLY_MATCHED')
+      );
+    })
+    .sort((a, b) => {
+      const da = (a.data() as KSeFMatchResult).invoice_date || '';
+      const dbStr = (b.data() as KSeFMatchResult).invoice_date || '';
+      return da.localeCompare(dbStr);
+    });
 
   if (pendingDocs.length === 0) return updatedCount;
 
@@ -268,7 +274,7 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
     const delSnap = await adminDb
       .collection('reconciled_deliveries')
       .where('parties.vendor.nip', '==', nip)
-      .limit(300)
+      .limit(500)
       .get();
     const openDeliveries = delSnap.docs.map(d => d.data() as ReconciledDelivery);
 
