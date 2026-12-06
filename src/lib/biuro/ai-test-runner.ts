@@ -56,10 +56,10 @@ import type {
 const ai = new GoogleGenAI({
     vertexai: true,
     project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-    location: process.env.VERTEX_AI_LOCATION || 'us-central1',
+    location: 'global',
 });
 
-const PLANNER_MODEL = 'gemini-3.5-flash';
+const PLANNER_MODEL = 'gemini-2.5-flash';
 const JUDGE_MODEL = 'gemini-2.5-flash';
 
 const VALID_CATEGORIES = new Set<AiTestCaseCategory>([
