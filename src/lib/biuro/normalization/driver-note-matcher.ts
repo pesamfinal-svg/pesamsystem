@@ -14,6 +14,8 @@ import {
 } from '@/lib/biuro/site-matcher';
 import { VoiceAnchorMatcher } from './voice-anchor.matcher';
 import type { DriverNoteCandidate } from './ksef-reconciler';
+import { normalizeAndMatchWzNumber } from '@/lib/biuro/wz-search';
+import { businessDaysDiff, calendarDaysDiff, getTodayWarsaw, toWarsawDateKey } from '@/lib/biuro/date-utils';
 
 function normalizeDocRef(val: string | null | undefined): string {
   return (val || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
@@ -34,32 +36,25 @@ function canonicalizeVendorName(val: string | null | undefined): string {
     .trim();
 }
 
-function parseCalendarDateUtc(dateStr: string | null | undefined): number | null {
-  if (!dateStr) return null;
-  const trimmed = dateStr.trim();
-  const match = trimmed.match(/^(\d{4})-(\d{2})-(\d{2})/);
-  if (!match) return null;
-  const year = parseInt(match[1], 10);
-  const month = parseInt(match[2], 10);
-  const day = parseInt(match[3], 10);
-  const utc = Date.UTC(year, month - 1, day);
-  return Number.isNaN(utc) ? null : utc;
-}
-
 /**
  * Porównuje wyłącznie datę kalendarzową YYYY-MM-DD (ignorując godzinę).
- * Zwraca true wyłącznie gdy |docDate - noteDate| <= maxDays (domyślnie 2 dni w tył i 2 dni do przodu).
+ * Zwraca true gdy |docDate - noteDate| <= maxDays.
+ * Gdy allowWeekendBridge = true, liczy dni robocze (businessDaysDiff <= maxDays),
+ * dzięki czemu piątek -> poniedziałek = 1 dzień roboczy (mieści się w ±2 dni).
  */
 export function isCalendarDateInWindow(
   noteDateIso: string | null | undefined,
   docDateIso: string | null | undefined,
-  maxDays = 2
+  maxDays = 2,
+  options?: { allowWeekendBridge?: boolean }
 ): boolean {
-  const nUtc = parseCalendarDateUtc(noteDateIso);
-  const dUtc = parseCalendarDateUtc(docDateIso);
-  if (nUtc === null || dUtc === null) return false;
-  const diffDays = Math.abs(dUtc - nUtc) / (1000 * 60 * 60 * 24);
-  return diffDays <= maxDays;
+  const nKey = toWarsawDateKey(noteDateIso);
+  const dKey = toWarsawDateKey(docDateIso);
+  if (!nKey || !dKey) return false;
+  if (options?.allowWeekendBridge) {
+    return businessDaysDiff(nKey, dKey) <= maxDays;
+  }
+  return calendarDaysDiff(nKey, dKey) <= maxDays;
 }
 
 /**
@@ -69,10 +64,30 @@ export function isCalendarDateInWindow(
 export function isDriverNoteInDateWindow(
   note: Pick<DriverNoteCandidate, 'event_date' | 'created_at_iso'>,
   docDateIso: string | null | undefined,
-  maxDays = 2
+  maxDays = 2,
+  options?: { allowWeekendBridge?: boolean }
 ): boolean {
   const noteDate = note.event_date || note.created_at_iso?.slice(0, 10);
-  return isCalendarDateInWindow(noteDate, docDateIso, maxDays);
+  return isCalendarDateInWindow(noteDate, docDateIso, maxDays, options);
+}
+
+export type DriverNoteAgingStatus = 'FRESH' | 'REMINDER_3D' | 'REMINDER_7D' | 'OVERDUE_30D';
+
+/**
+ * Klasyfikuje wiek niepowiązanego meldunku kierowcy (B19) — bez automatycznego zamykania.
+ */
+export function classifyDriverNoteAging(
+  note: Pick<DriverNoteCandidate, 'event_date' | 'created_at_iso'>,
+  todayWarsaw?: string
+): { status: DriverNoteAgingStatus; ageDays: number } {
+  const noteDate = toWarsawDateKey(note.event_date || note.created_at_iso);
+  const today = toWarsawDateKey(todayWarsaw) || getTodayWarsaw();
+  if (!noteDate) return { status: 'FRESH', ageDays: 0 };
+  const ageDays = calendarDaysDiff(noteDate, today);
+  if (ageDays >= 30) return { status: 'OVERDUE_30D', ageDays };
+  if (ageDays >= 7) return { status: 'REMINDER_7D', ageDays };
+  if (ageDays >= 3) return { status: 'REMINDER_3D', ageDays };
+  return { status: 'FRESH', ageDays };
 }
 
 /**
@@ -211,11 +226,16 @@ export function findBestDriverNoteForWz(
       !noteRefNorm ||
       noteRefNorm === 'WZPENDING' ||
       noteRefNorm === 'DIRECTKSEF';
-    const matchedByExactWzRef = Boolean(!isTechnicalRef && wzRefNorm && (noteRefNorm === wzRefNorm || wzRefNorm.includes(noteRefNorm) || noteRefNorm.includes(wzRefNorm)));
+    const matchedByExactWzRef = Boolean(
+      !isTechnicalRef &&
+        wzNumber &&
+        note.wz_ref &&
+        normalizeAndMatchWzNumber(wzNumber, note.wz_ref, { allowPrefix: true })
+    );
 
-    // Krok 1: Twarde okno ±2 dni (wyjątek: dokładny numer WZ na nagraniu)
+    // Krok 1: Twarde okno ±2 dni robocze (z mostkiem weekendowym piątek->poniedziałek, wyjątek: dokładny numer WZ)
     if (!matchedByExactWzRef) {
-      if (!docDate || !isDriverNoteInDateWindow(note, docDate, maxDays)) {
+      if (!docDate || !isDriverNoteInDateWindow(note, docDate, maxDays, { allowWeekendBridge: true })) {
         continue;
       }
     }

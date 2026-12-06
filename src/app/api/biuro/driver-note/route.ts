@@ -5,11 +5,14 @@
 // Zapis do Firestore: `driver_wz_notes/{auto-id}` przez adminDb.
 
 import { NextResponse } from 'next/server';
+import { createHash } from 'crypto';
 import { GoogleGenAI, Type } from '@google/genai';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import { createPendingSiteExpense, detectRepairIntentFromNote } from '@/lib/biuro/site-expense-sync';
 import { generateBatchEmbeddings } from '@/lib/biuro/normalization/item-embedding.service';
+import { getTodayWarsaw } from '@/lib/biuro/date-utils';
+import { classifyDriverNoteAging } from '@/lib/biuro/normalization/driver-note-matcher';
 
 const ai = new GoogleGenAI({
   vertexai: true,
@@ -19,13 +22,18 @@ const ai = new GoogleGenAI({
 
 export const runtime = 'nodejs';
 
-export async function GET() {
+export async function GET(req: Request) {
   try {
+    const { searchParams } = new URL(req.url);
+    const unmatchedOnly = searchParams.get('unmatchedOnly') === 'true';
+    const limitParam = Math.min(500, Math.max(10, Number(searchParams.get('limit') || 200)));
+    const todayWarsaw = getTodayWarsaw();
+
     const [snap, delSnap] = await Promise.all([
       adminDb
         .collection('driver_wz_notes')
         .orderBy('created_at_iso', 'desc')
-        .limit(30)
+        .limit(limitParam)
         .get(),
       adminDb
         .collection('reconciled_deliveries')
@@ -56,7 +64,14 @@ export async function GET() {
         note.matched_document_no = null;
         note.matched_document_type = null;
       }
-      data.push({ id: d.id, ...note });
+      if (unmatchedOnly && note.matched_document_no) {
+        continue;
+      }
+      data.push({
+        id: d.id,
+        ...note,
+        aging: classifyDriverNoteAging(note, todayWarsaw),
+      });
     }
 
     return NextResponse.json({ success: true, count: data.length, data });
@@ -171,7 +186,7 @@ export async function POST(req: Request) {
 
     const eventDate = /^\d{4}-\d{2}-\d{2}$/.test(explicitEventDate)
       ? explicitEventDate
-      : new Date().toISOString().slice(0, 10);
+      : getTodayWarsaw();
 
     let parsedItems: { name: string; quantity: number | null; unit: string | null }[] = preParsedItems || [];
     let vendorHint: string | null = explicitVendorHint;
@@ -292,6 +307,39 @@ Wyciągnij dokładnie:
       ? 'DIRECT_KSEF'
       : 'WZ_PENDING';
 
+    // D7: Deduplikacja meldunku (hash treści / kolejka offline Dexie)
+    const dedupHash = createHash('sha256')
+      .update(
+        [
+          (driverName || 'Kierowca').trim().toLowerCase(),
+          eventDate,
+          (siteId || '').trim(),
+          (vendorHint || '').trim().toLowerCase(),
+          finalMode,
+          finalText.trim().toLowerCase(),
+        ].join('|')
+      )
+      .digest('hex');
+
+    try {
+      const existingDup = await adminDb
+        .collection('driver_wz_notes')
+        .where('dedup_hash', '==', dedupHash)
+        .limit(1)
+        .get();
+      if (!existingDup.empty) {
+        const dupDoc = existingDup.docs[0];
+        return NextResponse.json({
+          success: true,
+          deduplicated: true,
+          note_id: dupDoc.id,
+          ...(dupDoc.data() || {}),
+        });
+      }
+    } catch {
+      // ignore index/lookup errors and continue
+    }
+
     const noteEmbMap = finalText ? await generateBatchEmbeddings([finalText]) : null;
     const noteEmbedding = noteEmbMap?.get(finalText.trim());
 
@@ -300,6 +348,7 @@ Wyciągnij dokładnie:
       purchase_mode: finalMode,
       declared_line_count: declaredLineCount || null,
       raw_text: finalText,
+      dedup_hash: dedupHash,
       ...(noteEmbedding ? { note_embedding: noteEmbedding } : {}),
       vendor_hint: vendorHint,
       vendor_nip_hint: explicitVendorNipHint || null,

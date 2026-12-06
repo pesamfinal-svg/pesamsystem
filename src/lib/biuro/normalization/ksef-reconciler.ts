@@ -18,6 +18,16 @@ import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import { DeterministicMathEngine } from './deterministic-math.engine';
 import { isCalendarDateInWindow } from './driver-note-matcher';
 import { cosineSimilarity } from './item-embedding.service';
+import { normalizeAndMatchWzNumber } from '@/lib/biuro/wz-search';
+import {
+  getPreviousYearMonth,
+  getYearMonth,
+  resolveInvoiceBillingMonth,
+  signedCalendarDaysDiff,
+  toWarsawDateKey,
+} from '@/lib/biuro/date-utils';
+
+export { normalizeAndMatchWzNumber };
 
 export interface KSeFInvoiceInputItem {
   name: string;
@@ -35,10 +45,14 @@ export interface KSeFInvoiceInput {
   delivery_date?: string | null;
   vendor_nip: string;
   vendor_name?: string;
+  buyer_nip?: string | null;
   ksef_id?: string | null;
   target_site_hint?: string | null;
+  site_match_status?: 'MATCHED' | 'AMBIGUOUS' | 'UNMATCHED';
   site_candidate_ids?: string[];
   referenced_wz_numbers?: string[];
+  is_correction?: boolean;
+  corrected_invoice_number?: string | null;
   items: KSeFInvoiceInputItem[];
   total_net: number;
 }
@@ -72,11 +86,12 @@ function extractWzLabel(delivery: ReconciledDelivery): string {
 }
 
 function doesDeliveryMatchWzNumber(delivery: ReconciledDelivery, wzNumber: string): boolean {
-  const target = normalizeDocRef(wzNumber);
-  if (!target) return false;
-  const recIdNorm = normalizeDocRef(delivery.reconciliation_id);
-  const srcNorm = normalizeDocRef(delivery.metadata?.source_wz_id || '');
-  return recIdNorm.includes(target) || srcNorm === target || srcNorm.includes(target);
+  if (!wzNumber || !wzNumber.trim()) return false;
+  const src = (delivery.metadata?.source_wz_id || '').trim();
+  if (src && !src.startsWith('ING-')) {
+    return normalizeAndMatchWzNumber(src, wzNumber);
+  }
+  return normalizeAndMatchWzNumber(delivery.reconciliation_id, wzNumber);
 }
 
 function isWithinDateWindow(deliveryDateIso: string | undefined, invoiceDateIso: string | undefined, maxDays: number): boolean {
@@ -86,6 +101,49 @@ function isWithinDateWindow(deliveryDateIso: string | undefined, invoiceDateIso:
   if (Number.isNaN(dTime) || Number.isNaN(iTime)) return true;
   const diffDays = Math.abs(iTime - dTime) / (1000 * 60 * 60 * 24);
   return diffDays <= maxDays;
+}
+
+/**
+ * Sprawdza kierunek czasu (WZ <= data faktury + max 1 dzień) oraz granice miesiąca rozliczeniowego.
+ * Dopuszcza WZ z poprzedniego miesiąca wyłącznie przy fakturach z pierwszych 10 dni kolejnego miesiąca,
+ * gdy brak WZ z nowego miesiąca (cykl miesięczny np. 01.11..15.11 -> 10.12).
+ */
+function isDeliveryInInvoiceMonthAndDirection(params: {
+  deliveryDateIso: string | undefined;
+  invoiceDateIso: string | undefined;
+  invoiceDeliveryDateIso?: string | null;
+  billingMonth: string;
+  hasCurrentMonthWz: boolean;
+  maxDays: number;
+}): { eligible: boolean; reason?: 'FUTURE_WZ' | 'OUT_OF_MONTH_WZ' | 'OUT_OF_WINDOW' } {
+  const { deliveryDateIso, invoiceDateIso, invoiceDeliveryDateIso, billingMonth, hasCurrentMonthWz, maxDays } = params;
+  if (!isWithinDateWindow(deliveryDateIso, invoiceDateIso, maxDays)) {
+    return { eligible: false, reason: 'OUT_OF_WINDOW' };
+  }
+
+  const wzKey = toWarsawDateKey(deliveryDateIso);
+  const invRefKey = toWarsawDateKey(invoiceDeliveryDateIso || invoiceDateIso);
+  if (!wzKey || !invRefKey) return { eligible: true };
+
+  // Kierunek czasu (A25, A29): WZ późniejsza niż data faktury (tolerancja +1 dzień) nie wchodzi bez listy WZ
+  const diffWzToInv = signedCalendarDaysDiff(wzKey, invRefKey);
+  if (!Number.isNaN(diffWzToInv) && diffWzToInv < -1) {
+    return { eligible: false, reason: 'FUTURE_WZ' };
+  }
+
+  // Granice miesiąca (A23, A25, A27)
+  const wzMonth = getYearMonth(wzKey);
+  if (!billingMonth || wzMonth === billingMonth) {
+    return { eligible: true };
+  }
+
+  const prevMonth = getPreviousYearMonth(billingMonth);
+  const invDay = Number(invRefKey.slice(8, 10));
+  if (wzMonth === prevMonth && invDay <= 10 && !hasCurrentMonthWz) {
+    return { eligible: true };
+  }
+
+  return { eligible: false, reason: 'OUT_OF_MONTH_WZ' };
 }
 
 function canonicalizeTextForMatch(text: string): string {
@@ -160,13 +218,26 @@ export function isDeliveryCompatibleWithInvoiceSite(
   invoiceSiteCandidateIds?: string[]
 ): { compatible: boolean; isExactSiteMatch: boolean } {
   const invRaw = (invoiceSiteHint || '').trim();
-  if (!invRaw || invRaw.toUpperCase() === 'NIE PRZYPISANO') {
+  const hasInvCandidates = Boolean(invoiceSiteCandidateIds && invoiceSiteCandidateIds.length > 0);
+  const hasInvSite = Boolean((invRaw && invRaw.toUpperCase() !== 'NIE PRZYPISANO') || hasInvCandidates);
+  const delSiteId = delivery.parties?.target_site_id;
+  const delRaw = (delivery.parties?.target_site || '').trim();
+  const delIsAssigned = Boolean(
+    delSiteId ||
+    delivery.parties?.site_match_status === 'MATCHED' ||
+    (delRaw && delRaw.toUpperCase() !== 'NIE PRZYPISANO')
+  );
+
+  // A11: Faktura bez dopisku budowy i bez site_candidate_ids nie może po cichu wciągać WZ przypisanych do budów
+  if (!hasInvSite) {
+    if (delIsAssigned) {
+      return { compatible: false, isExactSiteMatch: false };
+    }
     return { compatible: true, isExactSiteMatch: false };
   }
 
-  const delSiteId = delivery.parties?.target_site_id;
-  if (invoiceSiteCandidateIds && invoiceSiteCandidateIds.length > 0 && delSiteId) {
-    if (invoiceSiteCandidateIds.includes(delSiteId)) {
+  if (hasInvCandidates && delSiteId) {
+    if (invoiceSiteCandidateIds!.includes(delSiteId)) {
       return { compatible: true, isExactSiteMatch: true };
     }
     return { compatible: false, isExactSiteMatch: false };
@@ -193,7 +264,6 @@ export function isDeliveryCompatibleWithInvoiceSite(
     return { compatible: true, isExactSiteMatch: false };
   }
 
-  const delRaw = (delivery.parties?.target_site || '').trim();
   if (!delRaw || delRaw.toUpperCase() === 'NIE PRZYPISANO') {
     // WZ bez przypisanej budowy pozostaje dostępna jako fallback
     return { compatible: true, isExactSiteMatch: false };
@@ -332,6 +402,11 @@ export function scoreProductNameMatch(
 
   const kDistinct = kAll.filter(t => !GENERIC_CATEGORY_NOISE.has(t));
   const cDistinct = cAll.filter(t => !GENERIC_CATEGORY_NOISE.has(t));
+  // E9: Kody SKU hurtowni (np. 123456, SKU1234, ART9981) nie powinny dawać kary -120 przy dopasowaniu nazwy
+  const isSkuLikeToken = (t: string) =>
+    /^\d{5,}$/.test(t) || /^(?:SKU|ART|KOD|IND)[A-Z0-9]*\d{2,}$/.test(t);
+  const kDistinctNonSku = kDistinct.filter(t => !isSkuLikeToken(t));
+  const cDistinctNonSku = cDistinct.filter(t => !isSkuLikeToken(t));
 
   if (kCan.includes(cCan) || cCan.includes(kCan)) {
     const matchedDistinct = kDistinct.filter(kd => cDistinct.some(cd => matchTokenOrErpPrefix(kd, cd) > 0)).length;
@@ -392,8 +467,12 @@ export function scoreProductNameMatch(
   const jaccard = distinctWeightedSum / unionDistinct;
   let score = Math.round(400 + jaccard * 400 + distinctMatchCount * 40);
 
-  const unmatchedK = kDistinct.length - distinctMatchCount;
-  const unmatchedC = cDistinct.length - distinctMatchCount;
+  const unmatchedK = kDistinctNonSku.filter(
+    kd => !cDistinct.some(cd => matchTokenOrErpPrefix(kd, cd) > 0)
+  ).length;
+  const unmatchedC = cDistinctNonSku.filter(
+    cd => !kDistinct.some(kd => matchTokenOrErpPrefix(kd, cd) > 0)
+  ).length;
   if (unmatchedK > 0 && unmatchedC > 0) {
     score -= 120 * Math.min(unmatchedK, unmatchedC);
   }
@@ -448,12 +527,48 @@ function tokenizeVendorForMatch(val: string | null | undefined): string[] {
   return cleaned.split(/\s+/).filter(t => t.length >= 3);
 }
 
+const VENDOR_CANONICAL_ALIAS_GROUPS: string[][] = [
+  ['BRICOMAN', 'BRICO DEPOT'],
+  ['BRICOMARCHE', 'BRICO MARCHE'],
+  ['CASTORAMA'],
+  ['OGRODNIK'],
+  ['CMB'],
+  ['SIG'],
+  ['LEROY MERLIN', 'LEROY'],
+  ['OBI'],
+  ['PSB MROWKA', 'MROWKA', 'PSB'],
+];
+
+function resolveVendorAliasGroup(val: string | null | undefined): string | null {
+  const cleaned = tokenizeVendorForMatch(val).join(' ');
+  if (!cleaned) return null;
+  for (const group of VENDOR_CANONICAL_ALIAS_GROUPS) {
+    if (group.some(alias => cleaned.includes(alias))) {
+      return group[0];
+    }
+  }
+  return null;
+}
+
 function isVendorHintMatching(vendorHint: string | null | undefined, invoiceVendorName: string | null | undefined): boolean {
+  const hintGroup = resolveVendorAliasGroup(vendorHint);
+  const invGroup = resolveVendorAliasGroup(invoiceVendorName);
+  if (hintGroup && invGroup) {
+    return hintGroup === invGroup;
+  }
+  if (hintGroup || invGroup) {
+    // Jeśli jedna strona należy do znanej sieci (np. Bricoman), a druga nie pasuje do tej grupy — nie zgaduj po prefiksie "BRICO"
+    const hintTokens = tokenizeVendorForMatch(vendorHint);
+    const invTokens = tokenizeVendorForMatch(invoiceVendorName);
+    const groupAliases = VENDOR_CANONICAL_ALIAS_GROUPS.find(g => g[0] === (hintGroup || invGroup)) || [];
+    const otherTokens = hintGroup ? invTokens : hintTokens;
+    return groupAliases.some(alias => otherTokens.join(' ').includes(alias));
+  }
+
   const hintTokens = tokenizeVendorForMatch(vendorHint);
   const invTokens = tokenizeVendorForMatch(invoiceVendorName);
   if (hintTokens.length === 0 || invTokens.length === 0) return false;
-  const invJoined = invTokens.join(' ');
-  return hintTokens.some(ht => invTokens.includes(ht) || invJoined.includes(ht));
+  return hintTokens.some(ht => invTokens.includes(ht));
 }
 
 function isDriverItemApproxMatching(invoiceItemName: string, noteItemName: string): boolean {
@@ -515,30 +630,87 @@ export class KSeFReconciler {
     const voiceDateWindowDays = policy.voice_rules?.driver_note_date_window_days ?? 2;
 
     const sanitizedVendorNip = (ksefInvoice.vendor_nip || '').replace(/\D/g, '');
+    const sanitizedBuyerNip = (ksefInvoice.buyer_nip || '').replace(/\D/g, '');
+    const expectedBuyerNip = (policy.ksef_reconciliation_rules?.expected_buyer_nip || '').replace(/\D/g, '');
     const effectiveHasWzHistory =
       hasVendorWzHistory !== undefined
         ? hasVendorWzHistory
         : sanitizedVendorNip
         ? deliveries.some(d => (d.parties?.vendor?.nip || '').replace(/\D/g, '') === sanitizedVendorNip)
-        : deliveries.length > 0;
+        : false;
     const referencedWzNumbers = (ksefInvoice.referenced_wz_numbers || []).filter(Boolean);
 
-    // 1. Wybierz otwarte WZ tego dostawcy (nieprzypisane jeszcze do innej faktury, z izolacją budów)
+    const alerts: NonNullable<KSeFMatchResult['alerts']> = [];
+    let requiresHitlReview = false;
+    let siteConflict: KSeFMatchResult['site_conflict'] = null;
+
+    // D9: Walidacja NIP nabywcy
+    if (expectedBuyerNip && sanitizedBuyerNip && sanitizedBuyerNip !== expectedBuyerNip) {
+      requiresHitlReview = true;
+      alerts.push({
+        code: 'BUYER_NIP_MISMATCH',
+        severity: 'HIGH',
+        message: `NIP nabywcy na fakturze (${sanitizedBuyerNip}) jest niezgodny z oczekiwanym NIP (${expectedBuyerNip}).`,
+      });
+    }
+
+    // Wyznacz miesiąc rozliczeniowy faktury i sprawdź czy w nowym miesiącu są już WZ tego dostawcy
+    const prelimBillingMonth = resolveInvoiceBillingMonth({
+      issueDate: ksefInvoice.invoice_date,
+      deliveryDate: ksefInvoice.delivery_date,
+      rawHint: ksefInvoice.target_site_hint,
+    });
+    const hasCurrentMonthWz = Boolean(
+      sanitizedVendorNip &&
+        prelimBillingMonth &&
+        deliveries.some(d => {
+          const dNip = (d.parties?.vendor?.nip || '').replace(/\D/g, '');
+          if (dNip !== sanitizedVendorNip) return false;
+          const dDate = d.metadata?.document_date || d.metadata?.created_at;
+          return getYearMonth(dDate) === prelimBillingMonth;
+        })
+    );
+
+    // 1. Wybierz otwarte WZ tego dostawcy (A6: twarda walidacja NIP bez wildcarda przy pustym NIP)
+    const outOfMonthDeliveries: ReconciledDelivery[] = [];
     const openVendorDeliveries = deliveries
       .filter(d => {
         const dNip = (d.parties?.vendor?.nip || '').replace(/\D/g, '');
-        const isSameVendor = !sanitizedVendorNip || dNip === sanitizedVendorNip;
-        const isNotMatchedYet =
-          !d.financial_summary?.ksef_matched_invoice_no ||
-          d.financial_summary.ksef_matched_invoice_no === ksefInvoice.invoice_number;
+        const isSameVendor = Boolean(sanitizedVendorNip && dNip && dNip === sanitizedVendorNip);
+        const isFullyBilled =
+          d.financial_summary?.billing_status === 'FULLY_BILLED' ||
+          (Boolean(d.financial_summary?.ksef_matched_invoice_no) &&
+            d.financial_summary.ksef_matched_invoice_no !== ksefInvoice.invoice_number &&
+            d.financial_summary?.billing_status !== 'PARTIALLY_BILLED' &&
+            d.financial_summary?.billing_status !== 'OPEN');
+        const isNotMatchedYet = !isFullyBilled;
+        if (!isSameVendor || !isNotMatchedYet) return false;
+
+        if (referencedWzNumbers.length > 0) return true;
+
+        const siteCompat = isDeliveryCompatibleWithInvoiceSite(
+          d,
+          ksefInvoice.target_site_hint,
+          ksefInvoice.site_candidate_ids
+        ).compatible;
+        if (!siteCompat) return false;
+
         const dDate = d.metadata?.document_date || d.metadata?.created_at;
-        const inWindow =
-          referencedWzNumbers.length > 0 ||
-          isWithinDateWindow(dDate, ksefInvoice.invoice_date, dateWindowDays);
-        const siteCompat =
-          referencedWzNumbers.length > 0 ||
-          isDeliveryCompatibleWithInvoiceSite(d, ksefInvoice.target_site_hint, ksefInvoice.site_candidate_ids).compatible;
-        return isSameVendor && isNotMatchedYet && inWindow && siteCompat;
+        const monthCheck = isDeliveryInInvoiceMonthAndDirection({
+          deliveryDateIso: dDate,
+          invoiceDateIso: ksefInvoice.invoice_date,
+          invoiceDeliveryDateIso: ksefInvoice.delivery_date,
+          billingMonth: prelimBillingMonth,
+          hasCurrentMonthWz,
+          maxDays: dateWindowDays,
+        });
+        if (!monthCheck.eligible) {
+          if (monthCheck.reason === 'OUT_OF_MONTH_WZ') {
+            outOfMonthDeliveries.push(d);
+          }
+          return false;
+        }
+        return true;
       })
       .sort((a, b) => {
         const aExact = isDeliveryCompatibleWithInvoiceSite(a, ksefInvoice.target_site_hint, ksefInvoice.site_candidate_ids).isExactSiteMatch ? 0 : 1;
@@ -559,11 +731,80 @@ export class KSeFReconciler {
         if (found) {
           foundWzNumbers.push(wzNo);
           matchedSet.add(found);
+
+          // A5: Wykrywanie konfliktu budowy między wskazaną WZ a jednoznaczną budową na fakturze
+          const invSiteIds = (ksefInvoice.site_candidate_ids || []).filter(Boolean);
+          const delSiteId = found.parties?.target_site_id;
+          const isUnambiguousInvSite =
+            ksefInvoice.site_match_status === 'MATCHED' || invSiteIds.length === 1;
+          if (isUnambiguousInvSite && invSiteIds.length > 0 && delSiteId && !invSiteIds.includes(delSiteId)) {
+            requiresHitlReview = true;
+            siteConflict = {
+              invoice_site_id: invSiteIds[0],
+              invoice_site_name: ksefInvoice.target_site_hint || invSiteIds[0],
+              wz_number: wzNo,
+              wz_site_id: delSiteId,
+              wz_site_name: found.parties?.target_site || delSiteId,
+            };
+            alerts.push({
+              code: 'WZ_SITE_CONFLICT_WITH_INVOICE',
+              severity: 'HIGH',
+              wz_number: wzNo,
+              site_id: delSiteId,
+              message: `Konflikt budowy: WZ ${wzNo} jest przypisana do "${found.parties?.target_site || delSiteId}", a faktura wskazuje "${ksefInvoice.target_site_hint || invSiteIds[0]}".`,
+            });
+          }
         } else {
           missingWzNumbers.push(wzNo);
+          // A6: Sprawdź czy WZ istnieje pod INNYM NIP dostawcy
+          const wrongVendorMatch = deliveries.find(d => {
+            const dNip = (d.parties?.vendor?.nip || '').replace(/\D/g, '');
+            return doesDeliveryMatchWzNumber(d, wzNo) && (!sanitizedVendorNip || dNip !== sanitizedVendorNip);
+          });
+          if (wrongVendorMatch) {
+            const wrongNip = (wrongVendorMatch.parties?.vendor?.nip || '').replace(/\D/g, '');
+            requiresHitlReview = true;
+            alerts.push({
+              code: 'REFERENCED_WZ_WRONG_VENDOR',
+              severity: 'HIGH',
+              wz_number: wzNo,
+              message: `Wskazana WZ ${wzNo} należy do innego dostawcy (NIP ${wrongNip || 'brak'} zamiast ${sanitizedVendorNip || 'brak'}).`,
+            });
+          } else {
+            // A7: Sprawdź czy WZ tego samego dostawcy została już w pełni rozliczona na innej fakturze
+            const alreadyBilledMatch = deliveries.find(d => {
+              const dNip = (d.parties?.vendor?.nip || '').replace(/\D/g, '');
+              return (
+                Boolean(sanitizedVendorNip && dNip === sanitizedVendorNip) &&
+                doesDeliveryMatchWzNumber(d, wzNo)
+              );
+            });
+            if (alreadyBilledMatch) {
+              const prevInv =
+                alreadyBilledMatch.financial_summary?.ksef_matched_invoice_no ||
+                alreadyBilledMatch.financial_summary?.ksef_matched_invoice_nos?.[0] ||
+                'poprzedniej fakturze';
+              requiresHitlReview = true;
+              alerts.push({
+                code: 'DOUBLE_BILLING_ATTEMPT',
+                severity: 'HIGH',
+                wz_number: wzNo,
+                message: `WZ ${wzNo} została już w pełni rozliczona na fakturze ${prevInv}.`,
+              });
+            }
+          }
         }
       }
       candidateDeliveries = Array.from(matchedSet);
+    } else if (ksefInvoice.site_match_status === 'AMBIGUOUS') {
+      // A12: Zakaz automatycznego sumowania WZ z kandydatów przy niejednoznacznej budowie
+      candidateDeliveries = [];
+      requiresHitlReview = true;
+      alerts.push({
+        code: 'AUTO_MATCH_BLOCKED_AMBIGUOUS',
+        severity: 'HIGH',
+        message: `Niejednoznaczna budowa na fakturze ("${ksefInvoice.target_site_hint || ''}"). Wymagany wybór człowieka przed połączeniem z WZ.`,
+      });
     }
 
     // Spłaszcz pozycje z wybranych dostaw (wspólna pula ilościowa RAW + NORMALIZED na jedną pozycję WZ)
@@ -607,8 +848,23 @@ export class KSeFReconciler {
     let matchedItemsCount = 0;
     let unmatchedItemsCount = 0;
 
+    // E7: Wydzielenie rabatów i upustów na fakturze, aby nie powodowały fałszywego PARTIAL_MATCH
+    let invoiceDiscountsNet = 0;
+    const regularInvoiceItems: KSeFInvoiceInputItem[] = [];
+    for (const item of ksefInvoice.items) {
+      const isDiscountLine =
+        item.quantity < 0 ||
+        item.total_net < 0 ||
+        /\b(RABAT|UPUST|BONIFIKATA|SKONTO)\b/i.test(item.name || '');
+      if (isDiscountLine && (item.total_net <= 0 || item.quantity < 0)) {
+        invoiceDiscountsNet = DeterministicMathEngine.roundCurrency(invoiceDiscountsNet + item.total_net);
+      } else {
+        regularInvoiceItems.push(item);
+      }
+    }
+
     // 3. Przetwarzaj każdy wiersz faktury i agreguj N-do-1 z otwartych WZ
-    for (const kItem of ksefInvoice.items) {
+    for (const kItem of regularInvoiceItems) {
       const matchedDeliveries: KSeFMatchedDeliveryRef[] = [];
       let accumulatedQty = 0;
       let weightedPriceSum = 0;
@@ -736,8 +992,26 @@ export class KSeFReconciler {
           worstVariancePct = varianceResult.variancePct;
           worstVarianceAmount = varianceResult.varianceAmount;
         }
-        if (varianceResult.variancePct > maxVariance) {
-          priceAlertReason = `🚨 Przekroczono limit tolerancji ceny (+${varianceResult.variancePct}% > ${maxVariance}%) względem WZ ${cand.wzNumber}.`;
+        const effectiveVarianceForLimit = autoDiscounts
+          ? varianceResult.variancePct
+          : Math.abs(varianceResult.variancePct);
+        if (effectiveVarianceForLimit > maxVariance) {
+          priceAlertReason = `🚨 Przekroczono limit tolerancji ceny (${varianceResult.variancePct > 0 ? '+' : ''}${varianceResult.variancePct}% > ${maxVariance}%) względem WZ ${cand.wzNumber}.`;
+        }
+
+        // E6: Walidacja stawki VAT WZ <-> FV
+        if (
+          typeof kItem.vat_rate === 'number' &&
+          typeof cand.item.raw.vat_rate === 'number' &&
+          kItem.vat_rate !== cand.item.raw.vat_rate
+        ) {
+          requiresHitlReview = true;
+          alerts.push({
+            code: 'VAT_RATE_MISMATCH',
+            severity: 'MEDIUM',
+            wz_number: cand.wzNumber,
+            message: `Niezgodna stawka VAT dla "${kItem.name}": FV ${kItem.vat_rate}% vs WZ ${cand.item.raw.vat_rate}%.`,
+          });
         }
 
         matchedDeliveries.push({
@@ -786,12 +1060,15 @@ export class KSeFReconciler {
       let status: 'AUTO_APPROVED' | 'PARTIAL_MATCH' | 'HITL_PRICE_ALERT' = 'AUTO_APPROVED';
       let alertReason: string | undefined;
 
-      if (priceAlertReason || overallVariance.variancePct > maxVariance) {
+      const effectiveOverallVariance = autoDiscounts
+        ? overallVariance.variancePct
+        : Math.abs(overallVariance.variancePct);
+      if (priceAlertReason || effectiveOverallVariance > maxVariance) {
         status = 'HITL_PRICE_ALERT';
         hasPriceAlert = true;
         alertReason =
           priceAlertReason ||
-          `🚨 Przekroczono limit tolerancji ceny (+${overallVariance.variancePct}% > ${maxVariance}%).`;
+          `🚨 Przekroczono limit tolerancji ceny (${overallVariance.variancePct > 0 ? '+' : ''}${overallVariance.variancePct}% > ${maxVariance}%).`;
       } else if (missingQty > 0.01) {
         status = 'PARTIAL_MATCH';
         hasPartial = true;
@@ -868,8 +1145,13 @@ export class KSeFReconciler {
         overallStatus = 'DIRECT_INVOICE_APPROVED';
         billingBucket = 'DIRECT_NO_WZ';
       } else {
-        // Brak WZ w bazie — sprawdź czy kierowca zostawił meldunek „zakup bezpośredni / faktura na KSeF” w oknie ±2 dni
-        const matchedNote = this.findMatchingDriverNote(ksefInvoice, driverNotes, voiceDateWindowDays);
+        // Brak WZ w bazie — sprawdź czy kierowca zostawił meldunek „zakup bezpośredni / faktura na KSeF” w oknie ±2 dni robocze
+        const noteDiag = this.findMatchingDriverNoteDetailed(ksefInvoice, driverNotes, voiceDateWindowDays);
+        if (noteDiag.alerts.length > 0) {
+          alerts.push(...noteDiag.alerts);
+          if (noteDiag.requiresHitl) requiresHitlReview = true;
+        }
+        const matchedNote = noteDiag.note;
         if (matchedNote) {
           overallStatus = 'DIRECT_INVOICE_VOICE_CONFIRMED';
           billingBucket = 'DIRECT_NO_WZ';
@@ -903,11 +1185,41 @@ export class KSeFReconciler {
       billingBucket = 'WITH_WZ';
     }
 
+    if (siteConflict && overallStatus === 'FULLY_MATCHED') {
+      overallStatus = 'PARTIAL_MATCH';
+    }
+
+    if (
+      outOfMonthDeliveries.length > 0 &&
+      (overallStatus === 'MISSING_WZ_ITEMS' || overallStatus === 'PARTIAL_MATCH')
+    ) {
+      requiresHitlReview = true;
+      alerts.push({
+        code: 'OUT_OF_MONTH_WZ',
+        severity: 'MEDIUM',
+        message: `Znaleziono ${outOfMonthDeliveries.length} otwartych WZ tego dostawcy z innego miesiąca (${outOfMonthDeliveries.map(d => extractWzLabel(d)).join(', ')}). Wymagana decyzja człowieka przed dopięciem.`,
+      });
+    }
+
+    const finalBillingMonth = resolveInvoiceBillingMonth({
+      issueDate: ksefInvoice.invoice_date,
+      deliveryDate: ksefInvoice.delivery_date,
+      rawHint: ksefInvoice.target_site_hint,
+      hasCurrentMonthWz,
+      hasPreviousMonthWz: outOfMonthDeliveries.some(d => {
+        const dt = d.metadata?.document_date || d.metadata?.created_at;
+        return getYearMonth(dt) === getPreviousYearMonth(prelimBillingMonth);
+      }),
+    });
+
     return {
       invoice_number: ksefInvoice.invoice_number,
       invoice_date: ksefInvoice.invoice_date,
+      delivery_date: ksefInvoice.delivery_date || null,
+      billing_month: finalBillingMonth,
       vendor_nip: ksefInvoice.vendor_nip,
       vendor_name: ksefInvoice.vendor_name,
+      buyer_nip: ksefInvoice.buyer_nip || null,
       ksef_id: ksefInvoice.ksef_id || null,
       referenced_wz_numbers: referencedWzNumbers,
       found_wz_numbers: foundWzNumbers,
@@ -915,6 +1227,7 @@ export class KSeFReconciler {
       item_matches: matchedResults,
       total_net_ksef: ksefInvoice.total_net,
       total_net_wz_matched: matchedTotalNet,
+      ...(invoiceDiscountsNet !== 0 ? { invoice_discounts_net: invoiceDiscountsNet } : {}),
       overall_status: overallStatus,
       billing_bucket: billingBucket,
       has_vendor_wz_history: effectiveHasWzHistory,
@@ -923,6 +1236,10 @@ export class KSeFReconciler {
       target_site: targetSite,
       target_site_id: targetSiteId,
       target_site_hint: ksefInvoice.target_site_hint || null,
+      ...(ksefInvoice.site_match_status ? { site_match_status: ksefInvoice.site_match_status } : {}),
+      ...(siteConflict ? { site_conflict: siteConflict } : {}),
+      ...(requiresHitlReview ? { requires_hitl_review: true } : {}),
+      ...(alerts.length > 0 ? { alerts } : {}),
     };
   }
 
@@ -950,22 +1267,63 @@ export class KSeFReconciler {
     }
 
     const { ksefInvoice, deliveries, policy = DEFAULT_BIURO_MATCHING_POLICY, vendorAliases = [] } = params;
+    const referencedWzNumbers = (ksefInvoice.referenced_wz_numbers || []).filter(Boolean);
+
+    // A12: Gdy budowa na fakturze jest niejednoznaczna i brak listy WZ, nie uruchamiaj automatycznego Trybu 2
+    if (ksefInvoice.site_match_status === 'AMBIGUOUS' && referencedWzNumbers.length === 0) {
+      return tier1;
+    }
+
     const maxVariance = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 5.0;
     const autoDiscounts = policy.ksef_reconciliation_rules?.auto_approve_discounts ?? true;
     const dateWindowDays = policy.ksef_reconciliation_rules?.date_window_tolerance_days ?? 45;
-    const voiceDateWindowDays = policy.voice_rules?.driver_note_date_window_days ?? 2;
     const sanitizedVendorNip = (ksefInvoice.vendor_nip || '').replace(/\D/g, '');
     const siteHintUpper = (ksefInvoice.target_site_hint || '').toUpperCase().trim();
+    const billingMonth = tier1.billing_month || resolveInvoiceBillingMonth({
+      issueDate: ksefInvoice.invoice_date,
+      deliveryDate: ksefInvoice.delivery_date,
+      rawHint: ksefInvoice.target_site_hint,
+    });
+    const hasCurrentMonthWz = Boolean(
+      sanitizedVendorNip &&
+        billingMonth &&
+        deliveries.some(d => {
+          const dNip = (d.parties?.vendor?.nip || '').replace(/\D/g, '');
+          if (dNip !== sanitizedVendorNip) return false;
+          const dDate = d.metadata?.document_date || d.metadata?.created_at;
+          return getYearMonth(dDate) === billingMonth;
+        })
+    );
 
-    // 1. Pobierz wszystkie WZ dostawcy w oknie (wg daty dokumentu lub created_at), włączając częściowo rozliczone i z izolacją budów
+    // 1. Pobierz wszystkie WZ dostawcy w oknie (twarda walidacja NIP + izolacja budów + filtr referencedWzNumbers!)
     const vendorDeliveries = deliveries
       .filter(d => {
         const dNip = (d.parties?.vendor?.nip || '').replace(/\D/g, '');
-        const isSameVendor = !sanitizedVendorNip || dNip === sanitizedVendorNip;
+        const isSameVendor = Boolean(sanitizedVendorNip && dNip && dNip === sanitizedVendorNip);
+        if (!isSameVendor) return false;
+
+        // KRYTYCZNY BUG FIX: Gdy faktura posiada referenced_wz_numbers, Tryb 2 NIE MOŻE dobierać obcych WZ spoza tej listy!
+        if (referencedWzNumbers.length > 0) {
+          return referencedWzNumbers.some(wzNo => doesDeliveryMatchWzNumber(d, wzNo));
+        }
+
         const dDate = d.metadata?.document_date || d.metadata?.created_at;
-        const inWindow = isWithinDateWindow(dDate, ksefInvoice.invoice_date, dateWindowDays);
-        const siteCompat = isDeliveryCompatibleWithInvoiceSite(d, ksefInvoice.target_site_hint, ksefInvoice.site_candidate_ids).compatible;
-        return isSameVendor && inWindow && siteCompat;
+        const monthCheck = isDeliveryInInvoiceMonthAndDirection({
+          deliveryDateIso: dDate,
+          invoiceDateIso: ksefInvoice.invoice_date,
+          invoiceDeliveryDateIso: ksefInvoice.delivery_date,
+          billingMonth,
+          hasCurrentMonthWz,
+          maxDays: dateWindowDays,
+        });
+        if (!monthCheck.eligible) return false;
+
+        const siteCompat = isDeliveryCompatibleWithInvoiceSite(
+          d,
+          ksefInvoice.target_site_hint,
+          ksefInvoice.site_candidate_ids
+        ).compatible;
+        return siteCompat;
       })
       .sort((a, b) => {
         // Priorytet 1: zgodność budowy jeśli faktura ma target_site_hint
@@ -1085,7 +1443,16 @@ export class KSeFReconciler {
     let unmatchedItemsCount = 0;
     const balanceRows: NonNullable<KSeFMatchResult['vendor_balance_snapshot']> = [];
 
-    for (const kItem of ksefInvoice.items) {
+    // E7: Wydzielenie rabatów i upustów w Trybie 2
+    const regularTier2Items = ksefInvoice.items.filter(item => {
+      const isDiscountLine =
+        item.quantity < 0 ||
+        item.total_net < 0 ||
+        /\b(RABAT|UPUST|BONIFIKATA|SKONTO)\b/i.test(item.name || '');
+      return !(isDiscountLine && (item.total_net <= 0 || item.quantity < 0));
+    });
+
+    for (const kItem of regularTier2Items) {
       const matchedDeliveries: KSeFMatchedDeliveryRef[] = [];
       let accumulatedQty = 0;
       let weightedPriceSum = 0;
@@ -1361,10 +1728,12 @@ export class KSeFReconciler {
 
       let status: 'AUTO_APPROVED' | 'PARTIAL_MATCH' | 'HITL_PRICE_ALERT' = 'AUTO_APPROVED';
       let alertReason: string;
-      if (worstVariancePct > maxVariance || overallVariance.variancePct > maxVariance) {
+      const effectiveWorst = autoDiscounts ? worstVariancePct : Math.abs(worstVariancePct);
+      const effectiveOverall = autoDiscounts ? overallVariance.variancePct : Math.abs(overallVariance.variancePct);
+      if (effectiveWorst > maxVariance || effectiveOverall > maxVariance) {
         status = 'HITL_PRICE_ALERT';
         hasPriceAlert = true;
-        alertReason = `🚨 Tryb 2: Przekroczono tolerancję ceny (+${overallVariance.variancePct}% > ${maxVariance}%).`;
+        alertReason = `🚨 Tryb 2: Przekroczono tolerancję ceny (${overallVariance.variancePct > 0 ? '+' : ''}${overallVariance.variancePct}% > ${maxVariance}%).`;
       } else if (missingQty > 0.01) {
         status = 'PARTIAL_MATCH';
         hasPartial = true;
@@ -1481,54 +1850,97 @@ export class KSeFReconciler {
   }
 
   /**
-   * Szuka meldunku kierowcy typu „kupiłem w punkcie A na budowę X, faktura na KSeF”
+   * Rozlicza fakturę korygującą (D4, D5):
+   * - częściowa korekta ujemna -> wylicza korektę netto
+   * - pełne wyzerowanie -> zwraca listę WZ do przywrócenia do stanu OPEN
    */
-  private static findMatchingDriverNote(
+  static reconcileCorrectionInvoice(params: {
+    correctionInvoice: KSeFInvoiceInput;
+    originalInvoice?: KSeFMatchResult | null;
+  }): {
+    is_full_reversal: boolean;
+    delta_net: number;
+    corrected_invoice_number: string | null;
+    wz_ids_to_restore: string[];
+    alerts: NonNullable<KSeFMatchResult['alerts']>;
+  } {
+    const { correctionInvoice, originalInvoice } = params;
+    const deltaNet = DeterministicMathEngine.roundCurrency(correctionInvoice.total_net);
+    const origNet = originalInvoice ? Number(originalInvoice.total_net_ksef || 0) : 0;
+    const isFullReversal =
+      Boolean(originalInvoice && origNet > 0 && Math.abs(origNet + deltaNet) <= 0.05) ||
+      (correctionInvoice.items || []).every(it => it.quantity <= 0 && it.total_net <= 0);
+
+    const wzIds = new Set<string>();
+    if (isFullReversal && originalInvoice) {
+      for (const m of originalInvoice.item_matches || []) {
+        for (const ref of m.matched_deliveries || []) {
+          if (ref.reconciliation_id) wzIds.add(ref.reconciliation_id);
+        }
+      }
+    }
+
+    const alerts: NonNullable<KSeFMatchResult['alerts']> = [
+      {
+        code: isFullReversal ? 'CORRECTION_FULL_REVERSAL' : 'CORRECTION_PARTIAL_ADJUSTMENT',
+        severity: 'MEDIUM',
+        message: isFullReversal
+          ? `Pełna korekta zerująca do faktury ${correctionInvoice.corrected_invoice_number || originalInvoice?.invoice_number || '?'}. WZ przywrócone do stanu otwartego.`
+          : `Częściowa faktura korygująca (${deltaNet.toFixed(2)} zł netto) do faktury ${correctionInvoice.corrected_invoice_number || originalInvoice?.invoice_number || '?'}.`,
+      },
+    ];
+
+    return {
+      is_full_reversal: isFullReversal,
+      delta_net: deltaNet,
+      corrected_invoice_number: correctionInvoice.corrected_invoice_number || originalInvoice?.invoice_number || null,
+      wz_ids_to_restore: Array.from(wzIds),
+      alerts,
+    };
+  }
+
+  /**
+   * Szuka meldunku kierowcy typu „kupiłem w punkcie A na budowę X, faktura na KSeF”
+   * z pełną diagnostyką B3, B8-B10, B14-B17, B20-B21.
+   */
+  private static findMatchingDriverNoteDetailed(
     invoice: KSeFInvoiceInput,
     driverNotes: DriverNoteCandidate[],
     dateWindowDays: number
-  ): DriverNoteCandidate | null {
-    if (!driverNotes || driverNotes.length === 0) return null;
+  ): {
+    note: DriverNoteCandidate | null;
+    alerts: NonNullable<KSeFMatchResult['alerts']>;
+    requiresHitl: boolean;
+  } {
+    const alerts: NonNullable<KSeFMatchResult['alerts']> = [];
+    if (!driverNotes || driverNotes.length === 0) {
+      return { note: null, alerts, requiresHitl: false };
+    }
     const invoiceNip = (invoice.vendor_nip || '').replace(/\D/g, '');
     const invCandidateIds = (invoice.site_candidate_ids || []).filter(Boolean);
     const invSiteHintCanon = canonicalizeTextForMatch(invoice.target_site_hint || '');
 
-    let bestNote: DriverNoteCandidate | null = null;
-    let bestScore = -1;
+    const scoredCandidates: Array<{ note: DriverNoteCandidate; score: number }> = [];
+    let siteMismatchFound: DriverNoteCandidate | null = null;
+    let modeMismatchFound: DriverNoteCandidate | null = null;
 
     for (const note of driverNotes) {
-      const isDirectKsef =
-        note.purchase_mode === 'DIRECT_KSEF' ||
-        note.wz_ref === 'DIRECT_KSEF' ||
-        /ksef|na\s+faktur/i.test(note.raw_text || '');
-      if (!isDirectKsef) continue;
-
-      const noteDate = note.event_date || note.created_at_iso?.slice(0, 10);
-      const inInvoiceWindow = isCalendarDateInWindow(noteDate, invoice.invoice_date, dateWindowDays);
-      const inDeliveryWindow = invoice.delivery_date
-        ? isCalendarDateInWindow(noteDate, invoice.delivery_date, dateWindowDays)
-        : false;
-      if (!inInvoiceWindow && !inDeliveryWindow) continue;
-
-      // Izolacja budów: jeśli zarówno faktura jak i nagranie mają przypisaną budowę i są rozłączne, nie łączymy
-      if (note.site_id && invCandidateIds.length > 0 && !invCandidateIds.includes(note.site_id)) {
+      // B14: Wyklucz meldunki już powiązane z inną fakturą
+      if (note.matched_document_no && note.matched_document_no !== invoice.invoice_number) {
         continue;
       }
-      if (
-        invSiteHintCanon &&
-        invSiteHintCanon !== 'NIE PRZYPISANO' &&
-        note.site_hint &&
-        invCandidateIds.length === 0
-      ) {
-        const noteSiteCanon = canonicalizeTextForMatch(note.site_hint);
-        if (
-          noteSiteCanon &&
-          !invSiteHintCanon.includes(noteSiteCanon) &&
-          !noteSiteCanon.includes(invSiteHintCanon)
-        ) {
-          continue;
-        }
-      }
+
+      const noteDate = note.event_date || note.created_at_iso?.slice(0, 10);
+      // B3: Okno dni roboczych (mostek weekendowy piątek -> poniedziałek)
+      const inInvoiceWindow = isCalendarDateInWindow(noteDate, invoice.invoice_date, dateWindowDays, {
+        allowWeekendBridge: true,
+      });
+      const inDeliveryWindow = invoice.delivery_date
+        ? isCalendarDateInWindow(noteDate, invoice.delivery_date, dateWindowDays, {
+            allowWeekendBridge: true,
+          })
+        : false;
+      if (!inInvoiceWindow && !inDeliveryWindow) continue;
 
       const noteNip = (note.vendor_nip_hint || '').replace(/\D/g, '');
       if (noteNip && invoiceNip && noteNip !== invoiceNip) {
@@ -1543,6 +1955,41 @@ export class KSeFReconciler {
         invoice.items.some(ii => isDriverItemApproxMatching(ii.name, ni.name))
       );
 
+      const isDirectKsef =
+        note.purchase_mode === 'DIRECT_KSEF' ||
+        note.wz_ref === 'DIRECT_KSEF' ||
+        /ksef|na\s+faktur/i.test(note.raw_text || '');
+
+      if (!isDirectKsef) {
+        // B20/B21: Kierowca wybrał WZ_PENDING/WZ_DELIVERY, a przyszła faktura bezpośrednia bez WZ
+        if (vendorMatches && (itemMatches || note.wz_ref === 'WZ_PENDING')) {
+          modeMismatchFound = note;
+        }
+        continue;
+      }
+
+      // Izolacja budów + B17 (DRIVER_NOTE_SITE_MISMATCH)
+      if (note.site_id && invCandidateIds.length > 0 && !invCandidateIds.includes(note.site_id)) {
+        if (vendorMatches) siteMismatchFound = note;
+        continue;
+      }
+      if (
+        invSiteHintCanon &&
+        invSiteHintCanon !== 'NIE PRZYPISANO' &&
+        note.site_hint &&
+        invCandidateIds.length === 0
+      ) {
+        const noteSiteCanon = canonicalizeTextForMatch(note.site_hint);
+        if (
+          noteSiteCanon &&
+          !invSiteHintCanon.includes(noteSiteCanon) &&
+          !noteSiteCanon.includes(invSiteHintCanon)
+        ) {
+          if (vendorMatches) siteMismatchFound = note;
+          continue;
+        }
+      }
+
       if (vendorMatches || itemMatches) {
         const minDayDiff = Math.min(
           calendarDateDiffDays(noteDate, invoice.invoice_date),
@@ -1556,13 +2003,89 @@ export class KSeFReconciler {
           siteExactBonus -
           minDayDiff * 5;
 
-        if (score > bestScore) {
-          bestScore = score;
-          bestNote = note;
-        }
+        scoredCandidates.push({ note, score });
       }
     }
 
-    return bestNote;
+    if (scoredCandidates.length === 0) {
+      if (siteMismatchFound) {
+        alerts.push({
+          code: 'DRIVER_NOTE_SITE_MISMATCH',
+          severity: 'MEDIUM',
+          message: `Znaleziono meldunek kierowcy od tego dostawcy, ale na inną budowę ("${siteMismatchFound.site_hint || siteMismatchFound.site_id}").`,
+        });
+      }
+      if (modeMismatchFound) {
+        alerts.push({
+          code: 'DRIVER_MODE_MISMATCH_DETECTED',
+          severity: 'MEDIUM',
+          message: `Kierowca oznaczył zakup jako WZ (${modeMismatchFound.wz_ref || 'WZ_DELIVERY'}), a wpłynęła faktura bez WZ. Wymagana decyzja Biura.`,
+        });
+      }
+      return { note: null, alerts, requiresHitl: Boolean(siteMismatchFound || modeMismatchFound) };
+    }
+
+    scoredCandidates.sort((a, b) => b.score - a.score);
+    const best = scoredCandidates[0];
+
+    // B15: Dwa bliźniacze meldunki dwóch kierowców na 1 fakturę -> AMBIGUOUS (pytaj człowieka)
+    if (
+      scoredCandidates.length >= 2 &&
+      scoredCandidates[1].score === best.score &&
+      scoredCandidates[1].note.id !== best.note.id
+    ) {
+      alerts.push({
+        code: 'AUTO_MATCH_BLOCKED_AMBIGUOUS',
+        severity: 'HIGH',
+        message: `Dwa równorzędne meldunki kierowców (${best.note.driver_name || 'Kierowca 1'} i ${scoredCandidates[1].note.driver_name || 'Kierowca 2'}) pasują do faktury ${invoice.invoice_number}. Wymagany wybór człowieka.`,
+      });
+      return { note: null, alerts, requiresHitl: true };
+    }
+
+    // B8, B9, B10: Walidacja ilości, liczby pozycji i ogólności bez zrywania pewnego dopasowania
+    const matchedNote = best.note;
+    if (
+      typeof matchedNote.declared_line_count === 'number' &&
+      matchedNote.declared_line_count > 0 &&
+      matchedNote.declared_line_count !== invoice.items.length
+    ) {
+      alerts.push({
+        code: 'DRIVER_NOTE_LINE_COUNT_MISMATCH',
+        severity: 'INFO',
+        message: `Meldunek deklaruje ${matchedNote.declared_line_count} pozycji, a faktura zawiera ${invoice.items.length}.`,
+      });
+    }
+
+    for (const ni of matchedNote.items || []) {
+      const matchingInvItems = invoice.items.filter(ii => isDriverItemApproxMatching(ii.name, ni.name));
+      if (matchingInvItems.length > 1) {
+        alerts.push({
+          code: 'DRIVER_NOTE_GENERIC_MATCH',
+          severity: 'INFO',
+          message: `Ogólny opis "${ni.name}" w meldunku odpowiada ${matchingInvItems.length} pozycjom na fakturze.`,
+        });
+      } else if (
+        matchingInvItems.length === 1 &&
+        typeof ni.quantity === 'number' &&
+        ni.quantity > 0 &&
+        Math.abs(matchingInvItems[0].quantity - ni.quantity) > 0.01
+      ) {
+        alerts.push({
+          code: 'DRIVER_NOTE_QUANTITY_MISMATCH',
+          severity: 'MEDIUM',
+          message: `Rozbieżność ilości dla "${ni.name}": meldunek ${ni.quantity} vs faktura ${matchingInvItems[0].quantity}.`,
+        });
+      }
+    }
+
+    return { note: matchedNote, alerts, requiresHitl: false };
+  }
+
+  private static findMatchingDriverNote(
+    invoice: KSeFInvoiceInput,
+    driverNotes: DriverNoteCandidate[],
+    dateWindowDays: number
+  ): DriverNoteCandidate | null {
+    return this.findMatchingDriverNoteDetailed(invoice, driverNotes, dateWindowDays).note;
   }
 }

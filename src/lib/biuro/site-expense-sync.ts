@@ -7,6 +7,11 @@ import { adminDb } from '@/lib/firebase/admin';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 import { generateBatchEmbeddings } from '@/lib/biuro/normalization/item-embedding.service';
 import type { SiteExpenseSourceFile, SiteExpenseSourceType } from '@/types/biuro/siteExpense.types';
+import { getTodayWarsaw } from '@/lib/biuro/date-utils';
+import { parsePolishCurrencyAmount } from '@/lib/biuro/site-cost-ledger';
+import { recordBlackboxEvent } from '@/lib/biuro/blackbox-ledger';
+
+export { parsePolishCurrencyAmount };
 
 const ai = new GoogleGenAI({
   vertexai: true,
@@ -89,6 +94,15 @@ export interface CreatePendingSiteExpenseParams {
   linkedDocNo?: string | null;
   linkedNoteId?: string | null;
   vendorName?: string | null;
+  vendorNip?: string | null;
+  hasBuyerNipPesam?: boolean;
+  isRefund?: boolean;
+  amountNeedsConfirmation?: boolean;
+  imageHash?: string | null;
+  vehicleId?: string | null;
+  vehicleLabel?: string | null;
+  receiptAlert?: string | null;
+  postCloseAdjustment?: boolean;
   sourceFile?: SiteExpenseSourceFile | null;
   itemsPreview?: Array<{ name: string; quantity?: number; unit?: string; total_net?: number | null }>;
   reportedByName?: string;
@@ -96,17 +110,20 @@ export interface CreatePendingSiteExpenseParams {
 }
 
 export async function createPendingSiteExpense(params: CreatePendingSiteExpenseParams): Promise<string> {
+  const parsedRaw = typeof params.amount === 'number' ? params.amount : parsePolishCurrencyAmount(params.amount);
   const numericAmount =
-    typeof params.amount === 'number' && Number.isFinite(params.amount) && params.amount > 0
-      ? Math.round(params.amount * 100) / 100
+    Number.isFinite(parsedRaw) && parsedRaw !== 0
+      ? Math.round(parsedRaw * 100) / 100
       : 0;
 
+  const isRefund = Boolean(params.isRefund || numericAmount < 0);
   const awaiting =
-    params.awaitingAmount !== undefined ? params.awaitingAmount : numericAmount <= 0;
+    params.awaitingAmount !== undefined ? params.awaitingAmount : numericAmount === 0;
 
   const noteTextForEmb = [params.title, params.notes].filter(Boolean).join(' — ').trim();
   const noteEmbMap = noteTextForEmb ? await generateBatchEmbeddings([noteTextForEmb]) : null;
   const noteEmbedding = noteEmbMap?.get(noteTextForEmb);
+  const effectiveDate = params.date || getTodayWarsaw();
 
   const docRef = await adminDb.collection('site_expenses').add({
     siteId: params.siteId,
@@ -115,7 +132,9 @@ export async function createPendingSiteExpense(params: CreatePendingSiteExpenseP
     category: params.category || 'NAPRAWA',
     amount: numericAmount,
     awaiting_amount: awaiting,
-    date: params.date || new Date().toISOString().slice(0, 10),
+    is_refund: isRefund,
+    ...(params.amountNeedsConfirmation ? { amount_needs_confirmation: true } : {}),
+    date: effectiveDate,
     notes: (params.notes || '').trim(),
     ...(noteEmbedding ? { note_embedding: noteEmbedding } : {}),
     approval_status: 'PENDING_CONSERVATOR',
@@ -125,11 +144,37 @@ export async function createPendingSiteExpense(params: CreatePendingSiteExpenseP
     linked_doc_no: params.linkedDocNo ?? null,
     linked_note_id: params.linkedNoteId ?? null,
     vendor_name: params.vendorName ?? null,
+    ...(params.vendorNip ? { vendor_nip: params.vendorNip } : {}),
+    ...(params.hasBuyerNipPesam ? { has_buyer_nip_pesam: true } : {}),
+    ...(params.imageHash ? { image_hash: params.imageHash } : {}),
+    ...(params.vehicleId ? { vehicle_id: params.vehicleId } : {}),
+    ...(params.vehicleLabel ? { vehicle_label: params.vehicleLabel } : {}),
+    ...(params.receiptAlert ? { receipt_alert: params.receiptAlert } : {}),
+    ...(params.postCloseAdjustment ? { post_close_adjustment: true } : {}),
     source_file: params.sourceFile ?? null,
     items_preview: params.itemsPreview ?? [],
     reportedByUid: params.reportedByUid || 'DRIVER_APP',
     reportedByName: params.reportedByName || 'Kierowca',
     createdAt: new Date().toISOString(),
+  });
+
+  void recordBlackboxEvent({
+    document_date: effectiveDate,
+    actor: 'DRIVER',
+    event_type: 'RECEIPT_CREATED',
+    entity: {
+      kind: 'SITE_EXPENSE',
+      id: docRef.id,
+      number: params.linkedDocNo ?? null,
+      site_id: params.siteId,
+      vendor_nip: params.vendorNip ?? null,
+    },
+    reason_code: params.receiptAlert || params.sourceType,
+    after_snapshot: {
+      amount: numericAmount,
+      is_refund: isRefund,
+      category: params.category || 'NAPRAWA',
+    },
   });
 
   return docRef.id;
@@ -140,13 +185,15 @@ export async function syncLinkedSiteExpensesAmount(opts: {
   linkedDocNos?: string[];
   linkedNoteIds?: string[];
   amount: number;
+  amountByDocId?: Record<string, number>;
+  amountByDocNo?: Record<string, number>;
   invoiceNo?: string;
 }): Promise<number> {
-  const { linkedDocIds = [], linkedDocNos = [], linkedNoteIds = [], amount } = opts;
+  const { linkedDocIds = [], linkedDocNos = [], linkedNoteIds = [], amount, amountByDocId, amountByDocNo } = opts;
   if (!Number.isFinite(amount) || amount <= 0) return 0;
 
-  const roundedAmount = Math.round(amount * 100) / 100;
-  const matchedRefs = new Map<string, FirebaseFirestore.DocumentReference>();
+  const roundedFallbackAmount = Math.round(amount * 100) / 100;
+  const matchedRefs = new Map<string, { ref: FirebaseFirestore.DocumentReference; targetAmount: number }>();
 
   const collect = async (field: 'linked_doc_id' | 'linked_doc_no' | 'linked_note_id', values: string[]) => {
     const cleanValues = Array.from(new Set(values.map(v => v?.trim()).filter(Boolean)));
@@ -156,7 +203,14 @@ export async function syncLinkedSiteExpensesAmount(opts: {
         for (const doc of snap.docs) {
           const data = doc.data();
           if (data.awaiting_amount || !data.amount || data.amount === 0) {
-            matchedRefs.set(doc.id, doc.ref);
+            const perDocAmount =
+              (data.linked_doc_id && amountByDocId?.[data.linked_doc_id]) ||
+              (data.linked_doc_no && amountByDocNo?.[data.linked_doc_no]) ||
+              roundedFallbackAmount;
+            matchedRefs.set(doc.id, {
+              ref: doc.ref,
+              targetAmount: Math.round(perDocAmount * 100) / 100,
+            });
           }
         }
       } catch {
@@ -172,9 +226,9 @@ export async function syncLinkedSiteExpensesAmount(opts: {
   ]);
 
   let updated = 0;
-  for (const ref of matchedRefs.values()) {
+  for (const { ref, targetAmount } of matchedRefs.values()) {
     await ref.update({
-      amount: roundedAmount,
+      amount: targetAmount,
       awaiting_amount: false,
       amount_synced_at: new Date().toISOString(),
       ...(opts.invoiceNo ? { amount_synced_from_invoice: opts.invoiceNo } : {}),

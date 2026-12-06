@@ -5,6 +5,7 @@
 import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
+import { recordBlackboxEvent } from '@/lib/biuro/blackbox-ledger';
 
 export const runtime = 'nodejs';
 
@@ -119,8 +120,31 @@ export async function PATCH(req: Request) {
       updates.rejectedReason = (rejectedReason || '').trim() || null;
     }
 
+    const prevData = snap.data() as Partial<SiteExpenseRecord>;
     await ref.update(updates);
     const updatedSnap = await ref.get();
+
+    if (action === 'APPROVE' || action === 'REJECT' || action === 'UPDATE') {
+      void recordBlackboxEvent({
+        document_date: prevData.date || nowIso,
+        actor: action === 'UPDATE' ? 'BIURO' : 'CONSERVATOR',
+        event_type:
+          action === 'APPROVE'
+            ? 'CONSERVATOR_APPROVED'
+            : action === 'REJECT'
+            ? 'CONSERVATOR_REJECTED'
+            : 'HUMAN_OVERRIDE',
+        entity: {
+          kind: 'SITE_EXPENSE',
+          id,
+          number: prevData.linked_doc_no ?? id,
+          site_id: prevData.siteId ?? null,
+        },
+        reason_code: action,
+        before_snapshot: { approval_status: prevData.approval_status, amount: prevData.amount },
+        after_snapshot: updates,
+      });
+    }
 
     return NextResponse.json({
       success: true,

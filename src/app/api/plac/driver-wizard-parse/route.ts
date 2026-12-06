@@ -7,6 +7,7 @@ import { NextResponse } from 'next/server';
 import { GoogleGenAI, Type } from '@google/genai';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 import { matchSiteFromHint } from '@/lib/biuro/site-matcher';
+import { getTodayWarsaw, resolveRelativePolishDate } from '@/lib/biuro/date-utils';
 
 const ai = new GoogleGenAI({
   vertexai: true,
@@ -334,6 +335,8 @@ Zwróć JSON:
         : [];
 
     const transcript = (parsed.transcript || text || '').trim();
+    const resolvedEventDate =
+      resolveRelativePolishDate(transcript, getTodayWarsaw()) || getTodayWarsaw();
 
     // Deterministyczna lista braków
     const missingFields: MissingField[] = [];
@@ -371,6 +374,7 @@ Zwróć JSON:
       missing_fields: missingFields,
       is_repair_expense: isRepairExpense,
       purpose_note: purposeNote,
+      resolved_event_date: resolvedEventDate,
     });
   } catch (error: any) {
     console.error('[driver-wizard-parse] Błąd:', error);

@@ -25,6 +25,17 @@ const OCR_WORD_CORRECTIONS: Array<[RegExp, string]> = [
   [/\bLACZNIK\b/gi, 'ŁĄCZNIK'],
   [/\bZASLEPK([AI])\b/gi, 'ZAŚLEPK$1'],
   [/\bUSZCZELK([AI])\b/gi, 'USZCZELK$1'],
+  // E9: Typowe pomyłki OCR rn -> m (bez psucia poprawnych słów jak CZARNY, ZIARNO)
+  [/\bTA[SŚ]RNA\b/gi, 'TAŚMA'],
+  [/\bKLARNKA\b/gi, 'KLAMKA'],
+  [/\bALURNINIUM\b/gi, 'ALUMINIUM'],
+  [/\bCERNENT([A-Z]*)\b/gi, 'CEMENT$1'],
+  [/\bSYSTERN([A-Z]*)\b/gi, 'SYSTEM$1'],
+  [/\bELERNENT([A-Z]*)\b/gi, 'ELEMENT$1'],
+  [/\bFRARNUG([AI])\b/gi, 'FRAMUG$1'],
+  [/\bRNONT([A-Z]*)\b/gi, 'MONT$1'],
+  [/\bRNETR([A-Z]*)\b/gi, 'METR$1'],
+  [/\bRNALOW([A-Z]*)\b/gi, 'MALOW$1'],
 ];
 
 /**
@@ -143,6 +154,11 @@ export function applyDeterministicNameCorrection(
           }
           let bestWord: string | null = null;
           let bestDist = 2;
+          // E9: Jeśli zamiana rn -> m daje dokładnie znane słowo ze słownika dostawcy, preferuj ją
+          const rnToM = cleanTok.replace(/RN/g, 'M');
+          if (rnToM !== cleanTok && knownWordMap.has(rnToM)) {
+            return knownWordMap.get(rnToM)!;
+          }
           for (const kw of knownKeys) {
             if (Math.abs(kw.length - cleanTok.length) > 1) continue;
             const d = levenshtein(cleanTok, kw);

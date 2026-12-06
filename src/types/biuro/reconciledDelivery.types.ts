@@ -76,6 +76,8 @@ export interface ReconciledItem {
   conversion: ItemConversionMetadata;
   requires_hitl_approval?: boolean;
   hitl_note?: string;
+  billed_quantity?: number;
+  remaining_quantity?: number;
   billed_raw_qty?: number;
   billed_norm_qty?: number;
   invoice_allocations?: InvoiceItemAllocation[];
@@ -131,6 +133,13 @@ export interface ReconciledDelivery {
     site_resolution_source?: 'DOCUMENT' | 'DRIVER_VOICE_ANCHOR' | 'INVOICE_SETTLED' | 'MANUAL';
     site_match_confidence?: number; // 0–100
     site_match_method?: string;
+    site_conflict?: {
+      driver_site_id: string;
+      driver_site_name: string;
+      doc_site_id: string;
+      doc_site_name: string;
+      doc_raw_hint?: string | null;
+    } | null;
   };
   manager_signature?: {
     is_signed: boolean;
@@ -180,6 +189,28 @@ export interface KSeFMatchResult {
   }>;
   total_net_ksef: number;
   total_net_wz_matched: number;
+  invoice_discounts_net?: number;
+  buyer_nip?: string | null;
+  delivery_date?: string | null;
+  billing_month?: string | null;
+  is_correction?: boolean;
+  corrected_invoice_number?: string | null;
+  post_close_adjustment?: boolean;
+  requires_hitl_review?: boolean;
+  site_conflict?: {
+    invoice_site_id?: string | null;
+    invoice_site_name?: string | null;
+    wz_number?: string;
+    wz_site_id?: string | null;
+    wz_site_name?: string | null;
+  } | null;
+  alerts?: Array<{
+    code: string;
+    message: string;
+    severity?: 'HIGH' | 'MEDIUM' | 'INFO';
+    wz_number?: string;
+    site_id?: string;
+  }>;
   overall_status:
     | 'FULLY_MATCHED'
     | 'PARTIAL_MATCH'

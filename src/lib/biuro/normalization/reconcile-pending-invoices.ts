@@ -188,6 +188,14 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
     .filter(d => {
       const data = d.data() as KSeFMatchResult;
       const status = data.overall_status;
+      // B22: Potwierdzona faktura bezpośrednia (DIRECT_INVOICE_*) bez budowy NIE wraca do automatycznego parowania z WZ
+      const isDirectConfirmed =
+        status === 'DIRECT_INVOICE_VOICE_CONFIRMED' ||
+        status === 'DIRECT_INVOICE_APPROVED' ||
+        data.billing_bucket === 'DIRECT_NO_WZ';
+      if (isDirectConfirmed) {
+        return false;
+      }
       const hasUnmatchedItems = (data.item_matches || []).some(
         m => m.status === 'UNMATCHED' || m.status === 'PARTIAL_MATCH' || m.status === 'UNIT_MISMATCH'
       );

@@ -177,6 +177,7 @@ export function matchSiteFromHint(
     score: number;
     hadStemOrPrefix: boolean;
     hadFuzzyTypo: boolean;
+    matchedTokensCount?: number;
   }> = [];
 
   for (const site of sites) {
@@ -274,6 +275,7 @@ export function matchSiteFromHint(
       score,
       hadStemOrPrefix,
       hadFuzzyTypo,
+      matchedTokensCount: matchedHintTokens,
     });
   }
 
@@ -296,6 +298,26 @@ export function matchSiteFromHint(
 
   const topScore = scored[0].score;
   const tiedTop = scored.filter(s => s.score === topScore);
+
+  // A12: Jeśli dopisek zawiera separator dwóch budów (np. "Ryglice/Tuchów", "Ryglice + Tuchów")
+  // i co najmniej 2 różne budowy pasują do różnych części dopisku, nie zgaduj pierwszej — oznacz jako AMBIGUOUS.
+  const hasMultiSiteSeparator = /[\/+,]|\s+(?:i|oraz)\s+/i.test(trimmedHint);
+  if (hasMultiSiteSeparator && scored.length >= 2) {
+    const strongCandidates = scored.filter(
+      s => s.score >= 14 && (s.matchedTokensCount || 0) < hintTokens.length
+    );
+    if (strongCandidates.length >= 2) {
+      return {
+        status: 'AMBIGUOUS',
+        matchedSiteId: null,
+        matchedSiteName: trimmedHint,
+        rawSiteHint: trimmedHint,
+        candidates: strongCandidates.map(s => s.candidate),
+        confidence: 45,
+        match_method: 'AMBIGUOUS',
+      };
+    }
+  }
 
   if (tiedTop.length === 1) {
     const top = tiedTop[0];

@@ -24,9 +24,12 @@ export interface VisionOptions {
 const SINGLE_DOC_SCHEMA = {
   type: Type.OBJECT,
   properties: {
-    document_type: { type: Type.STRING, description: 'WZ, FAKTURA, NOTATKA_KIEROWCY lub NIEZNANY' },
+    document_type: { type: Type.STRING, description: 'WZ, FAKTURA, FAKTURA_KORYGUJACA, NOTATKA_KIEROWCY lub NIEZNANY' },
     document_number: { type: Type.STRING, description: 'Numer dokumentu (pusty string jeśli to strona kontynuacji bez numeru lub sama strona z kodem QR)' },
-    issue_date: { type: Type.STRING, description: 'YYYY-MM-DD' },
+    issue_date: { type: Type.STRING, description: 'YYYY-MM-DD (data wystawienia)' },
+    delivery_date: { type: Type.STRING, description: 'YYYY-MM-DD (data dostawy/sprzedaży P_6 jeśli widnieje)' },
+    is_correction: { type: Type.BOOLEAN, description: 'true jeśli faktura korygująca' },
+    corrected_invoice_number: { type: Type.STRING, description: 'Numer korygowanej faktury (jeśli korekta)' },
     is_continuation: {
       type: Type.BOOLEAN,
       description: 'true jeśli strona nie zaczyna nowego dokumentu (brak własnego nagłówka i numeru nowego dokumentu), lecz jest dalszą częścią tabeli pozycji, podsumowaniem Razem, podpisami lub stroną techniczną (np. QR) z poprzedniej strony',
@@ -108,6 +111,9 @@ function mapRawToCanonical(
       type: (rawJson.document_type || 'WZ') as any,
       number: rawJson.document_number ? String(rawJson.document_number).trim() || null : null,
       issue_date: rawJson.issue_date || null,
+      delivery_date: rawJson.delivery_date ? String(rawJson.delivery_date).trim() || null : null,
+      is_correction: Boolean(rawJson.is_correction || rawJson.document_type === 'FAKTURA_KORYGUJACA'),
+      corrected_invoice_number: rawJson.corrected_invoice_number ? String(rawJson.corrected_invoice_number).trim() || null : null,
       is_continuation: Boolean(rawJson.is_continuation),
       seller: {
         name: rawJson.seller?.name ? String(rawJson.seller.name).trim() || null : null,

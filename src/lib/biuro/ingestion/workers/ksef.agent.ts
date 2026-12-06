@@ -35,6 +35,9 @@ export class KsefWorkerAgent {
               type: json.document.type || 'WZ',
               number: json.document.number || fileName,
               issue_date: json.document.issue_date || null,
+              delivery_date: json.document.delivery_date || null,
+              is_correction: Boolean(json.document.is_correction || json.document.type === 'FAKTURA_KORYGUJACA'),
+              corrected_invoice_number: json.document.corrected_invoice_number || null,
               seller: {
                 name: json.document.seller?.name || null,
                 nip: json.document.seller?.nip?.replace(/\D/g, '') || null
@@ -43,7 +46,12 @@ export class KsefWorkerAgent {
                 name: json.document.buyer?.name || null,
                 nip: json.document.buyer?.nip?.replace(/\D/g, '') || null
               },
-              target_site_hint: json.document.target_site_hint || null
+              target_site_hint: json.document.target_site_hint || null,
+              ksef_id: json.document.ksef_id || null,
+              referenced_wz_numbers: Array.isArray(json.document.referenced_wz_numbers)
+                ? json.document.referenced_wz_numbers.map((s: any) => String(s).trim()).filter(Boolean)
+                : [],
+              invoice_category: json.document.invoice_category || undefined
             },
             items: (json.items || []).map((it: any, index: number) => ({
               lp: it.lp || index + 1,
@@ -128,9 +136,16 @@ export class KsefWorkerAgent {
         execution_time_ms: executionTimeMs
       },
       document: {
-        type: 'FAKTURA',
+        type: (String(fa.RodzajFaktury || '').toUpperCase().startsWith('KOR') ? 'FAKTURA_KORYGUJACA' : 'FAKTURA') as any,
         number: fa.P_2 ? String(fa.P_2) : fileName,
         issue_date: fa.P_1 ? String(fa.P_1).slice(0, 10) : null,
+        delivery_date: fa.P_6 ? String(fa.P_6).slice(0, 10) : null,
+        is_correction: String(fa.RodzajFaktury || '').toUpperCase().startsWith('KOR') || Boolean(fa.DaneFaKorygowanej?.NrFaKorygowanej),
+        corrected_invoice_number: fa.DaneFaKorygowanej?.NrFaKorygowanej
+          ? String(fa.DaneFaKorygowanej.NrFaKorygowanej).trim()
+          : (Array.isArray(fa.DaneFaKorygowanej) && fa.DaneFaKorygowanej[0]?.NrFaKorygowanej
+            ? String(fa.DaneFaKorygowanej[0].NrFaKorygowanej).trim()
+            : null),
         seller: {
           name: podmiot1.PelnaNazwa || podmiot1.NazwaHandlowa || null,
           nip: podmiot1.NIP ? String(podmiot1.NIP).replace(/\D/g, '') : null

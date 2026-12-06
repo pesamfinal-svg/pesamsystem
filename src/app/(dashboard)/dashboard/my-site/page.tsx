@@ -7,6 +7,7 @@ import { db } from "@/lib/firebase/config";
 import { useAuth } from "@/lib/auth/AuthContext";
 import { hasPermission } from "@/lib/auth/permissions";
 import { useRouter, useSearchParams } from "next/navigation";
+import { summarizeSiteExpenses } from "@/lib/biuro/site-cost-ledger";
 
 // --- INTERFEJSY ---
 interface InventoryItem {
@@ -686,9 +687,7 @@ function MySiteHubContent() {
                     </div>
                 );
             case "EXPENSES":
-                const totalExpensesAmount = siteExpenses
-                    .filter((e: any) => !e.approval_status || e.approval_status === "APPROVED")
-                    .reduce((sum, e) => sum + (Number(e.amount) || 0), 0);
+                const totalExpensesAmount = summarizeSiteExpenses(siteExpenses).approvedTotal;
                 return (
                     <div className="bg-white rounded-3xl shadow-sm border border-slate-200 overflow-hidden animate-fade-in space-y-6">
                         <div className="bg-slate-900 text-white p-6 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-4">

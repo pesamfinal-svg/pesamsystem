@@ -7,6 +7,91 @@
 
 import type { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 
+/**
+ * Dzieli numer dokumentu WZ na tokeny alfanumeryczne (rozdzielając separatory oraz granice liter i cyfr).
+ * Przykład: "WZP 1623/2026/D" -> ["WZP", "1623", "2026", "D"]
+ *           "WZP1623-26-D"    -> ["WZP", "1623", "26", "D"]
+ */
+export function tokenizeWzNumber(ref: string | null | undefined): string[] {
+  const upper = (ref || '').toUpperCase().trim();
+  if (!upper) return [];
+  const rawChunks = upper.split(/[^A-Z0-9]+/).filter(Boolean);
+  const tokens: string[] = [];
+  for (const chunk of rawChunks) {
+    const parts = chunk.match(/[A-Z]+|\d+/g);
+    if (parts) {
+      for (const p of parts) tokens.push(p);
+    }
+  }
+  return tokens;
+}
+
+function isWzTokenEqual(tokA: string, tokB: string, allowYearShorthand: boolean): boolean {
+  if (tokA === tokB) return true;
+  const isNumA = /^\d+$/.test(tokA);
+  const isNumB = /^\d+$/.test(tokB);
+  if (isNumA && isNumB) {
+    if (Number(tokA) === Number(tokB)) return true;
+    if (allowYearShorthand) {
+      if (tokA.length === 2 && tokB.length === 4) {
+        const n = Number(tokA);
+        if (n >= 20 && n <= 39 && tokB === `20${tokA}`) return true;
+      }
+      if (tokB.length === 2 && tokA.length === 4) {
+        const n = Number(tokB);
+        if (n >= 20 && n <= 39 && tokA === `20${tokB}`) return true;
+      }
+    }
+    return false;
+  }
+  return false;
+}
+
+/**
+ * Strukturalne porównywanie numerów WZ (bez ślepego .includes()).
+ * Obsługuje warianty zapisu (spacje, myślniki, ukośniki, wielkość liter) oraz skrócony rok /26/ <-> /2026/.
+ * Liczby muszą być dokładnie równe (WZP/162/2026 NIE dopasuje się do WZP/1623/2026).
+ * Opcja allowPrefix=true dopuszcza niepełny prefiks z meldunku głosowego (np. "WZP/1653" -> "WZP/1653/2026/D").
+ */
+export function normalizeAndMatchWzNumber(
+  refA: string | null | undefined,
+  refB: string | null | undefined,
+  options?: { allowPrefix?: boolean }
+): boolean {
+  const tokA = tokenizeWzNumber(refA);
+  const tokB = tokenizeWzNumber(refB);
+  if (tokA.length === 0 || tokB.length === 0) return false;
+
+  if (tokA.length === tokB.length) {
+    let numericSeen = 0;
+    for (let i = 0; i < tokA.length; i++) {
+      const isNum = /^\d+$/.test(tokA[i]) && /^\d+$/.test(tokB[i]);
+      const allowYear = numericSeen > 0;
+      if (!isWzTokenEqual(tokA[i], tokB[i], allowYear)) return false;
+      if (isNum) numericSeen += 1;
+    }
+    return true;
+  }
+
+  if (options?.allowPrefix) {
+    const shorter = tokA.length < tokB.length ? tokA : tokB;
+    const longer = tokA.length < tokB.length ? tokB : tokA;
+    // Prefiks musi mieć co najmniej 2 tokeny i zawierać przynajmniej jedną liczbę
+    const hasNumeric = shorter.some(t => /^\d+$/.test(t));
+    if (shorter.length < 2 || !hasNumeric) return false;
+    let numericSeen = 0;
+    for (let i = 0; i < shorter.length; i++) {
+      const isNum = /^\d+$/.test(shorter[i]) && /^\d+$/.test(longer[i]);
+      const allowYear = numericSeen > 0;
+      if (!isWzTokenEqual(shorter[i], longer[i], allowYear)) return false;
+      if (isNum) numericSeen += 1;
+    }
+    return true;
+  }
+
+  return false;
+}
+
 export function normalizeSearchText(text: string): string {
   return (text || '')
     .toLowerCase()

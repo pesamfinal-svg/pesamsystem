@@ -33,6 +33,9 @@ import {
 } from '@/lib/biuro/normalization/delivery-allocations';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
+import { getTodayWarsaw } from '@/lib/biuro/date-utils';
+import { evaluatePostCloseImpact } from '@/lib/biuro/month-closing';
+import { recordBlackboxEvent } from '@/lib/biuro/blackbox-ledger';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
@@ -171,7 +174,7 @@ async function processCanonicalDocument(
   let reconciledDelivery: ReconciledDelivery | null = null;
   let invoiceReconciliation: KSeFMatchResult | null = null;
 
-  if (payload.document?.type === 'FAKTURA') {
+  if (payload.document?.type === 'FAKTURA' || payload.document?.type === 'FAKTURA_KORYGUJACA') {
     const invStart = performance.now();
     const sanitizedNip = (payload.document.seller?.nip || '').replace(/\D/g, '');
     const sellerUpper = (payload.document.seller?.name || '').toUpperCase();
@@ -213,9 +216,115 @@ async function processCanonicalDocument(
       if (existingInvSnap.exists) {
         existingInvData = existingInvSnap.data() as KSeFMatchResult;
         existingManagerSig = existingInvData?.manager_signature;
+      } else if (payload.document.ksef_id) {
+        // D6: Idempotentny duplikat KSeF po ksef_id niezależnie od formatu pliku (XML/JSON vs PDF)
+        const dupByKsef = await adminDb
+          .collection('reconciled_invoices')
+          .where('ksef_id', '==', payload.document.ksef_id)
+          .limit(1)
+          .get();
+        if (!dupByKsef.empty) {
+          existingInvData = dupByKsef.docs[0].data() as KSeFMatchResult;
+          return {
+            payload,
+            reconciledDelivery: null,
+            invoiceReconciliation: existingInvData,
+            documentNumber: existingInvData.invoice_number || invoiceNumber,
+            documentType: payload.document.type,
+            documentCategory: existingInvData.invoice_category || invoiceCategory,
+            status: 'DUPLICATE_SKIPPED',
+          };
+        }
       }
     } catch {
       existingManagerSig = undefined;
+    }
+
+    // D4/D5: Faktura korygująca (FAKTURA_KORYGUJACA)
+    if (payload.document.is_correction || payload.document.type === 'FAKTURA_KORYGUJACA') {
+      const corrNo = payload.document.corrected_invoice_number || null;
+      let originalInvoice: KSeFMatchResult | null = null;
+      if (corrNo) {
+        try {
+          const origSnap = await adminDb
+            .collection('reconciled_invoices')
+            .where('invoice_number', '==', corrNo)
+            .limit(1)
+            .get();
+          if (!origSnap.empty) {
+            originalInvoice = origSnap.docs[0].data() as KSeFMatchResult;
+          }
+        } catch {
+          originalInvoice = null;
+        }
+      }
+      const corrRes = KSeFReconciler.reconcileCorrectionInvoice({
+        correctionInvoice: {
+          invoice_number: invoiceNumber,
+          invoice_date: payload.document.issue_date || getTodayWarsaw(),
+          delivery_date: payload.document.delivery_date || null,
+          vendor_nip: sanitizedNip,
+          vendor_name: payload.document.seller?.name || undefined,
+          buyer_nip: payload.document.buyer?.nip || null,
+          is_correction: true,
+          corrected_invoice_number: corrNo,
+          items: payload.items.map(it => ({
+            name: it.raw_name,
+            quantity: it.quantity,
+            unit: it.raw_unit,
+            unit_price_net: it.unit_price_net ?? 0,
+            total_net: it.total_net ?? 0,
+            vat_rate: it.vat_rate ?? undefined,
+          })),
+          total_net: resolveEffectiveTotalNet(payload),
+        },
+        originalInvoice,
+      });
+
+      if (corrRes.is_full_reversal && originalInvoice) {
+        await rollbackInvoiceAllocationsFromDeliveries(
+          originalInvoice.invoice_number,
+          corrRes.wz_ids_to_restore
+        );
+      }
+
+      const corrRecord: KSeFMatchResult = {
+        invoice_number: invoiceNumber,
+        invoice_date: payload.document.issue_date || getTodayWarsaw(),
+        delivery_date: payload.document.delivery_date || null,
+        vendor_nip: sanitizedNip,
+        vendor_name: payload.document.seller?.name || undefined,
+        buyer_nip: payload.document.buyer?.nip || null,
+        ksef_id: payload.document.ksef_id || null,
+        is_correction: true,
+        corrected_invoice_number: corrRes.corrected_invoice_number,
+        item_matches: [],
+        total_net_ksef: resolveEffectiveTotalNet(payload),
+        total_net_wz_matched: 0,
+        overall_status: 'DIRECT_INVOICE_APPROVED',
+        billing_bucket: originalInvoice?.billing_bucket || 'WITH_WZ',
+        target_site: originalInvoice?.target_site || siteMatch.matchedSiteName || null,
+        target_site_id: originalInvoice?.target_site_id || siteMatch.matchedSiteId || null,
+        alerts: corrRes.alerts,
+      };
+      await invDocRef.set({ ...corrRecord, updated_at: new Date().toISOString() });
+      await recordBlackboxEvent({
+        document_date: corrRecord.delivery_date || corrRecord.invoice_date,
+        actor: 'SYSTEM',
+        event_type: 'DOC_INGESTED',
+        entity: { kind: 'INVOICE', id: cleanInvId, number: invoiceNumber, vendor_nip: sanitizedNip, site_id: corrRecord.target_site_id || null },
+        reason_code: corrRes.is_full_reversal ? 'CORRECTION_FULL_REVERSAL' : 'CORRECTION_PARTIAL_ADJUSTMENT',
+        after_snapshot: { total_net_ksef: corrRecord.total_net_ksef, corrected_invoice_number: corrRes.corrected_invoice_number },
+      });
+      return {
+        payload,
+        reconciledDelivery: null,
+        invoiceReconciliation: corrRecord,
+        documentNumber: invoiceNumber,
+        documentType: payload.document.type,
+        documentCategory: 'CORRECTION',
+        status: 'CORRECTION_PROCESSED',
+      };
     }
 
     if (invoiceCategory === 'SUBCONTRACTOR_SERVICE') {
@@ -320,11 +429,14 @@ async function processCanonicalDocument(
       invoiceReconciliation = KSeFReconciler.reconcileWithTier2Fallback({
         ksefInvoice: {
           invoice_number: invoiceNumber,
-          invoice_date: payload.document.issue_date || new Date().toISOString().slice(0, 10),
+          invoice_date: payload.document.issue_date || getTodayWarsaw(),
+          delivery_date: payload.document.delivery_date || null,
           vendor_nip: sanitizedNip,
           vendor_name: payload.document.seller?.name || undefined,
+          buyer_nip: payload.document.buyer?.nip || null,
           ksef_id: payload.document.ksef_id || null,
           target_site_hint: payload.document.target_site_hint || null,
+          site_match_status: siteMatch.status,
           site_candidate_ids: siteMatch.candidates.map(c => c.id),
           referenced_wz_numbers: payload.document.referenced_wz_numbers || [],
           items: payload.items.map(it => ({
@@ -388,9 +500,71 @@ async function processCanonicalDocument(
         invoiceReconciliation.billing_bucket = 'DIRECT_NO_WZ';
       }
 
+      // D2: Sprawdź czy faktura dotyczy zamkniętego miesiąca
+      try {
+        const closedSnap = await adminDb.collection('biuro_closed_months').get();
+        const closedMonths = closedSnap.docs.map(d => d.id);
+        const postClose = evaluatePostCloseImpact({
+          documentDate: invoiceReconciliation.delivery_date || invoiceReconciliation.invoice_date,
+          closedMonths,
+        });
+        if (postClose.post_close_adjustment) {
+          invoiceReconciliation.post_close_adjustment = true;
+          invoiceReconciliation.billing_month = postClose.effective_accounting_month;
+          invoiceReconciliation.requires_hitl_review = true;
+          invoiceReconciliation.alerts = [
+            ...(invoiceReconciliation.alerts || []),
+            {
+              code: 'CLOSED_MONTH_DOCUMENT',
+              severity: 'HIGH',
+              message: postClose.alert_message || 'Dokument z zamkniętego miesiąca.',
+            },
+          ];
+          await recordBlackboxEvent({
+            month_key: postClose.effective_accounting_month,
+            actor: 'SYSTEM',
+            event_type: 'POST_CLOSE_ADJUSTMENT',
+            entity: { kind: 'INVOICE', id: cleanInvId, number: invoiceNumber, vendor_nip: sanitizedNip, site_id: invoiceReconciliation.target_site_id || null },
+            reason_code: 'CLOSED_MONTH_DOCUMENT',
+            evidence: { document_month: postClose.document_month, effective_accounting_month: postClose.effective_accounting_month },
+          });
+        }
+      } catch {
+        // ignore closed-months lookup errors
+      }
+
       await invDocRef.set({
         ...invoiceReconciliation,
         updated_at: new Date().toISOString(),
+      });
+
+      // Zapis w Czarnej Skrzynce miesiąca
+      void recordBlackboxEvent({
+        month_key: invoiceReconciliation.billing_month || undefined,
+        document_date: invoiceReconciliation.delivery_date || invoiceReconciliation.invoice_date,
+        actor: 'SYSTEM',
+        event_type:
+          invoiceReconciliation.requires_hitl_review ||
+          invoiceReconciliation.site_match_status === 'AMBIGUOUS'
+            ? 'AUTO_MATCH_BLOCKED_AMBIGUOUS'
+            : invoiceReconciliation.overall_status === 'FULLY_MATCHED' ||
+              invoiceReconciliation.overall_status === 'DIRECT_INVOICE_VOICE_CONFIRMED' ||
+              invoiceReconciliation.overall_status === 'DIRECT_INVOICE_APPROVED'
+            ? 'AUTO_MATCH_OK'
+            : 'DOC_INGESTED',
+        entity: {
+          kind: 'INVOICE',
+          id: cleanInvId,
+          number: invoiceNumber,
+          site_id: invoiceReconciliation.target_site_id || null,
+          vendor_nip: sanitizedNip,
+        },
+        reason_code: invoiceReconciliation.overall_status,
+        after_snapshot: {
+          overall_status: invoiceReconciliation.overall_status,
+          total_net_ksef: invoiceReconciliation.total_net_ksef,
+          total_net_wz_matched: invoiceReconciliation.total_net_wz_matched,
+        },
       });
 
       const matchedDeliveryIdsForExpenses = Array.from(

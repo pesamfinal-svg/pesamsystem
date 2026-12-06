@@ -97,24 +97,60 @@ export class Module2Orchestrator {
     let siteResolutionSource: ReconciledDelivery['parties']['site_resolution_source'] = undefined;
     let siteMatchConfidence = 0;
     let siteMatchMethod = 'UNMATCHED';
+    let siteConflict: ReconciledDelivery['parties']['site_conflict'] = null;
 
     if (params.explicitSiteId && params.explicitSiteName) {
-      siteMatch = {
-        status: 'MATCHED',
-        rawSiteHint: params.explicitSiteName,
-        matchedSiteId: params.explicitSiteId,
-        matchedSiteName: params.explicitSiteName,
-        candidates: [{ id: params.explicitSiteId, name: params.explicitSiteName }],
-        confidence: 100,
-        match_method: 'DRIVER_APP_SELECTED',
-      };
-      matchedSiteId = params.explicitSiteId;
-      targetSite = params.explicitSiteName;
-      resolvedSiteStatus = 'MATCHED';
-      resolvedCandidates = [{ id: params.explicitSiteId, name: params.explicitSiteName }];
-      siteResolutionSource = 'MANUAL';
-      siteMatchConfidence = 100;
-      siteMatchMethod = 'DRIVER_APP_SELECTED';
+      const docSiteMatch = rawSiteHint ? matchSiteFromHint(rawSiteHint, activeSites, siteAliases) : null;
+      if (
+        docSiteMatch &&
+        docSiteMatch.status === 'MATCHED' &&
+        docSiteMatch.matchedSiteId &&
+        docSiteMatch.matchedSiteId !== params.explicitSiteId
+      ) {
+        siteConflict = {
+          driver_site_id: params.explicitSiteId,
+          driver_site_name: params.explicitSiteName,
+          doc_site_id: docSiteMatch.matchedSiteId,
+          doc_site_name: docSiteMatch.matchedSiteName,
+          doc_raw_hint: rawSiteHint,
+        };
+        siteMatch = {
+          status: 'AMBIGUOUS',
+          rawSiteHint: rawSiteHint || params.explicitSiteName,
+          matchedSiteId: null,
+          matchedSiteName: `${params.explicitSiteName} vs ${docSiteMatch.matchedSiteName}`,
+          candidates: [
+            { id: params.explicitSiteId, name: params.explicitSiteName },
+            { id: docSiteMatch.matchedSiteId, name: docSiteMatch.matchedSiteName },
+          ],
+          confidence: 40,
+          match_method: 'AMBIGUOUS',
+        };
+        matchedSiteId = null;
+        targetSite = siteMatch.matchedSiteName;
+        resolvedSiteStatus = 'AMBIGUOUS';
+        resolvedCandidates = siteMatch.candidates;
+        siteResolutionSource = 'MANUAL';
+        siteMatchConfidence = 40;
+        siteMatchMethod = 'AMBIGUOUS';
+      } else {
+        siteMatch = {
+          status: 'MATCHED',
+          rawSiteHint: params.explicitSiteName,
+          matchedSiteId: params.explicitSiteId,
+          matchedSiteName: params.explicitSiteName,
+          candidates: [{ id: params.explicitSiteId, name: params.explicitSiteName }],
+          confidence: 100,
+          match_method: 'DRIVER_APP_SELECTED',
+        };
+        matchedSiteId = params.explicitSiteId;
+        targetSite = params.explicitSiteName;
+        resolvedSiteStatus = 'MATCHED';
+        resolvedCandidates = [{ id: params.explicitSiteId, name: params.explicitSiteName }];
+        siteResolutionSource = 'MANUAL';
+        siteMatchConfidence = 100;
+        siteMatchMethod = 'DRIVER_APP_SELECTED';
+      }
     } else {
       siteMatch = matchSiteFromHint(rawSiteHint, activeSites, siteAliases);
       matchedSiteId = siteMatch.matchedSiteId;
@@ -337,6 +373,9 @@ export class Module2Orchestrator {
     // KRYTYCZNA ZASADA: brak fizycznego potwierdzenia głosowego → sprawdź politykę
     if (params.driverConfirmedPhoto) {
       status = 'AUTO_RECONCILED';
+    } else if (siteConflict) {
+      status = 'PENDING_HITL_VOICE';
+      driverAudit.verdict_reason = `⚠️ Konflikt budowy: Kierowca wybrał "${siteConflict.driver_site_name}", a dokument wskazuje "${siteConflict.doc_site_name}". Wymagana decyzja Biura.`;
     } else if (!driverAudit.is_physically_confirmed) {
       if (!requireDriverNote) {
         // Admin wyłączył wymóg notatki w ustawieniach → auto-zatwierdź
@@ -388,6 +427,7 @@ export class Module2Orchestrator {
       ...(siteResolutionSource ? { site_resolution_source: siteResolutionSource } : {}),
       site_match_confidence: siteMatchConfidence,
       site_match_method: siteMatchMethod,
+      ...(siteConflict ? { site_conflict: siteConflict } : {}),
     };
     let mergedSourceFile = params.sourceFile;
     let mergedFinancialSummary = financialSummary;

@@ -18,8 +18,20 @@ function recomputeDeliveryBillingState(
     const billedNorm = DeterministicMathEngine.roundUnits(
       allocs.filter(a => a.match_track === 'NORMALIZED').reduce((s, a) => s + a.quantity, 0)
     );
+    const normPerRaw =
+      item.raw.quantity > 0 && item.normalized.quantity > 0
+        ? item.normalized.quantity / item.raw.quantity
+        : item.conversion?.multiplier && item.conversion.multiplier > 0
+        ? item.conversion.multiplier
+        : 1;
+    const effectiveRawUsed = DeterministicMathEngine.roundUnits(
+      billedRaw + (normPerRaw > 0 ? billedNorm / normPerRaw : billedNorm)
+    );
+    const remainingQty = Math.max(0, DeterministicMathEngine.roundUnits(item.raw.quantity - effectiveRawUsed));
     return {
       ...item,
+      billed_quantity: effectiveRawUsed,
+      remaining_quantity: remainingQty,
       billed_raw_qty: billedRaw,
       billed_norm_qty: billedNorm,
       invoice_allocations: allocs,
@@ -37,22 +49,9 @@ function recomputeDeliveryBillingState(
   for (const it of items) {
     const rawUsed = it.billed_raw_qty || 0;
     const normUsed = it.billed_norm_qty || 0;
-    const normPerRaw =
-      it.raw.quantity > 0 && it.normalized.quantity > 0
-        ? it.normalized.quantity / it.raw.quantity
-        : it.conversion?.multiplier && it.conversion.multiplier > 0
-        ? it.conversion.multiplier
-        : 1;
-    const effectiveRawUsed = DeterministicMathEngine.roundUnits(
-      rawUsed + (normPerRaw > 0 ? normUsed / normPerRaw : normUsed)
-    );
-    const effectiveNormUsed = DeterministicMathEngine.roundUnits(
-      normUsed + rawUsed * normPerRaw
-    );
-    const rawFull = it.raw.quantity > 0 && effectiveRawUsed >= it.raw.quantity - 0.01;
-    const normFull = it.normalized.quantity > 0 && effectiveNormUsed >= it.normalized.quantity - 0.01;
+    const remQty = typeof it.remaining_quantity === 'number' ? it.remaining_quantity : it.raw.quantity;
     if (rawUsed > 0.001 || normUsed > 0.001) anyBilled = true;
-    if (rawFull || normFull) fullyBilledItems++;
+    if (it.raw.quantity > 0 && remQty <= 0.001) fullyBilledItems++;
   }
 
   const billingStatus: 'OPEN' | 'PARTIALLY_BILLED' | 'FULLY_BILLED' =

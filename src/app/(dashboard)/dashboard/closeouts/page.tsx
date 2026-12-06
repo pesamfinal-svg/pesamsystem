@@ -6,6 +6,7 @@ import { db } from "@/lib/firebase/config";
 import { useAuth } from "@/lib/auth/AuthContext";
 import { hasPermission } from "@/lib/auth/permissions";
 import PrintableCloseoutReport from "@/components/closeouts/PrintableCloseoutReport";
+import { summarizeSiteExpenses } from "@/lib/biuro/site-cost-ledger";
 
 interface Site { id: string; name: string; status?: string; location?: string; }
 interface InventoryItem {
@@ -718,11 +719,7 @@ export default function ProjectCloseoutsPage() {
         });
 
         // Suma drobnych bieżących wydatków i napraw na budowie (wyłącznie zaakceptowane lub historyczne)
-        siteExpenses.forEach(exp => {
-            if (!exp.approval_status || exp.approval_status === "APPROVED") {
-                totalExpenses += (Number(exp.amount) || 0);
-            }
-        });
+        totalExpenses = summarizeSiteExpenses(siteExpenses).approvedTotal;
 
         return { totalLoss, totalDisputed, totalScrapped, totalRepairs, totalExpenses };
     };

@@ -21,9 +21,12 @@ export interface CanonicalIngestPayload {
 
   // Dane nagłówkowe
   document: {
-    type: 'WZ' | 'FAKTURA' | 'NOTATKA_KIEROWCY' | 'NIEZNANY';
+    type: 'WZ' | 'FAKTURA' | 'FAKTURA_KORYGUJACA' | 'NOTATKA_KIEROWCY' | 'NIEZNANY';
     number: string | null;         // np. "WZT/963/11/2026/DE"
-    issue_date: string | null;     // format "YYYY-MM-DD"
+    issue_date: string | null;     // format "YYYY-MM-DD" (P_1 / data wystawienia)
+    delivery_date?: string | null; // format "YYYY-MM-DD" (P_6 / data dostawy lub wykonania usługi)
+    is_correction?: boolean;
+    corrected_invoice_number?: string | null;
     is_continuation?: boolean;     // true jeśli strona jest kontynuacją dokumentu z poprzedniej strony
     seller: {
       name: string | null;

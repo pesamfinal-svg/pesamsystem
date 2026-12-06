@@ -11,6 +11,11 @@ import {
   isSubcontractorInvoice,
   isWithWzInvoice,
 } from '@/lib/biuro/document-labels';
+import {
+  calculateSiteBiuroCostLedger,
+  getDeliveryRemainingNet,
+  isDeliveryOpenOrPartial,
+} from '@/lib/biuro/site-cost-ledger';
 
 interface SiteOption {
   id: string;
@@ -98,12 +103,10 @@ export default function BiuroSitesTreePanel({
         : 'UNASSIGNED';
       const bucket = byKey.get(key)!;
       bucket.wzList.push(d);
-      const hasInv =
-        Boolean(d.financial_summary.ksef_matched_invoice_no) ||
-        (d.financial_summary.ksef_matched_invoice_nos?.length || 0) > 0;
-      if (!hasInv) {
+      const remainingNet = getDeliveryRemainingNet(d);
+      if (isDeliveryOpenOrPartial(d)) {
         bucket.openWz.push(d);
-        bucket.totalNet += d.financial_summary.total_net_wz || 0;
+        bucket.totalNet += remainingNet;
       }
       if (!d.parties.target_site_id) bucket.needsDecisionCount++;
     }
@@ -178,14 +181,29 @@ export default function BiuroSitesTreePanel({
     return result;
   };
 
-  const sumWithWz = activeBucket
-    ? activeBucket.invWithWz.reduce((s, i) => s + (i.total_net_ksef || 0), 0)
+  const activeLedger = useMemo(() => {
+    if (!activeBucket) return null;
+    return calculateSiteBiuroCostLedger({
+      siteId: activeBucket.key,
+      deliveries: activeBucket.wzList,
+      invoices: [
+        ...activeBucket.invWithWz,
+        ...activeBucket.invDirect,
+        ...activeBucket.invNeedsClass,
+        ...activeBucket.invSub,
+      ],
+      siteExpenses: activeBucket.expenses,
+    });
+  }, [activeBucket]);
+
+  const sumWithWz = activeLedger
+    ? activeLedger.invoicedWithWzNet
     : 0;
-  const sumDirect = activeBucket
-    ? [...activeBucket.invDirect, ...activeBucket.invSub].reduce((s, i) => s + (i.total_net_ksef || 0), 0)
+  const sumDirect = activeLedger
+    ? activeLedger.directAndSubcontractorsNet
     : 0;
-  const sumOpenWz = activeBucket
-    ? activeBucket.openWz.reduce((s, d) => s + (d.financial_summary.total_net_wz || 0), 0)
+  const sumOpenWz = activeLedger
+    ? activeLedger.openWzRemainingNet
     : 0;
 
   return (

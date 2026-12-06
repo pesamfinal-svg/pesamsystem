@@ -14,6 +14,7 @@ import BiuroOriginalViewer, { type OriginalViewerTarget } from '@/components/biu
 import BiuroSitesTreePanel from '@/components/biuro/BiuroSitesTreePanel';
 import InvoiceReconciliationCard from '@/components/biuro/InvoiceReconciliationCard';
 import BiuroInvoicesPanel, { SavedInvoiceRecord } from '@/components/biuro/BiuroInvoicesPanel';
+import BiuroFinalAuditPanel from '@/components/biuro/BiuroFinalAuditPanel';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
@@ -53,6 +54,7 @@ type MainTab =
   | 'invoices'
   | 'sites_tree'
   | 'expenses'
+  | 'final_audit'
   | 'vendors'
   | 'materials_catalog'
   | 'settings'
@@ -734,6 +736,18 @@ export default function BiuroPage() {
                 · {siteExpenses.filter(e => e.approval_status === 'PENDING_CONSERVATOR').length} do akceptacji
               </span>
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => { setActiveTab('final_audit'); setIsAdvMenuOpen(false); }}
+            className={`px-4 py-3 text-xs font-bold border-b-2 transition cursor-pointer flex items-center gap-2 ${
+              activeTab === 'final_audit'
+                ? 'border-blue-600 text-blue-700'
+                : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+            }`}
+          >
+            <span>Ostateczne sprawdzenie</span>
           </button>
         </div>
 
@@ -1721,6 +1735,9 @@ export default function BiuroPage() {
           )}
         </div>
       )}
+
+      {/* ── WIDOK 4C: OSTATECZNE SPRAWDZENIE (CZARNA SKRZYNKA + GEMINI 2.5 PRO) ── */}
+      {activeTab === 'final_audit' && <BiuroFinalAuditPanel />}
 
       {/* ── WIDOK 3: BAZA DOSTAWCÓW & DIALEKTÓW PER NIP (CZYSTA BAZA) ── */}
       {activeTab === 'vendors' && (

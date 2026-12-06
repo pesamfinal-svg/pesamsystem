@@ -5,11 +5,14 @@
 //   i tworzy wpis w `site_expenses` ze statusem `PENDING_CONSERVATOR`.
 
 import { NextResponse } from 'next/server';
+import { createHash } from 'crypto';
 import { GoogleGenAI, Type } from '@google/genai';
-import { adminStorage } from '@/lib/firebase/admin';
+import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
-import { createPendingSiteExpense } from '@/lib/biuro/site-expense-sync';
+import { createPendingSiteExpense, parsePolishCurrencyAmount } from '@/lib/biuro/site-expense-sync';
 import type { SiteExpenseSourceFile } from '@/types/biuro/siteExpense.types';
+import { calendarDaysDiff, getTodayWarsaw, resolveRelativePolishDate, toWarsawDateKey } from '@/lib/biuro/date-utils';
+import { evaluatePostCloseImpact } from '@/lib/biuro/month-closing';
 
 const ai = new GoogleGenAI({
   vertexai: true,
@@ -31,6 +34,11 @@ async function extractReceiptWithAi(opts: {
 }): Promise<{
   amount_gross: number;
   vendor_name: string | null;
+  vendor_nip: string | null;
+  receipt_date: string | null;
+  has_buyer_nip_pesam: boolean;
+  is_refund: boolean;
+  amount_needs_confirmation: boolean;
   description: string;
   category: ReceiptCategory;
   transcript: string;
@@ -58,11 +66,16 @@ async function extractReceiptWithAi(opts: {
 ${opts.text ? `Dodatkowy tekst/notatka kierowcy: "${opts.text}"` : ''}
 
 Wyciągnij dokładnie:
-1. amount_gross: łączna kwota brutto do zapłaty w PLN (liczba, np. 149.99; jeśli brak -> 0).
+1. amount_gross: łączna kwota brutto do zapłaty w PLN (liczba, może być ujemna przy zwrocie, np. -120.00; jeśli brak -> 0).
 2. vendor_name: nazwa sklepu / stacji / punktu (lub null jeśli brak).
-3. description: krótki, czytelny opis co kupiono lub czego dotyczy wydatek (po polsku, maks 100 znaków).
-4. category: jedna z wartości dokładnie z listy: "NAPRAWA", "MATERIAL", "PALIWO", "NARZĘDZIA", "INNE".
-5. transcript: pełna transkrypcja nagrania (lub podsumowanie tekstu jeśli brak audio).`,
+3. vendor_nip: NIP sprzedawcy (same cyfry lub null).
+4. receipt_date: data wystawienia paragonu w formacie YYYY-MM-DD (lub null jeśli nieczytelna).
+5. has_buyer_nip_pesam: true jeśli na paragonie widnieje NIP nabywcy firmy PESAM (paragon z NIP / faktura uproszczona).
+6. is_refund: true jeśli to zwrot towaru lub korekta z ujemną kwotą.
+7. amount_needs_confirmation: true jeśli kwota z głosu różni się od paragonu albo wypowiedź liczebnikowa jest niejednoznaczna.
+8. description: krótki, czytelny opis co kupiono lub czego dotyczy wydatek (po polsku, maks 100 znaków).
+9. category: jedna z wartości dokładnie z listy: "NAPRAWA", "MATERIAL", "PALIWO", "NARZĘDZIA", "INNE".
+10. transcript: pełna transkrypcja nagrania (lub podsumowanie tekstu jeśli brak audio).`,
   });
 
   const response = await generateContentWithRetry(
@@ -78,6 +91,11 @@ Wyciągnij dokładnie:
           properties: {
             amount_gross: { type: Type.NUMBER },
             vendor_name: { type: Type.STRING, nullable: true },
+            vendor_nip: { type: Type.STRING, nullable: true },
+            receipt_date: { type: Type.STRING, nullable: true },
+            has_buyer_nip_pesam: { type: Type.BOOLEAN },
+            is_refund: { type: Type.BOOLEAN },
+            amount_needs_confirmation: { type: Type.BOOLEAN },
             description: { type: Type.STRING },
             category: { type: Type.STRING },
             transcript: { type: Type.STRING },
@@ -95,12 +113,17 @@ Wyciągnij dokładnie:
     ? (rawCat as ReceiptCategory)
     : 'INNE';
 
+  const parsedAmount = parsePolishCurrencyAmount(parsed.amount_gross);
+  const isRefund = Boolean(parsed.is_refund || parsedAmount < 0);
+
   return {
-    amount_gross:
-      typeof parsed.amount_gross === 'number' && Number.isFinite(parsed.amount_gross)
-        ? Math.max(0, Math.round(parsed.amount_gross * 100) / 100)
-        : 0,
+    amount_gross: parsedAmount,
     vendor_name: parsed.vendor_name ? String(parsed.vendor_name).trim() : null,
+    vendor_nip: parsed.vendor_nip ? String(parsed.vendor_nip).replace(/\D/g, '') || null : null,
+    receipt_date: toWarsawDateKey(parsed.receipt_date),
+    has_buyer_nip_pesam: Boolean(parsed.has_buyer_nip_pesam),
+    is_refund: isRefund,
+    amount_needs_confirmation: Boolean(parsed.amount_needs_confirmation),
     description: parsed.description ? String(parsed.description).trim() : opts.text || 'Wydatek z paragonu',
     category,
     transcript: parsed.transcript ? String(parsed.transcript).trim() : opts.text || '',
@@ -138,9 +161,11 @@ export async function POST(req: Request) {
   try {
     const formData = await req.formData();
     const previewOnly = formData.get('previewOnly') === 'true';
-    const siteId = String(formData.get('siteId') || '').trim();
-    const siteName = String(formData.get('siteName') || '').trim();
-    const eventDate = String(formData.get('eventDate') || '').trim() || new Date().toISOString().slice(0, 10);
+    const rawSiteId = String(formData.get('siteId') || '').trim();
+    const rawSiteName = String(formData.get('siteName') || '').trim();
+    const vehicleId = String(formData.get('vehicleId') || '').trim() || null;
+    const vehicleLabel = String(formData.get('vehicleLabel') || '').trim() || null;
+    const explicitEventDate = String(formData.get('eventDate') || '').trim();
     const driverName = String(formData.get('driverName') || 'Kierowca').trim();
     const driverNoteComment = String(formData.get('driverNoteComment') || '').trim();
     const text = String(formData.get('text') || '').trim();
@@ -155,6 +180,11 @@ export async function POST(req: Request) {
     let extracted: {
       amount_gross: number;
       vendor_name: string | null;
+      vendor_nip: string | null;
+      receipt_date: string | null;
+      has_buyer_nip_pesam: boolean;
+      is_refund: boolean;
+      amount_needs_confirmation: boolean;
       description: string;
       category: ReceiptCategory;
       transcript: string;
@@ -163,9 +193,15 @@ export async function POST(req: Request) {
     if (preParsedRaw) {
       const pre = JSON.parse(preParsedRaw);
       const rawCat = String(pre.category || 'INNE').toUpperCase();
+      const parsedAmount = parsePolishCurrencyAmount(pre.amount_gross);
       extracted = {
-        amount_gross: Math.max(0, Number(pre.amount_gross) || 0),
+        amount_gross: parsedAmount,
         vendor_name: pre.vendor_name ? String(pre.vendor_name).trim() : null,
+        vendor_nip: pre.vendor_nip ? String(pre.vendor_nip).replace(/\D/g, '') || null : null,
+        receipt_date: toWarsawDateKey(pre.receipt_date),
+        has_buyer_nip_pesam: Boolean(pre.has_buyer_nip_pesam),
+        is_refund: Boolean(pre.is_refund || parsedAmount < 0),
+        amount_needs_confirmation: Boolean(pre.amount_needs_confirmation),
         description: pre.description ? String(pre.description).trim() : 'Paragon / wydatek',
         category: (VALID_CATEGORIES as readonly string[]).includes(rawCat)
           ? (rawCat as ReceiptCategory)
@@ -188,19 +224,128 @@ export async function POST(req: Request) {
       });
     }
 
+    const todayWarsaw = getTodayWarsaw();
+    const resolvedRelativeDate = resolveRelativePolishDate(
+      [text, driverNoteComment, extracted.transcript].filter(Boolean).join(' '),
+      todayWarsaw
+    );
+    const eventDate =
+      toWarsawDateKey(explicitEventDate) ||
+      extracted.receipt_date ||
+      resolvedRelativeDate ||
+      todayWarsaw;
+
     if (previewOnly) {
       return NextResponse.json({
         success: true,
         previewOnly: true,
-        data: extracted,
+        data: { ...extracted, receipt_date: eventDate },
       });
     }
 
-    if (!siteId) {
+    // C8: Paliwo na pojazd bez przypisanej budowy jest dozwolone (UNASSIGNED_FUEL)
+    if (!rawSiteId && extracted.category !== 'PALIWO') {
       return NextResponse.json(
         { success: false, error: 'Wybierz budowę przed wysłaniem paragonu.' },
         { status: 400 }
       );
+    }
+
+    const siteId = rawSiteId || 'UNASSIGNED_FUEL';
+    const siteName = rawSiteName || vehicleLabel || (siteId === 'UNASSIGNED_FUEL' ? 'Paliwo (pojazd)' : siteId);
+
+    // C4: Deduplikacja SHA-256 obrazu oraz (siteId + date + amount + vendor)
+    const imageHash = imageBuffer
+      ? createHash('sha256').update(imageBuffer).digest('hex')
+      : null;
+    if (imageHash) {
+      try {
+        const dupImg = await adminDb
+          .collection('site_expenses')
+          .where('image_hash', '==', imageHash)
+          .limit(1)
+          .get();
+        if (!dupImg.empty) {
+          return NextResponse.json({
+            success: true,
+            deduplicated: true,
+            duplicate_reason: 'IMAGE_HASH_MATCH',
+            expense_id: dupImg.docs[0].id,
+            data: extracted,
+          });
+        }
+      } catch {
+        // ignore query error
+      }
+    }
+
+    try {
+      const sameDaySnap = await adminDb
+        .collection('site_expenses')
+        .where('siteId', '==', siteId)
+        .where('date', '==', eventDate)
+        .limit(50)
+        .get();
+      const dupMeta = sameDaySnap.docs.find(d => {
+        const data = d.data() as any;
+        return (
+          Math.abs(Number(data.amount || 0) - extracted.amount_gross) <= 0.01 &&
+          (data.vendor_name || '').toLowerCase().trim() === (extracted.vendor_name || '').toLowerCase().trim() &&
+          data.approval_status !== 'REJECTED'
+        );
+      });
+      if (dupMeta) {
+        return NextResponse.json({
+          success: true,
+          deduplicated: true,
+          duplicate_reason: 'METADATA_MATCH',
+          expense_id: dupMeta.id,
+          data: extracted,
+        });
+      }
+    } catch {
+      // ignore query error
+    }
+
+    // C3: Ostrzeżenie RECEIPT_WITH_BUYER_NIP + zbieżność z fakturą KSeF
+    let receiptAlert: string | null = null;
+    if (extracted.has_buyer_nip_pesam) {
+      receiptAlert = 'RECEIPT_WITH_BUYER_NIP';
+      if (extracted.vendor_nip) {
+        try {
+          const ksefSnap = await adminDb
+            .collection('reconciled_invoices')
+            .where('vendor_nip', '==', extracted.vendor_nip)
+            .limit(30)
+            .get();
+          const matchingInv = ksefSnap.docs.find(d => {
+            const inv = d.data() as any;
+            const days = calendarDaysDiff(inv.invoice_date, eventDate);
+            const grossApprox = Number(inv.total_net_ksef || 0) * 1.23;
+            return (
+              days <= 2 &&
+              (Math.abs(Number(inv.total_net_ksef || 0) - extracted.amount_gross) <= 2 ||
+                Math.abs(grossApprox - extracted.amount_gross) <= 5)
+            );
+          });
+          if (matchingInv) {
+            receiptAlert = `RECEIPT_WITH_BUYER_NIP_DUPLICATE_KSEF:${matchingInv.data()?.invoice_number || matchingInv.id}`;
+          }
+        } catch {
+          // ignore
+        }
+      }
+    }
+
+    // C7: Wpływ zamkniętego miesiąca
+    let postCloseAdjustment = false;
+    try {
+      const closedSnap = await adminDb.collection('biuro_closed_months').get();
+      const closedMonths = closedSnap.docs.map(d => d.id);
+      const impact = evaluatePostCloseImpact({ documentDate: eventDate, closedMonths });
+      postCloseAdjustment = impact.post_close_adjustment;
+    } catch {
+      postCloseAdjustment = false;
     }
 
     let sourceFile: SiteExpenseSourceFile | null = null;
@@ -215,11 +360,13 @@ export async function POST(req: Request) {
 
     const expenseId = await createPendingSiteExpense({
       siteId,
-      siteName: siteName || siteId,
+      siteName,
       title: extracted.description || 'Paragon',
       category: extracted.category,
       amount: extracted.amount_gross,
-      awaitingAmount: extracted.amount_gross <= 0,
+      awaitingAmount: extracted.amount_gross === 0,
+      isRefund: extracted.is_refund,
+      amountNeedsConfirmation: extracted.amount_needs_confirmation,
       date: eventDate,
       notes: combinedNotes,
       sourceType: 'PARAGON',
@@ -227,6 +374,13 @@ export async function POST(req: Request) {
       linkedDocId: null,
       linkedDocNo: sourceFile?.file_name || null,
       vendorName: extracted.vendor_name,
+      vendorNip: extracted.vendor_nip,
+      hasBuyerNipPesam: extracted.has_buyer_nip_pesam,
+      imageHash,
+      vehicleId,
+      vehicleLabel,
+      receiptAlert,
+      postCloseAdjustment,
       sourceFile,
       reportedByName: driverName,
     });
@@ -234,7 +388,9 @@ export async function POST(req: Request) {
     return NextResponse.json({
       success: true,
       expense_id: expenseId,
-      data: extracted,
+      data: { ...extracted, receipt_date: eventDate },
+      receipt_alert: receiptAlert,
+      post_close_adjustment: postCloseAdjustment,
       source_file: sourceFile,
     });
   } catch (error: any) {

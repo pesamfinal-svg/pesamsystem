@@ -30,19 +30,73 @@ export class VendorMemoryAgent {
   }
 
   /**
-   * Generuje unikalny klucz w cache i Firestore
+   * Generuje unikalny klucz w cache i Firestore.
+   * E4: Izolacja pamięci dostawców bez NIP — nigdy nie współdzielimy klucza 'UNKNOWN::...' między różnymi dostawcami.
    */
-  static createCacheKey(vendorNip: string, cleanKey: string): string {
-    const sanitizedNip = (vendorNip || 'UNKNOWN').replace(/\D/g, '');
-    return `${sanitizedNip}::${cleanKey}`;
+  static createCacheKey(vendorNip: string, cleanKey: string, vendorName?: string): string {
+    const sanitizedNip = (vendorNip || '').replace(/\D/g, '');
+    if (sanitizedNip) {
+      return `${sanitizedNip}::${cleanKey}`;
+    }
+    const cleanVendor = vendorName ? this.cleanKey(vendorName) : '';
+    if (cleanVendor) {
+      return `NO_NIP_${cleanVendor}::${cleanKey}`;
+    }
+    return `EPHEMERAL_${Date.now()}_${Math.random().toString(36).slice(2, 8)}::${cleanKey}`;
+  }
+
+  /**
+   * E5: Wykrywa zmianę wielkości opakowania (np. 50 szt -> 100 szt) względem zapamiętanej reguły.
+   */
+  static detectPackSizeChange(
+    rule: VendorCatalogItem & { last_unit_price_net?: number | null },
+    currentRawName: string,
+    currentUnitPriceNet?: number | null
+  ): { changed: boolean; code?: 'PACK_SIZE_CHANGE_DETECTED'; reason?: string } {
+    const packMatch = (currentRawName || '').match(/(\d+(?:[.,]\d+)?)\s*(?:SZT|PCS|M2|MB|KG|L)\b/i);
+    const rememberedMultiplier = rule.conversion_rule?.multiplier ?? 1;
+    if (packMatch && rememberedMultiplier > 1) {
+      const parsedPack = parseFloat(packMatch[1].replace(',', '.'));
+      if (Number.isFinite(parsedPack) && parsedPack > 0 && Math.abs(parsedPack - rememberedMultiplier) > 0.01) {
+        return {
+          changed: true,
+          code: 'PACK_SIZE_CHANGE_DETECTED',
+          reason: `Zmiana wielkości opakowania dla "${currentRawName}": wykryto ${parsedPack}, a zapamiętano ${rememberedMultiplier}. Wymagana akceptacja HITL.`,
+        };
+      }
+    }
+
+    if (
+      typeof rule.last_unit_price_net === 'number' &&
+      rule.last_unit_price_net > 0 &&
+      typeof currentUnitPriceNet === 'number' &&
+      currentUnitPriceNet > 0
+    ) {
+      const ratio = currentUnitPriceNet / rule.last_unit_price_net;
+      if (ratio >= 1.75 || ratio <= 0.58) {
+        return {
+          changed: true,
+          code: 'PACK_SIZE_CHANGE_DETECTED',
+          reason: `Podejrzenie zmiany wielkości opakowania dla "${currentRawName}": cena jednostkowa zmieniła się z ${rule.last_unit_price_net.toFixed(2)} na ${currentUnitPriceNet.toFixed(2)} zł.`,
+        };
+      }
+    }
+
+    return { changed: false };
   }
 
   /**
    * Wyszukuje pozycję w pamięci danego NIP-u (najpierw Cache w RAM, potem Firestore)
    */
-  static async lookupItem(vendorNip: string, rawName: string): Promise<VendorCatalogItem | null> {
+  static async lookupItem(vendorNip: string, rawName: string, vendorName?: string): Promise<VendorCatalogItem | null> {
     const cleanLookupKey = this.cleanKey(rawName);
     const sanitizedNip = (vendorNip || '').replace(/\D/g, '');
+    if (!sanitizedNip) {
+      // E4: Brak NIP -> nie czytamy współdzielonego cache 'UNKNOWN::...'
+      if (!vendorName) return null;
+      const isolatedKey = this.createCacheKey('', cleanLookupKey, vendorName);
+      return this.localCache.get(isolatedKey) || null;
+    }
     const cacheKey = this.createCacheKey(sanitizedNip, cleanLookupKey);
 
     // 1. Sprawdzenie szybkiej pamięci lokalnej (Fast RAM Cache)
@@ -81,7 +135,7 @@ export class VendorMemoryAgent {
   static async saveLearnedRule(item: VendorCatalogItem, vendorName?: string): Promise<void> {
     const sanitizedNip = (item.vendor_nip || '').replace(/\D/g, '');
     const cleanLookupKey = item.clean_lookup_key || this.cleanKey(item.vendor_raw_name);
-    const cacheKey = this.createCacheKey(sanitizedNip, cleanLookupKey);
+    const cacheKey = this.createCacheKey(sanitizedNip, cleanLookupKey, vendorName);
 
     const enrichedItem: VendorCatalogItem = {
       ...item,

@@ -1,6 +1,6 @@
 # Raport diagnostyczny systemu rozliczania (WZ / Faktury / Paragony)
 
-Data uruchomienia: 2026-12-06T01:24:16.292Z
+Data uruchomienia: 2026-12-06T11:53:59.101Z
 Wynik aktualnego systemu: **19 / 19 OK** (0 wykrytych problemów)
 
 | ID | Obszar | Scenariusz | Status | Oczekiwane | Rzeczywiste | Diagnoza |

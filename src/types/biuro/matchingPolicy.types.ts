@@ -23,6 +23,7 @@ export interface BiuroMatchingPolicy {
     max_price_variance_pct: number;              // np. 5.0% (odchyłka ceny do +5% przechodzi, powyżej -> blokada)
     auto_approve_discounts: boolean;             // Jeśli hurtownia dała niższą cenę niż na WZ -> auto-akceptacja
     date_window_tolerance_days: number;          // np. 45 dni (obejmuje WZ od 1. dnia miesiąca do faktur zbiorczych z 10. dnia kolejnego miesiąca)
+    expected_buyer_nip?: string;                 // NIP nabywcy PESAM do walidacji faktur KSeF (D9)
   };
 
   // Uprawnienia do zatwierdzania HITL
