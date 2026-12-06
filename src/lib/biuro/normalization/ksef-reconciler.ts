@@ -98,9 +98,9 @@ function canonicalizeTextForMatch(text: string): string {
       };
       return m[ch] || ch;
     })
-    // 4,8x35 -> 4.8x35 oraz 4.8 x 35 -> 4.8x35
+    // 4,8x35 -> 4.8x35, 8L120 -> 8X120 oraz 4.8 x 35 -> 4.8x35
     .replace(/(\d),(\d)/g, '$1.$2')
-    .replace(/(\d+(?:\.\d+)?)\s*[X×*]\s*(\d+(?:\.\d+)?)/g, '$1X$2')
+    .replace(/(\d+(?:\.\d+)?)\s*[X×*L]\s*(\d+(?:\.\d+)?)/g, '$1X$2')
     .trim();
 }
 
@@ -958,6 +958,16 @@ export class KSeFReconciler {
         return aDate.localeCompare(bDate);
       });
 
+    // 1b. WZ tego samego dostawcy z INNYCH budów (wyłącznie do diagnostyki pomyłek przypisania budowy)
+    const otherSiteDeliveries = deliveries.filter(d => {
+      const dNip = (d.parties?.vendor?.nip || '').replace(/\D/g, '');
+      const isSameVendor = !sanitizedVendorNip || dNip === sanitizedVendorNip;
+      const dDate = d.metadata?.document_date || d.metadata?.created_at;
+      const inWindow = isWithinDateWindow(dDate, ksefInvoice.invoice_date, dateWindowDays);
+      const siteCompat = isDeliveryCompatibleWithInvoiceSite(d, ksefInvoice.target_site_hint, ksefInvoice.site_candidate_ids).compatible;
+      return isSameVendor && inWindow && !siteCompat;
+    });
+
     // 2. Zbuduj pulę pozostałych wolnych ilości per pozycja (odejmując alokacje INNYCH faktur we wspólnej puli RAW/NORMALIZED)
     interface PoolEntry {
       delivery: ReconciledDelivery;
@@ -1189,6 +1199,47 @@ export class KSeFReconciler {
       if (matchedDeliveries.length === 0) {
         unmatchedItemsCount++;
         if (unitMismatchReason) hasUnitMismatch = true;
+
+        // Diagnostyka krzyżowa: czy ta pozycja jest na WZ dostawcy przypisanym do INNEJ budowy?
+        let crossSiteHintReason: string | undefined;
+        if (!unitMismatchReason && otherSiteDeliveries.length > 0) {
+          for (const od of otherSiteDeliveries) {
+            const odWzNo = extractWzLabel(od);
+            const odSite = od.parties?.target_site || 'inna budowa';
+            for (const oItem of od.items || []) {
+              const otherAllocs = (oItem.invoice_allocations || []).filter(
+                a => a.invoice_number !== ksefInvoice.invoice_number
+              );
+              const usedOther = otherAllocs.reduce((s, a) => s + a.quantity, 0);
+              const remOther = oItem.raw.quantity - usedOther;
+              if (remOther <= 0.001) continue;
+
+              const rawHit = scoreProductNameMatch(
+                kItem.name,
+                oItem.raw.name,
+                vendorAliases,
+                kItem.name_embedding,
+                oItem.raw.name_embedding
+              );
+              const normHit = !rawHit.matched
+                ? scoreProductNameMatch(
+                    kItem.name,
+                    oItem.normalized.standard_name,
+                    vendorAliases,
+                    kItem.name_embedding,
+                    oItem.raw.name_embedding
+                  )
+                : { matched: false, score: 0 };
+
+              if (rawHit.matched || normHit.matched) {
+                crossSiteHintReason = `⚠️ Znaleziono na WZ ${odWzNo} (budowa: ${odSite}, wolne: ${remOther} ${oItem.raw.unit}) — kliknij pozycję, aby przepiąć budowę.`;
+                break;
+              }
+            }
+            if (crossSiteHintReason) break;
+          }
+        }
+
         matchedResults.push({
           ksef_item_name: kItem.name,
           ksef_quantity: kItem.quantity,
@@ -1203,7 +1254,10 @@ export class KSeFReconciler {
           variance_pct: null,
           variance_amount: null,
           status: unitMismatchReason ? 'UNIT_MISMATCH' : 'UNMATCHED',
-          alert_reason: unitMismatchReason || 'Brak pasujących wolnych pozycji w WZ tego dostawcy.',
+          alert_reason:
+            unitMismatchReason ||
+            crossSiteHintReason ||
+            'Brak pasujących wolnych pozycji w WZ tego dostawcy.',
         });
         continue;
       }

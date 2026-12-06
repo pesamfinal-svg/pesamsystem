@@ -22,6 +22,7 @@ interface Props {
   onUpdated: () => void;
   onDelete: (id: string) => void;
   onOpenOriginal?: (target: OriginalViewerTarget) => void;
+  onOpenWz?: (reconciliationId: string) => void;
 }
 
 export default function BiuroInvoiceModal({
@@ -33,6 +34,7 @@ export default function BiuroInvoiceModal({
   onUpdated,
   onDelete,
   onOpenOriginal,
+  onOpenWz,
 }: Props) {
   const sourceFile = invoice.source_file;
   return (
@@ -133,7 +135,12 @@ export default function BiuroInvoiceModal({
 
         {/* Treść modalu: istniejący InvoiceReconciliationCard ze wszystkimi akcjami */}
         <div className="p-5 overflow-y-auto bg-slate-50/50">
-          <InvoiceReconciliationCard result={invoice} sites={sites} onUpdated={onUpdated} />
+          <InvoiceReconciliationCard
+            result={invoice}
+            sites={sites}
+            onUpdated={onUpdated}
+            onOpenWz={onOpenWz}
+          />
         </div>
 
         {/* Stopka modalu */}

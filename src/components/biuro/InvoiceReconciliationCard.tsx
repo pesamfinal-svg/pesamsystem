@@ -5,6 +5,8 @@ import React, { useState } from 'react';
 import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import { getDocumentNatureMeta, getInvoiceStatusMeta, getSiteConfidenceMeta } from '@/lib/biuro/document-labels';
 
+import type { WzItemLookupCandidate } from '@/app/api/biuro/wz-semantic-search/route';
+
 interface SiteOption {
   id: string;
   name: string;
@@ -15,9 +17,10 @@ interface Props {
   result: KSeFMatchResult;
   sites?: SiteOption[];
   onUpdated?: () => void;
+  onOpenWz?: (reconciliationId: string) => void;
 }
 
-export default function InvoiceReconciliationCard({ result, sites = [], onUpdated }: Props) {
+export default function InvoiceReconciliationCard({ result, sites = [], onUpdated, onOpenWz }: Props) {
   const [statusOverride, setStatusOverride] = useState<KSeFMatchResult['overall_status'] | null>(null);
   const [selectedSiteId, setSelectedSiteId] = useState<string>(
     result.target_site_id || result.suggested_site_id || ''
@@ -31,6 +34,13 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
   const [selectedWzCandByItem, setSelectedWzCandByItem] = useState<Record<number, string>>({});
   const [linkingAliasIdx, setLinkingAliasIdx] = useState<number | null>(null);
   const [aliasMessage, setAliasMessage] = useState<string | null>(null);
+
+  // Szybkie szukanie pasujących WZ po kliknięciu pozycji na fakturze
+  const [expandedLookupIdx, setExpandedLookupIdx] = useState<number | null>(null);
+  const [lookupLoadingIdx, setLookupLoadingIdx] = useState<number | null>(null);
+  const [lookupResultsByIdx, setLookupResultsByIdx] = useState<Record<number, WzItemLookupCandidate[]>>({});
+  const [lookupErrorByIdx, setLookupErrorByIdx] = useState<Record<number, string>>({});
+  const [reassigningWzId, setReassigningWzId] = useState<string | null>(null);
 
   const currentStatus = statusOverride || result.overall_status;
 
@@ -139,6 +149,144 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
         throw new Error(json.error || 'Nie udało się zapisać powiązania aliasu.');
       }
       setAliasMessage(`✅ Zapamiętano alias: "${wzRawName}" ↔ "${invoiceItemName}" i przeliczono fakturę.`);
+      if (onUpdated) onUpdated();
+    } catch (err: any) {
+      setApproveError(err?.message || 'Błąd zapisu aliasu.');
+    } finally {
+      setLinkingAliasIdx(null);
+    }
+  };
+
+  const handleToggleItemWzLookup = async (
+    itemIdx: number,
+    item: KSeFMatchResult['item_matches'][number]
+  ) => {
+    if (expandedLookupIdx === itemIdx) {
+      setExpandedLookupIdx(null);
+      return;
+    }
+    setExpandedLookupIdx(itemIdx);
+    setLookupLoadingIdx(itemIdx);
+    setLookupErrorByIdx(prev => ({ ...prev, [itemIdx]: '' }));
+
+    const effectiveSiteId = result.target_site_id || selectedSiteId || result.suggested_site_id || null;
+    const effectiveSiteName =
+      approvedSiteName ||
+      result.target_site ||
+      sites.find(s => s.id === effectiveSiteId)?.name ||
+      result.suggested_site_name ||
+      null;
+
+    try {
+      const res = await fetch('/api/biuro/wz-semantic-search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'INVOICE_ITEM_LOOKUP',
+          query: item.ksef_item_name,
+          vendorNip: result.vendor_nip,
+          targetSiteId: effectiveSiteId,
+          targetSiteName: effectiveSiteName,
+          invoiceNumber: result.invoice_number,
+          quantity: item.missing_quantity > 0.01 ? item.missing_quantity : item.ksef_quantity,
+          unitPrice: item.ksef_price_net,
+          limit: 12,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Błąd wyszukiwania WZ dostawcy.');
+      }
+      setLookupResultsByIdx(prev => ({ ...prev, [itemIdx]: json.candidates || [] }));
+    } catch (err: any) {
+      setLookupErrorByIdx(prev => ({
+        ...prev,
+        [itemIdx]: err?.message || 'Nie udało się przeszukać WZ.',
+      }));
+    } finally {
+      setLookupLoadingIdx(null);
+    }
+  };
+
+  const handleReassignWzToInvoiceSite = async (
+    itemIdx: number,
+    cand: WzItemLookupCandidate
+  ) => {
+    const targetId = result.target_site_id || selectedSiteId || result.suggested_site_id;
+    const targetName =
+      sites.find(s => s.id === targetId)?.name ||
+      approvedSiteName ||
+      result.target_site ||
+      result.suggested_site_name;
+
+    if (!targetId || !targetName) {
+      alert('Najpierw wybierz lub przypisz docelową budowę dla tej faktury.');
+      return;
+    }
+
+    setReassigningWzId(cand.reconciliation_id);
+    setApproveError(null);
+    try {
+      const res = await fetch('/api/biuro/reconciled-deliveries', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          reconciliation_id: cand.reconciliation_id,
+          target_site_id: targetId,
+          target_site: targetName,
+          reconcile_vendor_invoices: true,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się przepiąć budowy na WZ.');
+      }
+      setAliasMessage(
+        `✅ Przepięto ${cand.wz_number} na budowę "${targetName}" i przeliczono rozliczenie faktury.`
+      );
+      setExpandedLookupIdx(null);
+      setLookupResultsByIdx(prev => {
+        const copy = { ...prev };
+        delete copy[itemIdx];
+        return copy;
+      });
+      if (onUpdated) onUpdated();
+    } catch (err: any) {
+      setApproveError(err?.message || 'Błąd przepinania budowy na WZ.');
+    } finally {
+      setReassigningWzId(null);
+    }
+  };
+
+  const handleDirectAliasFromLookup = async (
+    cand: WzItemLookupCandidate,
+    invoiceItemName: string,
+    unit: string
+  ) => {
+    setLinkingAliasIdx(expandedLookupIdx);
+    setAliasMessage(null);
+    setApproveError(null);
+    try {
+      const res = await fetch('/api/biuro/reconciled-invoices', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          invoice_number: result.invoice_number,
+          link_alias: {
+            vendor_nip: result.vendor_nip,
+            vendor_name: result.vendor_name,
+            wz_item_name: cand.raw_name,
+            invoice_item_name: invoiceItemName,
+            unit,
+          },
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się zapisać powiązania aliasu.');
+      }
+      setAliasMessage(`✅ Połączono "${cand.raw_name}" ↔ "${invoiceItemName}" i przeliczono fakturę.`);
+      setExpandedLookupIdx(null);
       if (onUpdated) onUpdated();
     } catch (err: any) {
       setApproveError(err?.message || 'Błąd zapisu aliasu.');
@@ -408,57 +556,275 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
               const pct = item.ksef_quantity > 0
                 ? Math.min(100, Math.round((item.matched_quantity_total / item.ksef_quantity) * 100))
                 : 0;
+              const needsAttention =
+                item.status === 'UNMATCHED' ||
+                item.status === 'PARTIAL_MATCH' ||
+                item.status === 'UNIT_MISMATCH' ||
+                item.missing_quantity > 0.01;
+              const isExpanded = expandedLookupIdx === idx;
+              const lookupCandidates = lookupResultsByIdx[idx] || [];
+              const invoiceTargetSiteId = result.target_site_id || selectedSiteId || result.suggested_site_id || '';
+              const invoiceTargetSiteName =
+                sites.find(s => s.id === invoiceTargetSiteId)?.name ||
+                approvedSiteName ||
+                result.target_site ||
+                result.suggested_site_name ||
+                '';
 
               return (
-                <tr key={idx} className="hover:bg-slate-50/80 align-top">
-                  <td className="p-3 font-semibold text-slate-900 max-w-xs">
-                    {item.ksef_item_name}
-                  </td>
-                  <td className="p-3 text-right font-mono font-bold text-slate-800 whitespace-nowrap">
-                    {item.ksef_quantity} {item.ksef_unit}
-                  </td>
-                  <td className="p-3 text-right font-mono font-bold whitespace-nowrap">
-                    <div className={item.matched_quantity_total > 0 ? 'text-emerald-700' : 'text-rose-600'}>
-                      {item.matched_quantity_total} {item.ksef_unit} ({pct}%)
-                    </div>
-                    <div className="w-24 ml-auto mt-1 h-1.5 bg-slate-200 rounded-full overflow-hidden">
-                      <div
-                        className={`h-full ${pct >= 100 ? 'bg-emerald-500' : pct > 0 ? 'bg-amber-500' : 'bg-rose-500'}`}
-                        style={{ width: `${pct}%` }}
-                      />
-                    </div>
-                  </td>
-                  <td className="p-3 text-right font-mono font-bold whitespace-nowrap">
-                    {item.missing_quantity > 0.01 ? (
-                      <span className="text-rose-600">-{item.missing_quantity} {item.ksef_unit}</span>
-                    ) : (
-                      <span className="text-emerald-600">0</span>
-                    )}
-                  </td>
-                  <td className="p-3 text-right font-mono whitespace-nowrap">
-                    <div>FV: <b>{item.ksef_price_net.toFixed(2)} zł</b></div>
-                    <div className="text-[10px] text-slate-500">
-                      WZ: {item.wz_price_net !== null ? `${item.wz_price_net.toFixed(2)} zł` : '—'}
-                      {item.variance_pct !== null && ` (${item.variance_pct > 0 ? '+' : ''}${item.variance_pct}%)`}
-                    </div>
-                  </td>
-                  <td className="p-3 font-mono text-[11px]">
-                    {item.matched_deliveries && item.matched_deliveries.length > 0 ? (
-                      <div className="space-y-1">
-                        {item.matched_deliveries.map((ref, rIdx) => (
-                          <div key={rIdx} className="px-2 py-0.5 bg-slate-100 rounded border border-slate-200 inline-block mr-1">
-                            {ref.wz_number}: <b>{ref.quantity} {item.ksef_unit}</b>
-                          </div>
-                        ))}
+                <React.Fragment key={idx}>
+                  <tr
+                    onClick={() => {
+                      if (!isSubcontractor) {
+                        void handleToggleItemWzLookup(idx, item);
+                      }
+                    }}
+                    className={`align-top transition ${
+                      !isSubcontractor ? 'cursor-pointer' : ''
+                    } ${
+                      isExpanded
+                        ? 'bg-blue-50/70'
+                        : needsAttention
+                        ? 'bg-rose-50/40 hover:bg-rose-50/80'
+                        : 'hover:bg-slate-50/80'
+                    }`}
+                  >
+                    <td className="p-3 font-semibold text-slate-900 max-w-xs">
+                      <div>{item.ksef_item_name}</div>
+                      {!isSubcontractor && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            void handleToggleItemWzLookup(idx, item);
+                          }}
+                          className={`mt-1.5 inline-flex items-center gap-1 px-2 py-0.5 rounded-md text-[10px] font-bold border transition cursor-pointer ${
+                            needsAttention
+                              ? 'bg-rose-100 hover:bg-rose-200 text-rose-800 border-rose-300'
+                              : 'bg-slate-100 hover:bg-blue-100 text-slate-600 hover:text-blue-800 border-slate-200'
+                          }`}
+                        >
+                          <span>{isExpanded ? '▾ Ukryj WZ' : '🔍 Znajdź w WZ dostawcy'}</span>
+                        </button>
+                      )}
+                    </td>
+                    <td className="p-3 text-right font-mono font-bold text-slate-800 whitespace-nowrap">
+                      {item.ksef_quantity} {item.ksef_unit}
+                    </td>
+                    <td className="p-3 text-right font-mono font-bold whitespace-nowrap">
+                      <div className={item.matched_quantity_total > 0 ? 'text-emerald-700' : 'text-rose-600'}>
+                        {item.matched_quantity_total} {item.ksef_unit} ({pct}%)
                       </div>
-                    ) : (
-                      <span className="text-slate-400 italic">Brak powiązań</span>
-                    )}
-                  </td>
-                  <td className="p-3 text-[11px] max-w-xs">
-                    {item.alert_reason}
-                  </td>
-                </tr>
+                      <div className="w-24 ml-auto mt-1 h-1.5 bg-slate-200 rounded-full overflow-hidden">
+                        <div
+                          className={`h-full ${pct >= 100 ? 'bg-emerald-500' : pct > 0 ? 'bg-amber-500' : 'bg-rose-500'}`}
+                          style={{ width: `${pct}%` }}
+                        />
+                      </div>
+                    </td>
+                    <td className="p-3 text-right font-mono font-bold whitespace-nowrap">
+                      {item.missing_quantity > 0.01 ? (
+                        <span className="text-rose-600">-{item.missing_quantity} {item.ksef_unit}</span>
+                      ) : (
+                        <span className="text-emerald-600">0</span>
+                      )}
+                    </td>
+                    <td className="p-3 text-right font-mono whitespace-nowrap">
+                      <div>FV: <b>{item.ksef_price_net.toFixed(2)} zł</b></div>
+                      <div className="text-[10px] text-slate-500">
+                        WZ: {item.wz_price_net !== null ? `${item.wz_price_net.toFixed(2)} zł` : '—'}
+                        {item.variance_pct !== null && ` (${item.variance_pct > 0 ? '+' : ''}${item.variance_pct}%)`}
+                      </div>
+                    </td>
+                    <td className="p-3 font-mono text-[11px]">
+                      {item.matched_deliveries && item.matched_deliveries.length > 0 ? (
+                        <div className="space-y-1">
+                          {item.matched_deliveries.map((ref, rIdx) => (
+                            <div
+                              key={rIdx}
+                              onClick={(e) => {
+                                if (onOpenWz) {
+                                  e.stopPropagation();
+                                  onOpenWz(ref.reconciliation_id);
+                                }
+                              }}
+                              className={`px-2 py-0.5 bg-slate-100 rounded border border-slate-200 inline-block mr-1 ${
+                                onOpenWz ? 'hover:bg-blue-100 hover:border-blue-300 cursor-pointer' : ''
+                              }`}
+                            >
+                              {ref.wz_number}: <b>{ref.quantity} {item.ksef_unit}</b>
+                            </div>
+                          ))}
+                        </div>
+                      ) : (
+                        <span className="text-slate-400 italic">Brak powiązań</span>
+                      )}
+                    </td>
+                    <td className="p-3 text-[11px] max-w-xs">
+                      {item.alert_reason}
+                    </td>
+                  </tr>
+
+                  {isExpanded && (
+                    <tr className="bg-blue-50/40 border-b border-blue-200">
+                      <td colSpan={7} className="p-4">
+                        <div className="bg-white border border-blue-200 rounded-xl p-4 space-y-3 shadow-xs">
+                          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-2">
+                            <div>
+                              <div className="text-xs font-extrabold text-slate-900">
+                                🔎 Szybkie wyszukiwanie w WZ dostawcy ({result.vendor_name || result.vendor_nip})
+                              </div>
+                              <p className="text-[11px] text-slate-500">
+                                Przeszukuje zarówno WZ na budowie faktury ({invoiceTargetSiteName || 'brak'}), jak i inne budowy (w razie pomyłki kierowcy przy wyborze budowy).
+                              </p>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => setExpandedLookupIdx(null)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-600 text-xs font-bold cursor-pointer"
+                            >
+                              ✕ Zamknij
+                            </button>
+                          </div>
+
+                          {lookupLoadingIdx === idx ? (
+                            <div className="py-4 text-center text-xs font-semibold text-blue-700">
+                              ⏳ Przeszukuję WZ dostawcy (nazwa, Tor 2, semantyka AI, cena i ilość)...
+                            </div>
+                          ) : lookupErrorByIdx[idx] ? (
+                            <div className="p-3 rounded-lg bg-rose-50 border border-rose-200 text-xs text-rose-700 font-semibold">
+                              ❌ {lookupErrorByIdx[idx]}
+                            </div>
+                          ) : lookupCandidates.length === 0 ? (
+                            <div className="p-3 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-600">
+                              Nie znaleziono pasujących pozycji w zbuforowanych dokumentach WZ tego dostawcy (sprawdź czy dokument WZ został wgrany do systemu).
+                            </div>
+                          ) : (
+                            <div className="space-y-2 max-h-72 overflow-y-auto">
+                              {lookupCandidates.map((cand, cIdx) => {
+                                const isOtherSite = !cand.same_site && !cand.is_unassigned_site;
+                                const canQuickReassign =
+                                  Boolean(invoiceTargetSiteId) &&
+                                  Boolean(invoiceTargetSiteName) &&
+                                  !cand.same_site;
+                                return (
+                                  <div
+                                    key={`${cand.reconciliation_id}-${cand.lp}-${cIdx}`}
+                                    className={`p-3 rounded-xl border flex flex-col lg:flex-row lg:items-center justify-between gap-3 text-xs ${
+                                      isOtherSite
+                                        ? 'bg-amber-50/70 border-amber-300'
+                                        : cand.remaining_qty > 0.001
+                                        ? 'bg-emerald-50/40 border-emerald-200'
+                                        : 'bg-slate-50 border-slate-200 opacity-75'
+                                    }`}
+                                  >
+                                    <div className="space-y-1 min-w-0">
+                                      <div className="flex flex-wrap items-center gap-2">
+                                        <span className="font-mono font-black text-blue-800">
+                                          {cand.wz_number}
+                                        </span>
+                                        <span className="font-mono text-[11px] text-slate-500">
+                                          {cand.document_date || '—'}
+                                        </span>
+                                        <span
+                                          className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                            cand.same_site
+                                              ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+                                              : cand.is_unassigned_site
+                                              ? 'bg-amber-100 text-amber-800 border-amber-300'
+                                              : 'bg-rose-100 text-rose-800 border-rose-300'
+                                          }`}
+                                        >
+                                          {cand.same_site
+                                            ? `📍 Ta sama budowa: ${cand.target_site}`
+                                            : cand.is_unassigned_site
+                                            ? '⚠️ Brak przypisanej budowy'
+                                            : `⚠️ Inna budowa: ${cand.target_site}`}
+                                        </span>
+                                        {cand.site_resolution_source === 'DRIVER_VOICE_ANCHOR' && (
+                                          <span className="text-[10px] font-semibold text-blue-700">
+                                            (z nagrania kierowcy)
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <div className="text-slate-900 font-semibold">
+                                        {cand.raw_name}
+                                        {cand.normalized_name && cand.normalized_name !== cand.raw_name && (
+                                          <span className="text-emerald-700 font-normal ml-2">
+                                            → {cand.normalized_name}
+                                          </span>
+                                        )}
+                                      </div>
+
+                                      <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-slate-600">
+                                        <span>
+                                          Wolne: <b className="text-slate-900">{cand.remaining_qty}</b> / {cand.raw_qty} {cand.unit}
+                                        </span>
+                                        <span>•</span>
+                                        <span>
+                                          Cena: <b className="text-slate-900">{cand.unit_price_net.toFixed(2)} zł</b>
+                                        </span>
+                                        {cand.match_reasons.map((r, rIdx) => (
+                                          <span
+                                            key={rIdx}
+                                            className="px-1.5 py-0.5 rounded bg-white border border-slate-200 text-[10px] font-sans font-semibold text-slate-700"
+                                          >
+                                            {r}
+                                          </span>
+                                        ))}
+                                      </div>
+                                    </div>
+
+                                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                                      {canQuickReassign && (
+                                        <button
+                                          type="button"
+                                          disabled={reassigningWzId === cand.reconciliation_id}
+                                          onClick={() => void handleReassignWzToInvoiceSite(idx, cand)}
+                                          className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold text-[11px] cursor-pointer transition shadow-xs"
+                                        >
+                                          {reassigningWzId === cand.reconciliation_id
+                                            ? '⏳ Przepinam...'
+                                            : `🔄 Przepnij na ${invoiceTargetSiteName} i przelicz`}
+                                        </button>
+                                      )}
+                                      {(cand.same_site || cand.is_unassigned_site) && cand.remaining_qty > 0.001 && (
+                                        <button
+                                          type="button"
+                                          disabled={linkingAliasIdx !== null}
+                                          onClick={() =>
+                                            void handleDirectAliasFromLookup(
+                                              cand,
+                                              item.ksef_item_name,
+                                              item.ksef_unit
+                                            )
+                                          }
+                                          className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold text-[11px] cursor-pointer transition"
+                                        >
+                                          🔗 Połącz alias
+                                        </button>
+                                      )}
+                                      {onOpenWz && (
+                                        <button
+                                          type="button"
+                                          onClick={() => onOpenWz(cand.reconciliation_id)}
+                                          className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-100 border border-slate-300 text-slate-800 font-bold text-[11px] cursor-pointer transition"
+                                        >
+                                          ✏️ Otwórz WZ
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          )}
+                        </div>
+                      </td>
+                    </tr>
+                  )}
+                </React.Fragment>
               );
             })}
           </tbody>

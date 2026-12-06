@@ -7,6 +7,7 @@ import { adminDb } from '@/lib/firebase/admin';
 import { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import { saveSiteAliasIfSpecific } from '@/lib/biuro/site-aliases';
 import type { SiteRecord } from '@/lib/biuro/site-matcher';
+import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
 
 export const runtime = 'nodejs';
 
@@ -15,7 +16,7 @@ export async function GET() {
     const snapshot = await adminDb
       .collection('reconciled_deliveries')
       .orderBy('metadata.created_at', 'desc')
-      .limit(50)
+      .limit(500)
       .get();
 
     const list: ReconciledDelivery[] = snapshot.docs.map(d => d.data() as ReconciledDelivery);
@@ -39,12 +40,20 @@ export async function GET() {
 export async function PATCH(req: Request) {
   try {
     const body = await req.json();
-    const { reconciliation_id, target_site_id, target_site, approve_hitl, signed_by } = body as {
+    const {
+      reconciliation_id,
+      target_site_id,
+      target_site,
+      approve_hitl,
+      signed_by,
+      reconcile_vendor_invoices,
+    } = body as {
       reconciliation_id: string;
       target_site_id?: string | null;
       target_site?: string;
       approve_hitl?: boolean;
       signed_by?: string;
+      reconcile_vendor_invoices?: boolean;
     };
 
     if (!reconciliation_id) {
@@ -97,8 +106,20 @@ export async function PATCH(req: Request) {
 
     await docRef.update(updates);
 
+    let reconciledCount = 0;
+    if (reconcile_vendor_invoices) {
+      try {
+        const updatedWz = (await docRef.get()).data() as ReconciledDelivery | undefined;
+        const vendorNip = updatedWz?.parties?.vendor?.nip;
+        reconciledCount = await reconcilePendingInvoicesForVendor(vendorNip || undefined);
+      } catch (recErr) {
+        console.warn('[API /api/biuro/reconciled-deliveries PATCH] reconcile warning:', recErr);
+      }
+    }
+
     return NextResponse.json({
       success: true,
+      reconciledCount,
       message: approve_hitl
         ? `Zatwierdzono dokument WZ (${reconciliation_id}).`
         : `Zaktualizowano przypisanie budowy dla ${reconciliation_id}.`,

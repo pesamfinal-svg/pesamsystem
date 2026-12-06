@@ -20,6 +20,7 @@ import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
 import { sanitizePolishErpArtifacts } from '@/lib/pdf/polish-erp-sanitizer';
 import { getDocumentNatureMeta, getSiteConfidenceMeta } from '@/lib/biuro/document-labels';
+import { doesWzMatchLocalQuery } from '@/lib/biuro/wz-search';
 
 interface IngestHistoryRecord {
   id: string;
@@ -99,11 +100,16 @@ export default function BiuroPage() {
   const [wzStatusFilter, setWzStatusFilter] = useState<string>('ALL');
   const [wzSearch, setWzSearch] = useState<string>('');
   const [wzSortBy, setWzSortBy] = useState<'DATE_DESC' | 'NET_DESC' | 'NET_ASC'>('DATE_DESC');
+  const [semanticWzMatches, setSemanticWzMatches] = useState<
+    Record<string, { score: number; matchedItemName?: string }>
+  >({});
+  const [isSemanticSearching, setIsSemanticSearching] = useState(false);
   const [editingWzSiteId, setEditingWzSiteId] = useState<string | null>(null);
   const [isAdvMenuOpen, setIsAdvMenuOpen] = useState(false);
   const [modalWzId, setModalWzId] = useState<string | null>(null);
   const [modalInvoiceKey, setModalInvoiceKey] = useState<string | null>(null);
   const [modalReturnWzId, setModalReturnWzId] = useState<string | null>(null);
+  const [modalReturnInvoiceKey, setModalReturnInvoiceKey] = useState<string | null>(null);
   const [sites, setSites] = useState<SiteOption[]>([]);
   const [vendors, setVendors] = useState<Array<{ nip: string; name?: string }>>([]);
   const [vendorRules, setVendorRules] = useState<VendorCatalogItem[]>([]);
@@ -216,6 +222,59 @@ export default function BiuroPage() {
   useEffect(() => {
     loadAppData();
   }, []);
+
+  const runSemanticWzSearch = async (queryText: string) => {
+    const q = queryText.trim();
+    if (q.length < 2) {
+      setSemanticWzMatches({});
+      return;
+    }
+    setIsSemanticSearching(true);
+    try {
+      const res = await fetch('/api/biuro/wz-semantic-search', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          mode: 'GENERAL',
+          query: q,
+          vendorNip: wzVendorFilter
+            ? savedDeliveries.find(d => d.parties.vendor.name === wzVendorFilter)?.parties.vendor.nip
+            : undefined,
+          limit: 40,
+        }),
+      });
+      const json = await res.json();
+      if (json.success && Array.isArray(json.matches)) {
+        const nextMap: Record<string, { score: number; matchedItemName?: string }> = {};
+        for (const m of json.matches) {
+          nextMap[m.id] = { score: m.score, matchedItemName: m.matchedItemName };
+        }
+        setSemanticWzMatches(nextMap);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setIsSemanticSearching(false);
+    }
+  };
+
+  useEffect(() => {
+    const q = wzSearch.trim();
+    if (activeTab !== 'saved_wz' || q.length < 3) {
+      setSemanticWzMatches({});
+      return;
+    }
+    const localHasMatch = savedDeliveries.some(del => doesWzMatchLocalQuery(del, q));
+    if (localHasMatch) {
+      setSemanticWzMatches({});
+      return;
+    }
+    const timer = setTimeout(() => {
+      void runSemanticWzSearch(q);
+    }, 350);
+    return () => clearTimeout(timer);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [wzSearch, activeTab, savedDeliveries]);
 
   // Przetwarzanie pliku z pełną automatyczną orkiestracją A2A
   const processFileOrBlob = async (fileBlob: Blob, fileName: string, force = false) => {
@@ -495,15 +554,19 @@ export default function BiuroPage() {
     setEditingWzSiteId(null);
 
     try {
-      await fetch('/api/biuro/reconciled-deliveries', {
+      const res = await fetch('/api/biuro/reconciled-deliveries', {
         method: 'PATCH',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           reconciliation_id: reconciliationId,
           target_site_id: siteId || null,
           target_site: targetSiteName,
+          reconcile_vendor_invoices: true,
         }),
       });
+      if (res.ok) {
+        await loadAppData();
+      }
     } catch (err) {
       console.error('Błąd aktualizacji budowy:', err);
     }
@@ -1085,10 +1148,9 @@ export default function BiuroPage() {
             if (wzStatusFilter === 'SIGNED_MGR' && !isSigned) return false;
 
             if (wzSearch.trim()) {
-              const q = wzSearch.trim().toLowerCase();
-              const itemNames = (del.items || []).map(i => i.raw.name).join(' ');
-              const hay = `${del.metadata.source_wz_id} ${del.parties.vendor.name} ${del.parties.target_site} ${del.parties.raw_site_hint || ''} ${itemNames}`.toLowerCase();
-              if (!hay.includes(q)) return false;
+              const localMatch = doesWzMatchLocalQuery(del, wzSearch);
+              const semanticHit = semanticWzMatches[del.reconciliation_id];
+              if (!localMatch && !semanticHit) return false;
             }
             return true;
           })
@@ -1141,9 +1203,20 @@ export default function BiuroPage() {
                     type="text"
                     value={wzSearch}
                     onChange={(e) => setWzSearch(e.target.value)}
-                    placeholder="Szukaj nr WZ, dostawcy, towaru..."
-                    className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs w-56 outline-none focus:ring-2 focus:ring-blue-500"
+                    placeholder="Szukaj nr WZ, dostawcy, towaru (Tor 1/2)..."
+                    className="px-3 py-1.5 bg-slate-50 border border-slate-200 rounded-xl text-xs w-64 outline-none focus:ring-2 focus:ring-blue-500"
                   />
+                  {wzSearch.trim().length >= 2 && (
+                    <button
+                      type="button"
+                      disabled={isSemanticSearching}
+                      onClick={() => void runSemanticWzSearch(wzSearch)}
+                      className="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 border border-indigo-200 rounded-xl text-xs font-bold cursor-pointer transition disabled:opacity-50"
+                      title="Wymuś wyszukiwanie semantyczne AI po wektorach nazw materiałów"
+                    >
+                      {isSemanticSearching ? '⏳ AI...' : '🧠 Szukaj AI'}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={clearWzFilters}
@@ -1251,6 +1324,14 @@ export default function BiuroPage() {
                             <div className="font-mono font-black text-blue-700 hover:underline">
                               {del.metadata.source_wz_id}
                             </div>
+                            {semanticWzMatches[del.reconciliation_id] && (
+                              <div className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-[10px] font-bold text-indigo-700">
+                                🧠 AI {semanticWzMatches[del.reconciliation_id].score}%
+                                {semanticWzMatches[del.reconciliation_id].matchedItemName
+                                  ? ` · ${semanticWzMatches[del.reconciliation_id].matchedItemName}`
+                                  : ''}
+                              </div>
+                            )}
                             <div className="text-[11px] font-semibold">
                               {invNos.length > 0 ? (
                                 !hasSite ? (
@@ -1987,13 +2068,34 @@ export default function BiuroPage() {
         <BiuroWzModal
           delivery={modalWz}
           sites={sites}
-          onClose={() => setModalWzId(null)}
+          backToInvoiceLabel={
+            modalReturnInvoiceKey
+              ? savedInvoices.find(
+                  inv => inv.id === modalReturnInvoiceKey || inv.invoice_number === modalReturnInvoiceKey
+                )?.invoice_number || modalReturnInvoiceKey
+              : null
+          }
+          onBackToInvoice={
+            modalReturnInvoiceKey
+              ? () => {
+                  const targetInv = modalReturnInvoiceKey;
+                  setModalWzId(null);
+                  setModalReturnInvoiceKey(null);
+                  setModalInvoiceKey(targetInv);
+                }
+              : undefined
+          }
+          onClose={() => {
+            setModalWzId(null);
+            setModalReturnInvoiceKey(null);
+          }}
           onChangeSite={(recId, siteId) => handleChangeWzSite(recId, siteId)}
           onApproveQuick={(recId) => handleApproveWzQuick(recId)}
           onDelete={(recId) => handleDeleteWz(recId)}
           onOpenOriginal={(target) => setOriginalViewer(target)}
           onOpenInvoice={(invNo, fromWzId) => {
             setModalWzId(null);
+            setModalReturnInvoiceKey(null);
             setModalReturnWzId(fromWzId);
             setModalInvoiceKey(invNo);
           }}
@@ -2006,6 +2108,13 @@ export default function BiuroPage() {
           invoice={modalInvoice}
           sites={sites}
           onOpenOriginal={(target) => setOriginalViewer(target)}
+          onOpenWz={(wzRecId) => {
+            const currentInvKey = modalInvoice.id || modalInvoice.invoice_number;
+            setModalInvoiceKey(null);
+            setModalReturnWzId(null);
+            setModalReturnInvoiceKey(currentInvKey);
+            setModalWzId(wzRecId);
+          }}
           backToWzLabel={
             modalReturnWzId
               ? savedDeliveries.find(d => d.reconciliation_id === modalReturnWzId)?.metadata.source_wz_id || modalReturnWzId

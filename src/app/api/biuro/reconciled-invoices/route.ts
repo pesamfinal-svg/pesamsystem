@@ -16,10 +16,20 @@ import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
 
 export const runtime = 'nodejs';
 
-export async function POST() {
+export async function POST(req: Request) {
   try {
     void cleanupExpiredBiuroOriginals().catch(() => {});
-    const updated = await reconcilePendingInvoicesForVendor();
+    let vendorNip: string | undefined;
+    try {
+      const text = await req.text();
+      if (text) {
+        const parsed = JSON.parse(text);
+        if (parsed?.vendor_nip) vendorNip = String(parsed.vendor_nip);
+      }
+    } catch {
+      // empty body -> recalculate all pending invoices
+    }
+    const updated = await reconcilePendingInvoicesForVendor(vendorNip);
     return NextResponse.json({ success: true, updated });
   } catch (err: any) {
     return NextResponse.json(
@@ -34,7 +44,7 @@ export async function GET() {
     const snap = await adminDb
       .collection('reconciled_invoices')
       .orderBy('updated_at', 'desc')
-      .limit(100)
+      .limit(300)
       .get();
 
     const data = snap.docs.map(d => ({ id: d.id, ...d.data() }));

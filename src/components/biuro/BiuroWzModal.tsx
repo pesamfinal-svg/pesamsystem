@@ -15,6 +15,8 @@ interface SiteOption {
 interface Props {
   delivery: ReconciledDelivery;
   sites: SiteOption[];
+  backToInvoiceLabel?: string | null;
+  onBackToInvoice?: () => void;
   onClose: () => void;
   onChangeSite: (reconciliationId: string, siteId: string) => void;
   onApproveQuick: (reconciliationId: string) => void;
@@ -26,6 +28,8 @@ interface Props {
 export default function BiuroWzModal({
   delivery,
   sites,
+  backToInvoiceLabel,
+  onBackToInvoice,
   onClose,
   onChangeSite,
   onApproveQuick,
@@ -66,6 +70,15 @@ export default function BiuroWzModal({
         {/* Nagłówek modalu */}
         <div className="px-6 py-4 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-4">
           <div className="space-y-1">
+            {onBackToInvoice && (
+              <button
+                type="button"
+                onClick={onBackToInvoice}
+                className="text-xs font-bold text-blue-700 hover:text-blue-800 cursor-pointer mb-1 inline-flex items-center gap-1"
+              >
+                <span>← Wróć do faktury {backToInvoiceLabel || ''}</span>
+              </button>
+            )}
             <div className="flex flex-wrap items-center gap-2.5">
               <span className="font-mono text-lg font-black text-slate-900">
                 {delivery.metadata.source_wz_id}

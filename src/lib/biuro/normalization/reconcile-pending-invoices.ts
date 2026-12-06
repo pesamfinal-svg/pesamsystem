@@ -19,6 +19,7 @@ import { matchSiteFromHint, type SiteRecord } from '@/lib/biuro/site-matcher';
 import { loadSiteAliases } from '@/lib/biuro/site-aliases';
 import { findBestDriverNoteForWz } from './driver-note-matcher';
 import { syncLinkedSiteExpensesAmount } from '@/lib/biuro/site-expense-sync';
+import { generateBatchEmbeddings } from './item-embedding.service';
 
 export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Promise<number> {
   const sanitizedNip = (vendorNip || '').replace(/\D/g, '');
@@ -279,6 +280,13 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
       vendorAliases = [];
     }
 
+    const itemEmbMap = await generateBatchEmbeddings(
+      (prev.item_matches || []).map(it => it.ksef_item_name).filter(Boolean)
+    );
+    const effectiveSiteCandidateIds = prev.target_site_id
+      ? [prev.target_site_id]
+      : freshSiteMatch.candidates.map(c => c.id);
+
     const newResult = KSeFReconciler.reconcileWithTier2Fallback({
       ksefInvoice: {
         invoice_number: prev.invoice_number,
@@ -286,11 +294,12 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
         vendor_nip: nip,
         vendor_name: prev.vendor_name,
         ksef_id: prev.ksef_id || null,
-        target_site_hint: rawInvHint,
-        site_candidate_ids: freshSiteMatch.candidates.map(c => c.id),
+        target_site_hint: prev.target_site || rawInvHint,
+        site_candidate_ids: effectiveSiteCandidateIds,
         referenced_wz_numbers: prev.referenced_wz_numbers || [],
         items: (prev.item_matches || []).map(it => ({
           name: it.ksef_item_name,
+          name_embedding: itemEmbMap.get(it.ksef_item_name.trim()),
           quantity: it.ksef_quantity,
           unit: it.ksef_unit,
           unit_price_net: it.ksef_price_net,
