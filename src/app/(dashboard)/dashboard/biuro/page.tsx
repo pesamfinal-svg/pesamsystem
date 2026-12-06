@@ -15,6 +15,7 @@ import BiuroSitesTreePanel from '@/components/biuro/BiuroSitesTreePanel';
 import InvoiceReconciliationCard from '@/components/biuro/InvoiceReconciliationCard';
 import BiuroInvoicesPanel, { SavedInvoiceRecord } from '@/components/biuro/BiuroInvoicesPanel';
 import BiuroFinalAuditPanel from '@/components/biuro/BiuroFinalAuditPanel';
+import BiuroAiTestPanel from '@/components/biuro/BiuroAiTestPanel';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
@@ -55,6 +56,7 @@ type MainTab =
   | 'sites_tree'
   | 'expenses'
   | 'final_audit'
+  | 'ai_tests'
   | 'vendors'
   | 'materials_catalog'
   | 'settings'
@@ -108,6 +110,7 @@ export default function BiuroPage() {
   const [isSemanticSearching, setIsSemanticSearching] = useState(false);
   const [editingWzSiteId, setEditingWzSiteId] = useState<string | null>(null);
   const [isAdvMenuOpen, setIsAdvMenuOpen] = useState(false);
+  const [isAiTestsConfirmOpen, setIsAiTestsConfirmOpen] = useState(false);
   const [modalWzId, setModalWzId] = useState<string | null>(null);
   const [modalInvoiceKey, setModalInvoiceKey] = useState<string | null>(null);
   const [modalReturnWzId, setModalReturnWzId] = useState<string | null>(null);
@@ -748,6 +751,25 @@ export default function BiuroPage() {
             }`}
           >
             <span>Ostateczne sprawdzenie</span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setIsAdvMenuOpen(false);
+              if (activeTab !== 'ai_tests') {
+                setIsAiTestsConfirmOpen(true);
+              }
+            }}
+            className={`ml-1 mb-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer flex items-center gap-1.5 ${
+              activeTab === 'ai_tests'
+                ? 'bg-amber-600 text-white border-amber-600 shadow-sm'
+                : 'bg-amber-50 text-amber-800 border-amber-300 hover:bg-amber-100'
+            }`}
+            title="Panel testów AI (kosztowne wywołania modeli)"
+          >
+            <span>🧪</span>
+            <span>Testy</span>
           </button>
         </div>
 
@@ -1738,6 +1760,49 @@ export default function BiuroPage() {
 
       {/* ── WIDOK 4C: OSTATECZNE SPRAWDZENIE (CZARNA SKRZYNKA + GEMINI 2.5 PRO) ── */}
       {activeTab === 'final_audit' && <BiuroFinalAuditPanel />}
+
+      {/* ── WIDOK 4D: TESTY AI ── */}
+      {activeTab === 'ai_tests' && <BiuroAiTestPanel />}
+
+      {/* ── MODAL POTWIERDZENIA WEJŚCIA DO KOSZTOWNYCH TESTÓW AI ── */}
+      {isAiTestsConfirmOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-2xl p-6 space-y-4">
+            <div className="flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center text-lg shrink-0">
+                ⚠️
+              </div>
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900">
+                  Czy na pewno chcesz uruchomić kosztowne testy?
+                </h3>
+                <p className="text-xs text-slate-600 mt-1 leading-relaxed">
+                  Panel testów AI wykonuje wieloetapowe wywołania modeli językowych i może generować zauważalne koszty API.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2">
+              <button
+                type="button"
+                onClick={() => setIsAiTestsConfirmOpen(false)}
+                className="px-4 py-2 rounded-xl text-xs font-bold border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer transition"
+              >
+                Anuluj
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setIsAiTestsConfirmOpen(false);
+                  setActiveTab('ai_tests');
+                }}
+                className="px-4 py-2 rounded-xl text-xs font-bold bg-amber-600 hover:bg-amber-700 text-white shadow-sm cursor-pointer transition"
+              >
+                Tak, otwórz testy
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* ── WIDOK 3: BAZA DOSTAWCÓW & DIALEKTÓW PER NIP (CZYSTA BAZA) ── */}
       {activeTab === 'vendors' && (

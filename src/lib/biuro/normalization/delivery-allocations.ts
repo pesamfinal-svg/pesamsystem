@@ -187,7 +187,6 @@ export async function rollbackInvoiceAllocationsFromDeliveries(
   invoiceNumber: string,
   candidateDeliveryIds: string[] = []
 ): Promise<void> {
-  const nowIso = new Date().toISOString();
   const idSet = new Set(candidateDeliveryIds.filter(Boolean));
 
   // Upewnij się, że złapiemy też WZ mające przypisany ten numer w financial_summary (zarówno pojedynczy jak i w tablicy)

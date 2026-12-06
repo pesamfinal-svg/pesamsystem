@@ -100,8 +100,8 @@ export default function BiuroFinalAuditPanel({ defaultMonth }: Props) {
       setPhaseA(json.phaseA || null);
       setProposals(Array.isArray(json.proposals) ? json.proposals : []);
       setBlackboxEvents(Array.isArray(json.blackbox_events) ? json.blackbox_events : []);
-    } catch (e: any) {
-      setError(e?.message || 'Błąd uruchamiania audytu.');
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Błąd uruchamiania audytu.');
     } finally {
       setRunningAudit(false);
     }
@@ -125,8 +125,8 @@ export default function BiuroFinalAuditPanel({ defaultMonth }: Props) {
       }
       setProposals(prev => prev.map(p => (p.id === proposalId ? json.proposal : p)));
       void loadMonthAudit(monthKey);
-    } catch (e: any) {
-      setError(e?.message || 'Nie udało się zapisać decyzji.');
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Nie udało się zapisać decyzji.');
     }
   };
 

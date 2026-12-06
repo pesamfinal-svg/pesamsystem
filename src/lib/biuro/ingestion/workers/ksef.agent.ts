@@ -108,7 +108,7 @@ export class KsefWorkerAgent {
       const vatRate = isNaN(parseInt(vatRateStr)) ? 23 : parseInt(vatRateStr);
 
       return {
-        lp: w.NrWierszaFa || index + 1,
+        lp: lpNum,
         raw_name: String(w.P_7 || `Pozycja ${index + 1}`),
         quantity: isNaN(quantity) ? 1 : quantity,
         raw_unit: String(w.P_8A || 'szt'),

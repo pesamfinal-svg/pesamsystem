@@ -126,7 +126,7 @@ async function uploadBiuroOriginal(params: {
       file_name: params.fileName,
       step: 'STORAGE_UPLOAD_WARN',
       level: 'WARN',
-      message: `Nie udało się zapisać oryginału w Storage (dokument zaksięgowano normalnie): ${err?.message || String(err)}`,
+      message: `Nie udało się zapisać oryginału w Storage (dokument zaksięgowano normalnie): ${err instanceof Error ? err.message : String(err)}`,
     });
     return undefined;
   }
@@ -752,7 +752,7 @@ async function processCanonicalDocument(
         step: 'MODULE2',
         level: 'WARN',
         duration_ms: Math.round(performance.now() - m2Start),
-        message: `Ostrzeżenie Modułu 2 (${payload.document?.number || 'WZ'}): ${m2Error?.message || String(m2Error)}`,
+        message: `Ostrzeżenie Modułu 2 (${payload.document?.number || 'WZ'}): ${m2Error instanceof Error ? m2Error.message : String(m2Error)}`,
       });
     }
   }
@@ -791,8 +791,8 @@ export async function POST(req: Request) {
     let finalPayload: CanonicalIngestPayload;
     let extraPayloads: CanonicalIngestPayload[] = [];
     let driverNoteText = '';
-    let routeDecision: unknown = null;
-    let gatekeeperVerdict: unknown = null;
+    let routeDecision: { targetAgent?: string; sourceType?: string; reason?: string } | null = null;
+    let gatekeeperVerdict: { isValid?: boolean; reason?: string } | null = null;
     let fileHash: string | null = null;
     let fileSize = 0;
     let originalFileBuffer: Buffer | null = null;
@@ -1041,8 +1041,8 @@ export async function POST(req: Request) {
           isMultiPage: boolean
         ): Promise<{
           payload: CanonicalIngestPayload;
-          route: unknown;
-          gatekeeper: unknown;
+          route: { targetAgent?: string; sourceType?: string; reason?: string } | null;
+          gatekeeper: { isValid?: boolean; reason?: string } | null;
         }> => {
           const rd = await IngestionRouterAgent.inspect(pageBuf, fileName, mimeType);
           let p: CanonicalIngestPayload;
@@ -1094,7 +1094,7 @@ export async function POST(req: Request) {
 
         const workerStart = performance.now();
         if (pageBuffers.length > 1) {
-          const pageResults: Array<{ payload: CanonicalIngestPayload; route: unknown; gatekeeper: unknown }> = [];
+          const pageResults: Array<{ payload: CanonicalIngestPayload; route: { targetAgent?: string; sourceType?: string; reason?: string } | null; gatekeeper: { isValid?: boolean; reason?: string } | null }> = [];
           const CONCURRENCY = pageBuffers.length > 5 ? 1 : 2;
           let idx = 0;
           const worker = async () => {
@@ -1255,8 +1255,8 @@ export async function POST(req: Request) {
             file_name: fileName,
             step: 'ROUTER',
             level: 'INFO',
-            message: `Wybrano: ${routeDecision.targetAgent} (${routeDecision.sourceType})`,
-            details: routeDecision.reason,
+            message: `Wybrano: ${routeDecision?.targetAgent} (${routeDecision?.sourceType})`,
+            details: routeDecision?.reason,
           });
           await BiuroLogger.log({
             run_id: runId,
@@ -1264,16 +1264,16 @@ export async function POST(req: Request) {
             step: 'WORKER',
             level: 'INFO',
             duration_ms: Math.round(performance.now() - workerStart),
-            message: `${routeDecision.targetAgent} wyekstrahował ${finalPayload.items?.length || 0} pozycji (Nr: ${finalPayload.document?.number || 'brak'})`,
+            message: `${routeDecision?.targetAgent} wyekstrahował ${finalPayload.items?.length || 0} pozycji (Nr: ${finalPayload.document?.number || 'brak'})`,
           });
           await BiuroLogger.log({
             run_id: runId,
             file_name: fileName,
             step: 'GATEKEEPER',
-            level: gatekeeperVerdict.isValid ? 'INFO' : 'WARN',
-            message: gatekeeperVerdict.isValid
+            level: gatekeeperVerdict?.isValid ? 'INFO' : 'WARN',
+            message: gatekeeperVerdict?.isValid
               ? 'Walidacja Gatekeeper: OK'
-              : `Walidacja Gatekeeper: ${gatekeeperVerdict.reason}`,
+              : `Walidacja Gatekeeper: ${gatekeeperVerdict?.reason}`,
           });
         }
       }
@@ -1341,7 +1341,7 @@ export async function POST(req: Request) {
     let sitesList: SiteRecord[] = [];
     try {
       const sitesSnap = await adminDb.collection('sites').get();
-      sitesList = sitesSnap.docs.map(d => ({ id: d.id, ...(d.data() as Record<string, unknown>) }));
+      sitesList = sitesSnap.docs.map(d => ({ id: d.id, ...(d.data() as { sourceType?: string } & Record<string, unknown>) }));
     } catch {
       // ignore
     }
@@ -1575,7 +1575,7 @@ export async function POST(req: Request) {
           file_name: fileNameForLog,
           step: 'DOC_PROCESS_ERROR',
           level: 'ERROR',
-          message: `Błąd przetwarzania dokumentu ${docPayload.document?.number || `#${docIdx + 1}`}: ${docErr?.message || String(docErr)}`,
+          message: `Błąd przetwarzania dokumentu ${docPayload.document?.number || `#${docIdx + 1}`}: ${docErr instanceof Error ? docErr.message : String(docErr)}`,
         });
         processedResults.push({
           payload: docPayload,
@@ -1664,13 +1664,13 @@ export async function POST(req: Request) {
       step: 'ERROR',
       level: 'ERROR',
       duration_ms: Math.round(performance.now() - runStart),
-      message: error?.message || String(error),
-      details: error?.stack?.slice(0, 800),
+      message: error instanceof Error ? error.message : String(error),
+      details: error instanceof Error ? error.stack?.slice(0, 800) : undefined,
     });
     return NextResponse.json(
       {
         error: 'Błąd podczas przetwarzania dokumentu w bramie ingestji A2A.',
-        details: error?.message || String(error),
+        details: error instanceof Error ? error.message : String(error),
         run_id: runId,
       },
       { status: 500 }
