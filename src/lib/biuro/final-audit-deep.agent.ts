@@ -34,7 +34,7 @@ import type {
 const ai = new GoogleGenAI({
   vertexai: true,
   project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-  location: 'global',
+  location: process.env.VERTEX_AI_LOCATION || 'us-central1',
 });
 
 export interface DeepAuditSiteOption {
