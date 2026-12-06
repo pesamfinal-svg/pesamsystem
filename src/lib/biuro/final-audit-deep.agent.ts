@@ -366,7 +366,7 @@ ${JSON.stringify(payload)}`;
   const stage1Response = await generateContentWithRetry(
     ai,
     {
-      model: 'gemini-2.5-pro',
+      model: 'gemini-4-neon',
       contents: [{ role: 'user', parts: [{ text: solverPrompt }] }],
       config: {
         temperature: 0.15,
