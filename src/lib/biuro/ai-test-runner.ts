@@ -1,4 +1,4 @@
-// src/lib/biuro/ai-test-runner.ts
+﻿// src/lib/biuro/ai-test-runner.ts
 //
 // Izolowany silnik testów wspomaganych przez AI dla modułu Biuro (Vertex AI):
 // - Planer zamienia wgrany plan (.md/.txt) i/lub polecenie w języku naturalnym na kolejkę testów z Wyrocznią.
@@ -40,6 +40,24 @@ import {
 import { buildMonthCloseChecklist, evaluatePostCloseImpact } from '@/lib/biuro/month-closing';
 import { buildBlackboxEventRecord, filterBlackboxEvents } from '@/lib/biuro/blackbox-ledger';
 import { runDeterministicFinalAuditPhaseA } from '@/lib/biuro/final-audit.agent';
+import {
+    checkWzHardSanity,
+    cleanNip,
+    doesWzMatchKnownSkeletons,
+    extractWzSkeleton,
+    normalizeVendorNameForCompare,
+    validatePolishNip,
+} from '@/lib/biuro/contractor-memory';
+import { evaluateSecondPassTriggers } from '@/lib/biuro/second-pass-verifier';
+import { resolveDocKindFromModes } from '@/lib/biuro/ingestion-gate';
+import { GatekeeperAgent } from '@/lib/biuro/ingestion/gatekeeper.agent';
+import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
+import type {
+    BiuroUploadMode,
+    DriverSubmissionMode,
+    RecoveryQueueReason,
+    RecoveryVendorCheck,
+} from '@/types/biuro/recoveryQueue.types';
 import { DEFAULT_BIURO_MATCHING_POLICY, type BiuroMatchingPolicy } from '@/types/biuro/matchingPolicy.types';
 import type { ReconciledDelivery, ReconciledItem } from '@/types/biuro/reconciledDelivery.types';
 import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
@@ -70,6 +88,7 @@ const VALID_CATEGORIES = new Set<AiTestCaseCategory>([
     'UNITS_PRICES_OCR',
     'DRIVER_AUDIO',
     'BLACKBOX_AUDIT',
+    'CONTRACTOR_AND_GATE',
     'CUSTOM',
 ]);
 
@@ -156,6 +175,38 @@ interface SyntheticExpenseSeed {
     vendor_name?: string | null;
 }
 
+interface SyntheticGateTestSeed {
+    driver_submission_mode?: DriverSubmissionMode | null;
+    biuro_upload_mode?: BiuroUploadMode | null;
+    doc_type?: 'WZ' | 'FAKTURA' | 'FAKTURA_KORYGUJACA' | 'NOTATKA_KIEROWCY' | 'NIEZNANY';
+    doc_number?: string | null;
+    issue_date?: string | null;
+    seller_name?: string | null;
+    seller_nip?: string | null;
+    target_site_hint?: string | null;
+    resolved_site_id?: string | null;
+    invoice_category?: 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE' | 'UNKNOWN';
+    declared_total_net?: number | null;
+    items?: Array<{
+        name: string;
+        quantity: number;
+        unit: string;
+        unit_price_net?: number | null;
+        total_net?: number | null;
+    }>;
+    verified_vendors?: Array<{
+        nip: string;
+        canonical_name: string;
+        aliases?: string[];
+        wz_skeletons?: string[];
+    }>;
+    existing_docs?: Array<{
+        vendor_nip: string;
+        document_number: string;
+        doc_kind: 'WZ' | 'FAKTURA_BEZ_WZ' | 'FAKTURA_KONCOWA' | 'PARAGON';
+    }>;
+}
+
 interface SyntheticScenarioPayload {
     harness:
     | 'RECONCILE_INVOICE'
@@ -163,7 +214,8 @@ interface SyntheticScenarioPayload {
     | 'MONTH_CLOSING'
     | 'UNITS_MATH'
     | 'BLACKBOX_AUDIT'
-    | 'DRIVER_NOTE_WZ_MATCH';
+    | 'DRIVER_NOTE_WZ_MATCH'
+    | 'CONTRACTOR_AND_GATE';
     sites: Array<{ id: string; name: string; location?: string }>;
     deliveries: SyntheticDeliverySeed[];
     invoice?: SyntheticInvoiceSeed | null;
@@ -187,6 +239,7 @@ interface SyntheticScenarioPayload {
         unit_price_net: number;
         multiplier?: number;
     };
+    gate_test?: SyntheticGateTestSeed | null;
     oracle_assertions: {
         expected_overall_status?: string | null;
         expected_alert_codes?: string[];
@@ -198,6 +251,14 @@ interface SyntheticScenarioPayload {
         expected_post_close_adjustment?: boolean | null;
         expected_driver_note_matched?: boolean | null;
         expected_site_match_status?: 'MATCHED' | 'AMBIGUOUS' | 'UNMATCHED' | null;
+        expected_nip_valid?: boolean | null;
+        expected_wz_sanity_ok?: boolean | null;
+        expected_wz_skeleton_matches?: boolean | null;
+        expected_second_pass_triggered?: boolean | null;
+        expected_duplicate_detected?: boolean | null;
+        expected_new_vendor?: boolean | null;
+        expected_resolved_doc_kind?: string | null;
+        expected_should_queue?: boolean | null;
     };
 }
 
@@ -373,7 +434,13 @@ export async function planAiTestRun(params: {
     const prompt = `Jesteś Głównym Architektem QA systemu księgowo-logistycznego PESAM 3.0.
 Zamień poniższy plan testów i/lub polecenie użytkownika na listę konkretnych, niezależnych przypadków testowych (maksymalnie ${cap} pozycji).
 
-SYMULACJA MELDUNKÓW KIEROWCÓW: wyłącznie tekstowe transkrypcje/nagrania (bez audio TTS).
+ARCHITEKTURA OBOWIĄZUJĄCA (PHOTO-FIRST + BRAMKA BIURA):
+- Aplikacja Kierowcy jest ściśle PHOTO-FIRST (tryby: WZ, Zakup bez WZ, Paragon). Kierowca NIE tworzy dokumentów WZ/KSeF samym głosem bez zdjęcia i nie wgrywa faktur końcowych.
+- Nagranie głosowe kierowcy (\`needs_driver_audio: true\`) jest WYŁĄCZNIE opcjonalną notatką/dopiskiem do zdjęcia dokumentu (np. naprawa maszyny, numer dokumentu lub data relatywna "wczoraj").
+- Pamięć kontrahentów sprawdza sumę kontrolną NIP + aliasy nazwy; zmienny numer WZ ma tylko filtry OCR i wielowzorcowe szkielety (tolerancja zmiany programu hurtowni / końcówki budowy).
+- Anomalie (błędny NIP, zły numer WZ, brak pól, rozbieżność >1.5%, nowy kontrahent, duplikat NIP+numer, niejasna usługa/materiał) trafiają do kolejki Biura bez nadpisywania ksiąg.
+- Biuro używa jawnego przełącznika: Faktura końcowa (rozliczająca WZ) vs Dokument bezpośredni (WZ / Paragon / Faktura bez WZ).
+
 PLIK PLANU: ${params.planFilename || '(brak pliku — tylko polecenie użytkownika)'}
 
 POLECENIE UŻYTKOWNIKA:
@@ -383,9 +450,9 @@ TREŚĆ PLANU TESTÓW:
 ${planSnippet || '(brak pliku planu — wygeneruj komplet scenariuszy pokrywających polecenie użytkownika)'}
 
 ZASADY PLANOWANIA (ZASADA WYROCZNI):
-1. Dla KAŻDEGO testu najpierw zdefiniuj twardą regułę biznesową (\`business_rule\`) i konkretny oczekiwany rezultat (\`expected_outcome\`), np. status faktury, wymagane alerty, brak dopasowania obcego NIP, poprawną sumę kosztów lub datę.
-2. Kategorie (\`category\`): WZ_RECONCILIATION | DIRECT_INVOICE | RECEIPTS_LEDGER | MONTH_CLOSING | UNITS_PRICES_OCR | DRIVER_AUDIO | BLACKBOX_AUDIT | CUSTOM.
-3. Jeśli test dotyczy wypowiedzi kierowcy, dat względnych ("wczoraj kupiłem..."), niejasnego dopisku lub tekstowego nagrania głosowego, ustaw \`needs_driver_audio: true\`.
+1. Dla KAŻDEGO testu najpierw zdefiniuj twardą regułę biznesową (\`business_rule\`) i konkretny oczekiwany rezultat (\`expected_outcome\`), np. status faktury, wymagane alerty, brak dopasowania obcego NIP, trafienie do kolejki Biura przy duplikacie/nowym NIP, poprawną sumę kosztów lub datę.
+2. Kategorie (\`category\`): WZ_RECONCILIATION | DIRECT_INVOICE | RECEIPTS_LEDGER | MONTH_CLOSING | UNITS_PRICES_OCR | DRIVER_AUDIO | BLACKBOX_AUDIT | CONTRACTOR_AND_GATE | CUSTOM.
+3. Jeśli test dotyczy opcjonalnego dopisku głosowego do zdjęcia, dat względnych ("wczoraj brałem z WZ...") lub zgłoszenia naprawy przy WZ/FV, ustaw \`needs_driver_audio: true\`. Nigdy nie planuj zakupu wyłącznie głosowego bez zdjęcia dokumentu.
 4. Jeśli w planie było dużo scenariuszy, wybierz najbardziej krytyczne i reprezentatywne (do ${cap} sztuk), zachowując oryginalne ID w \`source_ref\` (np. "A5", "B3", "C10", "G2").`;
 
     const response = await generateContentWithRetry(
@@ -481,18 +548,19 @@ OCZEKIWANY WYNIK: ${testCase.expected_outcome}
 TEKSTOWE NAGRANIE KIEROWCY WYMAGANE: ${Boolean(testCase.needs_driver_audio)}
 
 DOSTĘPNE SILNIKI (\`harness\`):
-1. "RECONCILE_INVOICE" — uruchamia KSeFReconciler.reconcileInvoice (parowanie WZ <-> FV, warianty numerów WZ, izolacja NIP i budów, granice miesiąca, faktury bezpośrednie + tekstowe meldunki kierowców, rabaty, korekty, progi cenowe, duble).
-2. "SITE_COST_LEDGER" — uruchamia summarizeSiteExpenses, calculateSiteBiuroCostLedger, buildSiteCostExportRows, parsePolishCurrencyAmount (paragony vs WZ_REPAIR/FV_REPAIR, brak podwójnego liczenia, zwroty ujemne, statusy Konserwatora).
+1. "RECONCILE_INVOICE" — uruchamia KSeFReconciler.reconcileInvoice (parowanie WZ <-> FV, warianty numerów WZ, izolacja NIP i budów, granice miesiąca, faktury bezpośrednie + powiązane notatki do zdjęć, rabaty, korekty, progi cenowe, duble).
+2. "SITE_COST_LEDGER" — uruchamia summarizeSiteExpenses, calculateSiteBiuroCostLedger, buildSiteCostExportRows, parsePolishCurrencyAmount (paragony vs WZ_REPAIR/FV_REPAIR bez duplikacji zdjęcia, brak podwójnego liczenia, zwroty ujemne, statusy Konserwatora).
 3. "MONTH_CLOSING" — uruchamia buildMonthCloseChecklist i evaluatePostCloseImpact (blokady zamknięcia miesiąca, paragony vs naprawy powiązane, dokumenty wpadające po zamknięciu miesiąca).
 4. "UNITS_MATH" — uruchamia DualUnitEngine.processItem i DeterministicMathEngine (przeliczniki jednostek, zaokrąglenia, odchyłka ceny).
 5. "BLACKBOX_AUDIT" — uruchamia runDeterministicFinalAuditPhaseA, buildBlackboxEventRecord, filterBlackboxEvents, resolveInvoiceBillingMonth.
 6. "DRIVER_NOTE_WZ_MATCH" — uruchamia findBestDriverNoteForWz, isCalendarDateInWindow, businessDaysDiff, classifyDriverNoteAging, resolveRelativePolishDate.
+7. "CONTRACTOR_AND_GATE" — testuje w pamięci nowy potok bramki przedksięgowej (\`gate_test\`): validatePolishNip (poprawne NIP np. "8720004013", "5260250995" vs celowo błędna suma kontrolna np. "8720004014"), rozpoznawanie stałego vs nowego kontrahenta z \`verified_vendors\`, twarde filtry OCR numeru WZ (\`checkWzHardSanity\`), elastyczne szkielety WZ (\`extractWzSkeleton\` / \`doesWzMatchKnownSkeletons\`), wyzwalacze 2. agenta (\`evaluateSecondPassTriggers\`, w tym Gatekeeper >1.5% przy rabacie/transporcie na dole), rozróżnienie trybów (\`resolveDocKindFromModes\`), kolizję duplikatu (NIP + numer) w \`existing_docs\` oraz blokadę półpustego kontraktu w kolejce Biura.
 
 WAŻNE ZASADY GENEROWANIA DANYCH:
-- Używaj realistycznych 10-cyfrowych NIP (np. "8721234567", "9930112233"; NIP PESAM to "8720004013").
+- Używaj poprawnych matematycznie 10-cyfrowych NIP (np. "8720004013" — PESAM, "5260250995", "7822300370", "6762140154"), chyba że test celowo sprawdza błędny NIP (wtedy zmień ostatnią cyfrę, np. "5260250996" albo wpisz za krótki NIP).
 - Daty podawaj w ISO YYYY-MM-DD (np. "2026-11-27" piątek, "2026-11-30" poniedziałek). Dla testów przejścia UTC użyj timestampu typu "2026-11-30T23:30:00Z".
 - W \`oracle_assertions\` podaj WYŁĄCZNIE twarde oczekiwania wynikające bezpośrednio z \`OCZEKIWANY WYNIK\` (nie wpisuj tam pól, których test nie dotyczy — ustaw je na null).
-- Jeśli scenariusz dotyczy kierowcy (\`needs_driver_audio === true\` lub \`DIRECT_INVOICE\` / \`DRIVER_AUDIO\`), wygeneruj realistyczną potoczną wypowiedź tekstową kierowcy w \`driver_utterance\` (np. "Wczoraj brałem z Brico na Tuchów 2 pianki, na fakturę KSeF") oraz \`utterance_base_date\` (YYYY-MM-DD) — system przepuści ją przez prawdziwy parser dat relatywnych i rejestr meldunków.
+- Jeśli scenariusz dotyczy wypowiedzi kierowcy (\`needs_driver_audio === true\` lub \`DRIVER_AUDIO\`), wygeneruj realistyczny opcjonalny komentarz głosowy DOŁĄCZONY DO ZDJĘCIA w \`driver_utterance\` (np. "Do tej WZ-ki dopisek: wczoraj brałem uszczelki do naprawy koparki CAT na Tuchów") oraz \`utterance_base_date\` (YYYY-MM-DD) — system przepuści ją przez parser dat relatywnych i rejestr powiązanych notatek.
 
 Zwróć wyłącznie czysty obiekt JSON zgodny z kontraktem SyntheticScenarioPayload.`;
 
@@ -527,6 +595,7 @@ Zwróć wyłącznie czysty obiekt JSON zgodny z kontraktem SyntheticScenarioPayl
         utterance_base_date: raw.utterance_base_date ?? null,
         policy_overrides: raw.policy_overrides,
         unit_conversion_test: raw.unit_conversion_test,
+        gate_test: raw.gate_test ?? null,
         oracle_assertions: raw.oracle_assertions || {},
     };
 }
@@ -963,6 +1032,254 @@ async function runSingleTestCase(
                 matched_score: matched?.score || 0,
                 verification: matched?.verification || null,
             };
+        } else if (scenario.harness === 'CONTRACTOR_AND_GATE') {
+            const gt = scenario.gate_test || {};
+            const items = (gt.items || []).map((it, idx) => {
+                const qty = Number(it.quantity || 0);
+                const price = it.unit_price_net ?? null;
+                const total =
+                    it.total_net !== undefined && it.total_net !== null
+                        ? Number(it.total_net)
+                        : price !== null
+                            ? DeterministicMathEngine.roundCurrency(qty * price)
+                            : null;
+                return {
+                    lp: idx + 1,
+                    raw_name: it.name,
+                    quantity: qty,
+                    raw_unit: it.unit || 'szt',
+                    unit_price_net: price,
+                    total_net: total,
+                    vat_rate: 23,
+                };
+            });
+
+            const computedNet = items.reduce((s, it) => s + (it.total_net || 0), 0);
+            const payload: CanonicalIngestPayload = {
+                meta: {
+                    ingest_id: `ING-TEST-${testCase.id}`,
+                    timestamp: `${gt.issue_date || '2026-11-20'}T10:00:00Z`,
+                    source_type: 'SCAN_VISION',
+                    processed_by_agent: 'Agent-Vision-Sandbox',
+                    fallback_occurred: false,
+                    cost_usd: 0,
+                    confidence_score: 0.92,
+                    execution_time_ms: 15,
+                },
+                document: {
+                    type: gt.doc_type || 'WZ',
+                    number: gt.doc_number ?? null,
+                    issue_date: gt.issue_date ?? null,
+                    delivery_date: null,
+                    seller: {
+                        name: gt.seller_name ?? null,
+                        nip: gt.seller_nip ?? null,
+                    },
+                    buyer: {
+                        name: 'PESAM SP. Z O.O.',
+                        nip: '8720004013',
+                    },
+                    target_site_hint: gt.target_site_hint ?? null,
+                    invoice_category: gt.invoice_category,
+                },
+                items,
+                totals: {
+                    total_net:
+                        gt.declared_total_net !== undefined
+                            ? gt.declared_total_net
+                            : items.length > 0
+                                ? DeterministicMathEngine.roundCurrency(computedNet)
+                                : null,
+                    total_vat: null,
+                    total_gross: null,
+                    currency: 'PLN',
+                },
+            };
+
+            const docKind = resolveDocKindFromModes({
+                payload,
+                driverSubmissionMode: gt.driver_submission_mode ?? null,
+                biuroUploadMode: gt.biuro_upload_mode ?? null,
+            });
+
+            const nipCheck = validatePolishNip(gt.seller_nip);
+            const rawName = (gt.seller_name || '').trim();
+            const normInputName = normalizeVendorNameForCompare(rawName);
+            const vendors = gt.verified_vendors || [];
+
+            let matchedVendor = nipCheck.valid
+                ? vendors.find(v => cleanNip(v.nip) === nipCheck.cleaned) || null
+                : null;
+            let matchMethod: 'EXACT_NIP' | 'EMBEDDING_NAME' | 'UNRECOGNIZED' = matchedVendor
+                ? 'EXACT_NIP'
+                : 'UNRECOGNIZED';
+
+            if (!matchedVendor && normInputName.length >= 3) {
+                const aliasHit = vendors.find(v => {
+                    if (normalizeVendorNameForCompare(v.canonical_name) === normInputName) return true;
+                    return (v.aliases || []).some(a => normalizeVendorNameForCompare(a) === normInputName);
+                });
+                if (aliasHit && (!nipCheck.valid || cleanNip(aliasHit.nip) === nipCheck.cleaned)) {
+                    matchedVendor = aliasHit;
+                    matchMethod = 'EMBEDDING_NAME';
+                }
+            }
+
+            const isWz = payload.document.type === 'WZ' || docKind === 'WZ';
+            const wzSanity = isWz
+                ? checkWzHardSanity(gt.doc_number)
+                : { ok: Boolean((gt.doc_number || '').trim()), issues: (gt.doc_number || '').trim() ? [] : ['Brak numeru dokumentu'] };
+            const observedSkeleton = extractWzSkeleton(gt.doc_number);
+            const skeletonCheck = doesWzMatchKnownSkeletons(gt.doc_number, matchedVendor?.wz_skeletons);
+
+            const resolvedNip = matchedVendor ? cleanNip(matchedVendor.nip) : nipCheck.cleaned;
+            const resolvedName = matchedVendor ? matchedVendor.canonical_name : rawName;
+            const effectiveNipValid = Boolean(matchedVendor) || nipCheck.valid;
+
+            const vendorCheck: RecoveryVendorCheck = {
+                is_new_vendor: !matchedVendor,
+                nip_valid: effectiveNipValid,
+                vendor_auto_corrected: Boolean(
+                    matchedVendor &&
+                    ((!nipCheck.valid && resolvedNip.length === 10) ||
+                        (rawName.length > 0 && normalizeVendorNameForCompare(rawName) !== normalizeVendorNameForCompare(matchedVendor.canonical_name)))
+                ),
+                original_ocr_name: rawName || null,
+                original_ocr_nip: gt.seller_nip || null,
+                matched_profile_nip: matchedVendor ? resolvedNip : null,
+                matched_profile_name: matchedVendor ? resolvedName : null,
+                match_method: matchMethod,
+                wz_skeleton_observed: observedSkeleton,
+                wz_skeleton_known: skeletonCheck.matchesKnown,
+                wz_sanity_ok: wzSanity.ok,
+                wz_sanity_issues: wzSanity.issues,
+            };
+
+            const effectivePayload: CanonicalIngestPayload = {
+                ...payload,
+                document: {
+                    ...payload.document,
+                    seller: {
+                        name: resolvedName || payload.document.seller.name,
+                        nip: resolvedNip || payload.document.seller.nip,
+                    },
+                },
+            };
+
+            const gatekeeperVerdict = GatekeeperAgent.validate(effectivePayload);
+            const secondPassEval = evaluateSecondPassTriggers({
+                payload: effectivePayload,
+                vendorCheck,
+                gatekeeperVerdict,
+                docKindHint: docKind,
+            });
+
+            const normDocNumber = (gt.doc_number || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+            const existingDocs = gt.existing_docs || [];
+            const duplicateDoc =
+                effectiveNipValid && normDocNumber
+                    ? existingDocs.find(d => {
+                        const dNip = cleanNip(d.vendor_nip);
+                        const dNum = (d.document_number || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+                        const sameBucket =
+                            (docKind === 'WZ' && d.doc_kind === 'WZ') ||
+                            (docKind !== 'WZ' && d.doc_kind !== 'WZ');
+                        return dNip === resolvedNip && dNum === normDocNumber && sameBucket;
+                    }) || null
+                    : null;
+
+            const queueReasons: RecoveryQueueReason[] = [];
+            if (!effectiveNipValid || !wzSanity.ok) queueReasons.push('INVALID_NIP_OR_WZ');
+            if (secondPassEval.hasGatekeeperDiscrepancy) queueReasons.push('GATEKEEPER_DISCREPANCY');
+            if (secondPassEval.hasMissingFields || (docKind !== 'FAKTURA_KONCOWA' && !gt.resolved_site_id && !gt.target_site_hint)) {
+                queueReasons.push('INCOMPLETE_CONTRACT');
+            }
+            if (secondPassEval.hasAmbiguousCategory) queueReasons.push('SERVICE_VS_PURCHASE_AMBIGUOUS');
+            if (duplicateDoc) queueReasons.push('DUPLICATE_COLLISION');
+            if (vendorCheck.is_new_vendor) queueReasons.push('NEW_VENDOR_CONFIRMATION');
+
+            const shouldQueue = queueReasons.length > 0;
+            const oa = scenario.oracle_assertions;
+
+            // Twarde niezmienniki bramki przedksięgowej
+            if (!effectiveNipValid || duplicateDoc || secondPassEval.hasMissingFields) {
+                invariants.push({
+                    name: 'gate_blocks_silent_booking',
+                    passed: shouldQueue,
+                    detail: `shouldQueue=${shouldQueue}, reasons=[${queueReasons.join(', ')}]`,
+                });
+            }
+            if (typeof oa.expected_nip_valid === 'boolean') {
+                invariants.push({
+                    name: 'expected_nip_valid',
+                    passed: effectiveNipValid === oa.expected_nip_valid,
+                    detail: `oczekiwano=${oa.expected_nip_valid}, otrzymano=${effectiveNipValid}`,
+                });
+            }
+            if (typeof oa.expected_wz_sanity_ok === 'boolean') {
+                invariants.push({
+                    name: 'expected_wz_sanity_ok',
+                    passed: wzSanity.ok === oa.expected_wz_sanity_ok,
+                    detail: `oczekiwano=${oa.expected_wz_sanity_ok}, otrzymano=${wzSanity.ok}, issues=[${wzSanity.issues.join('; ')}]`,
+                });
+            }
+            if (typeof oa.expected_wz_skeleton_matches === 'boolean') {
+                invariants.push({
+                    name: 'expected_wz_skeleton_matches',
+                    passed: skeletonCheck.matchesKnown === oa.expected_wz_skeleton_matches,
+                    detail: `observed=${observedSkeleton}, matchesKnown=${skeletonCheck.matchesKnown}`,
+                });
+            }
+            if (typeof oa.expected_second_pass_triggered === 'boolean') {
+                invariants.push({
+                    name: 'expected_second_pass_triggered',
+                    passed: secondPassEval.shouldTrigger === oa.expected_second_pass_triggered,
+                    detail: `oczekiwano=${oa.expected_second_pass_triggered}, triggered=${secondPassEval.shouldTrigger}, reasons=[${secondPassEval.reasons.join('; ')}]`,
+                });
+            }
+            if (typeof oa.expected_duplicate_detected === 'boolean') {
+                invariants.push({
+                    name: 'expected_duplicate_detected',
+                    passed: Boolean(duplicateDoc) === oa.expected_duplicate_detected,
+                    detail: `oczekiwano=${oa.expected_duplicate_detected}, duplicate=${Boolean(duplicateDoc)}`,
+                });
+            }
+            if (typeof oa.expected_new_vendor === 'boolean') {
+                invariants.push({
+                    name: 'expected_new_vendor',
+                    passed: vendorCheck.is_new_vendor === oa.expected_new_vendor,
+                    detail: `oczekiwano=${oa.expected_new_vendor}, is_new_vendor=${vendorCheck.is_new_vendor}`,
+                });
+            }
+            if (oa.expected_resolved_doc_kind) {
+                invariants.push({
+                    name: 'expected_resolved_doc_kind',
+                    passed: docKind === oa.expected_resolved_doc_kind,
+                    detail: `oczekiwano=${oa.expected_resolved_doc_kind}, otrzymano=${docKind}`,
+                });
+            }
+            if (typeof oa.expected_should_queue === 'boolean') {
+                invariants.push({
+                    name: 'expected_should_queue',
+                    passed: shouldQueue === oa.expected_should_queue,
+                    detail: `oczekiwano=${oa.expected_should_queue}, shouldQueue=${shouldQueue}, reasons=[${queueReasons.join(', ')}]`,
+                });
+            }
+
+            engineOutputSummary = {
+                doc_kind: docKind,
+                nip_check: nipCheck,
+                vendor_check: vendorCheck,
+                wz_sanity: wzSanity,
+                observed_wz_skeleton: observedSkeleton,
+                wz_skeleton_known: skeletonCheck.matchesKnown,
+                gatekeeper_verdict: gatekeeperVerdict,
+                second_pass_triggers: secondPassEval,
+                duplicate_detected: Boolean(duplicateDoc),
+                duplicate_doc: duplicateDoc,
+                should_queue_for_biuro: shouldQueue,
+                queue_reasons: queueReasons,
+            };
         } else {
             const monthKey = scenario.target_month_key || '2026-11';
             const events: BlackboxEventRecord[] = [
@@ -1019,6 +1336,7 @@ ${JSON.stringify(
                 driver_notes: scenario.driver_notes,
                 site_expenses: scenario.site_expenses,
                 closed_months: scenario.closed_months,
+                gate_test: scenario.gate_test || null,
                 driver_text_transcript: textTranscript,
             },
             null,
@@ -1064,11 +1382,12 @@ Zwróć JSON: { passed: boolean, reason: string (1-2 zwięzłe zdania po polsku 
             harness: scenario.harness,
             deliveries_count: deliveries.length,
             has_invoice: Boolean(scenario.invoice),
+            has_gate_test: Boolean(scenario.gate_test),
             driver_notes_count: driverNotes.length,
             site_expenses_count: scenario.site_expenses.length,
             closed_months: scenario.closed_months,
             sample_wz_numbers: deliveries.map(d => d.metadata.source_wz_id),
-            invoice_number: scenario.invoice?.invoice_number || null,
+            invoice_number: scenario.invoice?.invoice_number || scenario.gate_test?.doc_number || null,
         };
 
         return {

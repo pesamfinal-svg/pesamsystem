@@ -13,6 +13,7 @@ export type AiTestCaseCategory =
     | 'UNITS_PRICES_OCR'
     | 'DRIVER_AUDIO'
     | 'BLACKBOX_AUDIT'
+    | 'CONTRACTOR_AND_GATE'
     | 'CUSTOM';
 
 export type AiTestCaseStatus = 'PENDING' | 'RUNNING' | 'PASSED' | 'FAILED' | 'SKIPPED';

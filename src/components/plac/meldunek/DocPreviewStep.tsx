@@ -2,12 +2,14 @@
 
 import React, { useState } from 'react';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
+import type { RecoveryVendorCheck } from '@/types/biuro/recoveryQueue.types';
 import { BottomCta } from './WizardShell';
 import type { RecordingContext } from './types';
 
 interface DocPreviewStepProps {
   docType: 'WZ' | 'FAKTURA';
   docPayloads: CanonicalIngestPayload[];
+  vendorChecks?: RecoveryVendorCheck[];
   activeDocIdx: number;
   onSelectDocIdx: (idx: number) => void;
   wzRef: string;
@@ -30,6 +32,7 @@ interface DocPreviewStepProps {
 export function DocPreviewStep({
   docType,
   docPayloads,
+  vendorChecks = [],
   activeDocIdx,
   onSelectDocIdx,
   wzRef,
@@ -50,6 +53,8 @@ export function DocPreviewStep({
   const docPayload = docPayloads[activeDocIdx] || docPayloads[0];
   if (!docPayload) return null;
 
+  const vendorCheck = vendorChecks[activeDocIdx] || vendorChecks[0];
+
   const toggleRow = (row: 'number' | 'date' | 'seller' | 'items') => {
     setOpenRow(prev => (prev === row ? null : row));
   };
@@ -59,7 +64,13 @@ export function DocPreviewStep({
   const docNumberDisplay = effectiveDocNumber || 'Brak numeru (dotknij)';
   const issueDateDisplay = docPayload.document.issue_date || eventDate;
   const sellerDisplay = docPayload.document.seller?.name || 'Brak sprzedawcy (dotknij)';
+  const sellerNip = docPayload.document.seller?.nip || '';
   const totalNet = docPayload.totals?.total_net ?? 0;
+
+  const hasNumberWarning = Boolean(vendorCheck && !vendorCheck.wz_sanity_ok);
+  const hasVendorAutoCorrected = Boolean(vendorCheck?.vendor_auto_corrected);
+  const isNewVendor = Boolean(vendorCheck?.is_new_vendor);
+  const hasNipWarning = Boolean(vendorCheck && !vendorCheck.nip_valid);
 
   return (
     <main className="max-w-md mx-auto w-full flex-1 flex flex-col">
@@ -72,6 +83,13 @@ export function DocPreviewStep({
           </h1>
           <p className="text-base text-[#9fb3d1]">Dotknij wiersza, jeśli trzeba coś poprawić</p>
         </div>
+
+        {/* Informacja o nowym kontrahencie */}
+        {isNewVendor && (
+          <div className="rounded-2xl border border-[#fbbf24]/50 bg-amber-950/30 px-3.5 py-2.5 text-xs font-bold text-[#fbbf24]">
+            🆕 Nowy kontrahent — po wysłaniu trafi do jednorazowego potwierdzenia w Biurze.
+          </div>
+        )}
 
         {/* Przełącznik dokumentów, jeśli na zdjęciach było więcej niż 1 WZ / Faktura */}
         {docPayloads.length > 1 && (
@@ -87,11 +105,10 @@ export function DocPreviewStep({
                     onSelectDocIdx(i);
                     setOpenRow(null);
                   }}
-                  className={`min-h-[44px] shrink-0 rounded-xl border px-3.5 py-2 text-xs font-black transition ${
-                    active
+                  className={`min-h-[44px] shrink-0 rounded-xl border px-3.5 py-2 text-xs font-black transition ${active
                       ? 'border-[#34d399] bg-[#34d399]/20 text-[#34d399]'
                       : 'border-[#33415c] bg-[#111b2e] text-[#9fb3d1]'
-                  }`}
+                    }`}
                 >
                   {i + 1}. {label}
                 </button>
@@ -101,7 +118,12 @@ export function DocPreviewStep({
         )}
 
         {/* Wiersz 1: Numer WZ / Faktury */}
-        <div className="rounded-2xl border border-[#33415c] bg-[#111b2e] overflow-hidden">
+        <div
+          className={`rounded-2xl border overflow-hidden ${hasNumberWarning
+              ? 'border-[#fbbf24] bg-amber-950/20'
+              : 'border-[#33415c] bg-[#111b2e]'
+            }`}
+        >
           <button
             type="button"
             onClick={() => toggleRow('number')}
@@ -112,12 +134,16 @@ export function DocPreviewStep({
                 {docType === 'WZ' ? 'Numer WZ' : 'Numer faktury'}
               </div>
               <div
-                className={`text-base font-black truncate ${
-                  effectiveDocNumber ? 'text-[#34d399]' : 'text-[#fbbf24]'
-                }`}
+                className={`text-base font-black truncate ${effectiveDocNumber && !hasNumberWarning ? 'text-[#34d399]' : 'text-[#fbbf24]'
+                  }`}
               >
                 {docNumberDisplay}
               </div>
+              {hasNumberWarning && vendorCheck?.wz_sanity_issues?.[0] && (
+                <div className="text-[11px] font-bold text-[#fbbf24] mt-0.5">
+                  ⚠️ Sprawdź numer: {vendorCheck.wz_sanity_issues[0]}
+                </div>
+              )}
             </div>
             <span className="text-xs font-bold text-[#9fb3d1] shrink-0">
               {openRow === 'number' ? 'Zwiń' : 'Popraw'}
@@ -136,11 +162,10 @@ export function DocPreviewStep({
                 type="button"
                 aria-label="Podyktuj numer dokumentu"
                 onClick={onToggleRecordDocNumber}
-                className={`min-h-[52px] px-4 rounded-xl border text-sm font-black shrink-0 ${
-                  recordingContext === 'DOC_NUMBER_VOICE'
+                className={`min-h-[52px] px-4 rounded-xl border text-sm font-black shrink-0 ${recordingContext === 'DOC_NUMBER_VOICE'
                     ? 'border-rose-400 bg-[#dc2626] text-white animate-pulse'
                     : 'border-[#33415c] bg-[#111b2e] text-slate-100'
-                }`}
+                  }`}
               >
                 {recordingContext === 'DOC_NUMBER_VOICE' ? `${recordingSec}s` : '🎙️'}
               </button>
@@ -175,21 +200,41 @@ export function DocPreviewStep({
           )}
         </div>
 
-        {/* Wiersz 3: Sprzedawca */}
-        <div className="rounded-2xl border border-[#33415c] bg-[#111b2e] overflow-hidden">
+        {/* Wiersz 3: Sprzedawca (z podświetleniem autokorekty z bazy kontrahentów) */}
+        <div
+          className={`rounded-2xl border-2 overflow-hidden transition ${hasVendorAutoCorrected
+              ? 'border-[#34d399] bg-emerald-950/25 shadow-[0_0_15px_rgba(52,211,153,0.2)]'
+              : hasNipWarning
+                ? 'border-[#fbbf24] bg-amber-950/20'
+                : 'border-[#33415c] bg-[#111b2e]'
+            }`}
+        >
           <button
             type="button"
             onClick={() => toggleRow('seller')}
             className="w-full min-h-[60px] px-4 py-3 flex items-center justify-between gap-3 text-left"
           >
-            <div className="min-w-0">
-              <div className="text-xs font-bold text-[#9fb3d1]">Sprzedawca</div>
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex items-center gap-2">
+                <span className="text-xs font-bold text-[#9fb3d1]">Sprzedawca</span>
+                {hasVendorAutoCorrected && (
+                  <span className="rounded-full bg-[#34d399]/20 border border-[#34d399]/50 px-2 py-0.5 text-[10px] font-black text-[#34d399] animate-pulse">
+                    ✨ Poprawiono wg bazy
+                  </span>
+                )}
+              </div>
               <div
-                className={`text-base font-black truncate ${
-                  docPayload.document.seller?.name ? 'text-slate-100' : 'text-[#fbbf24]'
-                }`}
+                className={`text-base font-black truncate ${docPayload.document.seller?.name ? 'text-slate-100' : 'text-[#fbbf24]'
+                  }`}
               >
                 {sellerDisplay}
+              </div>
+              <div className="text-[11px] font-bold text-[#9fb3d1]">
+                {sellerNip ? `NIP: ${sellerNip}` : 'Brak NIP'}
+                {hasVendorAutoCorrected && vendorCheck?.original_ocr_name
+                  ? ` • OCR odczytał: „${vendorCheck.original_ocr_name}”`
+                  : ''}
+                {hasNipWarning ? ' • ⚠️ Niepewny NIP (sprawdzi Biuro)' : ''}
               </div>
             </div>
             <span className="text-xs font-bold text-[#9fb3d1] shrink-0">

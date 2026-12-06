@@ -361,7 +361,7 @@ export default function BiuroAiTestPanel() {
                             Testy AI w izolowanym sandboxie
                         </h2>
                         <p className="text-xs text-slate-500 mt-1">
-                            Generuje syntetyczne dane (WZ, FV KSeF, paragony oraz tekstowe nagrania kierowców) bez zapisu do produkcyjnych ksiąg. Wykonuje się w paczkach z zapisem postępu.
+                            Generuje syntetyczne dane (WZ, FV końcowe/bezpośrednie, paragony, opcjonalne notatki głosowe do zdjęć oraz walidację NIP/duplikatów) bez zapisu do produkcyjnych ksiąg. Wykonuje się w paczkach z zapisem postępu.
                         </p>
                     </div>
 
@@ -405,16 +405,16 @@ export default function BiuroAiTestPanel() {
                             value={customInstruction}
                             onChange={e => setCustomInstruction(e.target.value)}
                             disabled={planning || isExecuting}
-                            placeholder="Np. Sprawdź przypadek gdy kierowca w piątek o 23:40 zgłasza zakup z Brico na KSeF, a faktura przychodzi w poniedziałek z rabatem -10% i błędnym NIP nabywcy..."
+                            placeholder="Np. Sprawdź przypadek: kierowca wysyła zdjęcie WZ z literówką w NIP nowego dostawcy i dopiskiem głosowym o naprawie koparki, a następnego dnia przychodzi duplikat tej WZ albo faktura z rabatem zbiorczym -8% na dole dokumentu..."
                             className="w-full border border-slate-300 rounded-xl px-3.5 py-2.5 text-xs text-slate-800 placeholder:text-slate-400 focus:outline-none focus:ring-2 focus:ring-slate-900/15"
                         />
                     </div>
 
                     <div className="space-y-3 bg-slate-50 border border-slate-200 rounded-xl p-4">
                         <div className="text-xs space-y-1">
-                            <div className="font-semibold text-slate-700">Tryb symulacji kierowcy</div>
+                            <div className="font-semibold text-slate-700">Zakres symulacji sandboxa</div>
                             <p className="text-slate-500">
-                                Tekstowe nagrania i meldunki kierowców + brudne JSON-y WZ, FV i paragonów (Vertex AI).
+                                Dokumenty photo-first, opcjonalne komentarze głosowe do zdjęć, walidacja NIP/WZ, 2. agent i kolejka Biura (Vertex AI).
                             </p>
                         </div>
 

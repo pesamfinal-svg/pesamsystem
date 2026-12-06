@@ -4,6 +4,7 @@
 import React, { useState, useRef, useEffect } from 'react';
 import { collection, getDocs, query, orderBy } from 'firebase/firestore';
 import { db } from '@/lib/firebase/config';
+import { useAuth } from '@/lib/auth/AuthContext';
 import AgentObservabilityConsole from '@/components/biuro/AgentObservabilityConsole';
 import BiuroSettingsPanel from '@/components/biuro/BiuroSettingsPanel';
 import BiuroLogsPanel from '@/components/biuro/BiuroLogsPanel';
@@ -16,10 +17,12 @@ import InvoiceReconciliationCard from '@/components/biuro/InvoiceReconciliationC
 import BiuroInvoicesPanel, { SavedInvoiceRecord } from '@/components/biuro/BiuroInvoicesPanel';
 import BiuroFinalAuditPanel from '@/components/biuro/BiuroFinalAuditPanel';
 import BiuroAiTestPanel from '@/components/biuro/BiuroAiTestPanel';
+import BiuroRecoveryModal from '@/components/biuro/BiuroRecoveryModal';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
 import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
+import type { BiuroUploadMode } from '@/types/biuro/recoveryQueue.types';
 import { sanitizePolishErpArtifacts } from '@/lib/pdf/polish-erp-sanitizer';
 import { getDocumentNatureMeta, getSiteConfidenceMeta } from '@/lib/biuro/document-labels';
 import { doesWzMatchLocalQuery } from '@/lib/biuro/wz-search';
@@ -42,7 +45,7 @@ interface BatchQueueItem {
   id: string;
   fileName: string;
   fileSize: number;
-  status: 'PENDING' | 'PROCESSING' | 'DONE' | 'DUPLICATE' | 'ERROR';
+  status: 'PENDING' | 'PROCESSING' | 'DONE' | 'QUEUED' | 'DUPLICATE' | 'ERROR';
   docType?: string;
   docNumber?: string;
   docCategory?: string;
@@ -71,11 +74,18 @@ interface SiteOption {
 }
 
 export default function BiuroPage() {
+  const { user } = useAuth();
   const [activeTab, setActiveTab] = useState<MainTab>('sites_tree');
+
+  // Tryb importu w Biurze oraz licznik/modal kolejki "🚨 Sprawdź"
+  const [biuroUploadMode, setBiuroUploadMode] = useState<BiuroUploadMode>('FINAL_INVOICE_FOR_WZ');
+  const [recoveryPendingCount, setRecoveryPendingCount] = useState<number>(0);
+  const [isRecoveryModalOpen, setIsRecoveryModalOpen] = useState<boolean>(false);
 
   // Stan przetwarzania dokumentu w Ingestion Gateway A2A
   const [isProcessing, setIsProcessing] = useState(false);
   const [uploadError, setUploadError] = useState<string | null>(null);
+  const [queuedBanner, setQueuedBanner] = useState<{ count: number; message: string } | null>(null);
   const [multiDocBanner, setMultiDocBanner] = useState<{ count: number; numbers: string[] } | null>(null);
   const [currentPayload, setCurrentPayload] = useState<CanonicalIngestPayload | null>(null);
   const [currentReconciled, setCurrentReconciled] = useState<ReconciledDelivery | null>(null);
@@ -222,6 +232,17 @@ export default function BiuroPage() {
     } catch (err) {
       console.warn('Nie udało się pobrać listy budów:', err);
     }
+
+    // 4. Licznik kolejki weryfikacji Biura ("🚨 Sprawdź")
+    try {
+      const resQ = await fetch('/api/biuro/recovery-queue?countOnly=1');
+      const jsonQ = (await resQ.json()) as { success?: boolean; pendingCount?: number };
+      if (jsonQ.success && typeof jsonQ.pendingCount === 'number') {
+        setRecoveryPendingCount(jsonQ.pendingCount);
+      }
+    } catch {
+      // ignore offline
+    }
   };
 
   useEffect(() => {
@@ -285,6 +306,7 @@ export default function BiuroPage() {
   const processFileOrBlob = async (fileBlob: Blob, fileName: string, force = false) => {
     setIsProcessing(true);
     setUploadError(null);
+    setQueuedBanner(null);
     setMultiDocBanner(null);
     setSelectedFileName(fileName);
     setCurrentPayload(null);
@@ -296,8 +318,13 @@ export default function BiuroPage() {
     const timeoutId = setTimeout(() => controller.abort(), 180000);
 
     try {
+      const actorLabel =
+        [user?.firstName, user?.lastName].filter(Boolean).join(' ') || user?.email || 'Biuro';
       const formData = new FormData();
       formData.append('file', fileBlob, fileName);
+      formData.append('biuroUploadMode', biuroUploadMode);
+      formData.append('driverName', actorLabel);
+      if (user?.uid) formData.append('submittedByUid', user.uid);
       if (force) formData.append('force', 'true');
 
       const res = await fetch('/api/biuro/process-document', {
@@ -324,17 +351,30 @@ export default function BiuroPage() {
         return;
       }
 
-      const payload = json.data as CanonicalIngestPayload;
-      if (payload.document?.seller?.name) {
-        payload.document.seller.name = sanitizePolishErpArtifacts(payload.document.seller.name);
+      const queuedCount = Number(json.queued_for_biuro_count || 0);
+      if (queuedCount > 0) {
+        setQueuedBanner({
+          count: queuedCount,
+          message:
+            queuedCount === 1
+              ? `Dokument "${fileName}" wymaga weryfikacji w kolejce „🚨 Sprawdź” (nowy kontrahent, kolizja duplikatu lub rozbieżność >1.5%). Nie nadpisano danych księgowych.`
+              : `${queuedCount} dokumenty z "${fileName}" trafiły do kolejki „🚨 Sprawdź” do potwierdzenia.`,
+        });
       }
-      if (payload.document?.buyer?.name) {
-        payload.document.buyer.name = sanitizePolishErpArtifacts(payload.document.buyer.name);
+
+      const payload = json.data as CanonicalIngestPayload | null;
+      if (payload) {
+        if (payload.document?.seller?.name) {
+          payload.document.seller.name = sanitizePolishErpArtifacts(payload.document.seller.name);
+        }
+        if (payload.document?.buyer?.name) {
+          payload.document.buyer.name = sanitizePolishErpArtifacts(payload.document.buyer.name);
+        }
+        payload.items = (payload.items || []).map(it => ({
+          ...it,
+          raw_name: sanitizePolishErpArtifacts(it.raw_name)
+        }));
       }
-      payload.items = (payload.items || []).map(it => ({
-        ...it,
-        raw_name: sanitizePolishErpArtifacts(it.raw_name)
-      }));
 
       setCurrentPayload(payload);
       setCurrentReconciled(json.reconciled_delivery || null);
@@ -368,6 +408,7 @@ export default function BiuroPage() {
     if (files.length === 0) return;
     setPendingDupPrompt(null);
     setUploadError(null);
+    setQueuedBanner(null);
     setMultiDocBanner(null);
 
     if (files.length === 1) {
@@ -392,6 +433,8 @@ export default function BiuroPage() {
 
     const CONCURRENCY = 2;
     let cursor = 0;
+    const actorLabel =
+      [user?.firstName, user?.lastName].filter(Boolean).join(' ') || user?.email || 'Biuro';
 
     const worker = async () => {
       while (cursor < files.length) {
@@ -406,6 +449,9 @@ export default function BiuroPage() {
         try {
           const formData = new FormData();
           formData.append('file', file, file.name);
+          formData.append('biuroUploadMode', biuroUploadMode);
+          formData.append('driverName', actorLabel);
+          if (user?.uid) formData.append('submittedByUid', user.uid);
           if (force) formData.append('force', 'true');
 
           const res = await fetch('/api/biuro/process-document', {
@@ -431,12 +477,27 @@ export default function BiuroPage() {
                   : it
               )
             );
+          } else if (Number(json.queued_for_biuro_count || 0) > 0 && !json.reconciled_delivery && !json.invoice_reconciliation) {
+            const payload = json.data as CanonicalIngestPayload | null;
+            setBatchQueue(prev =>
+              prev.map(it =>
+                it.id === itemId
+                  ? {
+                      ...it,
+                      status: 'QUEUED',
+                      docType: payload?.document?.type || 'DOKUMENT',
+                      docNumber: payload?.document?.number || undefined,
+                      message: 'Trafiło do kolejki 🚨 Sprawdź',
+                    }
+                  : it
+              )
+            );
           } else {
             const payload = json.data as CanonicalIngestPayload;
             const docCategory =
               json.invoice_reconciliation?.invoice_category ||
               json.reconciled_delivery?.metadata?.document_category ||
-              payload.document?.invoice_category ||
+              payload?.document?.invoice_category ||
               'MATERIAL_PURCHASE';
             setBatchQueue(prev =>
               prev.map(it =>
@@ -444,11 +505,11 @@ export default function BiuroPage() {
                   ? {
                       ...it,
                       status: 'DONE',
-                      docType: payload.document?.type || 'DOKUMENT',
+                      docType: payload?.document?.type || 'DOKUMENT',
                       docNumber:
                         json.multi_document && json.processed_count > 1
                           ? `${json.processed_count} dok. (${(json.extracted_numbers || []).slice(0, 2).join(', ')}...)`
-                          : payload.document?.number || undefined,
+                          : payload?.document?.number || undefined,
                       docCategory,
                     }
                   : it
@@ -771,6 +832,23 @@ export default function BiuroPage() {
             <span>🧪</span>
             <span>Testy</span>
           </button>
+
+          <button
+            type="button"
+            onClick={() => {
+              setIsAdvMenuOpen(false);
+              setIsRecoveryModalOpen(true);
+            }}
+            className={`ml-1 mb-1.5 px-3.5 py-1.5 rounded-lg text-xs font-black border transition cursor-pointer flex items-center gap-1.5 ${
+              recoveryPendingCount > 0
+                ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-700 shadow-md ring-2 ring-rose-300 animate-pulse'
+                : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+            }`}
+            title="Kolejka wyjątków do weryfikacji przez Biuro (nowi kontrahenci, duplikaty, rozbieżności >1.5%)"
+          >
+            <span>🚨</span>
+            <span>Sprawdź ({recoveryPendingCount})</span>
+          </button>
         </div>
 
         {/* Menu rozwijane Zaawansowane */}
@@ -829,6 +907,57 @@ export default function BiuroPage() {
               <p className="text-xs text-slate-500 mt-0.5">
                 Upuść plik PDF, skan z telefonu lub XML/JSON KSeF. System automatycznie rozpozna pozycje, dopasuje budowę z Twojej listy, przeliczy jednostki i zapisze WZ w bazie.
               </p>
+            </div>
+
+            {/* 2 wyraźne tryby importu w Biurze */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => setBiuroUploadMode('FINAL_INVOICE_FOR_WZ')}
+                className={`rounded-xl border-2 p-3.5 text-left transition cursor-pointer ${
+                  biuroUploadMode === 'FINAL_INVOICE_FOR_WZ'
+                    ? 'border-blue-600 bg-blue-50/70 shadow-xs'
+                    : 'border-slate-200 bg-white hover:border-slate-300'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-black text-slate-900">
+                    🧾 Faktura końcowa (rozliczająca WZ)
+                  </span>
+                  {biuroUploadMode === 'FINAL_INVOICE_FOR_WZ' && (
+                    <span className="px-2 py-0.5 rounded-full bg-blue-600 text-white text-[10px] font-bold">
+                      Wybrano
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-600 mt-1">
+                  Faktura zbiorcza / końcowa z hurtowni — paruje się z dokumentami WZ z budów.
+                </p>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setBiuroUploadMode('DIRECT_DOCUMENT')}
+                className={`rounded-xl border-2 p-3.5 text-left transition cursor-pointer ${
+                  biuroUploadMode === 'DIRECT_DOCUMENT'
+                    ? 'border-emerald-600 bg-emerald-50/70 shadow-xs'
+                    : 'border-slate-200 bg-white hover:border-slate-300'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-black text-slate-900">
+                    📦 Dokument bezpośredni (WZ / Paragon / Faktura bez WZ)
+                  </span>
+                  {biuroUploadMode === 'DIRECT_DOCUMENT' && (
+                    <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold">
+                      Wybrano
+                    </span>
+                  )}
+                </div>
+                <p className="text-[11px] text-slate-600 mt-1">
+                  Skan WZ, paragon lub faktura bezpośrednia bez WZ (zapis od razu na budowę).
+                </p>
+              </button>
             </div>
 
             <div
@@ -957,6 +1086,22 @@ export default function BiuroPage() {
                 </div>
               )}
 
+              {queuedBanner && (
+                <div className="p-4 bg-amber-50 border border-amber-300 text-amber-950 text-xs rounded-2xl max-w-2xl mx-auto text-left flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="font-black">🚨 Przekazano do kolejki weryfikacji Biura ({queuedBanner.count})</div>
+                    <p className="text-amber-900 mt-0.5">{queuedBanner.message}</p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsRecoveryModalOpen(true)}
+                    className="px-3.5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-black cursor-pointer shrink-0"
+                  >
+                    Otwórz 🚨 Sprawdź
+                  </button>
+                </div>
+              )}
+
               {multiDocBanner && (
                 <div className="p-4 bg-emerald-50 border border-emerald-300 text-emerald-950 text-xs rounded-2xl max-w-2xl mx-auto text-left space-y-2 shadow-sm">
                   <div className="flex items-center justify-between gap-2">
@@ -1000,8 +1145,9 @@ export default function BiuroPage() {
               )}
 
               {batchQueue.length > 0 && (() => {
-                const doneCount = batchQueue.filter(i => i.status === 'DONE' || i.status === 'DUPLICATE' || i.status === 'ERROR').length;
+                const doneCount = batchQueue.filter(i => i.status === 'DONE' || i.status === 'QUEUED' || i.status === 'DUPLICATE' || i.status === 'ERROR').length;
                 const okCount = batchQueue.filter(i => i.status === 'DONE').length;
+                const queuedCount = batchQueue.filter(i => i.status === 'QUEUED').length;
                 const dupCount = batchQueue.filter(i => i.status === 'DUPLICATE').length;
                 const errCount = batchQueue.filter(i => i.status === 'ERROR').length;
                 const pct = Math.round((doneCount / batchQueue.length) * 100);
@@ -1013,6 +1159,7 @@ export default function BiuroPage() {
                       </div>
                       <div className="flex items-center gap-2 text-[11px] font-bold">
                         <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800">✅ Zapisano: {okCount}</span>
+                        {queuedCount > 0 && <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800">🚨 Do Sprawdź: {queuedCount}</span>}
                         {dupCount > 0 && <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-800">⚠️ Duplikaty: {dupCount}</span>}
                         {errCount > 0 && <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800">❌ Błędy: {errCount}</span>}
                         {!isProcessing && (
@@ -1051,6 +1198,7 @@ export default function BiuroPage() {
                               {item.status === 'PENDING' && <span className="text-slate-400">⏳ W kolejce</span>}
                               {item.status === 'PROCESSING' && <span className="text-blue-600">⚙️ Przetwarzanie...</span>}
                               {item.status === 'DONE' && <span className="text-emerald-700">✅ Zapisano</span>}
+                              {item.status === 'QUEUED' && <span className="text-rose-700">🚨 Do Sprawdź</span>}
                               {item.status === 'DUPLICATE' && <span className="text-amber-700">⚠️ Duplikat</span>}
                               {item.status === 'ERROR' && <span className="text-rose-600" title={item.message}>❌ {item.message || 'Błąd'}</span>}
                             </div>
@@ -2292,6 +2440,20 @@ export default function BiuroPage() {
           </div>
         </div>
       )}
+      {/* ── MODAL KOLEJKI WERYFIKACJI BIURA ("🚨 Sprawdź") ── */}
+      <BiuroRecoveryModal
+        isOpen={isRecoveryModalOpen}
+        onClose={() => setIsRecoveryModalOpen(false)}
+        sites={sites}
+        actorUid={user?.uid || null}
+        actorName={
+          [user?.firstName, user?.lastName].filter(Boolean).join(' ') || user?.email || 'Biuro'
+        }
+        onResolved={(nextPendingCount) => {
+          setRecoveryPendingCount(nextPendingCount);
+          void loadAppData();
+        }}
+      />
     </div>
   );
 }
