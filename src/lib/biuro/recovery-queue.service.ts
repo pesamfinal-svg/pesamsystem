@@ -600,7 +600,16 @@ export async function approveRecoveryItem(params: {
                     linked_doc_no: normalizedDraft.document_number,
                     vendor_name: normalizedDraft.vendor_name,
                     vendor_nip: normalizedDraft.vendor_nip,
-                    ...(item.source_file ? { source_file: item.source_file } : {}),
+                    ...(item.source_file
+                    ? {
+                        source_file: {
+                            ...item.source_file,
+                            expires_at:
+                                item.source_file.expires_at ||
+                                new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
+                        },
+                    }
+                    : {}),
                     updatedAt: new Date().toISOString(),
                 },
                 { merge: true }
@@ -650,7 +659,14 @@ export async function approveRecoveryItem(params: {
             policy,
             persistToFirestore: true,
             siteAliases,
-            sourceFile: item.source_file || undefined,
+            sourceFile: item.source_file
+                ? {
+                    ...item.source_file,
+                    expires_at:
+                        item.source_file.expires_at ||
+                        new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
+                }
+                : undefined,
         });
 
         targetId = reconciledDelivery.reconciliation_id;
@@ -728,7 +744,16 @@ export async function approveRecoveryItem(params: {
                 site_match_status: 'MATCHED',
                 site_match_confidence: 100,
                 site_match_method: 'MANUAL_HITL_APPROVED',
-                ...(item.source_file ? { source_file: item.source_file } : {}),
+                ...(item.source_file
+                    ? {
+                        source_file: {
+                            ...item.source_file,
+                            expires_at:
+                                item.source_file.expires_at ||
+                                new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
+                        },
+                    }
+                    : {}),
                 manager_signature: {
                     is_signed: true,
                     signed_at: new Date().toISOString(),
@@ -802,7 +827,14 @@ export async function approveRecoveryItem(params: {
                 reconciled.site_match_status = 'MATCHED';
                 reconciled.site_match_confidence = 100;
             }
-            if (item.source_file) reconciled.source_file = item.source_file;
+            if (item.source_file) {
+                reconciled.source_file = {
+                    ...item.source_file,
+                    expires_at:
+                        item.source_file.expires_at ||
+                        new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
+                };
+            }
             reconciled.manager_signature = {
                 is_signed: true,
                 signed_at: new Date().toISOString(),
@@ -811,12 +843,11 @@ export async function approveRecoveryItem(params: {
 
             await invRef.set({ ...reconciled, updated_at: new Date().toISOString() });
             const allocSite = resolveInvoiceSiteForAllocation(reconciled);
-            await applyInvoiceAllocationsToDeliveries({
-                invoiceNumber: reconciled.invoice_number,
-                itemMatches: reconciled.item_matches,
-                targetSiteId: allocSite.siteId,
-                targetSiteName: allocSite.siteName,
-            });
+            await applyInvoiceAllocationsToDeliveries(
+                reconciled.invoice_number,
+                reconciled.item_matches,
+                allocSite ?? undefined
+            );
         }
 
         if (
