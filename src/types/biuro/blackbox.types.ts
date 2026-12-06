@@ -20,11 +20,14 @@ export type BlackboxEventType =
   | 'AI_AUDIT_PROPOSED'
   | 'AI_AUDIT_ACCEPTED'
   | 'AI_AUDIT_REJECTED'
+  | 'DEEP_SOLVE_PROPOSED'
+  | 'DEEP_STEP_APPLIED'
+  | 'DEEP_STEP_REJECTED'
   | 'MONTH_CLOSED'
   | 'POST_CLOSE_ADJUSTMENT';
 
 export interface BlackboxEntityRef {
-  kind: 'WZ' | 'INVOICE' | 'DRIVER_NOTE' | 'SITE_EXPENSE' | 'MONTH' | 'AUDIT_PROPOSAL';
+  kind: 'WZ' | 'INVOICE' | 'DRIVER_NOTE' | 'SITE_EXPENSE' | 'MONTH' | 'AUDIT_PROPOSAL' | 'DEEP_PLAN_STEP';
   id: string;
   number?: string | null;
   site_id?: string | null;
@@ -82,4 +85,72 @@ export interface FinalAuditProposal {
   decided_at_warsaw?: string | null;
   decided_by?: string | null;
   decision_note?: string | null;
+}
+
+// =============================================================================
+// DRUGI TOR ROZUMOWANIA (Tor 2: Goal-Oriented Python Sandbox Solver)
+// =============================================================================
+
+export type DeepPlanStepActionType =
+  | 'REASSIGN_WZ_SITE'
+  | 'REASSIGN_INVOICE_SITE'
+  | 'MOVE_BILLING_MONTH'
+  | 'LINK_WZ_TO_INVOICE'
+  | 'LINK_DRIVER_NOTE'
+  | 'MARK_DUPLICATE';
+
+export interface DeepPlanStep {
+  id: string;
+  order: number;
+  title: string;
+  description: string;
+  action_type: DeepPlanStepActionType;
+  target_entity_kind: 'WZ' | 'INVOICE' | 'DRIVER_NOTE' | 'SITE_EXPENSE';
+  target_entity_id: string;
+  target_entity_number?: string | null;
+  before_summary: string;
+  after_summary: string;
+  payload?: {
+    from_site_id?: string | null;
+    from_site_name?: string | null;
+    to_site_id?: string | null;
+    to_site_name?: string | null;
+    target_month?: string | null;
+    wz_ids?: string[];
+    wz_numbers?: string[];
+    invoice_id?: string | null;
+    invoice_number?: string | null;
+    vendor_nip?: string | null;
+    matched_document_no?: string | null;
+    matched_document_type?: string | null;
+  };
+  status: AuditProposalStatus;
+  decided_at_warsaw?: string | null;
+  decided_by?: string | null;
+  decision_note?: string | null;
+}
+
+export interface DeepAuditPlanOption {
+  id: string;
+  label: string; // np. "Plan A (Rekomendowany)", "Plan B", "Plan C"
+  title: string;
+  rationale: string;
+  financial_deviation_net: number;
+  matched_value_net: number;
+  expected_outcome: string;
+  math_proof_stdout?: string;
+  involved_wz_ids: string[];
+  involved_wz_numbers?: string[];
+  involved_invoice_ids: string[];
+  involved_invoice_numbers?: string[];
+  steps: DeepPlanStep[];
+}
+
+export interface DeepAuditPlanGroup {
+  id: string;
+  month_key: string;
+  problem_summary: string;
+  plans: DeepAuditPlanOption[];
+  selected_plan_id?: string | null;
+  created_at_warsaw: string;
 }

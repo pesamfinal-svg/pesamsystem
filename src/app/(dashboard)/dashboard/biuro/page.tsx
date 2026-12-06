@@ -1759,7 +1759,15 @@ export default function BiuroPage() {
       )}
 
       {/* ── WIDOK 4C: OSTATECZNE SPRAWDZENIE (CZARNA SKRZYNKA + GEMINI 2.5 PRO) ── */}
-      {activeTab === 'final_audit' && <BiuroFinalAuditPanel />}
+      {activeTab === 'final_audit' && (
+        <BiuroFinalAuditPanel
+          onOpenWz={(wzId) => setModalWzId(wzId)}
+          onOpenInvoice={(invKey) => setModalInvoiceKey(invKey)}
+          onDataChanged={() => {
+            void loadAppData();
+          }}
+        />
+      )}
 
       {/* ── WIDOK 4D: TESTY AI ── */}
       {activeTab === 'ai_tests' && <BiuroAiTestPanel />}

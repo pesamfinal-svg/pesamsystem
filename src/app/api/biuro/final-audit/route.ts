@@ -10,6 +10,7 @@ import { adminDb } from '@/lib/firebase/admin';
 import { getNowWarsawTimestamp, getTodayWarsaw, getYearMonth } from '@/lib/biuro/date-utils';
 import { getMonthBlackboxEvents, recordBlackboxEvent } from '@/lib/biuro/blackbox-ledger';
 import { runDeterministicFinalAuditPhaseA, runFinalAuditAgent, type AuditDataset } from '@/lib/biuro/final-audit.agent';
+import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
 import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
 import type { FinalAuditProposal } from '@/types/biuro/blackbox.types';
@@ -312,6 +313,38 @@ export async function PATCH(req: Request) {
           reason_code: 'LINK_DRIVER_NOTE',
           summary: `Powiązano meldunek kierowcy ${targetId} z dokumentem ${matchedType} ${matchedNo}`,
           after_snapshot: { matched_document_no: matchedNo, matched_document_type: matchedType },
+        });
+        actionApplied = true;
+      } else if (action.action_type === 'LINK_WZ_TO_INVOICE' && action.target_entity_kind === 'INVOICE' && targetId) {
+        const invRef = adminDb.collection('reconciled_invoices').doc(targetId);
+        const invSnap = await invRef.get();
+        const invData = (invSnap.data() || {}) as Partial<KSeFMatchResult>;
+        const wzIds = Array.isArray(payload.wz_ids) ? payload.wz_ids.map(String) : [];
+        const existingWzNos = Array.isArray(invData.found_wz_numbers) ? invData.found_wz_numbers : [];
+        const mergedWzNos = Array.from(new Set([...existingWzNos, ...wzIds]));
+        const invNumber = invData.invoice_number || targetId;
+
+        if (mergedWzNos.length > 0) {
+          await invRef.set(
+            {
+              found_wz_numbers: mergedWzNos,
+              requires_hitl_review: false,
+              updated_at: new Date().toISOString(),
+            },
+            { merge: true }
+          );
+        }
+        if (invData.vendor_nip) {
+          await reconcilePendingInvoicesForVendor(String(invData.vendor_nip)).catch(() => 0);
+        }
+        await recordBlackboxEvent({
+          month_key: monthKey,
+          actor: 'BIURO',
+          event_type: 'HUMAN_OVERRIDE',
+          entity: { kind: 'INVOICE', id: targetId, number: invNumber },
+          reason_code: 'LINK_WZ_TO_INVOICE',
+          summary: `Powiązano fakturę ${invNumber} z WZ (${mergedWzNos.join(', ') || 'przeliczono'})`,
+          after_snapshot: { found_wz_numbers: mergedWzNos },
         });
         actionApplied = true;
       }
