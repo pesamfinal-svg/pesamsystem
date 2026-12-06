@@ -6,7 +6,7 @@
 // - Faza B (gemini-2.5-pro z Function Calling na czystych JSON-ach — ZERO skanów PDF/JPG):
 //   model ma wyłącznie 6 narzędzi odczytu + `submit_audit_proposal` (zero narzędzi modyfikujących dokumenty).
 
-import { GoogleGenAI, Type, type FunctionDeclaration } from '@google/genai';
+import { GoogleGenAI, Type, type Content, type FunctionDeclaration, type Part } from '@google/genai';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 import { getNextYearMonth, getNowWarsawTimestamp, getPreviousYearMonth, getYearMonth, toWarsawDateKey } from '@/lib/biuro/date-utils';
 import { filterBlackboxEvents } from '@/lib/biuro/blackbox-ledger';
@@ -16,6 +16,7 @@ import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
 import type {
   AuditProposalCategory,
   BlackboxEventRecord,
+  BlackboxEventType,
   FinalAuditProposal,
 } from '@/types/biuro/blackbox.types';
 
@@ -333,6 +334,11 @@ const AUDIT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         },
         target_entity_kind: { type: Type.STRING, description: 'WZ | INVOICE | DRIVER_NOTE | SITE_EXPENSE | MONTH' },
         target_entity_id: { type: Type.STRING },
+        target_month: { type: Type.STRING, description: 'Opcjonalny miesiąc docelowy YYYY-MM (dla MOVE_BILLING_MONTH)' },
+        site_id: { type: Type.STRING, description: 'Opcjonalne ID budowy docelowej (dla RESOLVE_SITE_CONFLICT)' },
+        site_name: { type: Type.STRING, description: 'Opcjonalna nazwa budowy docelowej (dla RESOLVE_SITE_CONFLICT)' },
+        matched_document_no: { type: Type.STRING, description: 'Opcjonalny numer powiązanego dokumentu (dla LINK_DRIVER_NOTE)' },
+        matched_document_type: { type: Type.STRING, description: 'Opcjonalny typ powiązanego dokumentu np. WZ lub FV (dla LINK_DRIVER_NOTE)' },
         evidence_summary: { type: Type.STRING },
       },
       required: ['category', 'severity', 'title', 'description', 'hitl_question', 'action_type', 'target_entity_kind', 'target_entity_id'],
@@ -353,12 +359,12 @@ export async function runFinalAuditAgent(dataset: AuditDataset): Promise<{
   const proposals: FinalAuditProposal[] = [];
   const nowWarsaw = getNowWarsawTimestamp();
 
-  const executeTool = (name: string, args: Record<string, any>): unknown => {
+  const executeTool = (name: string, args: Record<string, unknown>): unknown => {
     const targetMonth = String(args.month || dataset.monthKey);
     if (name === 'get_month_blackbox_events') {
       return filterBlackboxEvents(
         dataset.blackboxEvents,
-        args.event_type ? { event_type: args.event_type } : undefined
+        args.event_type ? { event_type: args.event_type as BlackboxEventType } : undefined
       ).slice(0, 80);
     }
     if (name === 'get_open_deliveries') {
@@ -427,6 +433,13 @@ export async function runFinalAuditAgent(dataset: AuditDataset): Promise<{
     }
     if (name === 'submit_audit_proposal') {
       const id = `PROP-${dataset.monthKey}-${proposals.length + 1}-${Date.now().toString(36).toUpperCase()}`;
+      const payload: Record<string, unknown> = {};
+      if (args.target_month) payload.target_month = String(args.target_month);
+      if (args.site_id) payload.site_id = String(args.site_id);
+      if (args.site_name) payload.site_name = String(args.site_name);
+      if (args.matched_document_no) payload.matched_document_no = String(args.matched_document_no);
+      if (args.matched_document_type) payload.matched_document_type = String(args.matched_document_type);
+
       proposals.push({
         id,
         month_key: dataset.monthKey,
@@ -439,6 +452,7 @@ export async function runFinalAuditAgent(dataset: AuditDataset): Promise<{
           action_type: (args.action_type || 'CONFIRM_CLEAN') as FinalAuditProposal['recommended_action']['action_type'],
           target_entity_kind: (args.target_entity_kind || 'MONTH') as FinalAuditProposal['recommended_action']['target_entity_kind'],
           target_entity_id: String(args.target_entity_id || dataset.monthKey),
+          ...(Object.keys(payload).length > 0 ? { payload } : {}),
         },
         evidence: { summary: String(args.evidence_summary || '') },
         status: 'PENDING',
@@ -451,7 +465,7 @@ export async function runFinalAuditAgent(dataset: AuditDataset): Promise<{
 
   let usedAi = false;
   try {
-    const contents: any[] = [
+    const contents: Content[] = [
       {
         role: 'user',
         parts: [
@@ -489,9 +503,9 @@ ${JSON.stringify(phaseA, null, 2)}`,
       const modelParts = response.candidates?.[0]?.content?.parts || [];
       contents.push({ role: 'model', parts: modelParts });
 
-      const responseParts: any[] = [];
+      const responseParts: Part[] = [];
       for (const call of calls) {
-        const result = executeTool(call.name || '', (call.args as Record<string, any>) || {});
+        const result = executeTool(call.name || '', (call.args as Record<string, unknown>) || {});
         responseParts.push({
           functionResponse: {
             name: call.name,

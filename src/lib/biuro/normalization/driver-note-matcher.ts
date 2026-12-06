@@ -216,7 +216,6 @@ export function findBestDriverNoteForWz(
 
   const maxDays = policy.voice_rules?.driver_note_date_window_days ?? 2;
   const docDate = (documentDate || createdAt || '').slice(0, 10);
-  const wzRefNorm = normalizeDocRef(wzNumber);
 
   let best: MatchedDriverNoteForWzResult | null = null;
 

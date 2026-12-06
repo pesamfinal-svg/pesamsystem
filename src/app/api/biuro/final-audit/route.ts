@@ -9,19 +9,23 @@ import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { getNowWarsawTimestamp, getTodayWarsaw, getYearMonth } from '@/lib/biuro/date-utils';
 import { getMonthBlackboxEvents, recordBlackboxEvent } from '@/lib/biuro/blackbox-ledger';
-import { runDeterministicFinalAuditPhaseA, runFinalAuditAgent } from '@/lib/biuro/final-audit.agent';
+import { runDeterministicFinalAuditPhaseA, runFinalAuditAgent, type AuditDataset } from '@/lib/biuro/final-audit.agent';
 import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
 import type { FinalAuditProposal } from '@/types/biuro/blackbox.types';
 
 export const runtime = 'nodejs';
 
-async function loadAuditDataset(monthKey: string) {
+function getErrorMessage(err: unknown, fallback: string): string {
+  return err instanceof Error ? err.message : fallback;
+}
+
+async function loadAuditDataset(monthKey: string): Promise<AuditDataset> {
   const [delSnap, invSnap, notesSnap, expSnap, blackboxEvents] = await Promise.all([
-    adminDb.collection('reconciled_deliveries').limit(1000).get(),
-    adminDb.collection('reconciled_invoices').limit(1000).get(),
-    adminDb.collection('driver_wz_notes').limit(500).get(),
-    adminDb.collection('site_expenses').limit(1000).get(),
+    adminDb.collection('reconciled_deliveries').get(),
+    adminDb.collection('reconciled_invoices').get(),
+    adminDb.collection('driver_wz_notes').get(),
+    adminDb.collection('site_expenses').get(),
     getMonthBlackboxEvents(monthKey, undefined, 500).catch(() => []),
   ]);
 
@@ -29,7 +33,7 @@ async function loadAuditDataset(monthKey: string) {
     monthKey,
     deliveries: delSnap.docs.map(d => d.data() as ReconciledDelivery),
     invoices: invSnap.docs.map(d => ({ id: d.id, ...(d.data() as KSeFMatchResult) })),
-    driverNotes: notesSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) })),
+    driverNotes: notesSnap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<AuditDataset['driverNotes'][number], 'id'>) })),
     siteExpenses: expSnap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<SiteExpenseRecord, 'id'>) })),
     blackboxEvents,
   };
@@ -63,9 +67,9 @@ export async function GET(req: Request) {
       proposals,
       blackbox_events: dataset.blackboxEvents,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
-      { success: false, error: err?.message || 'Błąd odczytu Ostatecznego sprawdzenia.' },
+      { success: false, error: getErrorMessage(err, 'Błąd odczytu Ostatecznego sprawdzenia.') },
       { status: 500 }
     );
   }
@@ -87,8 +91,30 @@ export async function POST(req: Request) {
       .doc(monthKey)
       .collection('proposals');
 
+    const existingSnap = await proposalsCol.get();
+    const resolvedKeys = new Set<string>();
+    const pendingDeletions: Promise<unknown>[] = [];
+
+    for (const docSnap of existingSnap.docs) {
+      const existing = docSnap.data() as FinalAuditProposal;
+      if (existing.status === 'PENDING') {
+        pendingDeletions.push(docSnap.ref.delete());
+      } else {
+        const key = `${existing.recommended_action?.action_type}:${existing.recommended_action?.target_entity_kind}:${existing.recommended_action?.target_entity_id}`;
+        resolvedKeys.add(key);
+      }
+    }
+    await Promise.all(pendingDeletions);
+
+    const newProposals = proposals.filter(prop => {
+      const key = `${prop.recommended_action.action_type}:${prop.recommended_action.target_entity_kind}:${prop.recommended_action.target_entity_id}`;
+      if (resolvedKeys.has(key)) return false;
+      resolvedKeys.add(key);
+      return true;
+    });
+
     await Promise.all(
-      proposals.map(async prop => {
+      newProposals.map(async prop => {
         await proposalsCol.doc(prop.id).set(prop);
         await recordBlackboxEvent({
           month_key: monthKey,
@@ -106,6 +132,8 @@ export async function POST(req: Request) {
       })
     );
 
+    const allProposalsSnap = await proposalsCol.get();
+    const allProposals: FinalAuditProposal[] = allProposalsSnap.docs.map(d => d.data() as FinalAuditProposal);
     const blackboxEvents = await getMonthBlackboxEvents(monthKey, undefined, 500).catch(() => dataset.blackboxEvents);
 
     return NextResponse.json({
@@ -113,12 +141,12 @@ export async function POST(req: Request) {
       month_key: monthKey,
       used_ai: usedAi,
       phaseA,
-      proposals,
+      proposals: allProposals,
       blackbox_events: blackboxEvents,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
-      { success: false, error: err?.message || 'Błąd uruchamiania Ostatecznego sprawdzenia.' },
+      { success: false, error: getErrorMessage(err, 'Błąd uruchamiania Ostatecznego sprawdzenia.') },
       { status: 500 }
     );
   }
@@ -183,13 +211,120 @@ export async function PATCH(req: Request) {
       after_snapshot: { status: updated.status, decided_by: decidedBy, decision_note: decisionNote },
     });
 
+    let actionApplied = false;
+    if (decision === 'ACCEPTED' && prev.recommended_action) {
+      const action = prev.recommended_action;
+      const payload = action.payload || {};
+      const targetId = action.target_entity_id;
+
+      if (action.action_type === 'MARK_DUPLICATE' && action.target_entity_kind === 'SITE_EXPENSE' && targetId) {
+        await adminDb.collection('site_expenses').doc(targetId).set(
+          {
+            approval_status: 'REJECTED',
+            rejectedReason: decisionNote || 'Oznaczono jako duplikat faktury KSeF (Ostateczne sprawdzenie)',
+            rejectedByName: decidedBy,
+            rejectedAt: new Date().toISOString(),
+          },
+          { merge: true }
+        );
+        actionApplied = true;
+      } else if (action.action_type === 'MOVE_BILLING_MONTH' && action.target_entity_kind === 'INVOICE' && targetId) {
+        const targetMonth = String(payload.target_month || prev.month_key || '').trim();
+        if (/^\d{4}-\d{2}$/.test(targetMonth)) {
+          await adminDb.collection('reconciled_invoices').doc(targetId).set(
+            { billing_month: targetMonth },
+            { merge: true }
+          );
+          await recordBlackboxEvent({
+            month_key: monthKey,
+            actor: 'BIURO',
+            event_type: 'HUMAN_OVERRIDE',
+            entity: { kind: 'INVOICE', id: targetId, number: targetId },
+            reason_code: 'MOVE_BILLING_MONTH',
+            summary: `Przeniesiono fakturę ${targetId} do miesiąca rozliczeniowego ${targetMonth}`,
+            after_snapshot: { billing_month: targetMonth },
+          });
+          actionApplied = true;
+        }
+      } else if (action.action_type === 'RESOLVE_SITE_CONFLICT' && targetId && payload.site_id) {
+        const siteId = String(payload.site_id);
+        const siteName = payload.site_name ? String(payload.site_name) : siteId;
+        if (action.target_entity_kind === 'INVOICE') {
+          await adminDb.collection('reconciled_invoices').doc(targetId).set(
+            {
+              target_site_id: siteId,
+              target_site: siteName,
+              site_conflict: null,
+              requires_hitl_review: false,
+            },
+            { merge: true }
+          );
+          await recordBlackboxEvent({
+            month_key: monthKey,
+            actor: 'BIURO',
+            event_type: 'HUMAN_OVERRIDE',
+            entity: { kind: 'INVOICE', id: targetId, number: targetId },
+            reason_code: 'RESOLVE_SITE_CONFLICT',
+            summary: `Rozwiązano konflikt budowy na fakturze ${targetId} -> ${siteName}`,
+            after_snapshot: { target_site_id: siteId, target_site: siteName },
+          });
+          actionApplied = true;
+        } else if (action.target_entity_kind === 'WZ') {
+          await adminDb.collection('reconciled_deliveries').doc(targetId).set(
+            {
+              parties: {
+                target_site_id: siteId,
+                target_site: siteName,
+                site_match_status: 'MATCHED',
+                site_resolution_source: 'MANUAL',
+                site_conflict: null,
+              },
+            },
+            { merge: true }
+          );
+          await recordBlackboxEvent({
+            month_key: monthKey,
+            actor: 'BIURO',
+            event_type: 'WZ_SITE_RESOLVED',
+            entity: { kind: 'WZ', id: targetId, number: targetId },
+            reason_code: 'RESOLVE_SITE_CONFLICT',
+            summary: `Rozwiązano konflikt budowy na WZ ${targetId} -> ${siteName}`,
+            after_snapshot: { target_site_id: siteId, target_site: siteName },
+          });
+          actionApplied = true;
+        }
+      } else if (action.action_type === 'LINK_DRIVER_NOTE' && action.target_entity_kind === 'DRIVER_NOTE' && targetId && payload.matched_document_no) {
+        const matchedNo = String(payload.matched_document_no);
+        const matchedType = payload.matched_document_type ? String(payload.matched_document_type) : 'WZ';
+        await adminDb.collection('driver_wz_notes').doc(targetId).set(
+          {
+            matched_document_no: matchedNo,
+            matched_document_type: matchedType,
+            matched_at: new Date().toISOString(),
+          },
+          { merge: true }
+        );
+        await recordBlackboxEvent({
+          month_key: monthKey,
+          actor: 'BIURO',
+          event_type: 'DRIVER_NOTE_LINKED',
+          entity: { kind: 'DRIVER_NOTE', id: targetId, number: matchedNo },
+          reason_code: 'LINK_DRIVER_NOTE',
+          summary: `Powiązano meldunek kierowcy ${targetId} z dokumentem ${matchedType} ${matchedNo}`,
+          after_snapshot: { matched_document_no: matchedNo, matched_document_type: matchedType },
+        });
+        actionApplied = true;
+      }
+    }
+
     return NextResponse.json({
       success: true,
       proposal: updated,
+      action_applied: actionApplied,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
-      { success: false, error: err?.message || 'Błąd zapisu decyzji audytu.' },
+      { success: false, error: getErrorMessage(err, 'Błąd zapisu decyzji audytu.') },
       { status: 500 }
     );
   }

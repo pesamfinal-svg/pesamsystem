@@ -74,7 +74,7 @@ INSTRUKCJE KRYTYCZNE:
 3. ZASADA ANTY-HALUCYNACYJNA: Jeśli na dokumencie naprawdę nie ma ŻADNEJ wzmianki o miejscu dostawy ani żadnego dopisku, zwróć found: false, target_site_hint: null, confidence: 0. NIE zgaduj budowy po samych materiałach!
 4. Jeśli znajdziesz dopisek, zwróć dokładnie przepisany fragment w target_site_hint oraz krótkie uzasadnienie w evidence (np. "Pole Komentarz: TC" lub "Dopisek ręczny przy podpisie: na Magazyn").`;
 
-    const parts: any[] = [{ text: prompt }];
+    const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [{ text: prompt }];
     if (extractedText && extractedText.trim()) {
       parts.push({ text: `\nTEKST DOKUMENTU:\n---\n${extractedText.slice(0, 12000)}\n---` });
     } else if (buffer) {

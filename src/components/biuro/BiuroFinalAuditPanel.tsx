@@ -45,16 +45,44 @@ export default function BiuroFinalAuditPanel({ defaultMonth }: Props) {
       setPhaseA(json.phaseA || null);
       setProposals(Array.isArray(json.proposals) ? json.proposals : []);
       setBlackboxEvents(Array.isArray(json.blackbox_events) ? json.blackbox_events : []);
-    } catch (e: any) {
-      setError(e?.message || 'Błąd ładowania audytu.');
+    } catch (e: unknown) {
+      setError(e instanceof Error ? e.message : 'Błąd ładowania audytu.');
     } finally {
       setLoading(false);
     }
   }, []);
 
   useEffect(() => {
-    void loadMonthAudit(monthKey);
-  }, [monthKey, loadMonthAudit]);
+    let cancelled = false;
+    const fetchAudit = async () => {
+      setLoading(true);
+      setError(null);
+      try {
+        const res = await fetch(`/api/biuro/final-audit?month=${encodeURIComponent(monthKey)}`);
+        const json = await res.json();
+        if (!res.ok || !json.success) {
+          throw new Error(json.error || 'Nie udało się pobrać danych audytu.');
+        }
+        if (!cancelled) {
+          setPhaseA(json.phaseA || null);
+          setProposals(Array.isArray(json.proposals) ? json.proposals : []);
+          setBlackboxEvents(Array.isArray(json.blackbox_events) ? json.blackbox_events : []);
+        }
+      } catch (e: unknown) {
+        if (!cancelled) {
+          setError(e instanceof Error ? e.message : 'Błąd ładowania audytu.');
+        }
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+        }
+      }
+    };
+    void fetchAudit();
+    return () => {
+      cancelled = true;
+    };
+  }, [monthKey]);
 
   const handleRunAudit = async () => {
     setRunningAudit(true);

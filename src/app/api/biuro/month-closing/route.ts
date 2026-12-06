@@ -27,12 +27,12 @@ export async function GET(req: Request) {
       adminDb.collection('site_expenses').limit(1000).get(),
     ]);
 
-    const closedMonths = closedSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+    const closedMonths = closedSnap.docs.map(d => ({ id: d.id, ...(d.data() as { month_key?: string } & Record<string, unknown>) }));
     const checklist = buildMonthCloseChecklist({
       monthKey,
       deliveries: delSnap.docs.map(d => d.data() as ReconciledDelivery),
       invoices: invSnap.docs.map(d => ({ id: d.id, ...(d.data() as KSeFMatchResult) })),
-      driverNotes: notesSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) })),
+      driverNotes: notesSnap.docs.map(d => ({ id: d.id, ...(d.data() as Record<string, unknown>) })),
       siteExpenses: expSnap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<SiteExpenseRecord, 'id'>) })),
     });
 
@@ -43,9 +43,9 @@ export async function GET(req: Request) {
       closed_months: closedMonths,
       checklist,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
-      { success: false, error: err?.message || 'Błąd odczytu stanu zamknięcia miesiąca.' },
+      { success: false, error: err instanceof Error ? err.message : 'Błąd odczytu stanu zamknięcia miesiąca.' },
       { status: 500 }
     );
   }
@@ -77,7 +77,7 @@ export async function POST(req: Request) {
       monthKey,
       deliveries: delSnap.docs.map(d => d.data() as ReconciledDelivery),
       invoices: invSnap.docs.map(d => ({ id: d.id, ...(d.data() as KSeFMatchResult) })),
-      driverNotes: notesSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) })),
+      driverNotes: notesSnap.docs.map(d => ({ id: d.id, ...(d.data() as Record<string, unknown>) })),
       siteExpenses: expSnap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<SiteExpenseRecord, 'id'>) })),
     });
 
@@ -118,9 +118,9 @@ export async function POST(req: Request) {
       closed_month: record,
       checklist,
     });
-  } catch (err: any) {
+  } catch (err: unknown) {
     return NextResponse.json(
-      { success: false, error: err?.message || 'Błąd zamykania miesiąca.' },
+      { success: false, error: err instanceof Error ? err.message : 'Błąd zamykania miesiąca.' },
       { status: 500 }
     );
   }

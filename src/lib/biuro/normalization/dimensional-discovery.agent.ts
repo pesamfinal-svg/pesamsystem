@@ -6,7 +6,7 @@
 // Zgodny ze specyfikacją biuro-ai.md §Część 2/3
 
 import { GoogleGenAI, Type } from '@google/genai';
-import { PesamAccountingUnit, VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
+import { PesamAccountingUnit } from '@/types/biuro/vendorCatalog.types';
 import { DeterministicMathEngine } from './deterministic-math.engine';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 

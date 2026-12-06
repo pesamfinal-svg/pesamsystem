@@ -75,10 +75,6 @@ export interface DriverNoteCandidate {
   items?: Array<{ name: string; quantity?: number | null; unit?: string | null }>;
 }
 
-function normalizeDocRef(val: string): string {
-  return (val || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
-}
-
 function extractWzLabel(delivery: ReconciledDelivery): string {
   const src = delivery.metadata?.source_wz_id || '';
   if (src && !src.startsWith('ING-')) return src;
@@ -489,14 +485,6 @@ function computePriceTieScore(wzPrice: number, invoicePrice: number, maxVariance
   return -80;
 }
 
-function isNameMatchingTier2(
-  invoiceName: string,
-  candidateName: string,
-  vendorAliases: VendorCatalogItem[] = []
-): boolean {
-  return scoreProductNameMatch(invoiceName, candidateName, vendorAliases).matched;
-}
-
 function normalizeUnit(u: string): string {
   const clean = (u || '').toLowerCase().replace(/\./g, '').trim();
   if (clean === 'szt' || clean === 'sztuk' || clean === 'sztuka' || clean === 'pcs') return 'szt';
@@ -870,7 +858,6 @@ export class KSeFReconciler {
       let weightedPriceSum = 0;
       let primaryTrack: 'RAW' | 'NORMALIZED' | 'UNMATCHED' = 'UNMATCHED';
       let worstVariancePct = 0;
-      let worstVarianceAmount = 0;
       let priceAlertReason: string | undefined;
 
       // Zbierz wszystkich pasujących kandydatów i posortuj wg trafności nazwy, ceny i budowy zamiast ślepego FIFO
@@ -990,7 +977,6 @@ export class KSeFReconciler {
 
         if (varianceResult.variancePct > worstVariancePct) {
           worstVariancePct = varianceResult.variancePct;
-          worstVarianceAmount = varianceResult.varianceAmount;
         }
         const effectiveVarianceForLimit = autoDiscounts
           ? varianceResult.variancePct

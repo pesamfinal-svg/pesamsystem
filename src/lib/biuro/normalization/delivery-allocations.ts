@@ -7,8 +7,7 @@ import type { KSeFMatchResult, ReconciledDelivery, ReconciledItem } from '@/type
 import { DeterministicMathEngine } from './deterministic-math.engine';
 
 function recomputeDeliveryBillingState(
-  delivery: ReconciledDelivery,
-  nowIso: string
+  delivery: ReconciledDelivery
 ): Partial<ReconciledDelivery> {
   const items: ReconciledItem[] = (delivery.items || []).map(item => {
     const allocs = (item.invoice_allocations || []).filter(a => a.quantity > 0.0001);
@@ -155,8 +154,8 @@ export async function applyInvoiceAllocationsToDeliveries(
         };
       });
 
-      const patch = recomputeDeliveryBillingState({ ...delivery, items: updatedItems }, nowIso);
-      const updatePayload: Record<string, any> = {
+      const patch = recomputeDeliveryBillingState({ ...delivery, items: updatedItems });
+      const updatePayload: Record<string, unknown> = {
         items: patch.items,
         financial_summary: patch.financial_summary,
       };
@@ -223,7 +222,7 @@ export async function rollbackInvoiceAllocationsFromDeliveries(
         ),
       }));
 
-      const patch = recomputeDeliveryBillingState({ ...delivery, items: updatedItems }, nowIso);
+      const patch = recomputeDeliveryBillingState({ ...delivery, items: updatedItems });
       await ref.update({
         items: patch.items,
         financial_summary: patch.financial_summary,

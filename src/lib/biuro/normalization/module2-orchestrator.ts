@@ -82,7 +82,7 @@ export class Module2Orchestrator {
     let activeSites: SiteRecord[] = [];
     try {
       const sitesSnap = await adminDb.collection('sites').get();
-      activeSites = sitesSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+      activeSites = sitesSnap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<SiteRecord, 'id'>) }));
     } catch (err) {
       console.warn('[Module2Orchestrator] Sites lookup warning:', err);
     }
@@ -543,14 +543,14 @@ export class Module2Orchestrator {
     if (persistToFirestore) {
       try {
         await adminDb.collection('reconciled_deliveries').doc(effectiveReconciliationId).set(result, { merge: true });
-      } catch (err: any) {
+      } catch (err: unknown) {
         console.warn('[Module2Orchestrator] Firestore delivery persistence warning:', err);
         await BiuroLogger.log({
           run_id: canonicalPayload.meta?.ingest_id || effectiveReconciliationId,
           file_name: docNumber,
           step: 'FIRESTORE_SAVE',
           level: 'ERROR',
-          message: `Błąd zapisu WZ (${effectiveReconciliationId}) do Firestore: ${err?.message || String(err)}`,
+          message: `Błąd zapisu WZ (${effectiveReconciliationId}) do Firestore: ${err instanceof Error ? err.message : String(err)}`,
         });
       }
     }

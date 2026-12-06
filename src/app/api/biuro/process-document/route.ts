@@ -119,7 +119,7 @@ async function uploadBiuroOriginal(params: {
       uploaded_at: now.toISOString(),
       expires_at: expiresAt,
     };
-  } catch (err: any) {
+  } catch (err: unknown) {
     console.warn('[uploadBiuroOriginal] Błąd zapisu oryginału do Storage:', err);
     await BiuroLogger.log({
       run_id: params.runId,
@@ -333,7 +333,7 @@ async function processCanonicalDocument(
 
       invoiceReconciliation = {
         invoice_number: invoiceNumber,
-        invoice_date: payload.document.issue_date || new Date().toISOString().slice(0, 10),
+        invoice_date: payload.document.issue_date || getTodayWarsaw(),
         vendor_nip: sanitizedNip,
         vendor_name: payload.document.seller?.name || undefined,
         ksef_id: payload.document.ksef_id || null,
@@ -744,7 +744,7 @@ async function processCanonicalDocument(
       if (reconciledDelivery.parties?.vendor?.nip) {
         await reconcilePendingInvoicesForVendor(reconciledDelivery.parties.vendor.nip).catch(() => {});
       }
-    } catch (m2Error: any) {
+    } catch (m2Error: unknown) {
       console.warn('[Process-Document] Module 2 Orchestrator non-fatal warning:', m2Error);
       await BiuroLogger.log({
         run_id: runId,
@@ -791,8 +791,8 @@ export async function POST(req: Request) {
     let finalPayload: CanonicalIngestPayload;
     let extraPayloads: CanonicalIngestPayload[] = [];
     let driverNoteText = '';
-    let routeDecision: any = null;
-    let gatekeeperVerdict: any = null;
+    let routeDecision: unknown = null;
+    let gatekeeperVerdict: unknown = null;
     let fileHash: string | null = null;
     let fileSize = 0;
     let originalFileBuffer: Buffer | null = null;
@@ -987,7 +987,7 @@ export async function POST(req: Request) {
         if (!forceReprocess) {
           try {
             const byHashSnap = await adminDb.collection('biuro_ingest_history').doc(fileHash!).get();
-            let existingDup: any = byHashSnap.exists ? { id: byHashSnap.id, ...byHashSnap.data() } : null;
+            let existingDup: Record<string, unknown> | null = byHashSnap.exists ? { id: byHashSnap.id, ...byHashSnap.data() } : null;
 
             if (!existingDup) {
               const byNameSnap = await adminDb
@@ -1041,8 +1041,8 @@ export async function POST(req: Request) {
           isMultiPage: boolean
         ): Promise<{
           payload: CanonicalIngestPayload;
-          route: any;
-          gatekeeper: any;
+          route: unknown;
+          gatekeeper: unknown;
         }> => {
           const rd = await IngestionRouterAgent.inspect(pageBuf, fileName, mimeType);
           let p: CanonicalIngestPayload;
@@ -1094,7 +1094,7 @@ export async function POST(req: Request) {
 
         const workerStart = performance.now();
         if (pageBuffers.length > 1) {
-          const pageResults: Array<{ payload: CanonicalIngestPayload; route: any; gatekeeper: any }> = [];
+          const pageResults: Array<{ payload: CanonicalIngestPayload; route: unknown; gatekeeper: unknown }> = [];
           const CONCURRENCY = pageBuffers.length > 5 ? 1 : 2;
           let idx = 0;
           const worker = async () => {
@@ -1341,7 +1341,7 @@ export async function POST(req: Request) {
     let sitesList: SiteRecord[] = [];
     try {
       const sitesSnap = await adminDb.collection('sites').get();
-      sitesList = sitesSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+      sitesList = sitesSnap.docs.map(d => ({ id: d.id, ...(d.data() as Record<string, unknown>) }));
     } catch {
       // ignore
     }
@@ -1494,7 +1494,7 @@ export async function POST(req: Request) {
                 driver_name: driverNameFromReq || 'Kierowca',
                 source: 'DRIVER_APP_PHOTO',
                 event_date:
-                  docPayload.document?.issue_date || new Date().toISOString().slice(0, 10),
+                  docPayload.document?.issue_date || getTodayWarsaw(),
                 matched_document_no: res.reconciledDelivery.metadata.source_wz_id,
                 matched_document_type: 'WZ',
                 matched_at: new Date().toISOString(),
@@ -1544,7 +1544,7 @@ export async function POST(req: Request) {
                 category: 'NAPRAWA',
                 amount: grossOrNet > 0 ? grossOrNet : 0,
                 awaitingAmount: grossOrNet <= 0,
-                date: docPayload.document?.issue_date || new Date().toISOString().slice(0, 10),
+                date: docPayload.document?.issue_date || getTodayWarsaw(),
                 notes: repairEval.purpose_note || driverNoteComment || '',
                 sourceType: isInvoiceDoc ? 'FV_REPAIR' : 'WZ_REPAIR',
                 linkedDocType: isInvoiceDoc ? 'FAKTURA' : 'WZ',
@@ -1568,7 +1568,7 @@ export async function POST(req: Request) {
             }
           }
         }
-      } catch (docErr: any) {
+      } catch (docErr: unknown) {
         console.error(`[Process-Document] Błąd przetwarzania dokumentu #${docIdx + 1}:`, docErr);
         await BiuroLogger.log({
           run_id: runId,
@@ -1656,7 +1656,7 @@ export async function POST(req: Request) {
       }
     });
 
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('[Ingestion-Gateway-A2A] Błąd orkiestracji:', error);
     await BiuroLogger.log({
       run_id: runId,

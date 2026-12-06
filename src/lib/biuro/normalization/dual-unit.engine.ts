@@ -106,7 +106,7 @@ export class DualUnitEngine {
     const torNormalized: TorNormalizedItem = {
       standard_name: canonicalName,
       quantity: mathResult.normalizedQuantity,
-      unit: accountingUnit as any,
+      unit: accountingUnit as TorNormalizedItem['unit'],
       unit_price_net: mathResult.normalizedUnitPriceNet,
       total_net: mathResult.normalizedTotalNet,
     };

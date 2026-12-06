@@ -65,7 +65,12 @@ ZASADY:
       }
     });
 
-    let rawJson: any = {};
+    let rawJson: {
+      document_number?: string;
+      seller_name?: string;
+      target_site_hint?: string;
+      items?: Array<{ lp?: number; raw_name?: string; quantity?: number; raw_unit?: string }>;
+    } = {};
     try {
       rawJson = JSON.parse(response.text || '{}');
     } catch {
@@ -99,7 +104,7 @@ ZASADY:
         },
         target_site_hint: rawJson.target_site_hint || null
       },
-      items: (rawJson.items || []).map((it: any, idx: number) => ({
+      items: (rawJson.items || []).map((it, idx: number) => ({
         lp: it.lp || idx + 1,
         raw_name: it.raw_name || `Pozycja ${idx + 1}`,
         quantity: it.quantity || 1,

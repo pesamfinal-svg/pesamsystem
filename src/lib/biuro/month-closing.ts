@@ -111,7 +111,9 @@ export function buildMonthCloseChecklist(params: {
   for (const exp of siteExpenses || []) {
     const expDate = toWarsawDateKey(exp.date || exp.createdAt) || '';
     if (getYearMonth(expDate) !== monthKey) continue;
-    if (exp.approval_status === 'PENDING_CONSERVATOR') {
+    const isCashOrManual =
+      !exp.source_type || exp.source_type === 'PARAGON' || exp.source_type === 'MANUAL';
+    if (exp.approval_status === 'PENDING_CONSERVATOR' && isCashOrManual) {
       pending_conservator_expenses.push({
         id: exp.id,
         date: expDate,

@@ -43,7 +43,7 @@ async function extractReceiptWithAi(opts: {
   category: ReceiptCategory;
   transcript: string;
 }> {
-  const parts: any[] = [];
+  const parts: Array<{ inlineData?: { mimeType: string; data: string }; text?: string }> = [];
   if (opts.imageBuffer && opts.imageBuffer.length > 0) {
     parts.push({
       inlineData: {
@@ -287,7 +287,7 @@ export async function POST(req: Request) {
         .limit(50)
         .get();
       const dupMeta = sameDaySnap.docs.find(d => {
-        const data = d.data() as any;
+        const data = d.data() as { amount?: number; vendor_name?: string; approval_status?: string };
         return (
           Math.abs(Number(data.amount || 0) - extracted.amount_gross) <= 0.01 &&
           (data.vendor_name || '').toLowerCase().trim() === (extracted.vendor_name || '').toLowerCase().trim() &&
@@ -319,7 +319,7 @@ export async function POST(req: Request) {
             .limit(30)
             .get();
           const matchingInv = ksefSnap.docs.find(d => {
-            const inv = d.data() as any;
+            const inv = d.data() as { invoice_date?: string; total_net_ksef?: number };
             const days = calendarDaysDiff(inv.invoice_date, eventDate);
             const grossApprox = Number(inv.total_net_ksef || 0) * 1.23;
             return (
@@ -393,10 +393,10 @@ export async function POST(req: Request) {
       post_close_adjustment: postCloseAdjustment,
       source_file: sourceFile,
     });
-  } catch (error: any) {
+  } catch (error: unknown) {
     console.error('[parse-receipt] Błąd:', error);
     return NextResponse.json(
-      { success: false, error: error?.message || 'Błąd przetwarzania paragonu.' },
+      { success: false, error: error instanceof Error ? error.message : 'Błąd przetwarzania paragonu.' },
       { status: 500 }
     );
   }

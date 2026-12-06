@@ -137,7 +137,24 @@ ${fullText.slice(0, 15000)}
     { label: `FastPath:${fileName}` }
   );
 
-    let rawJson: any = {};
+    interface RawFastPathDoc {
+      document_type?: CanonicalIngestPayload['document']['type'];
+      document_number?: string;
+      issue_date?: string;
+      delivery_date?: string;
+      is_correction?: boolean;
+      corrected_invoice_number?: string;
+      is_continuation?: boolean;
+      seller?: { name?: string; nip?: string };
+      buyer?: { name?: string; nip?: string };
+      target_site_hint?: string;
+      invoice_category?: CanonicalIngestPayload['document']['invoice_category'];
+      ksef_id?: string;
+      referenced_wz_numbers?: unknown[];
+      items?: Array<{ lp?: number; raw_name?: string; quantity?: number; raw_unit?: string; unit_price_net?: number | null; total_net?: number | null; vat_rate?: number | null }>;
+      totals?: { total_net?: number | null; total_vat?: number | null; total_gross?: number | null; currency?: string };
+    }
+    let rawJson: RawFastPathDoc = {};
     try {
       rawJson = JSON.parse(response.text || '{}');
     } catch {
@@ -160,7 +177,7 @@ ${fullText.slice(0, 15000)}
         execution_time_ms: executionTimeMs
       },
       document: {
-        type: (rawJson.document_type || 'WZ') as any,
+        type: (rawJson.document_type || 'WZ') as CanonicalIngestPayload['document']['type'],
         number: rawJson.document_number ? String(rawJson.document_number).trim() || null : null,
         issue_date: rawJson.issue_date || null,
         delivery_date: rawJson.delivery_date ? String(rawJson.delivery_date).trim() || null : null,
@@ -179,10 +196,10 @@ ${fullText.slice(0, 15000)}
         invoice_category: rawJson.invoice_category || 'MATERIAL_PURCHASE',
         ksef_id: rawJson.ksef_id || null,
         referenced_wz_numbers: Array.isArray(rawJson.referenced_wz_numbers)
-          ? rawJson.referenced_wz_numbers.map((s: any) => String(s).trim()).filter(Boolean)
+          ? rawJson.referenced_wz_numbers.map((s) => String(s).trim()).filter(Boolean)
           : [],
       },
-      items: (rawJson.items || []).map((it: any, idx: number) => ({
+      items: (rawJson.items || []).map((it, idx: number) => ({
         lp: it.lp || idx + 1,
         raw_name: sanitizePolishErpArtifacts(it.raw_name || `Pozycja ${idx + 1}`),
         quantity: it.quantity || 0,

@@ -28,7 +28,7 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
   let activeSites: SiteRecord[] = [];
   try {
     const sitesSnap = await adminDb.collection('sites').get();
-    activeSites = sitesSnap.docs.map(d => ({ id: d.id, ...(d.data() as any) }));
+    activeSites = sitesSnap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<SiteRecord, 'id'>) }));
   } catch {
     activeSites = [];
   }
@@ -78,10 +78,10 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
 
       if (!needsVoiceCheck) continue;
 
-      const updatePayload: Record<string, any> = {};
+      const updatePayload: Record<string, unknown> = {};
 
       if (needsSiteRefresh) {
-        const rawHint = (d.parties?.raw_site_hint || (d.parties as any)?.target_site_hint || '').trim();
+        const rawHint = (d.parties?.raw_site_hint || (d.parties as { target_site_hint?: string } | undefined)?.target_site_hint || '').trim();
         if (rawHint && rawHint.toUpperCase() !== 'NIE PRZYPISANO') {
           const freshWzSite = matchSiteFromHint(rawHint, activeSites, siteAliases);
           const prevCandIds = currentSiteCandidates.map(c => c.id).join(',');

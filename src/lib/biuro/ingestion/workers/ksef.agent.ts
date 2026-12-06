@@ -49,11 +49,11 @@ export class KsefWorkerAgent {
               target_site_hint: json.document.target_site_hint || null,
               ksef_id: json.document.ksef_id || null,
               referenced_wz_numbers: Array.isArray(json.document.referenced_wz_numbers)
-                ? json.document.referenced_wz_numbers.map((s: any) => String(s).trim()).filter(Boolean)
+                ? json.document.referenced_wz_numbers.map((s: unknown) => String(s).trim()).filter(Boolean)
                 : [],
               invoice_category: json.document.invoice_category || undefined
             },
-            items: (json.items || []).map((it: any, index: number) => ({
+            items: (json.items || []).map((it: { lp?: number; raw_name?: string; name?: string; quantity?: number | string; raw_unit?: string; unit?: string; unit_price_net?: number | null; total_net?: number | null; vat_rate?: number | null }, index: number) => ({
               lp: it.lp || index + 1,
               raw_name: it.raw_name || it.name || `Pozycja ${index + 1}`,
               quantity: typeof it.quantity === 'number' ? it.quantity : parseFloat(String(it.quantity || 1)),
@@ -89,20 +89,20 @@ export class KsefWorkerAgent {
 
     // KSeF korzeń: Faktura lub ns2:Faktura
     const root = parsed.Faktura || parsed['ns2:Faktura'] || parsed['crd:Faktura'] || parsed;
-    const naglowek = root.Naglowek || {};
     const podmiot1 = root.Podmiot1?.DaneIdentyfikacyjne || {};
     const podmiot2 = root.Podmiot2?.DaneIdentyfikacyjne || {};
     const fa = root.Fa || {};
 
     // Pozycje faktury KSeF znajdują się w Fa.FaWiersz
     const rawWiersze = fa.FaWiersz;
-    const wierszeArray: any[] = Array.isArray(rawWiersze)
+    const wierszeArray: Array<Record<string, unknown>> = Array.isArray(rawWiersze)
       ? rawWiersze
       : rawWiersze ? [rawWiersze] : [];
 
     const items = wierszeArray.map((w, index) => {
       const quantity = typeof w.P_8B === 'number' ? w.P_8B : parseFloat(String(w.P_8B || '1').replace(',', '.'));
       const unitPrice = typeof w.P_9A === 'number' ? w.P_9A : parseFloat(String(w.P_9A || '0').replace(',', '.'));
+      const lpNum = Number(w.NrWierszaFa) || index + 1;
       const totalNet = typeof w.P_11 === 'number' ? w.P_11 : parseFloat(String(w.P_11 || '0').replace(',', '.'));
       const vatRateStr = String(w.P_12 || '23').replace('%', '').trim();
       const vatRate = isNaN(parseInt(vatRateStr)) ? 23 : parseInt(vatRateStr);
@@ -136,7 +136,7 @@ export class KsefWorkerAgent {
         execution_time_ms: executionTimeMs
       },
       document: {
-        type: (String(fa.RodzajFaktury || '').toUpperCase().startsWith('KOR') ? 'FAKTURA_KORYGUJACA' : 'FAKTURA') as any,
+        type: (String(fa.RodzajFaktury || '').toUpperCase().startsWith('KOR') ? 'FAKTURA_KORYGUJACA' : 'FAKTURA') as CanonicalIngestPayload['document']['type'],
         number: fa.P_2 ? String(fa.P_2) : fileName,
         issue_date: fa.P_1 ? String(fa.P_1).slice(0, 10) : null,
         delivery_date: fa.P_6 ? String(fa.P_6).slice(0, 10) : null,
