@@ -6,7 +6,9 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "node scripts/run-tests.mjs",
+    "diagnose": "node scripts/diagnose-biuro.mjs"
   },
   "dependencies": {
     "@a2a-js/sdk": "^1.3.0",

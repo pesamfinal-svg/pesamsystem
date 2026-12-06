@@ -98,8 +98,9 @@ function canonicalizeTextForMatch(text: string): string {
       };
       return m[ch] || ch;
     })
-    // 4,8x35 -> 4.8x35, 8L120 -> 8X120 oraz 4.8 x 35 -> 4.8x35
+    // 4,8x35 -> 4.8x35, 48MM/50MM -> 48X50, 8L120 -> 8X120 oraz 4.8 x 35 -> 4.8x35
     .replace(/(\d),(\d)/g, '$1.$2')
+    .replace(/(\d+(?:\.\d+)?)\s*(?:MM|CM)\s*[/×X*]\s*(\d+(?:\.\d+)?)\s*(?:MM|CM)?/g, '$1X$2')
     .replace(/(\d+(?:\.\d+)?)\s*[X×*L]\s*(\d+(?:\.\d+)?)/g, '$1X$2')
     .trim();
 }
@@ -637,7 +638,7 @@ export class KSeFReconciler {
               )
             : { matched: false, score: 0 };
         const normEval =
-          !rawEval.matched && cand.remainingNormQty > 0.001
+          cand.remainingNormQty > 0.001
             ? scoreProductNameMatch(
                 kItem.name,
                 cand.item.normalized.standard_name,
@@ -649,8 +650,25 @@ export class KSeFReconciler {
 
         if (!rawEval.matched && !normEval.matched) continue;
 
-        const track: 'RAW' | 'NORMALIZED' = rawEval.matched ? 'RAW' : 'NORMALIZED';
-        const nameScore = rawEval.matched ? rawEval.score : normEval.score;
+        const invUnit = normalizeUnit(kItem.unit);
+        const rawUnit = normalizeUnit(cand.item.raw.unit);
+        const normUnit = normalizeUnit(cand.item.normalized.unit);
+        const rawUnitCompat = !invUnit || !rawUnit || rawUnit === invUnit;
+        const normUnitCompat = !invUnit || !normUnit || normUnit === invUnit;
+
+        let track: 'RAW' | 'NORMALIZED' | null = null;
+        if (rawEval.matched && rawUnitCompat) {
+          track = 'RAW';
+        } else if ((rawEval.matched || normEval.matched) && normUnitCompat && cand.remainingNormQty > 0.001) {
+          track = 'NORMALIZED';
+        } else {
+          // Niezgodność jednostek (np. 1 op. vs 50 szt.) — nie łączymy ślepo w Trybie 1
+          continue;
+        }
+
+        const nameScore = track === 'RAW'
+          ? rawEval.score
+          : Math.max(normEval.matched ? normEval.score : 0, rawEval.matched ? rawEval.score : 0);
         const wzPrice = track === 'RAW' ? cand.item.raw.unit_price_net : cand.item.normalized.unit_price_net;
         const priceTieScore = computePriceTieScore(wzPrice, kItem.unit_price_net, maxVariance);
 
@@ -1093,32 +1111,50 @@ export class KSeFReconciler {
           kItem.name_embedding,
           cand.item.raw.name_embedding
         );
-        const normEval = !rawEval.matched
-          ? scoreProductNameMatch(
-              kItem.name,
-              cand.item.normalized.standard_name,
-              vendorAliases,
-              kItem.name_embedding,
-              cand.item.normalized.name_embedding || cand.item.raw.name_embedding
-            )
-          : { matched: false, score: 0 };
+        const normEval = scoreProductNameMatch(
+          kItem.name,
+          cand.item.normalized.standard_name,
+          vendorAliases,
+          kItem.name_embedding,
+          cand.item.normalized.name_embedding || cand.item.raw.name_embedding
+        );
         if (!rawEval.matched && !normEval.matched) continue;
 
         totalWzForThisItem += cand.totalWzRawQty;
         totalOtherInvForThisItem += cand.otherInvoicedRawQty;
 
-        const track: 'RAW' | 'NORMALIZED' = rawEval.matched ? 'RAW' : 'NORMALIZED';
-        const availQty = track === 'RAW' ? cand.remainingRawQty : cand.remainingNormQty;
-        if (availQty <= 0.001) continue;
-
-        const candUnit = normalizeUnit(track === 'RAW' ? cand.item.raw.unit : cand.item.normalized.unit);
         const invUnit = normalizeUnit(kItem.unit);
-        if (candUnit && invUnit && candUnit !== invUnit && cand.item.conversion.multiplier === 1) {
-          unitMismatchReason = `Niezgodność jednostek: WZ ma "${candUnit}", a faktura "${invUnit}" (brak reguły przeliczeniowej).`;
+        const rawUnit = normalizeUnit(cand.item.raw.unit);
+        const normUnit = normalizeUnit(cand.item.normalized.unit);
+        const rawUnitCompat = !invUnit || !rawUnit || rawUnit === invUnit;
+        const normUnitCompat = !invUnit || !normUnit || normUnit === invUnit;
+
+        let track: 'RAW' | 'NORMALIZED' | null = null;
+        if (rawEval.matched && rawUnitCompat && cand.remainingRawQty > 0.001) {
+          track = 'RAW';
+        } else if ((rawEval.matched || normEval.matched) && normUnitCompat && cand.remainingNormQty > 0.001) {
+          track = 'NORMALIZED';
+        } else if (!rawUnitCompat && !normUnitCompat) {
+          const suggestedRatio =
+            cand.item.raw.unit_price_net > 0 && kItem.unit_price_net > 0
+              ? Math.round((cand.item.raw.unit_price_net / kItem.unit_price_net) * 1000) / 1000
+              : null;
+          unitMismatchReason = `Niezgodność jednostek: WZ ma "${rawUnit}", a faktura "${invUnit}"${
+            suggestedRatio && suggestedRatio > 1
+              ? ` (sugerowany przelicznik z cen: 1 ${rawUnit} = ${suggestedRatio} ${invUnit})`
+              : ''
+          }.`;
+          continue;
+        } else {
           continue;
         }
 
-        const nameScore = rawEval.matched ? rawEval.score : normEval.score;
+        const availQty = track === 'RAW' ? cand.remainingRawQty : cand.remainingNormQty;
+        if (availQty <= 0.001) continue;
+
+        const nameScore = track === 'RAW'
+          ? rawEval.score
+          : Math.max(normEval.matched ? normEval.score : 0, rawEval.matched ? rawEval.score : 0);
         const wzPrice = track === 'RAW' ? cand.item.raw.unit_price_net : cand.item.normalized.unit_price_net;
         const priceTieScore = computePriceTieScore(wzPrice, kItem.unit_price_net, maxVariance);
 
@@ -1411,13 +1447,19 @@ export class KSeFReconciler {
       overallStatus === 'FULLY_MATCHED' ||
       (overallStatus === 'PARTIAL_MATCH' && tier1.overall_status === 'MISSING_WZ_ITEMS');
 
-    if (!tier2Improved && unmatchedWzCandidates.length === 0) {
+    const hasDiagnosticHints = matchedResults.some(
+      m =>
+        m.status === 'UNIT_MISMATCH' ||
+        (m.status === 'UNMATCHED' && Boolean(m.alert_reason?.startsWith('⚠️')))
+    );
+
+    if (!tier2Improved && !hasDiagnosticHints && unmatchedWzCandidates.length === 0) {
       return tier1;
     }
 
     return {
       ...tier1,
-      item_matches: tier2Improved ? matchedResults : tier1.item_matches,
+      item_matches: tier2Improved || hasDiagnosticHints ? matchedResults : tier1.item_matches,
       total_net_wz_matched: tier2Improved ? matchedTotalNet : tier1.total_net_wz_matched,
       overall_status: tier2Improved ? overallStatus : tier1.overall_status,
       billing_bucket:

@@ -59,7 +59,15 @@ export class DualUnitEngine {
     let source: ItemConversionMetadata['source'] = 'DEFAULT_1TO1';
     let canonicalId = 'MAT-UNKNOWN';
     let canonicalName = raw.raw_name;
-    let accountingUnit = (raw.raw_unit === 'm2' || raw.raw_unit === 'mb' || raw.raw_unit === 'kg') ? raw.raw_unit : 'szt';
+    const rawUnitClean = (raw.raw_unit || 'szt').trim().toLowerCase().replace(/\./g, '');
+    let accountingUnit =
+      rawUnitClean === 'm2' || rawUnitClean === 'mb' || rawUnitClean === 'kg'
+        ? rawUnitClean
+        : rawUnitClean === 'op' || rawUnitClean === 'opak' || rawUnitClean === 'opakowanie' || rawUnitClean === 'pacz'
+        ? 'opak'
+        : rawUnitClean === 'kpl' || rawUnitClean === 'komplet' || rawUnitClean === 'zest'
+        ? 'kpl'
+        : 'szt';
     let confidence = 0.5;
     let requiresHitl = false;
     let hitlNote: string | undefined;
