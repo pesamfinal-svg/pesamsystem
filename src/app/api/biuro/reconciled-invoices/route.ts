@@ -15,6 +15,7 @@ import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
 
 export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 export async function POST(req: Request) {
   try {
@@ -48,7 +49,10 @@ export async function GET() {
       .get();
 
     const data = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-    return NextResponse.json({ success: true, count: data.length, data });
+    return NextResponse.json(
+      { success: true, count: data.length, data },
+      { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+    );
   } catch (err: any) {
     console.error('[API /api/biuro/reconciled-invoices GET] Error:', err);
     return NextResponse.json(

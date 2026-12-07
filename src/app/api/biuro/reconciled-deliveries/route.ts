@@ -10,6 +10,7 @@ import type { SiteRecord } from '@/lib/biuro/site-matcher';
 import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
 
 export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 export async function GET() {
   try {
@@ -21,11 +22,14 @@ export async function GET() {
 
     const list: ReconciledDelivery[] = snapshot.docs.map(d => d.data() as ReconciledDelivery);
 
-    return NextResponse.json({
-      success: true,
-      count: list.length,
-      data: list,
-    });
+    return NextResponse.json(
+      {
+        success: true,
+        count: list.length,
+        data: list,
+      },
+      { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+    );
   } catch (err: any) {
     console.error('[API /api/biuro/reconciled-deliveries GET] Error:', err);
     return NextResponse.json({

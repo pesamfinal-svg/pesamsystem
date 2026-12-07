@@ -8,6 +8,7 @@ import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
 import { recordBlackboxEvent } from '@/lib/biuro/blackbox-ledger';
 
 export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 export async function GET(req: Request) {
   try {
@@ -38,11 +39,14 @@ export async function GET(req: Request) {
       return dbStr.localeCompare(da);
     });
 
-    return NextResponse.json({
-      success: true,
-      count: records.length,
-      data: records,
-    });
+    return NextResponse.json(
+      {
+        success: true,
+        count: records.length,
+        data: records,
+      },
+      { headers: { 'Cache-Control': 'no-store, max-age=0' } }
+    );
   } catch (err: any) {
     console.error('[API /api/site-expenses GET] Error:', err);
     return NextResponse.json(

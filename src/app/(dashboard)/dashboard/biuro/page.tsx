@@ -142,121 +142,134 @@ export default function BiuroPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   // Pobranie zapisanych WZ, bazy dostawców i listy budów z Firestore
-  const loadAppData = async () => {
-    // 1. Zapisane WZ
-    try {
-      const resDeliveries = await fetch('/api/biuro/reconciled-deliveries');
-      const txtD = await resDeliveries.text();
-      if (txtD.startsWith('{')) {
-        const jsonD = JSON.parse(txtD);
-        if (jsonD.success && Array.isArray(jsonD.data)) {
-          setSavedDeliveries(jsonD.data);
-        }
-      }
-    } catch {
-      setSavedDeliveries([]);
-    }
-
-    // 1b. Zapisane Faktury (z WZ / bez WZ / Podwykonawcy)
-    try {
-      const resInv = await fetch('/api/biuro/reconciled-invoices');
-      const txtInv = await resInv.text();
-      if (txtInv.startsWith('{')) {
-        const jsonInv = JSON.parse(txtInv);
-        if (jsonInv.success && Array.isArray(jsonInv.data)) {
-          setSavedInvoices(jsonInv.data);
-        }
-      }
-    } catch {
-      setSavedInvoices([]);
-    }
-
-    // 1b2. Paragony i koszty napraw (`site_expenses`)
-    try {
-      const resExp = await fetch('/api/site-expenses');
-      const txtExp = await resExp.text();
-      if (txtExp.startsWith('{')) {
-        const jsonExp = JSON.parse(txtExp);
-        if (jsonExp.success && Array.isArray(jsonExp.data)) {
-          setSiteExpenses(jsonExp.data);
-        }
-      }
-    } catch {
-      setSiteExpenses([]);
-    }
-
-    // 1c. Historia przetworzonych plików
-    try {
-      const resHist = await fetch('/api/biuro/ingest-history');
-      const txtHist = await resHist.text();
-      if (txtHist.startsWith('{')) {
-        const jsonHist = JSON.parse(txtHist);
-        if (jsonHist.success && Array.isArray(jsonHist.data)) {
-          setIngestHistory(jsonHist.data);
-        }
-      }
-    } catch {
-      setIngestHistory([]);
-    }
-
-    // 2. Baza Dostawców & Dialektów
-    try {
-      const resVendors = await fetch('/api/biuro/vendor-catalog');
-      const txtV = await resVendors.text();
-      if (txtV.startsWith('{')) {
-        const jsonV = JSON.parse(txtV);
-        if (jsonV.success) {
-          setVendors(jsonV.vendors || []);
-          setVendorRules(jsonV.data || []);
-          if (!selectedVendorNip && jsonV.vendors?.length > 0) {
-            setSelectedVendorNip(jsonV.vendors[0].nip);
+  const loadAppData = useCallback(async () => {
+    await Promise.all([
+      // 1. Zapisane WZ
+      (async () => {
+        try {
+          const resDeliveries = await fetch('/api/biuro/reconciled-deliveries', { cache: 'no-store' });
+          const txtD = await resDeliveries.text();
+          if (txtD.startsWith('{')) {
+            const jsonD = JSON.parse(txtD);
+            if (jsonD.success && Array.isArray(jsonD.data)) {
+              setSavedDeliveries(jsonD.data);
+            }
           }
+        } catch {
+          // zachowaj poprzednio wczytane dane przy chwilowym błędzie
         }
-      }
-    } catch {
-      setVendors([]);
-      setVendorRules([]);
-    }
+      })(),
 
-    // 3. Lista budów z Firestore (sites)
-    try {
-      const q = query(collection(db, 'sites'), orderBy('name', 'asc'));
-      const sitesSnap = await getDocs(q);
-      const loadedSites: SiteOption[] = sitesSnap.docs.map(d => ({
-        id: d.id,
-        name: (d.data() as any).name || d.id,
-        location: (d.data() as any).location,
-        status: (d.data() as any).status,
-      }));
-      setSites(loadedSites);
-    } catch (err) {
-      console.warn('Nie udało się pobrać listy budów:', err);
-    }
+      // 1b. Zapisane Faktury (z WZ / bez WZ / Podwykonawcy)
+      (async () => {
+        try {
+          const resInv = await fetch('/api/biuro/reconciled-invoices', { cache: 'no-store' });
+          const txtInv = await resInv.text();
+          if (txtInv.startsWith('{')) {
+            const jsonInv = JSON.parse(txtInv);
+            if (jsonInv.success && Array.isArray(jsonInv.data)) {
+              setSavedInvoices(jsonInv.data);
+            }
+          }
+        } catch {
+          // zachowaj poprzednio wczytane dane przy chwilowym błędzie
+        }
+      })(),
 
-    // 4. Licznik kolejki weryfikacji Biura ("🚨 Sprawdź")
-    try {
-      const resQ = await fetch('/api/biuro/recovery-queue?countOnly=1');
-      const jsonQ = (await resQ.json()) as { success?: boolean; pendingCount?: number };
-      if (jsonQ.success && typeof jsonQ.pendingCount === 'number') {
-        setRecoveryPendingCount(jsonQ.pendingCount);
-      }
-    } catch {
-      // ignore offline
-    }
-  };
+      // 1b2. Paragony i koszty napraw (`site_expenses`)
+      (async () => {
+        try {
+          const resExp = await fetch('/api/site-expenses', { cache: 'no-store' });
+          const txtExp = await resExp.text();
+          if (txtExp.startsWith('{')) {
+            const jsonExp = JSON.parse(txtExp);
+            if (jsonExp.success && Array.isArray(jsonExp.data)) {
+              setSiteExpenses(jsonExp.data);
+            }
+          }
+        } catch {
+          // zachowaj poprzednio wczytane dane przy chwilowym błędzie
+        }
+      })(),
 
-  useEffect(() => {
-    loadAppData();
+      // 1c. Historia przetworzonych plików
+      (async () => {
+        try {
+          const resHist = await fetch('/api/biuro/ingest-history', { cache: 'no-store' });
+          const txtHist = await resHist.text();
+          if (txtHist.startsWith('{')) {
+            const jsonHist = JSON.parse(txtHist);
+            if (jsonHist.success && Array.isArray(jsonHist.data)) {
+              setIngestHistory(jsonHist.data);
+            }
+          }
+        } catch {
+          // zachowaj poprzednio wczytane dane
+        }
+      })(),
+
+      // 2. Baza Dostawców & Dialektów
+      (async () => {
+        try {
+          const resVendors = await fetch('/api/biuro/vendor-catalog', { cache: 'no-store' });
+          const txtV = await resVendors.text();
+          if (txtV.startsWith('{')) {
+            const jsonV = JSON.parse(txtV);
+            if (jsonV.success) {
+              setVendors(jsonV.vendors || []);
+              setVendorRules(jsonV.data || []);
+              if (jsonV.vendors?.length > 0) {
+                setSelectedVendorNip(prev => prev || jsonV.vendors[0].nip);
+              }
+            }
+          }
+        } catch {
+          // zachowaj poprzednio wczytane dane
+        }
+      })(),
+
+      // 3. Lista budów z Firestore (sites)
+      (async () => {
+        try {
+          const q = query(collection(db, 'sites'), orderBy('name', 'asc'));
+          const sitesSnap = await getDocs(q);
+          const loadedSites: SiteOption[] = sitesSnap.docs.map(d => ({
+            id: d.id,
+            name: (d.data() as any).name || d.id,
+            location: (d.data() as any).location,
+            status: (d.data() as any).status,
+          }));
+          setSites(loadedSites);
+        } catch (err) {
+          console.warn('Nie udało się pobrać listy budów:', err);
+        }
+      })(),
+
+      // 4. Licznik kolejki weryfikacji Biura ("🚨 Sprawdź")
+      (async () => {
+        try {
+          const resQ = await fetch('/api/biuro/recovery-queue?countOnly=1', { cache: 'no-store' });
+          const jsonQ = (await resQ.json()) as { success?: boolean; pendingCount?: number };
+          if (jsonQ.success && typeof jsonQ.pendingCount === 'number') {
+            setRecoveryPendingCount(jsonQ.pendingCount);
+          }
+        } catch {
+          // ignore offline
+        }
+      })(),
+    ]);
   }, []);
 
+  useEffect(() => {
+    void loadAppData();
+  }, [loadAppData]);
+
   const handleRecoveryResolved = useCallback(
-    (nextPendingCount: number) => {
+    async (nextPendingCount: number) => {
       setRecoveryPendingCount(nextPendingCount);
-      if (!isRecoveryModalOpen) {
-        void loadAppData();
-      }
+      await loadAppData();
     },
-    [isRecoveryModalOpen]
+    [loadAppData]
   );
 
   const runSemanticWzSearch = async (queryText: string) => {
@@ -2453,7 +2466,10 @@ export default function BiuroPage() {
       {/* ── MODAL KOLEJKI WERYFIKACJI BIURA ("🚨 Sprawdź") ── */}
       <BiuroRecoveryModal
         isOpen={isRecoveryModalOpen}
-        onClose={() => setIsRecoveryModalOpen(false)}
+        onClose={() => {
+          setIsRecoveryModalOpen(false);
+          void loadAppData();
+        }}
         sites={sites}
         actorUid={user?.uid || null}
         actorName={

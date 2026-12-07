@@ -144,6 +144,8 @@ export async function POST(req: Request) {
       ? `\nObecny stan formularza kierowcy (TRYB ${step} — ZACHOWAJ i SCAL pola, które kierowca już podał, a zmień lub uzupełnij TYLKO te, których dotyczy nowa wypowiedź):\n${JSON.stringify(currentDraft, null, 2)}\n`
       : '';
 
+    const todayWarsaw = getTodayWarsaw();
+
     const parts: any[] = [];
     if (audioBuffer) {
       parts.push({
@@ -156,6 +158,7 @@ export async function POST(req: Request) {
 
     parts.push({
       text: `Jesteś asystentem logistyki budowlanej PESAM. Analizujesz wypowiedź kierowcy w kreatorze meldunku (tryb: ${step}).
+Aktualna data referencyjna (dziś): ${todayWarsaw}.
 ${text ? `Tekst kierowcy: "${text}"` : 'Przeanalizuj załączone nagranie audio kierowcy.'}
 ${draftContext}
 Aktywne budowy:
@@ -183,7 +186,8 @@ Zwróć JSON:
 - declared_line_count: liczba pozycji na dokumencie lub null.
 - items: tablica pozycji towarowych (np. [{ name: "płyty OSB", quantity: null, unit: null }] lub [{ name: "paca hydrochłonna", quantity: 2, unit: "szt" }]).
 - is_repair_expense: boolean — true WYŁĄCZNIE wtedy, gdy kierowca wspomina o naprawie, wymianie uszkodzonego/zepsutego sprzętu, częściach serwisowych lub zwrocie uszkodzonej rzeczy z budowy (np. "do zwróconej uszkodzonej lampy z budowy", "części do naprawy rozdzielni"), w przeciwnym razie false.
-- purpose_note: zwięzłe podsumowanie celu/powodu zakupu (jeśli kierowca podał kontekst naprawy/użycia), inaczej null.`,
+- purpose_note: zwięzłe podsumowanie celu/powodu zakupu (jeśli kierowca podał kontekst naprawy/użycia), inaczej null.
+- explicit_event_date: string w formacie YYYY-MM-DD lub null — wypełnij WYŁĄCZNIE wtedy, gdy kierowca wyraźnie wymienił datę zakupu/zdarzenia (np. "6 listopada", "wczoraj", "przedwczoraj", "w zeszły piątek"), obliczając ją względem dzisiejszej daty ${todayWarsaw}; w przeciwnym razie null.`,
     });
 
     const response = await generateContentWithRetry(
@@ -218,6 +222,7 @@ Zwróć JSON:
               declared_line_count: { type: Type.INTEGER, nullable: true },
               is_repair_expense: { type: Type.BOOLEAN },
               purpose_note: { type: Type.STRING, nullable: true },
+              explicit_event_date: { type: Type.STRING, nullable: true },
               items: {
                 type: Type.ARRAY,
                 items: {
@@ -335,8 +340,11 @@ Zwróć JSON:
         : [];
 
     const transcript = (parsed.transcript || text || '').trim();
-    const resolvedEventDate =
-      resolveRelativePolishDate(transcript, getTodayWarsaw()) || getTodayWarsaw();
+    const rawExplicitDate =
+      typeof parsed.explicit_event_date === 'string' ? parsed.explicit_event_date.trim() : '';
+    const resolvedEventDate: string | null = /^\d{4}-\d{2}-\d{2}$/.test(rawExplicitDate)
+      ? rawExplicitDate
+      : resolveRelativePolishDate(transcript, todayWarsaw);
 
     // Deterministyczna lista braków
     const missingFields: MissingField[] = [];

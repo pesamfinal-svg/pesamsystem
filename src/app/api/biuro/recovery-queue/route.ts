@@ -5,6 +5,7 @@
 // - POST: zatwierdza wyedytowany kontrakt (`APPROVE`) lub odrzuca duplikat / błędny wpis (`REJECT`)
 
 import { NextResponse } from 'next/server';
+import { adminDb } from '@/lib/firebase/admin';
 import {
     approveRecoveryItem,
     getPendingRecoveryCount,
@@ -128,5 +129,65 @@ export async function POST(req: Request) {
             msg.includes('Wybierz') ||
             msg.includes('Nie znaleziono');
         return NextResponse.json({ error: msg }, { status: isValidation ? 400 : 500 });
+    }
+}
+
+export async function PATCH(req: Request) {
+    try {
+        const body = (await req.json()) as {
+            id?: string;
+            event_date?: string;
+            site_id?: string | null;
+            site_name?: string | null;
+        };
+        const id = String(body.id || '').trim();
+        if (!id) {
+            return NextResponse.json({ success: false, error: 'Wymagane pole: id' }, { status: 400 });
+        }
+        if (body.event_date !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(String(body.event_date).trim())) {
+            return NextResponse.json(
+                { success: false, error: 'Nieprawidłowy format daty event_date (YYYY-MM-DD).' },
+                { status: 400 }
+            );
+        }
+
+        const docRef = adminDb.collection('biuro_recovery_queue').doc(id);
+        const snap = await docRef.get();
+        if (!snap.exists) {
+            return NextResponse.json({ success: false, error: 'Nie znaleziono zgłoszenia.' }, { status: 404 });
+        }
+        const data = snap.data() as Record<string, any>;
+        if (data.status !== 'PENDING') {
+            return NextResponse.json(
+                { success: false, error: 'Można edytować wyłącznie zgłoszenia ze statusem PENDING.' },
+                { status: 409 }
+            );
+        }
+
+        const updates: Record<string, any> = {
+            updated_at: new Date().toISOString(),
+        };
+        if (body.event_date !== undefined) {
+            updates['draft_contract.issue_date'] = String(body.event_date).trim();
+        }
+        if (body.site_id !== undefined) {
+            updates['draft_contract.target_site_id'] = body.site_id || null;
+        }
+        if (body.site_name !== undefined) {
+            updates['draft_contract.target_site_name'] = body.site_name || null;
+        }
+
+        await docRef.update(updates);
+        const updatedSnap = await docRef.get();
+        return NextResponse.json({
+            success: true,
+            item: { id: updatedSnap.id, ...(updatedSnap.data() || {}) },
+        });
+    } catch (err) {
+        console.error('[API /api/biuro/recovery-queue PATCH] Error:', err);
+        return NextResponse.json(
+            { success: false, error: err instanceof Error ? err.message : 'Błąd edycji zgłoszenia.' },
+            { status: 500 }
+        );
     }
 }

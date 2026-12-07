@@ -13,6 +13,7 @@ import { createPendingSiteExpense, detectRepairIntentFromNote } from '@/lib/biur
 import { generateBatchEmbeddings } from '@/lib/biuro/normalization/item-embedding.service';
 import { getTodayWarsaw } from '@/lib/biuro/date-utils';
 import { classifyDriverNoteAging } from '@/lib/biuro/normalization/driver-note-matcher';
+import { buildKsefNoPaperRawText } from '@/lib/plac/ksef-no-paper';
 
 const ai = new GoogleGenAI({
   vertexai: true,
@@ -96,6 +97,220 @@ export async function DELETE(req: Request) {
   } catch (err: any) {
     return NextResponse.json(
       { success: false, error: err?.message || 'Błąd usuwania meldunku.' },
+      { status: 500 }
+    );
+  }
+}
+
+export async function PATCH(req: Request) {
+  try {
+    const body = (await req.json()) as {
+      id?: string;
+      event_date?: string;
+      site_id?: string | null;
+      site_name?: string | null;
+      vendor_hint?: string | null;
+      items?: Array<{ name: string; quantity: number | null; unit: string | null }>;
+      raw_text?: string;
+      purpose_note?: string | null;
+      is_repair_expense?: boolean;
+    };
+
+    const id = String(body.id || '').trim();
+    if (!id) {
+      return NextResponse.json({ success: false, error: 'Wymagane pole: id' }, { status: 400 });
+    }
+
+    if (body.event_date !== undefined && !/^\d{4}-\d{2}-\d{2}$/.test(String(body.event_date).trim())) {
+      return NextResponse.json(
+        { success: false, error: 'Nieprawidłowy format daty event_date (wymagane YYYY-MM-DD).' },
+        { status: 400 }
+      );
+    }
+
+    const docRef = adminDb.collection('driver_wz_notes').doc(id);
+    const snap = await docRef.get();
+    if (!snap.exists) {
+      return NextResponse.json({ success: false, error: 'Nie znaleziono meldunku.' }, { status: 404 });
+    }
+
+    const existing = snap.data() as Record<string, any>;
+    if (existing.matched_document_no) {
+      return NextResponse.json(
+        {
+          success: false,
+          error: 'Meldunek został już spięty z dokumentem w Biurze i nie może być edytowany.',
+        },
+        { status: 409 }
+      );
+    }
+
+    const nextEventDate =
+      body.event_date !== undefined ? String(body.event_date).trim() : String(existing.event_date || getTodayWarsaw());
+    const nextSiteId = body.site_id !== undefined ? (body.site_id ? String(body.site_id).trim() : null) : existing.site_id || null;
+    const nextSiteHint =
+      body.site_name !== undefined
+        ? body.site_name
+          ? String(body.site_name).trim()
+          : null
+        : existing.site_hint || null;
+    const nextVendorHint =
+      body.vendor_hint !== undefined
+        ? body.vendor_hint
+          ? String(body.vendor_hint).trim()
+          : null
+        : existing.vendor_hint || null;
+    const nextItems: Array<{ name: string; quantity: number | null; unit: string | null }> =
+      Array.isArray(body.items)
+        ? body.items
+            .map(it => ({
+              name: String(it?.name || '').trim(),
+              quantity: typeof it?.quantity === 'number' && Number.isFinite(it.quantity) ? it.quantity : null,
+              unit: it?.unit ? String(it.unit).trim() : null,
+            }))
+            .filter(it => it.name.length > 0)
+        : Array.isArray(existing.items)
+          ? existing.items
+          : [];
+    const nextPurposeNote =
+      body.purpose_note !== undefined
+        ? body.purpose_note
+          ? String(body.purpose_note).trim()
+          : null
+        : existing.purpose_note || null;
+    const nextIsRepair =
+      typeof body.is_repair_expense === 'boolean'
+        ? body.is_repair_expense
+        : Boolean(existing.is_repair_expense);
+
+    const purchaseMode = existing.purchase_mode === 'DIRECT_KSEF' ? 'DIRECT_KSEF' : 'WZ_DELIVERY';
+    let nextRawText = body.raw_text !== undefined ? String(body.raw_text).trim() : String(existing.raw_text || '');
+    if (
+      body.raw_text === undefined &&
+      purchaseMode === 'DIRECT_KSEF' &&
+      nextItems.length > 0 &&
+      nextVendorHint
+    ) {
+      nextRawText = buildKsefNoPaperRawText({
+        siteName: nextSiteHint || nextSiteId || 'Budowa',
+        vendorHint: nextVendorHint,
+        items: nextItems,
+        extraNote: nextPurposeNote || undefined,
+      });
+    }
+
+    const driverName = String(existing.driver_name || 'Kierowca');
+    const dedupHash = createHash('sha256')
+      .update(
+        [
+          driverName.trim().toLowerCase(),
+          nextEventDate,
+          (nextSiteId || '').trim(),
+          (nextVendorHint || '').trim().toLowerCase(),
+          purchaseMode,
+          nextRawText.trim().toLowerCase(),
+        ].join('|')
+      )
+      .digest('hex');
+
+    const noteEmbMap = nextRawText ? await generateBatchEmbeddings([nextRawText]) : null;
+    const noteEmbedding = noteEmbMap?.get(nextRawText.trim());
+    const nowIso = new Date().toISOString();
+
+    await docRef.update({
+      event_date: nextEventDate,
+      site_id: nextSiteId,
+      site_hint: nextSiteHint,
+      vendor_hint: nextVendorHint,
+      items: nextItems,
+      raw_text: nextRawText,
+      purpose_note: nextPurposeNote,
+      is_repair_expense: nextIsRepair,
+      dedup_hash: dedupHash,
+      ...(noteEmbedding ? { note_embedding: noteEmbedding } : {}),
+      updated_at_iso: nowIso,
+    });
+
+    // Zsynchronizuj powiązany wpis w `site_expenses` (jeśli istnieje lub włączono/wyłączono naprawę)
+    try {
+      const linkedExpSnap = await adminDb
+        .collection('site_expenses')
+        .where('linkedNoteId', '==', id)
+        .get();
+
+      const titleFromItems =
+        nextItems.length > 0
+          ? nextItems.slice(0, 2).map(i => i.name).join(', ')
+          : nextPurposeNote || 'Zakup naprawczy (zgłoszenie kierowcy)';
+
+      if (!linkedExpSnap.empty) {
+        await Promise.all(
+          linkedExpSnap.docs.map(expDoc => {
+            const expData = expDoc.data() as Record<string, any>;
+            if (!nextIsRepair && expData.approval_status === 'PENDING_CONSERVATOR') {
+              return expDoc.ref.delete();
+            }
+            return expDoc.ref.update({
+              date: nextEventDate,
+              siteId: nextSiteId || nextSiteHint || expData.siteId || 'UNASSIGNED',
+              siteName: nextSiteHint || nextSiteId || expData.siteName || 'Budowa',
+              vendorName: nextVendorHint,
+              notes: nextPurposeNote || nextRawText,
+              title: titleFromItems,
+              itemsPreview: nextItems.map(i => ({
+                name: i.name,
+                quantity: i.quantity ?? undefined,
+                unit: i.unit ?? undefined,
+              })),
+              updatedAt: nowIso,
+            });
+          })
+        );
+      } else if (nextIsRepair && (nextSiteId || nextSiteHint)) {
+        await createPendingSiteExpense({
+          siteId: nextSiteId || nextSiteHint || 'UNASSIGNED',
+          siteName: nextSiteHint || nextSiteId || 'Budowa',
+          title: titleFromItems,
+          category: 'NAPRAWA',
+          amount: 0,
+          awaitingAmount: true,
+          date: nextEventDate,
+          notes: nextPurposeNote || nextRawText,
+          sourceType: purchaseMode === 'DIRECT_KSEF' ? 'KSEF_VOICE_REPAIR' : 'WZ_REPAIR',
+          linkedDocType: 'DRIVER_NOTE',
+          linkedDocId: id,
+          linkedDocNo: existing.wz_ref ? String(existing.wz_ref).toUpperCase() : null,
+          linkedNoteId: id,
+          vendorName: nextVendorHint,
+          itemsPreview: nextItems.map(i => ({
+            name: i.name,
+            quantity: i.quantity ?? undefined,
+            unit: i.unit ?? undefined,
+          })),
+          reportedByName: driverName,
+        });
+      }
+    } catch (expErr) {
+      console.warn('[driver-note PATCH] Błąd synchronizacji site_expenses:', expErr);
+    }
+
+    return NextResponse.json({
+      success: true,
+      id,
+      event_date: nextEventDate,
+      site_id: nextSiteId,
+      site_hint: nextSiteHint,
+      vendor_hint: nextVendorHint,
+      items: nextItems,
+      raw_text: nextRawText,
+      purpose_note: nextPurposeNote,
+      is_repair_expense: nextIsRepair,
+      updated_at_iso: nowIso,
+    });
+  } catch (err: any) {
+    console.error('[driver-note PATCH] Błąd:', err);
+    return NextResponse.json(
+      { success: false, error: err?.message || 'Błąd aktualizacji meldunku.' },
       { status: 500 }
     );
   }
@@ -356,6 +571,8 @@ Wyciągnij dokładnie:
       items: parsedItems,
       driver_name: driverName || 'Kierowca',
       site_id: siteId || null,
+      purpose_note: explicitPurposeNote || null,
+      is_repair_expense: explicitIsRepairExpense ?? false,
       source: audioBuffer ? 'VOICE_AUDIO' : preParsedItems ? 'WIZARD_PARSED' : 'MANUAL_TEXT',
       event_date: eventDate,
       matched_document_no: null,

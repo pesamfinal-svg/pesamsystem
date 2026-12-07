@@ -14,6 +14,8 @@ interface StartModesStepProps {
   onSyncQueue: () => void;
   todaySubmissions: DriverTodaySubmission[];
   onRefreshToday?: () => void;
+  onOpenHistory?: () => void;
+  onEditSubmission?: (sub: DriverTodaySubmission) => void;
 }
 
 function docKindLabel(kind: DriverTodaySubmission['doc_kind']): string {
@@ -32,6 +34,8 @@ export function StartModesStep({
   onSyncQueue,
   todaySubmissions,
   onRefreshToday,
+  onOpenHistory,
+  onEditSubmission,
 }: StartModesStepProps) {
   const hasErrorsInQueue = pendingQueue.some(item => item.status === 'ERROR');
 
@@ -169,15 +173,26 @@ export function StartModesStep({
           <h3 className="text-xs font-black uppercase tracking-wider text-[#9fb3d1]">
             Wysłane dzisiaj ({todaySubmissions.length})
           </h3>
-          {onRefreshToday && (
-            <button
-              type="button"
-              onClick={onRefreshToday}
-              className="text-[11px] font-bold text-[#9fb3d1] hover:text-white"
-            >
-              Odśwież
-            </button>
-          )}
+          <div className="flex items-center gap-3">
+            {onOpenHistory && (
+              <button
+                type="button"
+                onClick={onOpenHistory}
+                className="px-2.5 py-1 rounded-xl border border-[#38bdf8]/40 bg-[#38bdf8]/10 text-[11px] font-black text-[#38bdf8] hover:bg-[#38bdf8]/20"
+              >
+                📜 Historia
+              </button>
+            )}
+            {onRefreshToday && (
+              <button
+                type="button"
+                onClick={onRefreshToday}
+                className="text-[11px] font-bold text-[#9fb3d1] hover:text-white"
+              >
+                Odśwież
+              </button>
+            )}
+          </div>
         </div>
 
         {todaySubmissions.length === 0 ? (
@@ -213,10 +228,22 @@ export function StartModesStep({
                       {emoji} {sub.status_label}
                     </span>
                   </div>
-                  <div className="text-xs text-[#9fb3d1] truncate">
-                    {sub.site_name}
-                    {sub.vendor_name ? ` • ${sub.vendor_name}` : ''}
-                    {sub.reason_hint ? ` (${sub.reason_hint})` : ''}
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-xs text-[#9fb3d1] truncate">
+                      {sub.event_date ? `${sub.event_date} • ` : ''}
+                      {sub.site_name}
+                      {sub.vendor_name ? ` • ${sub.vendor_name}` : ''}
+                      {sub.reason_hint ? ` (${sub.reason_hint})` : ''}
+                    </div>
+                    {sub.editable && onEditSubmission && (
+                      <button
+                        type="button"
+                        onClick={() => onEditSubmission(sub)}
+                        className="px-2 py-1 rounded-lg border border-[#38bdf8]/40 bg-[#38bdf8]/10 text-[10px] font-black text-[#38bdf8] shrink-0"
+                      >
+                        ✏️ Edytuj
+                      </button>
+                    )}
                   </div>
                 </div>
               );

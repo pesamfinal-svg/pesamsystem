@@ -40,6 +40,7 @@ import { DocPreviewStep } from '@/components/plac/meldunek/DocPreviewStep';
 import { VoiceNoteStep } from '@/components/plac/meldunek/VoiceNoteStep';
 import { ParagonCategoryStep, ParagonPreviewStep } from '@/components/plac/meldunek/ParagonSteps';
 import { DoneStep } from '@/components/plac/meldunek/DoneStep';
+import { DriverHistoryModal } from '@/components/plac/meldunek/DriverHistoryModal';
 import { buildKsefNoPaperRawText } from '@/lib/plac/ksef-no-paper';
 
 function getLocalDateStr(offsetDays = 0): string {
@@ -112,6 +113,8 @@ export default function PlacMeldunekPage() {
   const [sites, setSites] = useState<SiteOption[]>([]);
   const [recentNotes, setRecentNotes] = useState<DriverNoteItem[]>([]);
   const [todaySubmissions, setTodaySubmissions] = useState<DriverTodaySubmission[]>([]);
+  const [isHistoryOpen, setIsHistoryOpen] = useState(false);
+  const [editingHistorySub, setEditingHistorySub] = useState<DriverTodaySubmission | null>(null);
 
   // Status sieci i kolejka offline (Dexie)
   const [isOnline, setIsOnline] = useState<boolean>(true);
@@ -1023,6 +1026,7 @@ export default function PlacMeldunekPage() {
         vendor_hint?: string | null;
         items?: ParsedItem[];
         is_repair_expense?: boolean;
+        resolved_event_date?: string | null;
       };
       if (!res.ok || !json.success) {
         throw new Error(json.error || 'Nie udało się rozpoznać nagrania.');
@@ -1037,6 +1041,9 @@ export default function PlacMeldunekPage() {
         }
         if (typeof json.is_repair_expense === 'boolean' && json.is_repair_expense) {
           setKsefIsRepair(true);
+        }
+        if (json.resolved_event_date && /^\d{4}-\d{2}-\d{2}$/.test(json.resolved_event_date)) {
+          setEventDate(json.resolved_event_date);
         }
         return;
       }
@@ -1197,6 +1204,14 @@ export default function PlacMeldunekPage() {
           onSyncQueue={() => void syncPendingQueue()}
           todaySubmissions={todaySubmissions}
           onRefreshToday={() => void loadData()}
+          onOpenHistory={() => {
+            setEditingHistorySub(null);
+            setIsHistoryOpen(true);
+          }}
+          onEditSubmission={sub => {
+            setEditingHistorySub(sub);
+            setIsHistoryOpen(true);
+          }}
         />
       )}
 
@@ -1424,6 +1439,22 @@ export default function PlacMeldunekPage() {
       {step === 'DONE' && submittedSummary && (
         <DoneStep summary={submittedSummary} onNewReport={resetAll} />
       )}
+
+      <DriverHistoryModal
+        isOpen={isHistoryOpen}
+        onClose={() => {
+          setIsHistoryOpen(false);
+          setEditingHistorySub(null);
+        }}
+        uid={user?.uid || ''}
+        driverName={driverName}
+        sites={sites}
+        todayStr={todayStr}
+        yesterdayStr={yesterdayStr}
+        twoDaysAgoStr={twoDaysAgoStr}
+        initialEditingSubmission={editingHistorySub}
+        onUpdated={() => loadData()}
+      />
     </WizardShell>
   );
 }

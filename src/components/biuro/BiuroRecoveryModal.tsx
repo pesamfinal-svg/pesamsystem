@@ -22,7 +22,7 @@ interface Props {
     sites: SiteOption[];
     actorUid?: string | null;
     actorName?: string | null;
-    onResolved: (pendingCount: number) => void;
+    onResolved: (pendingCount: number) => void | Promise<void>;
 }
 
 function cleanDigits(raw: string): string {
@@ -252,9 +252,12 @@ export default function BiuroRecoveryModal({
                 throw new Error(json.error || 'Nie udało się zatwierdzić dokumentu.');
             }
             if (typeof json.pendingCount === 'number') {
-                onResolved(json.pendingCount);
+                await Promise.resolve(onResolvedRef.current(json.pendingCount));
             }
             await loadQueue();
+            if (json.pendingCount === 0 && statusFilter === 'PENDING') {
+                onClose();
+            }
         } catch (err: unknown) {
             setErrorMsg(err instanceof Error ? err.message : 'Błąd zatwierdzania.');
         } finally {
@@ -292,9 +295,12 @@ export default function BiuroRecoveryModal({
                 throw new Error(json.error || 'Nie udało się odrzucić zgłoszenia.');
             }
             if (typeof json.pendingCount === 'number') {
-                onResolved(json.pendingCount);
+                await Promise.resolve(onResolvedRef.current(json.pendingCount));
             }
             await loadQueue();
+            if (json.pendingCount === 0 && statusFilter === 'PENDING') {
+                onClose();
+            }
         } catch (err: unknown) {
             setErrorMsg(err instanceof Error ? err.message : 'Błąd odrzucenia.');
         } finally {
@@ -461,30 +467,25 @@ export default function BiuroRecoveryModal({
 
                     {/* Prawa kolumna: szczegóły + podgląd + edytor kontraktu */}
                     <div className="lg:col-span-8 overflow-y-auto p-5 space-y-4 bg-white">
+                        {errorMsg && (
+                            <div className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs font-bold text-rose-800 flex items-center justify-between gap-3">
+                                <span>{errorMsg}</span>
+                                <button
+                                    type="button"
+                                    onClick={() => void loadQueue()}
+                                    disabled={loading}
+                                    className="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-100 text-rose-800 font-bold shrink-0 cursor-pointer disabled:opacity-50"
+                                >
+                                    ↻ Odśwież
+                                </button>
+                            </div>
+                        )}
                         {!selectedItem || !draft ? (
-                            <div className="h-full flex flex-col items-center justify-center gap-3 text-sm text-slate-400">
-                                {errorMsg && (
-                                    <div className="w-full max-w-md rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs font-bold text-rose-800 flex items-center justify-between gap-3">
-                                        <span>{errorMsg}</span>
-                                        <button
-                                            type="button"
-                                            onClick={() => void loadQueue()}
-                                            disabled={loading}
-                                            className="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-100 text-rose-800 font-bold shrink-0 cursor-pointer disabled:opacity-50"
-                                        >
-                                            ↻ Odśwież
-                                        </button>
-                                    </div>
-                                )}
-                                <div>Wybierz dokument z listy po lewej, aby go zweryfikować.</div>
+                            <div className="h-full flex items-center justify-center text-sm text-slate-400">
+                                Wybierz dokument z listy po lewej, aby go zweryfikować.
                             </div>
                         ) : (
                             <>
-                                {errorMsg && (
-                                    <div className="rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs font-bold text-rose-800">
-                                        {errorMsg}
-                                    </div>
-                                )}
 
                                 {/* Baner powodu + statusu */}
                                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-2">
