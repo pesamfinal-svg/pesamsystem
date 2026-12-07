@@ -22,6 +22,7 @@ const ai = new GoogleGenAI({
 });
 
 export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 export async function GET(req: Request) {
   try {
@@ -75,7 +76,10 @@ export async function GET(req: Request) {
       });
     }
 
-    return NextResponse.json({ success: true, count: data.length, data });
+    return NextResponse.json(
+      { success: true, count: data.length, data },
+      { headers: { 'Cache-Control': 'no-store' } }
+    );
   } catch (err: any) {
     return NextResponse.json(
       { success: false, data: [], error: err?.message || 'Błąd odczytu meldunków kierowcy.' },

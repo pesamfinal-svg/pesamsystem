@@ -129,41 +129,41 @@ export function InvoiceChoiceStep({ onSelectKsef, onSelectPaper }: InvoiceChoice
     <main className="max-w-md mx-auto w-full flex-1 flex flex-col p-4 space-y-5">
       <div className="space-y-1">
         <h1 className="text-[28px] leading-tight font-black text-slate-100">
-          Jak zgłaszasz fakturę?
+          Jaką masz fakturę?
         </h1>
-        <p className="text-base text-[#9fb3d1]">Wybierz formę dokumentu zakupu</p>
+        <p className="text-base text-[#9fb3d1]">Wybierz, czy masz wydruk w ręku, czy poszła od razu na KSeF</p>
       </div>
 
       <div className="space-y-3.5">
         <button
           type="button"
-          onClick={onSelectKsef}
-          className="w-full min-h-[132px] rounded-3xl border-2 border-[#38bdf8]/70 hover:border-[#38bdf8] bg-[#111b2e] p-5 text-left flex items-start gap-4 active:scale-[0.98] transition shadow-lg"
+          onClick={onSelectPaper}
+          className="w-full min-h-[128px] rounded-3xl border-2 border-[#34d399]/70 hover:border-[#34d399] bg-[#111b2e] p-5 text-left flex items-center gap-4 active:scale-[0.98] transition shadow-lg"
         >
-          <span className="text-4xl shrink-0 pt-1">🎙️</span>
-          <div className="min-w-0 flex-1 space-y-1">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-xl font-black text-[#38bdf8]">Faktura na KSeF</span>
-              <span className="rounded-full bg-[#38bdf8]/20 border border-[#38bdf8]/50 px-2.5 py-0.5 text-[10px] font-black text-[#38bdf8] shrink-0">
-                ZALECANE
-              </span>
-            </div>
-            <p className="text-sm text-[#9fb3d1] leading-snug">
-              Powiedz głosem — bez zdjęcia i bez numeru. Spina się sama w oknie ±2 dni.
+          <span className="text-4xl shrink-0">📄</span>
+          <div className="min-w-0">
+            <div className="text-xl font-black text-[#34d399]">Mam fakturę papierową</div>
+            <p className="text-sm text-[#9fb3d1] mt-1 leading-snug">
+              Uruchom aparat i zrób zdjęcie faktury (1 lub wiele stron) albo wybierz PDF.
             </p>
           </div>
         </button>
 
         <button
           type="button"
-          onClick={onSelectPaper}
-          className="w-full min-h-[124px] rounded-3xl border-2 border-[#33415c] hover:border-slate-400 bg-[#111b2e] p-5 text-left flex items-center gap-4 active:scale-[0.98] transition shadow-lg"
+          onClick={onSelectKsef}
+          className="w-full min-h-[132px] rounded-3xl border-2 border-[#38bdf8]/70 hover:border-[#38bdf8] bg-[#111b2e] p-5 text-left flex items-start gap-4 active:scale-[0.98] transition shadow-lg"
         >
-          <span className="text-4xl shrink-0">📷</span>
-          <div className="min-w-0">
-            <div className="text-xl font-black text-slate-100">Papierowa</div>
-            <p className="text-sm text-[#9fb3d1] mt-1 leading-snug">
-              Zrób zdjęcie faktury od ręki (1 lub wiele stron + sprawdzenie odczytu).
+          <span className="text-4xl shrink-0 pt-1">📲</span>
+          <div className="min-w-0 flex-1 space-y-1">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xl font-black text-[#38bdf8]">Faktura poszła na KSeF</span>
+              <span className="rounded-full bg-[#38bdf8]/20 border border-[#38bdf8]/50 px-2.5 py-0.5 text-[10px] font-black text-[#38bdf8] shrink-0">
+                BEZ WYDRUKU
+              </span>
+            </div>
+            <p className="text-sm text-[#9fb3d1] leading-snug">
+              Podaj sklep i kupione pozycje ręcznie albo podyktuj głosem — Biuro zepnie to z KSeF.
             </p>
           </div>
         </button>

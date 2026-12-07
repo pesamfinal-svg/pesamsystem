@@ -18,6 +18,7 @@ import BiuroInvoicesPanel, { SavedInvoiceRecord } from '@/components/biuro/Biuro
 import BiuroFinalAuditPanel from '@/components/biuro/BiuroFinalAuditPanel';
 import BiuroAiTestPanel from '@/components/biuro/BiuroAiTestPanel';
 import BiuroRecoveryModal from '@/components/biuro/BiuroRecoveryModal';
+import BiuroDriverNotesPanel, { type DriverNoteRecord } from '@/components/biuro/BiuroDriverNotesPanel';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
@@ -56,6 +57,7 @@ type MainTab =
   | 'ingest_lab'
   | 'saved_wz'
   | 'invoices'
+  | 'driver_notes'
   | 'sites_tree'
   | 'expenses'
   | 'final_audit'
@@ -100,6 +102,7 @@ export default function BiuroPage() {
   // Rzeczywiste dane z Firestore (bez sztucznych baz)
   const [savedDeliveries, setSavedDeliveries] = useState<ReconciledDelivery[]>([]);
   const [savedInvoices, setSavedInvoices] = useState<SavedInvoiceRecord[]>([]);
+  const [driverNotes, setDriverNotes] = useState<DriverNoteRecord[]>([]);
   const [siteExpenses, setSiteExpenses] = useState<SiteExpenseRecord[]>([]);
   const [ingestHistory, setIngestHistory] = useState<IngestHistoryRecord[]>([]);
   const [historySearch, setHistorySearch] = useState('');
@@ -252,6 +255,19 @@ export default function BiuroPage() {
           const jsonQ = (await resQ.json()) as { success?: boolean; pendingCount?: number };
           if (jsonQ.success && typeof jsonQ.pendingCount === 'number') {
             setRecoveryPendingCount(jsonQ.pendingCount);
+          }
+        } catch {
+          // ignore offline
+        }
+      })(),
+
+      // 5. Meldunki kierowców (driver_wz_notes)
+      (async () => {
+        try {
+          const resNotes = await fetch('/api/biuro/driver-note?limit=200', { cache: 'no-store' });
+          const jsonNotes = (await resNotes.json()) as { success?: boolean; data?: DriverNoteRecord[] };
+          if (jsonNotes.success && Array.isArray(jsonNotes.data)) {
+            setDriverNotes(jsonNotes.data);
           }
         } catch {
           // ignore offline
@@ -795,6 +811,29 @@ export default function BiuroPage() {
             <span className="font-mono text-[11px] text-slate-500">{savedInvoices.length}</span>
           </button>
 
+          {(() => {
+            const openAllNotesCount = driverNotes.filter(n => !n.matched_document_no).length;
+            return (
+              <button
+                type="button"
+                onClick={() => { setActiveTab('driver_notes'); setIsAdvMenuOpen(false); }}
+                className={`px-4 py-3 text-xs font-bold border-b-2 transition cursor-pointer flex items-center gap-2 ${
+                  activeTab === 'driver_notes'
+                    ? 'border-blue-600 text-blue-700'
+                    : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+                }`}
+              >
+                <span>Meldunki kierowców</span>
+                <span className="font-mono text-[11px] text-slate-500">{driverNotes.length}</span>
+                {openAllNotesCount > 0 && (
+                  <span className="font-mono text-[11px] font-bold text-amber-600">
+                    · {openAllNotesCount} czeka
+                  </span>
+                )}
+              </button>
+            );
+          })()}
+
           <button
             type="button"
             onClick={() => { setActiveTab('sites_tree'); setIsAdvMenuOpen(false); }}
@@ -856,22 +895,30 @@ export default function BiuroPage() {
             <span>Testy</span>
           </button>
 
-          <button
-            type="button"
-            onClick={() => {
-              setIsAdvMenuOpen(false);
-              setIsRecoveryModalOpen(true);
-            }}
-            className={`ml-1 mb-1.5 px-3.5 py-1.5 rounded-lg text-xs font-black border transition cursor-pointer flex items-center gap-1.5 ${
-              recoveryPendingCount > 0
-                ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-700 shadow-md ring-2 ring-rose-300 animate-pulse'
-                : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
-            }`}
-            title="Kolejka wyjątków do weryfikacji przez Biuro (nowi kontrahenci, duplikaty, rozbieżności >1.5%)"
-          >
-            <span>🚨</span>
-            <span>Sprawdź ({recoveryPendingCount})</span>
-          </button>
+          {(() => {
+            const openKsefNotesCount = driverNotes.filter(
+              n => !n.matched_document_no && n.purchase_mode === 'DIRECT_KSEF'
+            ).length;
+            const totalCheckCount = recoveryPendingCount + openKsefNotesCount;
+            return (
+              <button
+                type="button"
+                onClick={() => {
+                  setIsAdvMenuOpen(false);
+                  setIsRecoveryModalOpen(true);
+                }}
+                className={`ml-1 mb-1.5 px-3.5 py-1.5 rounded-lg text-xs font-black border transition cursor-pointer flex items-center gap-1.5 ${
+                  totalCheckCount > 0
+                    ? 'bg-rose-600 hover:bg-rose-700 text-white border-rose-700 shadow-md ring-2 ring-rose-300 animate-pulse'
+                    : 'bg-white text-slate-600 border-slate-300 hover:bg-slate-50'
+                }`}
+                title="Kolejka wyjątków do weryfikacji przez Biuro oraz zgłoszenia kierowców na KSeF"
+              >
+                <span>🚨</span>
+                <span>Sprawdź ({totalCheckCount})</span>
+              </button>
+            );
+          })()}
         </div>
 
         {/* Menu rozwijane Zaawansowane */}
@@ -1773,6 +1820,14 @@ export default function BiuroPage() {
       )}
 
       {/* ── WIDOK 4: BUDOWY I DOPASOWANIA ── */}
+      {activeTab === 'driver_notes' && (
+        <BiuroDriverNotesPanel
+          sites={sites}
+          initialNotes={driverNotes}
+          onRefreshParent={loadAppData}
+        />
+      )}
+
       {activeTab === 'sites_tree' && (
         <BiuroSitesTreePanel
           sites={sites}
@@ -2476,6 +2531,10 @@ export default function BiuroPage() {
           [user?.firstName, user?.lastName].filter(Boolean).join(' ') || user?.email || 'Biuro'
         }
         onResolved={handleRecoveryResolved}
+        onOpenDriverNotesTab={() => {
+          setIsRecoveryModalOpen(false);
+          setActiveTab('driver_notes');
+        }}
       />
     </div>
   );

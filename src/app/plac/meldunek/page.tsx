@@ -33,6 +33,7 @@ import {
 } from '@/components/plac/meldunek/types';
 import { WizardShell } from '@/components/plac/meldunek/WizardShell';
 import { StartModesStep } from '@/components/plac/meldunek/StartModesStep';
+import { InvoiceChoiceStep } from '@/components/plac/meldunek/ChoiceSteps';
 import { SitePickerStep } from '@/components/plac/meldunek/SitePickerStep';
 import { PhotoCaptureStep } from '@/components/plac/meldunek/PhotoCaptureStep';
 import { KsefNoPaperStep } from '@/components/plac/meldunek/KsefNoPaperStep';
@@ -156,6 +157,8 @@ export default function PlacMeldunekPage() {
   const [ksefDraftItemText, setKsefDraftItemText] = useState('');
   const [ksefExtraNote, setKsefExtraNote] = useState('');
   const [ksefIsRepair, setKsefIsRepair] = useState(false);
+  const [ksefVoiceFollowupMissing, setKsefVoiceFollowupMissing] = useState<Array<'vendor' | 'items'>>([]);
+  const [editSuccessToast, setEditSuccessToast] = useState<string | null>(null);
 
   // Nagrywanie audio (wyłącznie opcjonalny opis do zdjęcia lub dyktowanie numeru WZ)
   const [recordingContext, setRecordingContext] = useState<RecordingContext>(null);
@@ -494,7 +497,8 @@ export default function PlacMeldunekPage() {
 
   const handleSaveToOfflineQueue = async (
     mode: OfflineMeldunekMode,
-    ksefOverrideItems?: ParsedItem[]
+    ksefOverrideItems?: ParsedItem[],
+    isRepairOverride?: boolean
   ) => {
     const id = `OFF-${Date.now().toString(36).toUpperCase()}-${Math.random()
       .toString(36)
@@ -527,7 +531,11 @@ export default function PlacMeldunekPage() {
       driver_note_comment: isKsefNoPaper ? ksefExtraNote.trim() : driverNoteComment.trim(),
       driver_name: driverName,
       pre_parsed_items: isKsefNoPaper ? effectiveKsefItems : undefined,
-      is_repair_expense: isKsefNoPaper ? ksefIsRepair : undefined,
+      is_repair_expense: isKsefNoPaper
+        ? typeof isRepairOverride === 'boolean'
+          ? isRepairOverride
+          : ksefIsRepair
+        : undefined,
       audio_blob: null,
       image_blobs: isKsefNoPaper ? [] : photoPages.map(p => p.file),
       status: 'PENDING_SYNC',
@@ -555,15 +563,19 @@ export default function PlacMeldunekPage() {
     setStep('DONE');
   };
 
-  const handleSubmitKsefNoPaper = async (effectiveItems: ParsedItem[]) => {
+  const handleSubmitKsefNoPaper = async (
+    effectiveItems: ParsedItem[],
+    isRepairOverride?: boolean
+  ) => {
     if (!selectedSiteId) {
       setErrorMsg('Najpierw wybierz budowę.');
       return;
     }
     if (!isOnline) {
-      await handleSaveToOfflineQueue('KSEF_VOICE', effectiveItems);
+      await handleSaveToOfflineQueue('KSEF_VOICE', effectiveItems, isRepairOverride);
       return;
     }
+    const effectiveRepair = typeof isRepairOverride === 'boolean' ? isRepairOverride : ksefIsRepair;
 
     setSubmitting(true);
     setErrorMsg(null);
@@ -591,7 +603,7 @@ export default function PlacMeldunekPage() {
           pre_parsed_items: effectiveItems,
           raw_text: rawText,
           skip_ai: true,
-          is_repair_expense: ksefIsRepair,
+          is_repair_expense: effectiveRepair,
           purpose_note: ksefExtraNote.trim() || undefined,
         }),
       });
@@ -1033,6 +1045,10 @@ export default function PlacMeldunekPage() {
       }
 
       if (stepMode === 'KSEF_NO_PAPER_VOICE') {
+        const nextVendor = json.vendor_hint ? json.vendor_hint : ksefVendorHint;
+        const nextItemsCount =
+          ksefItems.length + (Array.isArray(json.items) ? json.items.length : 0);
+
         if (json.vendor_hint) {
           setKsefVendorHint(json.vendor_hint);
         }
@@ -1045,6 +1061,11 @@ export default function PlacMeldunekPage() {
         if (json.resolved_event_date && /^\d{4}-\d{2}-\d{2}$/.test(json.resolved_event_date)) {
           setEventDate(json.resolved_event_date);
         }
+
+        const missing: Array<'vendor' | 'items'> = [];
+        if (!nextVendor.trim()) missing.push('vendor');
+        if (nextItemsCount === 0) missing.push('items');
+        setKsefVoiceFollowupMissing(missing);
         return;
       }
 
@@ -1127,9 +1148,10 @@ export default function PlacMeldunekPage() {
     }
     if (track === 'INVOICE') {
       if (step === 'SITE_PICKER') return { trackLabel: 'Zakup bez WZ', stepNumber: 1, totalSteps: 4 };
-      if (step === 'PHOTO_CAPTURE') return { trackLabel: 'Zakup bez WZ', stepNumber: 2, totalSteps: 4 };
+      if (step === 'INVOICE_CHOICE') return { trackLabel: 'Zakup bez WZ', stepNumber: 2, totalSteps: 4 };
+      if (step === 'PHOTO_CAPTURE') return { trackLabel: 'Zakup bez WZ', stepNumber: 3, totalSteps: 4 };
       if (step === 'KSEF_NO_PAPER') return { trackLabel: 'Faktura na KSeF', stepNumber: 3, totalSteps: 3 };
-      if (step === 'DOC_PREVIEW') return { trackLabel: 'Zakup bez WZ', stepNumber: 3, totalSteps: 4 };
+      if (step === 'DOC_PREVIEW') return { trackLabel: 'Zakup bez WZ', stepNumber: 4, totalSteps: 4 };
       if (step === 'DOC_VOICE_NOTE') return { trackLabel: 'Zakup bez WZ', stepNumber: 4, totalSteps: 4 };
     }
     if (track === 'PARAGON') {
@@ -1183,36 +1205,48 @@ export default function PlacMeldunekPage() {
       onSaveOfflineFallback={m => void handleSaveToOfflineQueue(m)}
     >
       {step === 'START_MODES' && (
-        <StartModesStep
-          onSelectWz={() => {
-            setTrack('WZ');
-            setDocPreviewType('WZ');
-            pushStep('SITE_PICKER');
-          }}
-          onSelectInvoice={() => {
-            setTrack('INVOICE');
-            setDocPreviewType('FAKTURA');
-            pushStep('SITE_PICKER');
-          }}
-          onSelectParagon={() => {
-            setTrack('PARAGON');
-            pushStep('SITE_PICKER');
-          }}
-          pendingQueue={pendingQueue}
-          isOnline={isOnline}
-          isSyncingQueue={isSyncingQueue}
-          onSyncQueue={() => void syncPendingQueue()}
-          todaySubmissions={todaySubmissions}
-          onRefreshToday={() => void loadData()}
-          onOpenHistory={() => {
-            setEditingHistorySub(null);
-            setIsHistoryOpen(true);
-          }}
-          onEditSubmission={sub => {
-            setEditingHistorySub(sub);
-            setIsHistoryOpen(true);
-          }}
-        />
+        <>
+          {editSuccessToast && (
+            <div className="max-w-md mx-auto w-full px-4 pt-3">
+              <div
+                role="status"
+                className="rounded-2xl border border-emerald-500/70 bg-emerald-950/80 px-4 py-3 text-sm font-black text-emerald-200 text-center shadow-lg"
+              >
+                ✅ {editSuccessToast}
+              </div>
+            </div>
+          )}
+          <StartModesStep
+            onSelectWz={() => {
+              setTrack('WZ');
+              setDocPreviewType('WZ');
+              pushStep('SITE_PICKER');
+            }}
+            onSelectInvoice={() => {
+              setTrack('INVOICE');
+              setDocPreviewType('FAKTURA');
+              pushStep('SITE_PICKER');
+            }}
+            onSelectParagon={() => {
+              setTrack('PARAGON');
+              pushStep('SITE_PICKER');
+            }}
+            pendingQueue={pendingQueue}
+            isOnline={isOnline}
+            isSyncingQueue={isSyncingQueue}
+            onSyncQueue={() => void syncPendingQueue()}
+            todaySubmissions={todaySubmissions}
+            onRefreshToday={() => void loadData()}
+            onOpenHistory={() => {
+              setEditingHistorySub(null);
+              setIsHistoryOpen(true);
+            }}
+            onEditSubmission={sub => {
+              setEditingHistorySub(sub);
+              setIsHistoryOpen(true);
+            }}
+          />
+        </>
       )}
 
       {step === 'SITE_PICKER' && (
@@ -1226,8 +1260,20 @@ export default function PlacMeldunekPage() {
             setSelectedSiteId(s.id);
             setSiteHint(s.name);
           }}
-          onNext={() => pushStep('PHOTO_CAPTURE')}
+          onNext={() =>
+            pushStep(track === 'INVOICE' ? 'INVOICE_CHOICE' : 'PHOTO_CAPTURE')
+          }
           accent={track === 'INVOICE' ? 'sky' : track === 'PARAGON' ? 'amber' : 'emerald'}
+        />
+      )}
+
+      {step === 'INVOICE_CHOICE' && (
+        <InvoiceChoiceStep
+          onSelectPaper={() => pushStep('PHOTO_CAPTURE')}
+          onSelectKsef={() => {
+            setKsefVoiceFollowupMissing([]);
+            pushStep('KSEF_NO_PAPER');
+          }}
         />
       )}
 
@@ -1278,7 +1324,7 @@ export default function PlacMeldunekPage() {
               }
               : undefined
           }
-          onNoPaperKsef={track === 'INVOICE' ? () => pushStep('KSEF_NO_PAPER') : undefined}
+          onBackToChoice={track === 'INVOICE' ? () => pushStep('INVOICE_CHOICE') : undefined}
         />
       )}
 
@@ -1286,6 +1332,7 @@ export default function PlacMeldunekPage() {
         <KsefNoPaperStep
           siteId={selectedSiteId}
           siteName={displaySiteName}
+          eventDate={eventDate}
           vendorHint={ksefVendorHint}
           onChangeVendorHint={setKsefVendorHint}
           items={ksefItems}
@@ -1302,13 +1349,18 @@ export default function PlacMeldunekPage() {
           isParsingAi={isParsingAi}
           submitting={submitting}
           isOnline={isOnline}
+          voiceFollowupMissing={ksefVoiceFollowupMissing}
           onToggleRecord={() =>
             recordingContext === 'KSEF_NO_PAPER_VOICE'
               ? stopRecording()
               : void startRecording('KSEF_NO_PAPER_VOICE')
           }
-          onSubmitOnline={effectiveItems => void handleSubmitKsefNoPaper(effectiveItems)}
-          onSaveOffline={effectiveItems => void handleSaveToOfflineQueue('KSEF_VOICE', effectiveItems)}
+          onSubmitOnline={(effectiveItems, isRepairOverride) =>
+            void handleSubmitKsefNoPaper(effectiveItems, isRepairOverride)
+          }
+          onSaveOffline={(effectiveItems, isRepairOverride) =>
+            void handleSaveToOfflineQueue('KSEF_VOICE', effectiveItems, isRepairOverride)
+          }
         />
       )}
 
@@ -1454,6 +1506,14 @@ export default function PlacMeldunekPage() {
         twoDaysAgoStr={twoDaysAgoStr}
         initialEditingSubmission={editingHistorySub}
         onUpdated={() => loadData()}
+        onEditSaved={msg => {
+          setIsHistoryOpen(false);
+          setEditingHistorySub(null);
+          setStep('START_MODES');
+          setStepHistory([]);
+          setEditSuccessToast(msg);
+          setTimeout(() => setEditSuccessToast(null), 5000);
+        }}
       />
     </WizardShell>
   );

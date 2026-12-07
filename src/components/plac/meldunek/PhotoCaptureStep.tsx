@@ -19,6 +19,7 @@ interface PhotoCaptureStepProps {
   onSaveOffline: () => void;
   onSkipPreview?: () => void;
   onNoPaperKsef?: () => void;
+  onBackToChoice?: () => void;
 }
 
 export function PhotoCaptureStep({
@@ -36,6 +37,7 @@ export function PhotoCaptureStep({
   onSaveOffline,
   onSkipPreview,
   onNoPaperKsef,
+  onBackToChoice,
 }: PhotoCaptureStepProps) {
   const accentBorder =
     accent === 'sky'
@@ -180,6 +182,17 @@ export function PhotoCaptureStep({
                 Podaj sklep i min. 1 kupiony towar bez robienia zdjęcia
               </p>
             </div>
+          </button>
+        )}
+
+        {onBackToChoice && (
+          <button
+            type="button"
+            onClick={onBackToChoice}
+            disabled={isParsingAi}
+            className="w-full min-h-[56px] rounded-2xl border-2 border-[#33415c] bg-[#111b2e] hover:border-slate-400 text-slate-200 text-base font-black active:scale-[0.98] transition disabled:opacity-50"
+          >
+            ← Cofnij do wyboru (Papierowa / KSeF)
           </button>
         )}
 

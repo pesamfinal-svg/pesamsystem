@@ -2,6 +2,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import type { DriverNoteRecord } from '@/components/biuro/BiuroDriverNotesPanel';
 import type {
     RecoveryDraftContract,
     RecoveryDraftContractItem,
@@ -23,6 +24,7 @@ interface Props {
     actorUid?: string | null;
     actorName?: string | null;
     onResolved: (pendingCount: number) => void | Promise<void>;
+    onOpenDriverNotesTab?: () => void;
 }
 
 function cleanDigits(raw: string): string {
@@ -90,10 +92,22 @@ export default function BiuroRecoveryModal({
     actorUid,
     actorName,
     onResolved,
+    onOpenDriverNotesTab,
 }: Props) {
+    const [activeSection, setActiveSection] = useState<'RECOVERY_QUEUE' | 'DRIVER_KSEF'>('RECOVERY_QUEUE');
     const [statusFilter, setStatusFilter] = useState<RecoveryQueueStatus | 'ALL'>('PENDING');
     const [items, setItems] = useState<RecoveryQueueItem[]>([]);
     const [loading, setLoading] = useState(false);
+
+    // Niepowiązane meldunki kierowców (szczególnie DIRECT_KSEF)
+    const [openDriverNotes, setOpenDriverNotes] = useState<DriverNoteRecord[]>([]);
+    const [loadingDriverNotes, setLoadingDriverNotes] = useState(false);
+    const [editingNoteId, setEditingNoteId] = useState<string | null>(null);
+    const [editNoteDate, setEditNoteDate] = useState('');
+    const [editNoteSiteId, setEditNoteSiteId] = useState('');
+    const [editNoteVendor, setEditNoteVendor] = useState('');
+    const [savingNoteId, setSavingNoteId] = useState<string | null>(null);
+    const [noteStatusMsg, setNoteStatusMsg] = useState<string | null>(null);
     const [submitting, setSubmitting] = useState(false);
     const [errorMsg, setErrorMsg] = useState<string | null>(null);
     const [selectedId, setSelectedId] = useState<string | null>(null);
@@ -106,11 +120,31 @@ export default function BiuroRecoveryModal({
         onResolvedRef.current = onResolved;
     }, [onResolved]);
 
+    const loadDriverNotes = useCallback(async () => {
+        setLoadingDriverNotes(true);
+        try {
+            const res = await fetch('/api/biuro/driver-note?unmatchedOnly=true', { cache: 'no-store' });
+            const json = (await res.json()) as {
+                success?: boolean;
+                data?: DriverNoteRecord[];
+            };
+            if (res.ok && json.success && Array.isArray(json.data)) {
+                setOpenDriverNotes(json.data);
+                return json.data;
+            }
+        } catch {
+            // ignore
+        } finally {
+            setLoadingDriverNotes(false);
+        }
+        return [] as DriverNoteRecord[];
+    }, []);
+
     const loadQueue = useCallback(async () => {
         setLoading(true);
         setErrorMsg(null);
         try {
-            const res = await fetch(`/api/biuro/recovery-queue?status=${statusFilter}`);
+            const res = await fetch(`/api/biuro/recovery-queue?status=${statusFilter}`, { cache: 'no-store' });
             const json = (await res.json()) as {
                 success?: boolean;
                 items?: RecoveryQueueItem[];
@@ -130,8 +164,10 @@ export default function BiuroRecoveryModal({
                 if (prev && nextItems.some(it => it.id === prev)) return prev;
                 return nextItems[0]?.id || null;
             });
+            return nextItems;
         } catch (err: unknown) {
             setErrorMsg(err instanceof Error ? err.message : 'Błąd ładowania kolejki.');
+            return [] as RecoveryQueueItem[];
         } finally {
             setLoading(false);
         }
@@ -139,9 +175,17 @@ export default function BiuroRecoveryModal({
 
     useEffect(() => {
         if (isOpen) {
-            void loadQueue();
+            setNoteStatusMsg(null);
+            setEditingNoteId(null);
+            void Promise.all([loadQueue(), loadDriverNotes()]).then(([qItems, dNotes]) => {
+                if (qItems.length === 0 && dNotes.length > 0) {
+                    setActiveSection('DRIVER_KSEF');
+                } else if (qItems.length > 0) {
+                    setActiveSection('RECOVERY_QUEUE');
+                }
+            });
         }
-    }, [isOpen, loadQueue]);
+    }, [isOpen, loadQueue, loadDriverNotes]);
 
     const selectedItem = items.find(it => it.id === selectedId) || items[0] || null;
 
@@ -348,34 +392,67 @@ export default function BiuroRecoveryModal({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
-                        {(
-                            [
-                                { id: 'PENDING', label: 'Oczekujące' },
-                                { id: 'APPROVED', label: 'Zatwierdzone' },
-                                { id: 'REJECTED', label: 'Odrzucone' },
-                                { id: 'ALL', label: 'Wszystkie' },
-                            ] as const
-                        ).map(tab => (
+                        {/* Przełącznik 2 sekcji */}
+                        <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1 mr-1">
                             <button
-                                key={tab.id}
                                 type="button"
-                                onClick={() => setStatusFilter(tab.id)}
-                                className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${statusFilter === tab.id
-                                        ? 'bg-slate-900 text-white border-slate-900'
-                                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
-                                    }`}
+                                onClick={() => setActiveSection('RECOVERY_QUEUE')}
+                                className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                                    activeSection === 'RECOVERY_QUEUE'
+                                        ? 'bg-slate-900 text-white'
+                                        : 'text-slate-600 hover:text-slate-900'
+                                }`}
                             >
-                                {tab.label}
+                                Kolejka wyjątków ({items.length})
                             </button>
-                        ))}
+                            <button
+                                type="button"
+                                onClick={() => setActiveSection('DRIVER_KSEF')}
+                                className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                                    activeSection === 'DRIVER_KSEF'
+                                        ? 'bg-amber-600 text-white'
+                                        : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                            >
+                                📲 Zgłoszone na KSeF ({openDriverNotes.length})
+                            </button>
+                        </div>
+
+                        {activeSection === 'RECOVERY_QUEUE' && (
+                            <>
+                                {(
+                                    [
+                                        { id: 'PENDING', label: 'Oczekujące' },
+                                        { id: 'APPROVED', label: 'Zatwierdzone' },
+                                        { id: 'REJECTED', label: 'Odrzucone' },
+                                        { id: 'ALL', label: 'Wszystkie' },
+                                    ] as const
+                                ).map(tab => (
+                                    <button
+                                        key={tab.id}
+                                        type="button"
+                                        onClick={() => setStatusFilter(tab.id)}
+                                        className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${statusFilter === tab.id
+                                                ? 'bg-slate-900 text-white border-slate-900'
+                                                : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                                            }`}
+                                    >
+                                        {tab.label}
+                                    </button>
+                                ))}
+                            </>
+                        )}
 
                         <button
                             type="button"
-                            onClick={() => void loadQueue()}
-                            disabled={loading}
+                            onClick={() => {
+                                void loadQueue();
+                                void loadDriverNotes();
+                            }}
+                            disabled={loading || loadingDriverNotes}
                             className="px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 cursor-pointer disabled:opacity-50"
                         >
-                            {loading ? 'Ładowanie...' : '↻ Odśwież'}
+                            {loading || loadingDriverNotes ? 'Ładowanie...' : '↻ Odśwież'}
                         </button>
 
                         <button
@@ -388,7 +465,209 @@ export default function BiuroRecoveryModal({
                     </div>
                 </div>
 
-                {/* Treść główna: 2 kolumny */}
+                {/* Treść główna */}
+                {activeSection === 'DRIVER_KSEF' ? (
+                    <div className="flex-1 min-h-0 overflow-y-auto p-5 bg-slate-50 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div>
+                                <h3 className="text-sm font-black text-slate-900">
+                                    📲 Niepowiązane meldunki kierowców (czekające na fakturę KSeF / WZ)
+                                </h3>
+                                <p className="text-xs text-slate-500">
+                                    Możesz poprawić datę zdarzenia, budowę lub nazwę sklepu, aby ułatwić automatyczne spięcie z fakturą.
+                                </p>
+                            </div>
+                            {onOpenDriverNotesTab && (
+                                <button
+                                    type="button"
+                                    onClick={onOpenDriverNotesTab}
+                                    className="px-3 py-1.5 rounded-lg text-xs font-bold bg-slate-900 hover:bg-slate-800 text-white cursor-pointer"
+                                >
+                                    Otwórz pełną zakładkę Meldunki kierowców &rarr;
+                                </button>
+                            )}
+                        </div>
+
+                        {noteStatusMsg && (
+                            <div className="rounded-xl border border-emerald-300 bg-emerald-50 px-3 py-2 text-xs font-semibold text-emerald-800">
+                                {noteStatusMsg}
+                            </div>
+                        )}
+                        {errorMsg && (
+                            <div className="rounded-xl border border-rose-300 bg-rose-50 px-3 py-2 text-xs font-semibold text-rose-800">
+                                {errorMsg}
+                            </div>
+                        )}
+
+                        {loadingDriverNotes && openDriverNotes.length === 0 ? (
+                            <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-xs text-slate-500">
+                                Ładowanie meldunków...
+                            </div>
+                        ) : openDriverNotes.length === 0 ? (
+                            <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center space-y-2">
+                                <div className="text-3xl">✅</div>
+                                <div className="text-sm font-bold text-slate-800">Brak oczekujących meldunków kierowców</div>
+                            </div>
+                        ) : (
+                            <div className="space-y-3">
+                                {openDriverNotes.map(note => {
+                                    const isEditing = editingNoteId === note.id;
+                                    const isKsef = note.purchase_mode === 'DIRECT_KSEF';
+                                    const itemsList = Array.isArray(note.items) ? note.items : [];
+                                    return (
+                                        <div
+                                            key={note.id}
+                                            className="bg-white rounded-2xl border border-amber-300 p-4 shadow-xs space-y-3"
+                                        >
+                                            <div className="flex flex-wrap items-start justify-between gap-3">
+                                                <div className="space-y-1.5">
+                                                    <div className="flex flex-wrap items-center gap-2">
+                                                        <span className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-amber-100 text-amber-900 border border-amber-300">
+                                                            {isKsef ? '🟡 Oczekuje na fakturę KSeF' : '🟡 Oczekuje na WZ'}
+                                                        </span>
+                                                        <span className="text-xs font-mono font-bold text-slate-800 bg-slate-100 px-2 py-0.5 rounded">
+                                                            📅 {note.event_date || 'brak daty'}
+                                                        </span>
+                                                        <span className="text-xs font-semibold text-slate-700">
+                                                            👷 {note.driver_name || 'Kierowca'}
+                                                        </span>
+                                                    </div>
+                                                    <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs">
+                                                        <span>
+                                                            <span className="text-slate-400">Budowa: </span>
+                                                            <strong className="text-slate-900">{note.site_hint || note.site_id || '—'}</strong>
+                                                        </span>
+                                                        <span>
+                                                            <span className="text-slate-400">Sklep: </span>
+                                                            <strong className="text-slate-900">{note.vendor_hint || '—'}</strong>
+                                                        </span>
+                                                    </div>
+                                                    {itemsList.length > 0 && (
+                                                        <div className="flex flex-wrap gap-1.5">
+                                                            {itemsList.map((it, i) => (
+                                                                <span
+                                                                    key={`${note.id}-m-it-${i}`}
+                                                                    className="px-2 py-0.5 rounded-md bg-slate-100 text-slate-800 text-xs border border-slate-200"
+                                                                >
+                                                                    {typeof it.quantity === 'number' ? `${it.quantity}${it.unit ? ` ${it.unit}` : ''} ` : ''}
+                                                                    {it.name}
+                                                                </span>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                                    {note.raw_text && (
+                                                        <p className="text-xs text-slate-600">{note.raw_text}</p>
+                                                    )}
+                                                </div>
+
+                                                <button
+                                                    type="button"
+                                                    onClick={() => {
+                                                        if (isEditing) {
+                                                            setEditingNoteId(null);
+                                                        } else {
+                                                            setEditingNoteId(note.id);
+                                                            setEditNoteDate((note.event_date || '').slice(0, 10));
+                                                            setEditNoteSiteId(note.site_id || '');
+                                                            setEditNoteVendor(note.vendor_hint || '');
+                                                            setNoteStatusMsg(null);
+                                                        }
+                                                    }}
+                                                    className="px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 cursor-pointer shrink-0"
+                                                >
+                                                    {isEditing ? 'Anuluj' : '✏️ Popraw dane'}
+                                                </button>
+                                            </div>
+
+                                            {isEditing && (
+                                                <div className="pt-3 border-t border-slate-200 grid grid-cols-1 sm:grid-cols-3 gap-3 bg-slate-50 p-3 rounded-xl">
+                                                    <div>
+                                                        <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                                                            Data zdarzenia
+                                                        </label>
+                                                        <input
+                                                            type="date"
+                                                            value={editNoteDate}
+                                                            onChange={e => setEditNoteDate(e.target.value)}
+                                                            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-900"
+                                                        />
+                                                    </div>
+                                                    <div>
+                                                        <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                                                            Budowa
+                                                        </label>
+                                                        <select
+                                                            value={editNoteSiteId}
+                                                            onChange={e => setEditNoteSiteId(e.target.value)}
+                                                            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                                                        >
+                                                            <option value="">-- Wybierz budowę --</option>
+                                                            {sites.map(s => (
+                                                                <option key={s.id} value={s.id}>
+                                                                    {s.name}
+                                                                </option>
+                                                            ))}
+                                                        </select>
+                                                    </div>
+                                                    <div>
+                                                        <label className="block text-[11px] font-bold text-slate-600 mb-1">
+                                                            Sklep / hurtownia
+                                                        </label>
+                                                        <input
+                                                            type="text"
+                                                            value={editNoteVendor}
+                                                            onChange={e => setEditNoteVendor(e.target.value)}
+                                                            className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900"
+                                                        />
+                                                    </div>
+                                                    <div className="sm:col-span-3 flex justify-end gap-2">
+                                                        <button
+                                                            type="button"
+                                                            disabled={savingNoteId === note.id}
+                                                            onClick={async () => {
+                                                                setSavingNoteId(note.id);
+                                                                setErrorMsg(null);
+                                                                try {
+                                                                    const selectedSite = sites.find(s => s.id === editNoteSiteId);
+                                                                    const res = await fetch('/api/biuro/driver-note', {
+                                                                        method: 'PATCH',
+                                                                        headers: { 'Content-Type': 'application/json' },
+                                                                        body: JSON.stringify({
+                                                                            id: note.id,
+                                                                            event_date: editNoteDate,
+                                                                            site_id: editNoteSiteId || null,
+                                                                            site_name: selectedSite?.name || note.site_hint || null,
+                                                                            vendor_hint: editNoteVendor.trim() || null,
+                                                                        }),
+                                                                    });
+                                                                    const json = (await res.json()) as { success?: boolean; error?: string };
+                                                                    if (!res.ok || !json.success) {
+                                                                        throw new Error(json.error || 'Nie udało się zapisać zmian.');
+                                                                    }
+                                                                    setEditingNoteId(null);
+                                                                    setNoteStatusMsg('Zapisano poprawki w meldunku.');
+                                                                    await loadDriverNotes();
+                                                                    await Promise.resolve(onResolvedRef.current(items.length));
+                                                                } catch (err: unknown) {
+                                                                    setErrorMsg(err instanceof Error ? err.message : 'Błąd zapisu.');
+                                                                } finally {
+                                                                    setSavingNoteId(null);
+                                                                }
+                                                            }}
+                                                            className="px-4 py-1.5 rounded-lg text-xs font-bold bg-blue-600 hover:bg-blue-700 text-white cursor-pointer disabled:opacity-50"
+                                                        >
+                                                            {savingNoteId === note.id ? 'Zapisywanie...' : '💾 Zapisz zmiany'}
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                            )}
+                                        </div>
+                                    );
+                                })}
+                            </div>
+                        )}
+                    </div>
+                ) : (
                 <div className="flex-1 min-h-0 grid grid-cols-1 lg:grid-cols-12">
                     {/* Lewa kolumna: lista kolejki */}
                     <div className="lg:col-span-4 border-b lg:border-b-0 lg:border-r border-slate-200 bg-slate-50/70 overflow-y-auto p-3 space-y-2 max-h-64 lg:max-h-none">
@@ -988,6 +1267,7 @@ export default function BiuroRecoveryModal({
                         )}
                     </div>
                 </div>
+                )}
             </div>
 
             {/* Lightbox powiększonego oryginału */}

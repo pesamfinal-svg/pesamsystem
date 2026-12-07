@@ -16,6 +16,7 @@ interface DriverHistoryModalProps {
   twoDaysAgoStr: string;
   initialEditingSubmission?: DriverTodaySubmission | null;
   onUpdated: () => void | Promise<void>;
+  onEditSaved?: (message: string) => void;
 }
 
 function docKindHistoryLabel(sub: DriverTodaySubmission): string {
@@ -49,10 +50,12 @@ export function DriverHistoryModal({
   twoDaysAgoStr,
   initialEditingSubmission,
   onUpdated,
+  onEditSaved,
 }: DriverHistoryModalProps) {
   const [items, setItems] = useState<DriverTodaySubmission[]>([]);
   const [loading, setLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [saveSuccessMsg, setSaveSuccessMsg] = useState<string | null>(null);
 
   const [editingSub, setEditingSub] = useState<DriverTodaySubmission | null>(null);
   const [editEventDate, setEditEventDate] = useState(todayStr);
@@ -178,8 +181,15 @@ export function DriverHistoryModal({
       }
 
       setEditingSub(null);
+      setSaveSuccessMsg('✅ Zapisano zmiany w meldunku!');
       await loadHistory();
       await Promise.resolve(onUpdated());
+      if (onEditSaved) {
+        setTimeout(() => {
+          setSaveSuccessMsg(null);
+          onEditSaved('Zapisano zmiany w meldunku.');
+        }, 700);
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Błąd zapisu zmian.');
     } finally {
@@ -244,6 +254,12 @@ export function DriverHistoryModal({
           {errorMsg && (
             <div className="rounded-2xl border border-rose-500/70 bg-rose-950/70 p-3 text-xs font-bold text-rose-200">
               {errorMsg}
+            </div>
+          )}
+
+          {saveSuccessMsg && (
+            <div className="rounded-2xl border border-emerald-500/70 bg-emerald-950/80 p-3.5 text-sm font-black text-emerald-200 text-center">
+              {saveSuccessMsg}
             </div>
           )}
 

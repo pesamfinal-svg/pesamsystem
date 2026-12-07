@@ -15,6 +15,7 @@ import {
 interface KsefNoPaperStepProps {
   siteId: string;
   siteName: string;
+  eventDate: string;
   vendorHint: string;
   onChangeVendorHint: (val: string) => void;
   items: ParsedItem[];
@@ -31,9 +32,55 @@ interface KsefNoPaperStepProps {
   isParsingAi: boolean;
   submitting: boolean;
   isOnline: boolean;
+  voiceFollowupMissing?: Array<'vendor' | 'items'>;
   onToggleRecord: () => void;
-  onSubmitOnline: (effectiveItems: ParsedItem[]) => void;
-  onSaveOffline: (effectiveItems: ParsedItem[]) => void;
+  onSubmitOnline: (effectiveItems: ParsedItem[], isRepairOverride?: boolean) => void;
+  onSaveOffline: (effectiveItems: ParsedItem[], isRepairOverride?: boolean) => void;
+}
+
+const SITE_EXPENSE_KEYWORDS = [
+  'napraw',
+  'awari',
+  'serwis',
+  'częśc',
+  'łożysk',
+  'pasek',
+  'olej',
+  'filtr',
+  'smar',
+  'wiertł',
+  'tarcza',
+  'brzeszczot',
+  'szlifierk',
+  'wkrętark',
+  'młotek',
+  'klucz',
+  'pistolet',
+  'szpachelk',
+  'szczotk',
+  'wałek',
+  'pędzel',
+  'wąż',
+  'opona',
+  'akumulator',
+  'żarówk',
+  'bezpiecznik',
+  'uszczelk',
+  'zawór',
+  'narzędz',
+  'kask',
+  'rękawic',
+];
+
+function detectPotentialSiteExpense(items: ParsedItem[], extraNote: string): boolean {
+  const haystack = [
+    ...items.map(i => i.name || ''),
+    extraNote || '',
+  ]
+    .join(' ')
+    .toLowerCase();
+  if (!haystack.trim()) return false;
+  return SITE_EXPENSE_KEYWORDS.some(kw => haystack.includes(kw));
 }
 
 function formatItemBadge(item: ParsedItem): string {
@@ -48,6 +95,7 @@ function formatItemBadge(item: ParsedItem): string {
 export function KsefNoPaperStep({
   siteId,
   siteName,
+  eventDate,
   vendorHint,
   onChangeVendorHint,
   items,
@@ -64,11 +112,14 @@ export function KsefNoPaperStep({
   isParsingAi,
   submitting,
   isOnline,
+  voiceFollowupMissing = [],
   onToggleRecord,
   onSubmitOnline,
   onSaveOffline,
 }: KsefNoPaperStepProps) {
   const [showValidation, setShowValidation] = useState(false);
+  const [showSiteExpenseModal, setShowSiteExpenseModal] = useState(false);
+  const [siteExpenseConfirmed, setSiteExpenseConfirmed] = useState(false);
 
   const validation = useMemo(
     () => validateKsefNoPaperDraft({ siteId, vendorHint, items, draftItemText }),
@@ -84,14 +135,7 @@ export function KsefNoPaperStep({
     onChangeDraftItemText('');
   };
 
-  const handlePrimarySubmit = () => {
-    if (!validation.valid) {
-      setShowValidation(true);
-      if (typeof window !== 'undefined') {
-        window.scrollTo({ top: 0, behavior: 'smooth' });
-      }
-      return;
-    }
+  const dispatchSubmit = (isRepairOverride?: boolean) => {
     if (draftItemText.trim()) {
       const parsed = parseQuickItemInput(draftItemText);
       if (parsed.length > 0) {
@@ -100,14 +144,39 @@ export function KsefNoPaperStep({
       }
     }
     if (isOnline) {
-      onSubmitOnline(validation.effectiveItems);
+      onSubmitOnline(validation.effectiveItems, isRepairOverride);
     } else {
-      onSaveOffline(validation.effectiveItems);
+      onSaveOffline(validation.effectiveItems, isRepairOverride);
     }
   };
 
-  const vendorMissing = showValidation && !vendorHint.trim();
-  const itemsMissing = showValidation && validation.effectiveItems.length === 0;
+  const handlePrimarySubmit = () => {
+    if (!validation.valid) {
+      setShowValidation(true);
+      if (typeof window !== 'undefined') {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+      return;
+    }
+
+    if (
+      !isRepairExpense &&
+      !siteExpenseConfirmed &&
+      detectPotentialSiteExpense(validation.effectiveItems, extraNote)
+    ) {
+      setShowSiteExpenseModal(true);
+      return;
+    }
+
+    dispatchSubmit();
+  };
+
+  const vendorMissing =
+    (showValidation && !vendorHint.trim()) ||
+    (voiceFollowupMissing.includes('vendor') && !vendorHint.trim());
+  const itemsMissing =
+    (showValidation && validation.effectiveItems.length === 0) ||
+    (voiceFollowupMissing.includes('items') && validation.effectiveItems.length === 0);
 
   return (
     <main className="max-w-md mx-auto w-full flex-1 flex flex-col">
@@ -117,11 +186,60 @@ export function KsefNoPaperStep({
             Faktura poszła na KSeF
           </h1>
           <p className="text-sm text-[#9fb3d1]">
-            Sklep nie wydrukował faktury? Zgłoś budowę{' '}
-            <span className="font-bold text-slate-100">{siteName}</span>, hurtownię i chociaż jedną
-            kupioną pozycję, żeby Biuro spięło to później z KSeF.
+            Wypełnij kontrakt zgłoszenia ręcznie albo podyktuj wszystko głosem.
           </p>
         </div>
+
+        {/* Kontrakt danych do KSeF */}
+        <div className="rounded-3xl border border-[#38bdf8]/40 bg-[#111b2e] p-4 space-y-2.5">
+          <div className="text-xs font-black uppercase tracking-wider text-[#38bdf8]">
+            📋 Dane wymagane do kontraktu KSeF
+          </div>
+          <ul className="space-y-1.5 text-xs">
+            <li className="flex items-center justify-between gap-2 text-slate-200">
+              <span>✅ Budowa i data</span>
+              <span className="font-bold text-slate-100 truncate">
+                {siteName} · {eventDate}
+              </span>
+            </li>
+            <li className="flex items-center justify-between gap-2 text-slate-200">
+              <span>{vendorHint.trim() ? '✅' : '○'} Sklep / hurtownia *</span>
+              <span className={vendorHint.trim() ? 'font-bold text-[#38bdf8]' : 'text-amber-300 font-bold'}>
+                {vendorHint.trim() || 'Wymagane'}
+              </span>
+            </li>
+            <li className="flex items-center justify-between gap-2 text-slate-200">
+              <span>{validation.effectiveItems.length > 0 ? '✅' : '○'} Kupione pozycje *</span>
+              <span
+                className={
+                  validation.effectiveItems.length > 0
+                    ? 'font-bold text-[#38bdf8]'
+                    : 'text-amber-300 font-bold'
+                }
+              >
+                {validation.effectiveItems.length > 0
+                  ? `${validation.effectiveItems.length} poz.`
+                  : 'Min. 1 pozycja'}
+              </span>
+            </li>
+          </ul>
+          <p className="text-[11px] text-[#9fb3d1] leading-snug pt-1 border-t border-[#33415c]/70">
+            System sprawdza, czy zakup dotyczy naprawy / narzędzi (site_expenses) i w razie potrzeby dopyta przed wysłaniem.
+          </p>
+        </div>
+
+        {voiceFollowupMissing.length > 0 && (vendorMissing || itemsMissing) && (
+          <div
+            role="status"
+            className="rounded-2xl border-2 border-amber-400/80 bg-amber-950/50 p-3.5 space-y-1 text-xs font-bold text-amber-100"
+          >
+            <div className="text-sm font-black text-amber-300">
+              🤖 Brakuje danych do kontraktu — uzupełnij poniżej:
+            </div>
+            {vendorMissing && <div>• Wskaż lub wpisz nazwę sklepu / hurtowni (sekcja 1).</div>}
+            {itemsMissing && <div>• Podaj lub podyktuj co najmniej jedną kupioną pozycję (sekcja 2).</div>}
+          </div>
+        )}
 
         {showValidation && !validation.valid && (
           <div
@@ -310,6 +428,73 @@ export function KsefNoPaperStep({
         onClick={handlePrimarySubmit}
         variant={isOnline ? 'sky' : 'offline'}
       />
+
+      {showSiteExpenseModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/85 backdrop-blur-xs flex items-end sm:items-center justify-center p-4"
+          onClick={() => setShowSiteExpenseModal(false)}
+        >
+          <div
+            className="w-full max-w-md rounded-3xl border-2 border-[#fbbf24]/70 bg-[#111b2e] p-5 space-y-4 shadow-2xl"
+            onClick={e => e.stopPropagation()}
+          >
+            <div className="space-y-1.5">
+              <div className="text-xs font-black uppercase tracking-wider text-[#fbbf24]">
+                🔧 Wykryto możliwy wydatek budowy (site_expenses)
+              </div>
+              <h2 className="text-xl font-black text-slate-100 leading-tight">
+                Czy ten zakup służył do naprawy lub utrzymania budowy?
+              </h2>
+              <p className="text-xs text-[#9fb3d1] leading-relaxed">
+                <strong className="text-slate-100">Kiedy używamy site_expenses?</strong> Gdy kupiony przedmiot
+                służy do naprawy sprzętu, usunięcia awarii albo jako narzędzie / wyposażenie na budowie
+                (a nie materiał budowlany do wbudowania).
+              </p>
+            </div>
+
+            <div className="rounded-2xl border border-[#33415c] bg-[#0B1220] p-3 text-xs text-slate-200">
+              <span className="text-[#9fb3d1]">Pozycje: </span>
+              <span className="font-bold">
+                {validation.effectiveItems.map(i => i.name).join(', ')}
+              </span>
+            </div>
+
+            <div className="space-y-2.5">
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleRepairExpense(true);
+                  setSiteExpenseConfirmed(true);
+                  setShowSiteExpenseModal(false);
+                  dispatchSubmit(true);
+                }}
+                className="w-full min-h-[54px] rounded-2xl bg-[#fbbf24] text-slate-950 text-sm font-black px-4 py-3 active:scale-[0.98] transition"
+              >
+                ✅ Tak — dodaj do wydatków budowy (site_expenses)
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onToggleRepairExpense(false);
+                  setSiteExpenseConfirmed(true);
+                  setShowSiteExpenseModal(false);
+                  dispatchSubmit(false);
+                }}
+                className="w-full min-h-[52px] rounded-2xl border-2 border-[#38bdf8] bg-[#38bdf8]/15 text-[#38bdf8] text-sm font-black px-4 py-3 active:scale-[0.98] transition"
+              >
+                📦 Nie — zwykły materiał na budowę
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSiteExpenseModal(false)}
+                className="w-full py-2 text-xs font-bold text-[#9fb3d1] hover:text-white"
+              >
+                Wróć do edycji
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </main>
   );
 }
