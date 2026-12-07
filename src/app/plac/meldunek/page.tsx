@@ -20,6 +20,7 @@ import type { RecoveryVendorCheck } from '@/types/biuro/recoveryQueue.types';
 import type { DriverTodaySubmission } from '@/app/api/plac/my-today/route';
 
 import {
+  DEFAULT_VENDOR_TILES,
   type DriverNoteItem,
   type ParsedItem,
   type PhotoPage,
@@ -34,10 +35,12 @@ import { WizardShell } from '@/components/plac/meldunek/WizardShell';
 import { StartModesStep } from '@/components/plac/meldunek/StartModesStep';
 import { SitePickerStep } from '@/components/plac/meldunek/SitePickerStep';
 import { PhotoCaptureStep } from '@/components/plac/meldunek/PhotoCaptureStep';
+import { KsefNoPaperStep } from '@/components/plac/meldunek/KsefNoPaperStep';
 import { DocPreviewStep } from '@/components/plac/meldunek/DocPreviewStep';
 import { VoiceNoteStep } from '@/components/plac/meldunek/VoiceNoteStep';
 import { ParagonCategoryStep, ParagonPreviewStep } from '@/components/plac/meldunek/ParagonSteps';
 import { DoneStep } from '@/components/plac/meldunek/DoneStep';
+import { buildKsefNoPaperRawText } from '@/lib/plac/ksef-no-paper';
 
 function getLocalDateStr(offsetDays = 0): string {
   const d = new Date();
@@ -143,6 +146,13 @@ export default function PlacMeldunekPage() {
 
   // Paragon
   const [receiptPreview, setReceiptPreview] = useState<ReceiptPreviewData | null>(null);
+
+  // Faktura na KSeF bez wydruku
+  const [ksefVendorHint, setKsefVendorHint] = useState('');
+  const [ksefItems, setKsefItems] = useState<ParsedItem[]>([]);
+  const [ksefDraftItemText, setKsefDraftItemText] = useState('');
+  const [ksefExtraNote, setKsefExtraNote] = useState('');
+  const [ksefIsRepair, setKsefIsRepair] = useState(false);
 
   // Nagrywanie audio (wyłącznie opcjonalny opis do zdjęcia lub dyktowanie numeru WZ)
   const [recordingContext, setRecordingContext] = useState<RecordingContext>(null);
@@ -301,6 +311,16 @@ export default function PlacMeldunekPage() {
       if (item.site_name) noteFd.append('site_name', item.site_name);
       if (item.vendor_hint) noteFd.append('vendor_hint', item.vendor_hint);
       if (item.vendor_nip_hint) noteFd.append('vendor_nip_hint', item.vendor_nip_hint);
+      if (item.pre_parsed_items && item.pre_parsed_items.length > 0) {
+        noteFd.append('pre_parsed_items', JSON.stringify(item.pre_parsed_items));
+        noteFd.append('skip_ai', 'true');
+      }
+      if (typeof item.is_repair_expense === 'boolean') {
+        noteFd.append('is_repair_expense', String(item.is_repair_expense));
+      }
+      if (item.driver_note_comment) {
+        noteFd.append('purpose_note', item.driver_note_comment);
+      }
 
       const resNote = await fetchWithQuickRetry('/api/biuro/driver-note', {
         method: 'POST',
@@ -399,6 +419,11 @@ export default function PlacMeldunekPage() {
     setDriverNoteComment('');
     setNoteTargetDocNo('');
     setReceiptPreview(null);
+    setKsefVendorHint('');
+    setKsefItems([]);
+    setKsefDraftItemText('');
+    setKsefExtraNote('');
+    setKsefIsRepair(false);
     setSubmittedSummary(null);
     setErrorMsg(null);
     setOfflineFallbackReady(null);
@@ -464,13 +489,18 @@ export default function PlacMeldunekPage() {
     });
   };
 
-  const handleSaveToOfflineQueue = async (mode: OfflineMeldunekMode) => {
+  const handleSaveToOfflineQueue = async (
+    mode: OfflineMeldunekMode,
+    ksefOverrideItems?: ParsedItem[]
+  ) => {
     const id = `OFF-${Date.now().toString(36).toUpperCase()}-${Math.random()
       .toString(36)
       .slice(2, 6)
       .toUpperCase()}`;
     const chosenSite = sites.find(s => s.id === selectedSiteId);
     const effectiveSiteName = chosenSite?.name || siteHint.trim() || 'Nie wybrano';
+    const isKsefNoPaper = mode === 'KSEF_VOICE';
+    const effectiveKsefItems = ksefOverrideItems ?? ksefItems;
 
     const pendingItem: PendingMeldunek = {
       id,
@@ -478,14 +508,25 @@ export default function PlacMeldunekPage() {
       event_date: eventDate,
       site_id: selectedSiteId,
       site_name: effectiveSiteName,
-      wz_ref: wzRef.trim().toUpperCase(),
-      vendor_hint: docPayloads[0]?.document?.seller?.name || '',
-      vendor_nip_hint: docPayloads[0]?.document?.seller?.nip || null,
-      raw_text: '',
-      driver_note_comment: driverNoteComment.trim(),
+      wz_ref: isKsefNoPaper ? 'DIRECT_KSEF' : wzRef.trim().toUpperCase(),
+      vendor_hint: isKsefNoPaper
+        ? ksefVendorHint.trim()
+        : docPayloads[0]?.document?.seller?.name || '',
+      vendor_nip_hint: isKsefNoPaper ? null : docPayloads[0]?.document?.seller?.nip || null,
+      raw_text: isKsefNoPaper
+        ? buildKsefNoPaperRawText({
+            siteName: effectiveSiteName,
+            vendorHint: ksefVendorHint,
+            items: effectiveKsefItems,
+            extraNote: ksefExtraNote,
+          })
+        : '',
+      driver_note_comment: isKsefNoPaper ? ksefExtraNote.trim() : driverNoteComment.trim(),
       driver_name: driverName,
+      pre_parsed_items: isKsefNoPaper ? effectiveKsefItems : undefined,
+      is_repair_expense: isKsefNoPaper ? ksefIsRepair : undefined,
       audio_blob: null,
-      image_blobs: photoPages.map(p => p.file),
+      image_blobs: isKsefNoPaper ? [] : photoPages.map(p => p.file),
       status: 'PENDING_SYNC',
       error_msg: null,
       created_at: new Date().toISOString(),
@@ -498,12 +539,96 @@ export default function PlacMeldunekPage() {
       title: 'Zapisano w kolejce offline (w pamięci telefonu)',
       date: eventDate,
       site: effectiveSiteName,
-      vendor: docPayloads[0]?.document?.seller?.name || 'Zostanie odczytany po powrocie sieci',
-      modeLabel: `Kolejka offline (${mode})`,
-      wzRef: wzRef.trim() || undefined,
-      itemsText: `${photoPages.length} str. zdjęć — wyślą się automatycznie po odzyskaniu zasięgu.`,
+      vendor: isKsefNoPaper
+        ? ksefVendorHint.trim() || 'Hurtownia'
+        : docPayloads[0]?.document?.seller?.name || 'Zostanie odczytany po powrocie sieci',
+      modeLabel: isKsefNoPaper ? 'Kolejka offline (Faktura na KSeF)' : `Kolejka offline (${mode})`,
+      wzRef: isKsefNoPaper ? 'DIRECT_KSEF' : wzRef.trim() || undefined,
+      itemsText: isKsefNoPaper
+        ? `${effectiveKsefItems.length} poz. — wyślą się automatycznie po odzyskaniu zasięgu.`
+        : `${photoPages.length} str. zdjęć — wyślą się automatycznie po odzyskaniu zasięgu.`,
+      extraNote: isKsefNoPaper ? ksefExtraNote.trim() || undefined : undefined,
     });
     setStep('DONE');
+  };
+
+  const handleSubmitKsefNoPaper = async (effectiveItems: ParsedItem[]) => {
+    if (!selectedSiteId) {
+      setErrorMsg('Najpierw wybierz budowę.');
+      return;
+    }
+    if (!isOnline) {
+      await handleSaveToOfflineQueue('KSEF_VOICE', effectiveItems);
+      return;
+    }
+
+    setSubmitting(true);
+    setErrorMsg(null);
+    setOfflineFallbackReady(null);
+
+    try {
+      const rawText = buildKsefNoPaperRawText({
+        siteName: displaySiteName,
+        vendorHint: ksefVendorHint,
+        items: effectiveItems,
+        extraNote: ksefExtraNote,
+      });
+
+      const res = await fetchWithQuickRetry('/api/biuro/driver-note', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          purchase_mode: 'DIRECT_KSEF',
+          wz_ref: 'DIRECT_KSEF',
+          site_id: selectedSiteId,
+          site_name: displaySiteName,
+          vendor_hint: ksefVendorHint.trim(),
+          event_date: eventDate,
+          driver_name: driverName,
+          pre_parsed_items: effectiveItems,
+          raw_text: rawText,
+          skip_ai: true,
+          is_repair_expense: ksefIsRepair,
+          purpose_note: ksefExtraNote.trim() || undefined,
+        }),
+      });
+      const json = (await res.json()) as { success?: boolean; error?: string };
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się wysłać zgłoszenia KSeF.');
+      }
+
+      const itemsPreview = effectiveItems
+        .slice(0, 3)
+        .map(it =>
+          it.quantity ? `${it.quantity}${it.unit ? ` ${it.unit}` : ''} ${it.name}` : it.name
+        )
+        .join(', ');
+
+      setSubmittedSummary({
+        title: '🟡 Zgłoszono zakup na KSeF (bez wydruku)',
+        date: eventDate,
+        site: displaySiteName,
+        vendor: ksefVendorHint.trim(),
+        modeLabel: 'Faktura na KSeF (bez wydruku)',
+        wzRef: 'DIRECT_KSEF',
+        itemsText: `${effectiveItems.length} poz.: ${itemsPreview}${effectiveItems.length > 3 ? '…' : ''}`,
+        extraNote: ksefExtraNote.trim() || undefined,
+      });
+      setStep('DONE');
+      await loadData();
+    } catch (err: unknown) {
+      const actuallyOffline = typeof navigator !== 'undefined' && !navigator.onLine;
+      if (actuallyOffline || isNetworkFailure(err)) {
+        setOfflineFallbackReady('KSEF_VOICE');
+        setErrorMsg(
+          'Brak połączenia z internetem. Zapisz zgłoszenie w kolejce offline, a wyśle się automatycznie po powrocie sieci.'
+        );
+      } else {
+        setErrorMsg(err instanceof Error ? err.message : 'Błąd wysyłki zgłoszenia KSeF.');
+      }
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   // Odczyt zdjęcia WZ lub Zakupu bez WZ (previewOnly=true)
@@ -845,9 +970,9 @@ export default function PlacMeldunekPage() {
     }
   };
 
-  // Transkrypcja wyłącznie do notatki przy zdjęciu lub dyktowania numeru WZ
+  // Transkrypcja wyłącznie do notatki przy zdjęciu, dyktowania numeru WZ lub faktury KSeF bez wydruku
   const callVoiceHelperForPhoto = async (
-    stepMode: 'DOC_NUMBER_VOICE' | 'DOC_NOTE_VOICE',
+    stepMode: 'DOC_NUMBER_VOICE' | 'DOC_NOTE_VOICE' | 'KSEF_NO_PAPER_VOICE',
     blob: Blob
   ) => {
     setIsParsingAi(true);
@@ -856,15 +981,33 @@ export default function PlacMeldunekPage() {
       const fd = new FormData();
       fd.append('step', 'FOLLOWUP');
       fd.append('activeSites', JSON.stringify(sites));
-      fd.append('knownVendors', JSON.stringify([] as string[]));
+      fd.append(
+        'knownVendors',
+        JSON.stringify(
+          stepMode === 'KSEF_NO_PAPER_VOICE'
+            ? DEFAULT_VENDOR_TILES.map(v => v.label)
+            : ([] as string[])
+        )
+      );
       fd.append(
         'currentDraft',
-        JSON.stringify({
-          site_id: selectedSiteId || null,
-          site_hint: displaySiteName,
-          wz_ref: wzRef || null,
-          items: [] as ParsedItem[],
-        })
+        JSON.stringify(
+          stepMode === 'KSEF_NO_PAPER_VOICE'
+            ? {
+                site_id: selectedSiteId || null,
+                site_hint: displaySiteName,
+                vendor_hint: ksefVendorHint || null,
+                purchase_mode: 'DIRECT_KSEF',
+                items: ksefItems,
+                is_repair_expense: ksefIsRepair,
+              }
+            : {
+                site_id: selectedSiteId || null,
+                site_hint: displaySiteName,
+                wz_ref: wzRef || null,
+                items: [] as ParsedItem[],
+              }
+        )
       );
       fd.append('audio', blob, 'voice.webm');
 
@@ -877,9 +1020,25 @@ export default function PlacMeldunekPage() {
         error?: string;
         wz_ref?: string;
         transcript?: string;
+        vendor_hint?: string | null;
+        items?: ParsedItem[];
+        is_repair_expense?: boolean;
       };
       if (!res.ok || !json.success) {
         throw new Error(json.error || 'Nie udało się rozpoznać nagrania.');
+      }
+
+      if (stepMode === 'KSEF_NO_PAPER_VOICE') {
+        if (json.vendor_hint) {
+          setKsefVendorHint(json.vendor_hint);
+        }
+        if (Array.isArray(json.items) && json.items.length > 0) {
+          setKsefItems(prev => [...prev, ...json.items!]);
+        }
+        if (typeof json.is_repair_expense === 'boolean' && json.is_repair_expense) {
+          setKsefIsRepair(true);
+        }
+        return;
       }
 
       if (stepMode === 'DOC_NUMBER_VOICE') {
@@ -909,7 +1068,9 @@ export default function PlacMeldunekPage() {
     }
   };
 
-  const startRecording = async (ctx: 'DOC_NUMBER_VOICE' | 'DOC_NOTE_VOICE') => {
+  const startRecording = async (
+    ctx: 'DOC_NUMBER_VOICE' | 'DOC_NOTE_VOICE' | 'KSEF_NO_PAPER_VOICE'
+  ) => {
     setErrorMsg(null);
     setOfflineFallbackReady(null);
     try {
@@ -960,6 +1121,7 @@ export default function PlacMeldunekPage() {
     if (track === 'INVOICE') {
       if (step === 'SITE_PICKER') return { trackLabel: 'Zakup bez WZ', stepNumber: 1, totalSteps: 4 };
       if (step === 'PHOTO_CAPTURE') return { trackLabel: 'Zakup bez WZ', stepNumber: 2, totalSteps: 4 };
+      if (step === 'KSEF_NO_PAPER') return { trackLabel: 'Faktura na KSeF', stepNumber: 3, totalSteps: 3 };
       if (step === 'DOC_PREVIEW') return { trackLabel: 'Zakup bez WZ', stepNumber: 3, totalSteps: 4 };
       if (step === 'DOC_VOICE_NOTE') return { trackLabel: 'Zakup bez WZ', stepNumber: 4, totalSteps: 4 };
     }
@@ -1101,6 +1263,37 @@ export default function PlacMeldunekPage() {
               }
               : undefined
           }
+          onNoPaperKsef={track === 'INVOICE' ? () => pushStep('KSEF_NO_PAPER') : undefined}
+        />
+      )}
+
+      {step === 'KSEF_NO_PAPER' && (
+        <KsefNoPaperStep
+          siteId={selectedSiteId}
+          siteName={displaySiteName}
+          vendorHint={ksefVendorHint}
+          onChangeVendorHint={setKsefVendorHint}
+          items={ksefItems}
+          onAddItems={newItems => setKsefItems(prev => [...prev, ...newItems])}
+          onRemoveItem={idx => setKsefItems(prev => prev.filter((_, i) => i !== idx))}
+          draftItemText={ksefDraftItemText}
+          onChangeDraftItemText={setKsefDraftItemText}
+          extraNote={ksefExtraNote}
+          onChangeExtraNote={setKsefExtraNote}
+          isRepairExpense={ksefIsRepair}
+          onToggleRepairExpense={setKsefIsRepair}
+          recordingContext={recordingContext}
+          recordingSec={recordingSec}
+          isParsingAi={isParsingAi}
+          submitting={submitting}
+          isOnline={isOnline}
+          onToggleRecord={() =>
+            recordingContext === 'KSEF_NO_PAPER_VOICE'
+              ? stopRecording()
+              : void startRecording('KSEF_NO_PAPER_VOICE')
+          }
+          onSubmitOnline={effectiveItems => void handleSubmitKsefNoPaper(effectiveItems)}
+          onSaveOffline={effectiveItems => void handleSaveToOfflineQueue('KSEF_VOICE', effectiveItems)}
         />
       )}
 

@@ -47,15 +47,17 @@ export async function GET(req: Request) {
         const driverName = (searchParams.get('driverName') || '').trim();
         const todayStr = getTodayWarsaw();
 
-        const [queueSnap, delSnap, expSnap, invSnap] = await Promise.all([
+        const [queueSnap, delSnap, expSnap, invSnap, notesSnap] = await Promise.all([
             adminDb.collection('biuro_recovery_queue').orderBy('created_at', 'desc').limit(100).get().catch(() => null),
             adminDb.collection('reconciled_deliveries').orderBy('metadata.created_at', 'desc').limit(100).get().catch(() => null),
             adminDb.collection('site_expenses').orderBy('createdAt', 'desc').limit(100).get().catch(() => null),
             adminDb.collection('reconciled_invoices').limit(100).get().catch(() => null),
+            adminDb.collection('driver_wz_notes').orderBy('created_at_iso', 'desc').limit(100).get().catch(() => null),
         ]);
 
         const items: DriverTodaySubmission[] = [];
         const seenKeys = new Set<string>();
+        const matchedInvoiceNumbers = new Set<string>();
 
         // 1. Oczekujące lub zakończone w kolejce Biura ("🚨 Sprawdź") z dzisiaj
         if (queueSnap) {
@@ -129,6 +131,9 @@ export async function GET(req: Request) {
                 }
                 const key = `FV:${doc.id}`;
                 seenKeys.add(key);
+                if (inv.invoice_number) {
+                    matchedInvoiceNumbers.add(inv.invoice_number.trim().toUpperCase());
+                }
                 items.push({
                     id: key,
                     doc_kind: 'FAKTURA_BEZ_WZ',
@@ -162,6 +167,50 @@ export async function GET(req: Request) {
                     site_name: String(exp.siteName || 'Budowa'),
                     status_badge: 'BOOKED',
                     status_label: 'Zaksięgowano',
+                    created_at: created,
+                });
+            }
+        }
+
+        // 5. Zgłoszenia faktur na KSeF bez wydruku (DIRECT_KSEF) z driver_wz_notes
+        if (notesSnap) {
+            for (const doc of notesSnap.docs) {
+                const note = doc.data() as Record<string, unknown>;
+                const created = String(note.created_at_iso || '');
+                if (!created.startsWith(todayStr)) continue;
+                if (note.purchase_mode !== 'DIRECT_KSEF') continue;
+                if (!matchesDriver(null, String(note.driver_name || ''), uid, driverName)) continue;
+
+                const matchedDocNo = note.matched_document_no
+                    ? String(note.matched_document_no).trim()
+                    : null;
+                if (matchedDocNo && matchedInvoiceNumbers.has(matchedDocNo.toUpperCase())) {
+                    continue;
+                }
+
+                const noteItems = Array.isArray(note.items)
+                    ? (note.items as Array<{ name?: string; quantity?: number | null; unit?: string | null }>)
+                    : [];
+                const reasonHint =
+                    noteItems
+                        .slice(0, 2)
+                        .map(it =>
+                            it.quantity
+                                ? `${it.quantity}${it.unit ? ` ${it.unit}` : ''} ${it.name || ''}`.trim()
+                                : String(it.name || '')
+                        )
+                        .filter(Boolean)
+                        .join(', ') || null;
+
+                items.push({
+                    id: `NOTE_${doc.id}`,
+                    doc_kind: 'FAKTURA_BEZ_WZ',
+                    doc_number: matchedDocNo || 'Oczekuje na KSeF',
+                    vendor_name: (note.vendor_hint as string | null) || null,
+                    site_name: String(note.site_name || note.site_hint || 'Budowa'),
+                    status_badge: matchedDocNo ? 'BOOKED' : 'WAITING_BIURO',
+                    status_label: matchedDocNo ? 'Spięto z KSeF' : 'Zgłoszono na KSeF',
+                    reason_hint: reasonHint,
                     created_at: created,
                 });
             }

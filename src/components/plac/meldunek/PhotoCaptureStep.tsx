@@ -18,6 +18,7 @@ interface PhotoCaptureStepProps {
   onSubmitOnline: () => void;
   onSaveOffline: () => void;
   onSkipPreview?: () => void;
+  onNoPaperKsef?: () => void;
 }
 
 export function PhotoCaptureStep({
@@ -34,6 +35,7 @@ export function PhotoCaptureStep({
   onSubmitOnline,
   onSaveOffline,
   onSkipPreview,
+  onNoPaperKsef,
 }: PhotoCaptureStepProps) {
   const accentBorder =
     accent === 'sky'
@@ -161,6 +163,24 @@ export function PhotoCaptureStep({
               ))}
             </div>
           </div>
+        )}
+
+        {onNoPaperKsef && (
+          <button
+            type="button"
+            onClick={onNoPaperKsef}
+            className="w-full rounded-3xl border-2 border-[#38bdf8]/60 bg-[#111b2e] hover:border-[#38bdf8] p-4 text-left flex items-center gap-3.5 active:scale-[0.98] transition shadow"
+          >
+            <span className="text-3xl shrink-0">📄</span>
+            <div className="min-w-0">
+              <div className="text-base font-black text-[#38bdf8]">
+                Nie mam wydruku — faktura poszła na KSeF
+              </div>
+              <p className="text-xs text-[#9fb3d1] mt-0.5 leading-snug">
+                Podaj sklep i min. 1 kupiony towar bez robienia zdjęcia
+              </p>
+            </div>
+          </button>
         )}
 
         {isParsingAi && (

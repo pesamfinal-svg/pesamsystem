@@ -50,6 +50,7 @@ export type WizardStepId =
   | 'SITE_PICKER'
   | 'INPUT_METHOD_CHOICE'
   | 'PHOTO_CAPTURE'
+  | 'KSEF_NO_PAPER'
   | 'DOC_PREVIEW'
   | 'DOC_VOICE_NOTE'
   | 'PARAGON_INPUT'
@@ -67,7 +68,8 @@ export type RecordingContext =
   | 'WZ_REF'
   | 'DOC_NUMBER_VOICE'
   | 'DOC_NOTE_VOICE'
-  | 'PARAGON_VOICE';
+  | 'PARAGON_VOICE'
+  | 'KSEF_NO_PAPER_VOICE';
 
 export interface SubmittedSummary {
   title: string;
