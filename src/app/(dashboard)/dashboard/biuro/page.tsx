@@ -1,7 +1,7 @@
 // src/app/(dashboard)/dashboard/biuro/page.tsx
 'use client';
 
-import React, { useState, useRef, useEffect } from 'react';
+import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { collection, getDocs, query, orderBy } from 'firebase/firestore';
 import { db } from '@/lib/firebase/config';
 import { useAuth } from '@/lib/auth/AuthContext';
@@ -248,6 +248,16 @@ export default function BiuroPage() {
   useEffect(() => {
     loadAppData();
   }, []);
+
+  const handleRecoveryResolved = useCallback(
+    (nextPendingCount: number) => {
+      setRecoveryPendingCount(nextPendingCount);
+      if (!isRecoveryModalOpen) {
+        void loadAppData();
+      }
+    },
+    [isRecoveryModalOpen]
+  );
 
   const runSemanticWzSearch = async (queryText: string) => {
     const q = queryText.trim();
@@ -2449,10 +2459,7 @@ export default function BiuroPage() {
         actorName={
           [user?.firstName, user?.lastName].filter(Boolean).join(' ') || user?.email || 'Biuro'
         }
-        onResolved={(nextPendingCount) => {
-          setRecoveryPendingCount(nextPendingCount);
-          void loadAppData();
-        }}
+        onResolved={handleRecoveryResolved}
       />
     </div>
   );

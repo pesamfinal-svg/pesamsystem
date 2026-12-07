@@ -1,7 +1,7 @@
 // src/components/biuro/BiuroRecoveryModal.tsx
 'use client';
 
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type {
     RecoveryDraftContract,
     RecoveryDraftContractItem,
@@ -101,6 +101,11 @@ export default function BiuroRecoveryModal({
     const [rejectionReason, setRejectionReason] = useState('');
     const [zoomedPreviewUrl, setZoomedPreviewUrl] = useState<string | null>(null);
 
+    const onResolvedRef = useRef(onResolved);
+    useEffect(() => {
+        onResolvedRef.current = onResolved;
+    }, [onResolved]);
+
     const loadQueue = useCallback(async () => {
         setLoading(true);
         setErrorMsg(null);
@@ -118,7 +123,7 @@ export default function BiuroRecoveryModal({
             const nextItems = Array.isArray(json.items) ? json.items : [];
             setItems(nextItems);
             if (typeof json.pendingCount === 'number') {
-                onResolved(json.pendingCount);
+                onResolvedRef.current(json.pendingCount);
             }
 
             setSelectedId(prev => {
@@ -130,7 +135,7 @@ export default function BiuroRecoveryModal({
         } finally {
             setLoading(false);
         }
-    }, [onResolved, statusFilter]);
+    }, [statusFilter]);
 
     useEffect(() => {
         if (isOpen) {
@@ -457,8 +462,21 @@ export default function BiuroRecoveryModal({
                     {/* Prawa kolumna: szczegóły + podgląd + edytor kontraktu */}
                     <div className="lg:col-span-8 overflow-y-auto p-5 space-y-4 bg-white">
                         {!selectedItem || !draft ? (
-                            <div className="h-full flex items-center justify-center text-sm text-slate-400">
-                                Wybierz dokument z listy po lewej, aby go zweryfikować.
+                            <div className="h-full flex flex-col items-center justify-center gap-3 text-sm text-slate-400">
+                                {errorMsg && (
+                                    <div className="w-full max-w-md rounded-xl border border-rose-300 bg-rose-50 px-4 py-3 text-xs font-bold text-rose-800 flex items-center justify-between gap-3">
+                                        <span>{errorMsg}</span>
+                                        <button
+                                            type="button"
+                                            onClick={() => void loadQueue()}
+                                            disabled={loading}
+                                            className="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-100 text-rose-800 font-bold shrink-0 cursor-pointer disabled:opacity-50"
+                                        >
+                                            ↻ Odśwież
+                                        </button>
+                                    </div>
+                                )}
+                                <div>Wybierz dokument z listy po lewej, aby go zweryfikować.</div>
                             </div>
                         ) : (
                             <>
