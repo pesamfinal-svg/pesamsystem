@@ -88,7 +88,9 @@ export interface SubmittedSummary {
 
 export interface PhotoPage {
   file: File;
+  originalFile?: File;
   previewUrl: string;
+  qualityWarning?: string | null;
 }
 
 export const DEFAULT_VENDOR_TILES: VendorTile[] = [

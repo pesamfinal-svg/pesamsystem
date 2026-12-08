@@ -5,16 +5,13 @@
 // Wnioskuje regułę przeliczeniową i dopasowuje do Kanonu PESAM.
 // Zgodny ze specyfikacją biuro-ai.md §Część 2/3
 
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
 import { PesamAccountingUnit } from '@/types/biuro/vendorCatalog.types';
 import { DeterministicMathEngine } from './deterministic-math.engine';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 
-const ai = new GoogleGenAI({
-  vertexai: true,
-  project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-  location: 'global'
-});
+const ai = getVertexAiClient();
 
 export interface DiscoveredGeometryResult {
   vendor_nip: string;
@@ -276,7 +273,7 @@ Zadanie:
     const response = await generateContentWithRetry(
       ai,
       {
-        model: 'gemini-2.5-flash',
+        model: AI_MODELS.VISION_PRIMARY,
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
         config: {
           temperature: 0.1,
@@ -296,7 +293,12 @@ Zadanie:
           }
         }
       },
-      { maxRetries: 2, baseDelayMs: 1000, label: 'DimensionalDiscovery' }
+      {
+        maxRetries: 2,
+        baseDelayMs: 1000,
+        label: 'DimensionalDiscovery',
+        fallbackModels: [AI_MODELS.VISION_FALLBACK],
+      }
     );
 
     const parsed = JSON.parse(response.text || '{}');

@@ -1,16 +1,12 @@
 // src/lib/biuro/normalization/item-embedding.service.ts
 //
 // Lekki serwis generowania wektorów semantycznych (256-wymiarowych) dla nazw materiałów.
-// Wykorzystuje Vertex AI `text-embedding-004` przez @google/genai.
+// Wykorzystuje aktywny Vertex AI `gemini-embedding-001` (wspierany do 2028) z fallbackiem na `text-embedding-004`.
 // Błąd wygenerowania embeddingu nigdy nie blokuje głównego potoku księgowego.
 
-import { GoogleGenAI } from '@google/genai';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 
-const ai = new GoogleGenAI({
-  vertexai: true,
-  project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-  location: 'global',
-});
+export const ACTIVE_EMBEDDING_VERSION = AI_MODELS.EMBEDDING_VERSION;
 
 const memoryEmbeddingCache = new Map<string, number[]>();
 
@@ -53,25 +49,33 @@ export async function generateBatchEmbeddings(
 
   if (toFetch.length === 0) return result;
 
-  try {
-    const response = await ai.models.embedContent({
-      model: 'text-embedding-004',
-      contents: toFetch,
-      config: {
-        outputDimensionality: 256,
-      },
-    });
+  const ai = getVertexAiClient();
+  const modelsToTry = Array.from(
+    new Set([AI_MODELS.EMBEDDING_MODEL, AI_MODELS.EMBEDDING_FALLBACK].filter(Boolean))
+  );
 
-    const embeddings = response.embeddings || [];
-    for (let i = 0; i < toFetch.length; i++) {
-      const values = embeddings[i]?.values;
-      if (Array.isArray(values) && values.length > 0) {
-        memoryEmbeddingCache.set(toFetch[i], values);
-        result.set(toFetch[i], values);
+  for (const model of modelsToTry) {
+    try {
+      const response = await ai.models.embedContent({
+        model,
+        contents: toFetch,
+        config: {
+          outputDimensionality: 256,
+        },
+      });
+
+      const embeddings = response.embeddings || [];
+      for (let i = 0; i < toFetch.length; i++) {
+        const values = embeddings[i]?.values;
+        if (Array.isArray(values) && values.length > 0) {
+          memoryEmbeddingCache.set(toFetch[i], values);
+          result.set(toFetch[i], values);
+        }
       }
+      if (result.size > 0) return result;
+    } catch (err) {
+      console.warn(`[ItemEmbeddingService] Model ${model} skipped:`, err instanceof Error ? err.message : err);
     }
-  } catch (err) {
-    console.warn('[ItemEmbeddingService] Embedding generation skipped:', err);
   }
 
   return result;

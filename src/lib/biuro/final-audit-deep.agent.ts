@@ -10,8 +10,9 @@
 // - Etap 2: Ekstrakcja JSON (jsonrepair + opcjonalny fallback gemini-2.5-flash z responseSchema)
 //   oraz deterministyczna walidacja wszystkich ID dokumentów i budów względem Firestore.
 
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
 import { jsonrepair } from 'jsonrepair';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 import {
   getNextYearMonth,
@@ -31,11 +32,7 @@ import type {
   FinalAuditProposal,
 } from '@/types/biuro/blackbox.types';
 
-const ai = new GoogleGenAI({
-  vertexai: true,
-  project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-  location: process.env.VERTEX_AI_LOCATION || 'us-central1',
-});
+const ai = getVertexAiClient();
 
 export interface DeepAuditSiteOption {
   id: string;
@@ -369,9 +366,16 @@ OBOWIĄZKOWO UŻYJ NARZĘDZIA PYTHON (codeExecution):
 DANE WEJŚCIOWE (JSON):
 ${JSON.stringify(payload)}`;
 
-  // ETAP 1: Sandbox Python (codeExecution) z automatycznym fallbackiem modelu w razie 404 w locations/global
+  // ETAP 1: Sandbox Python (codeExecution) na location: 'global' z bezpiecznym fallbackiem
   const candidateModels = Array.from(
-    new Set([process.env.BIURO_DEEP_SOLVE_MODEL, 'gemini-4-neon', 'gemini-2.5-flash'].filter(Boolean) as string[])
+    new Set(
+      [
+        AI_MODELS.DEEP_SOLVER_PRIMARY,
+        AI_MODELS.DEEP_SOLVER_ULTIMATE,
+        AI_MODELS.VISION_PRIMARY,
+        AI_MODELS.VISION_FALLBACK,
+      ].filter(Boolean)
+    )
   );
   let stage1Response: Awaited<ReturnType<typeof generateContentWithRetry>> | null = null;
   let lastStage1Err: unknown = null;
@@ -445,7 +449,7 @@ ${rawStdout.slice(0, 6000)}`;
     const stage2Response = await generateContentWithRetry(
       ai,
       {
-        model: 'gemini-2.5-flash',
+        model: AI_MODELS.VISION_PRIMARY,
         contents: [{ role: 'user', parts: [{ text: extractPrompt }] }],
         config: {
           temperature: 0.0,
@@ -453,7 +457,10 @@ ${rawStdout.slice(0, 6000)}`;
           responseSchema: DEEP_PLAN_EXTRACTION_SCHEMA,
         },
       },
-      { label: `final-audit-deep:${dataset.monthKey}:extract` }
+      {
+        label: `final-audit-deep:${dataset.monthKey}:extract`,
+        fallbackModels: [AI_MODELS.VISION_FALLBACK],
+      }
     );
 
     const stage2Text = stage2Response.text || '{}';

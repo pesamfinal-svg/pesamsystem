@@ -24,6 +24,9 @@ import { AudioWorkerAgent } from '@/lib/biuro/ingestion/workers/audio.agent';
 import { GatekeeperAgent } from '@/lib/biuro/ingestion/gatekeeper.agent';
 import { Module2Orchestrator } from '@/lib/biuro/normalization/module2-orchestrator';
 import { KSeFReconciler, DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
+import { runAutonomousInvoiceArbiter } from '@/lib/biuro/normalization/invoice-arbiter.agent';
+import { resolveInvoiceDocRef } from '@/lib/biuro/normalization/invoice-id';
+import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { findBestDriverNoteForWz } from '@/lib/biuro/normalization/driver-note-matcher';
 import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
 import {
@@ -53,6 +56,7 @@ import { loadSiteAliases } from '@/lib/biuro/site-aliases';
 import { SiteRepeaterAgent } from '@/lib/biuro/ingestion/workers/site-repeater.agent';
 import { extractFullTextFromPdf } from '@/lib/pdf/pdf-fast-extractor';
 import { cleanupExpiredBiuroOriginals } from '@/lib/biuro/storage-cleanup';
+import { uploadHdOriginalToGoogleDrive } from '@/lib/biuro/google-drive-storage';
 import { DeterministicMathEngine } from '@/lib/biuro/normalization/deterministic-math.engine';
 import { evaluateIngestionGate } from '@/lib/biuro/ingestion-gate';
 import { buildDraftContractFromPayload, enqueueRecoveryItem } from '@/lib/biuro/recovery-queue.service';
@@ -119,12 +123,34 @@ async function uploadBiuroOriginal(params: {
       resumable: false,
     });
 
+    // Równoległy zapis oryginału do wieczystego archiwum na zwykłym Google Drive (jeśli podpięty w Ustawieniach)
+    let driveFileId: string | null = null;
+    let driveWebViewLink: string | null = null;
+    try {
+      const driveRes = await uploadHdOriginalToGoogleDrive({
+        buffer: params.buffer,
+        fileName: `${prefix}_${cleanId}.${ext}`,
+        mimeType: effectiveMime,
+        docType: params.docType,
+        yyyyMm,
+      });
+      if (driveRes) {
+        driveFileId = driveRes.driveFileId;
+        driveWebViewLink = driveRes.webViewLink;
+      }
+    } catch (driveErr) {
+      console.warn('[uploadBiuroOriginal] Google Drive archive warning (Storage OK):', driveErr);
+    }
+
     return {
       storage_path: storagePath,
       file_name: params.fileName,
       mime_type: effectiveMime,
       uploaded_at: now.toISOString(),
       expires_at: expiresAt,
+      hd_quality_status: driveFileId ? 'ORIGINAL_HD' : 'PREVIEW_2400',
+      ...(driveFileId ? { drive_file_id: driveFileId } : {}),
+      ...(driveWebViewLink ? { drive_web_view_link: driveWebViewLink } : {}),
     };
   } catch (err: unknown) {
     console.warn('[uploadBiuroOriginal] Błąd zapisu oryginału do Storage:', err);
@@ -194,7 +220,9 @@ async function processCanonicalDocument(
       (r.vendor_name_pattern && sellerUpper.includes(r.vendor_name_pattern.toUpperCase()))
     );
     const invoiceNumber = payload.document.number || `FV-${Date.now()}`;
-    const cleanInvId = invoiceNumber.replace(/[^A-Za-z0-9]/g, '_');
+    const resolvedInvRef = await resolveInvoiceDocRef(sanitizedNip, invoiceNumber);
+    const cleanInvId = resolvedInvRef.docId;
+    const invDocRef = resolvedInvRef.ref;
     const invoiceCategory =
       matchedVendorRule?.wz_mode === 'SUBCONTRACTOR_SERVICE'
         ? 'SUBCONTRACTOR_SERVICE'
@@ -219,11 +247,10 @@ async function processCanonicalDocument(
       siteMatchConfidence = Math.min(siteMatchConfidence, repPct);
       siteMatchMethod = 'REPEATER';
     }
-    const invDocRef = adminDb.collection('reconciled_invoices').doc(cleanInvId);
     let existingInvData: KSeFMatchResult | undefined;
     let existingManagerSig: KSeFMatchResult['manager_signature'] | undefined;
     try {
-      const existingInvSnap = await invDocRef.get();
+      const existingInvSnap = resolvedInvRef.snap;
       if (existingInvSnap.exists) {
         existingInvData = existingInvSnap.data() as KSeFMatchResult;
         existingManagerSig = existingInvData?.manager_signature;
@@ -467,6 +494,38 @@ async function processCanonicalDocument(
         vendorAliases,
         hasVendorWzHistory: forcedDirectNoWz ? false : openDeliveries.length > 0,
       });
+
+      // Autonomiczny Arbiter AI przed zawołaniem człowieka (gdy zostały pozycje sporne / UNMATCHED)
+      if (
+        !forcedDirectNoWz &&
+        openDeliveries.length > 0 &&
+        (invoiceReconciliation.overall_status === 'PARTIAL_MATCH' ||
+          invoiceReconciliation.overall_status === 'PRICE_DISCREPANCY' ||
+          invoiceReconciliation.overall_status === 'MISSING_WZ_ITEMS')
+      ) {
+        const arbiterOut = await runAutonomousInvoiceArbiter({
+          result: {
+            ...invoiceReconciliation,
+            target_site_id: explicitSiteId || invoiceReconciliation.target_site_id || siteMatch.matchedSiteId || null,
+            target_site: explicitSiteName || invoiceReconciliation.target_site || siteMatch.matchedSiteName || null,
+          },
+          deliveries: openDeliveries,
+          policy,
+          persistAliases: true,
+        });
+        invoiceReconciliation = arbiterOut.updatedResult;
+      }
+
+      // Wyznacz czytelne źródło przypisania budowy (oznaczenia dla Moniki)
+      if (explicitSiteId && explicitSiteName) {
+        invoiceReconciliation.site_assignment_origin = driverConfirmedPhoto ? 'DRIVER_APP' : 'MONIKA_MANUAL';
+      } else if (siteMatch.status === 'MATCHED' && siteMatch.matchedSiteId) {
+        invoiceReconciliation.site_assignment_origin = 'KSEF_DESCRIPTION';
+      } else if (invoiceReconciliation.target_site_id) {
+        invoiceReconciliation.site_assignment_origin = 'WZ_INHERITED';
+      } else {
+        invoiceReconciliation.site_assignment_origin = 'UNASSIGNED';
+      }
       invoiceReconciliation.invoice_category = 'MATERIAL_PURCHASE';
       if (detectedDiscountOrTransportNet !== null && detectedDiscountOrTransportNet !== undefined) {
         invoiceReconciliation.invoice_discounts_net = detectedDiscountOrTransportNet;
@@ -807,6 +866,9 @@ async function processCanonicalDocument(
 }
 
 export async function POST(req: Request) {
+  const auth = await verifyApiRequestAuth(req);
+  if (!auth.ok) return auth.response;
+
   const runId = `RUN-${Date.now().toString(36).toUpperCase()}`;
   const runStart = performance.now();
   let fileNameForLog = 'nieznany_plik';

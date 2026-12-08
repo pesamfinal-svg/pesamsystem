@@ -6,7 +6,8 @@
 // - Faza B (gemini-2.5-pro z Function Calling na czystych JSON-ach — ZERO skanów PDF/JPG):
 //   model ma wyłącznie 6 narzędzi odczytu + `submit_audit_proposal` (zero narzędzi modyfikujących dokumenty).
 
-import { GoogleGenAI, Type, type Content, type FunctionDeclaration, type Part } from '@google/genai';
+import { Type, type Content, type FunctionDeclaration, type Part } from '@google/genai';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 import { getNextYearMonth, getNowWarsawTimestamp, getPreviousYearMonth, getYearMonth, toWarsawDateKey } from '@/lib/biuro/date-utils';
 import { filterBlackboxEvents } from '@/lib/biuro/blackbox-ledger';
@@ -20,11 +21,7 @@ import type {
   FinalAuditProposal,
 } from '@/types/biuro/blackbox.types';
 
-const ai = new GoogleGenAI({
-  vertexai: true,
-  project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-  location: 'global',
-});
+const ai = getVertexAiClient();
 
 export interface AuditDataset {
   monthKey: string;
@@ -484,14 +481,17 @@ ${JSON.stringify(phaseA, null, 2)}`,
       const response = await generateContentWithRetry(
         ai,
         {
-          model: 'gemini-2.5-pro',
+          model: AI_MODELS.PRO_ARBITER,
           contents,
           config: {
             temperature: 0.1,
             tools: [{ functionDeclarations: AUDIT_TOOL_DECLARATIONS }],
           },
         },
-        { label: `final-audit:${dataset.monthKey}:step${step}` }
+        {
+          label: `final-audit:${dataset.monthKey}:step${step}`,
+          fallbackModels: [AI_MODELS.PRO_FALLBACK, AI_MODELS.VISION_FALLBACK],
+        }
       );
       usedAi = true;
 

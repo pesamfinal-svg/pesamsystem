@@ -5,6 +5,7 @@
 // Zgodny ze specyfikacją biuro-ai.md §5
 
 import { PesamAccountingUnit } from './vendorCatalog.types';
+import type { ItemSemanticProfile } from './canonicalDocument';
 
 export type ReconciledStatus = 
   | 'AUTO_RECONCILED'
@@ -38,6 +39,8 @@ export interface TorRawItem {
   name: string;
   ocr_raw_name?: string;
   name_embedding?: number[];
+  embedding_version?: string;
+  semantic_profile?: ItemSemanticProfile;
   quantity: number;
   unit: string;
   unit_price_net: number;
@@ -112,8 +115,13 @@ export interface ReconciledDelivery {
       file_name: string;
       mime_type: string;
       uploaded_at: string;
-      expires_at: string; // uploaded_at + 60 dni
+      expires_at: string; // uploaded_at + 60 dni (dla tymczasowego cache Storage)
       deleted_at?: string;
+      drive_file_id?: string | null;
+      drive_web_view_link?: string | null;
+      hd_quality_status?: 'PREVIEW_2400' | 'ORIGINAL_HD';
+      hd_requested?: boolean;
+      submitted_by_uid?: string | null;
     };
   };
   parties: {
@@ -186,7 +194,35 @@ export interface KSeFMatchResult {
     variance_amount: number | null;
     status: 'AUTO_APPROVED' | 'PARTIAL_MATCH' | 'HITL_PRICE_ALERT' | 'UNMATCHED' | 'UNIT_MISMATCH';
     alert_reason?: string;
+    match_source?: 'EXACT' | 'VENDOR_ALIAS' | 'SUBSTRING' | 'TOKENS' | 'EMBEDDING_ONLY' | 'AI_ARBITER' | 'NONE';
+    discount_anomaly?: boolean;
   }>;
+  /** Podsumowanie rozkładu rabatów całej faktury (do oceny realności rabatu i dla Arbitra AI) */
+  invoice_discount_context?: {
+    median_discount_pct: number;
+    sample_count: number;
+    has_consistent_discount: boolean;
+  };
+  /** Źródło przypisania budowy na fakturze końcowej (oznaczenia dla Moniki) */
+  site_assignment_origin?: 'KSEF_DESCRIPTION' | 'WZ_INHERITED' | 'MONIKA_MANUAL' | 'DRIVER_APP' | 'UNASSIGNED';
+  /** Wynik Autonomicznego Arbitra AI dla pozycji spornych/UNMATCHED */
+  arbiter_diagnosis?: {
+    ran_at: string;
+    summary_pl: string;
+    auto_resolved_count: number;
+    pending_decisions: Array<{
+      item_index: number;
+      invoice_item_name: string;
+      issue_kind: 'PRICE_INCREASE' | 'DISCOUNT_ANOMALY' | 'TIE_AMBIGUOUS' | 'WRONG_SITE_WZ' | 'UNMATCHED' | 'UNIT_CONVERSION';
+      explanation_pl: string;
+      suggested_wz_id?: string | null;
+      suggested_wz_number?: string | null;
+      suggested_wz_item_name?: string | null;
+      suggested_site_id?: string | null;
+      suggested_site_name?: string | null;
+      confidence?: number;
+    }>;
+  };
   total_net_ksef: number;
   total_net_wz_matched: number;
   invoice_discounts_net?: number;

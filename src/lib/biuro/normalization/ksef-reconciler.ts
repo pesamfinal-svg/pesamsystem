@@ -152,10 +152,12 @@ function canonicalizeTextForMatch(text: string): string {
       };
       return m[ch] || ch;
     })
-    // 4,8x35 -> 4.8x35, 48MM/50MM -> 48X50, 8L120 -> 8X120 oraz 4.8 x 35 -> 4.8x35
+    // 4,8x35 -> 4.8x35, 100:100 -> 100X100, fi 10 / Ø10 -> FI10, 48MM/50MM -> 48X50, 8L120 -> 8X120
     .replace(/(\d),(\d)/g, '$1.$2')
-    .replace(/(\d+(?:\.\d+)?)\s*(?:MM|CM)\s*[/×X*]\s*(\d+(?:\.\d+)?)\s*(?:MM|CM)?/g, '$1X$2')
-    .replace(/(\d+(?:\.\d+)?)\s*[X×*L]\s*(\d+(?:\.\d+)?)/g, '$1X$2')
+    .replace(/(?:Ø|Φ|\bFI)\s*(\d+(?:\.\d+)?)/g, 'FI$1')
+    .replace(/(\d+(?:\.\d+)?)\s*(?:MM|CM)\s*[/×X*: ]\s*(\d+(?:\.\d+)?)\s*(?:MM|CM)?/g, '$1X$2')
+    .replace(/(\d+(?:\.\d+)?)\s*[X×*L:]\s*(\d+(?:\.\d+)?)/g, '$1X$2')
+    .replace(/(\d+(?:\.\d+)?)\s+(MM|CM|KG|L)\b/g, '$1$2')
     .trim();
 }
 
@@ -296,6 +298,9 @@ function hasConflictingDimensionTokens(kAll: string[], cAll: string[]): boolean 
   const classes: RegExp[] = [
     /^\d+(?:\.\d+)?L$/,
     /^\d+(?:\.\d+)?MM$/,
+    /^\d+(?:\.\d+)?CM$/,
+    /^\d+(?:\.\d+)?KG$/,
+    /^FI\d+(?:\.\d+)?$/,
     /^\d+(?:\.\d+)?X\d+(?:\.\d+)?$/,
     /^\d+\/\d+$/,
   ];
@@ -354,19 +359,27 @@ function matchTokenOrErpPrefix(a: string, b: string): number {
   return 0;
 }
 
+export type ProductMatchSource =
+  | 'EXACT'
+  | 'VENDOR_ALIAS'
+  | 'SUBSTRING'
+  | 'TOKENS'
+  | 'EMBEDDING_ONLY'
+  | 'NONE';
+
 export function scoreProductNameMatch(
   invoiceName: string,
   candidateName: string,
   vendorAliases: VendorCatalogItem[] = [],
   invoiceEmbedding?: number[] | null,
   candidateEmbedding?: number[] | null
-): { matched: boolean; score: number } {
+): { matched: boolean; score: number; matchSource: ProductMatchSource } {
   const kCan = canonicalizeTextForMatch(invoiceName);
   const cCan = canonicalizeTextForMatch(candidateName);
-  if (!kCan || !cCan) return { matched: false, score: 0 };
+  if (!kCan || !cCan) return { matched: false, score: 0, matchSource: 'NONE' };
 
   if (kCan === cCan) {
-    return { matched: true, score: 1000 };
+    return { matched: true, score: 1000, matchSource: 'EXACT' };
   }
 
   // Sprawdź wyuczone aliasy z VendorMemoryAgent (np. aaa <-> aaab) przed regułami tokenowymi
@@ -381,7 +394,7 @@ export function scoreProductNameMatch(
         ...(rule.aliases || []).map(a => normKey(canonicalizeTextForMatch(a))),
       ]);
       if (ruleKeys.has(kKey) && ruleKeys.has(cKey)) {
-        return { matched: true, score: 950 };
+        return { matched: true, score: 950, matchSource: 'VENDOR_ALIAS' };
       }
     }
   }
@@ -390,7 +403,7 @@ export function scoreProductNameMatch(
   const cAll = tokenizeProductName(cCan);
 
   if (hasConflictingDimensionTokens(kAll, cAll)) {
-    return { matched: false, score: 0 };
+    return { matched: false, score: 0, matchSource: 'NONE' };
   }
 
   const kMeaningful = kAll.filter(t => !UNIT_AND_PREP_NOISE.has(t));
@@ -408,7 +421,7 @@ export function scoreProductNameMatch(
     const matchedDistinct = kDistinct.filter(kd => cDistinct.some(cd => matchTokenOrErpPrefix(kd, cd) > 0)).length;
     const unionCount = Math.max(1, kDistinct.length + cDistinct.length - matchedDistinct);
     const overlapRatio = matchedDistinct / unionCount;
-    return { matched: true, score: Math.round(700 + overlapRatio * 200) };
+    return { matched: true, score: Math.round(700 + overlapRatio * 200), matchSource: 'SUBSTRING' };
   }
 
   // Dopasowanie 1-do-1 tokenów wyróżniających (z obsługą skrótów ERP)
@@ -437,9 +450,9 @@ export function scoreProductNameMatch(
   if (distinctMatchCount === 0) {
     const cos = cosineSimilarity(invoiceEmbedding, candidateEmbedding);
     if (cos >= 0.84) {
-      return { matched: true, score: Math.round(520 + (cos - 0.84) * 1000) };
+      return { matched: true, score: Math.round(520 + (cos - 0.84) * 1000), matchSource: 'EMBEDDING_ONLY' };
     }
-    return { matched: false, score: 0 };
+    return { matched: false, score: 0, matchSource: 'NONE' };
   }
 
   const totalOverlap = kMeaningful.filter(km =>
@@ -454,9 +467,9 @@ export function scoreProductNameMatch(
   if (!passesThreshold) {
     const cos = cosineSimilarity(invoiceEmbedding, candidateEmbedding);
     if (cos >= 0.84) {
-      return { matched: true, score: Math.round(520 + (cos - 0.84) * 1000) };
+      return { matched: true, score: Math.round(520 + (cos - 0.84) * 1000), matchSource: 'EMBEDDING_ONLY' };
     }
-    return { matched: false, score: 0 };
+    return { matched: false, score: 0, matchSource: 'NONE' };
   }
 
   const unionDistinct = Math.max(1, kDistinct.length + cDistinct.length - distinctMatchCount);
@@ -473,7 +486,73 @@ export function scoreProductNameMatch(
     score -= 120 * Math.min(unmatchedK, unmatchedC);
   }
 
-  return { matched: true, score };
+  return { matched: true, score, matchSource: 'TOKENS' };
+}
+
+/**
+ * Ocenia spójność rabatów (FV <= WZ) w kontekście CAŁEJ faktury.
+ */
+export function evaluateInvoiceDiscountContext(
+  itemMatches: KSeFMatchResult['item_matches'],
+  policy: BiuroMatchingPolicy = DEFAULT_BIURO_MATCHING_POLICY
+): {
+  context: NonNullable<KSeFMatchResult['invoice_discount_context']>;
+  flaggedAnomalyCount: number;
+} {
+  const maxStandaloneDiscount = policy.ksef_reconciliation_rules?.max_standalone_discount_pct ?? 25.0;
+  const maxDeviationPp = policy.ksef_reconciliation_rules?.discount_outlier_deviation_pp ?? 18.0;
+
+  const discountSamples: number[] = [];
+  for (const m of itemMatches) {
+    if (
+      m.matched_deliveries.length > 0 &&
+      typeof m.variance_pct === 'number' &&
+      m.variance_pct <= 0
+    ) {
+      discountSamples.push(Math.abs(m.variance_pct));
+    }
+  }
+
+  let medianDiscountPct = 0;
+  if (discountSamples.length > 0) {
+    const sorted = [...discountSamples].sort((a, b) => a - b);
+    const mid = Math.floor(sorted.length / 2);
+    medianDiscountPct =
+      sorted.length % 2 === 1
+        ? sorted[mid]
+        : Math.round(((sorted[mid - 1] + sorted[mid]) / 2) * 100) / 100;
+  }
+
+  let flaggedAnomalyCount = 0;
+  for (const m of itemMatches) {
+    if (m.status !== 'AUTO_APPROVED') continue;
+    if (typeof m.variance_pct !== 'number' || m.variance_pct >= 0) continue;
+
+    const absDisc = Math.abs(m.variance_pct);
+    const deviationFromMedian = Math.abs(absDisc - medianDiscountPct);
+
+    const isOutlierWithContext =
+      discountSamples.length >= 2 &&
+      absDisc > maxStandaloneDiscount &&
+      deviationFromMedian > maxDeviationPp;
+    const isExtremeSingleLine = discountSamples.length < 2 && absDisc > Math.max(maxStandaloneDiscount, 35.0);
+
+    if (isOutlierWithContext || isExtremeSingleLine) {
+      m.status = 'HITL_PRICE_ALERT';
+      m.discount_anomaly = true;
+      m.alert_reason = `⚠️ Anomalia rabatowa (-${absDisc.toFixed(1)}% przy medianie faktury -${medianDiscountPct.toFixed(1)}%): podejrzenie pomylonego towaru lub przelicznika opakowania (1 op. vs 1 szt.). Wymagana weryfikacja.`;
+      flaggedAnomalyCount++;
+    }
+  }
+
+  return {
+    context: {
+      median_discount_pct: medianDiscountPct,
+      sample_count: discountSamples.length,
+      has_consistent_discount: discountSamples.length >= 2 && medianDiscountPct >= 2.0,
+    },
+    flaggedAnomalyCount,
+  };
 }
 
 function computePriceTieScore(wzPrice: number, invoicePrice: number, maxVariancePct: number): number {
@@ -602,6 +681,7 @@ export class KSeFReconciler {
     driverNotes?: DriverNoteCandidate[];
     policy?: BiuroMatchingPolicy;
     vendorRuleMode?: VendorBillingMode;
+    vendorAliases?: VendorCatalogItem[];
     hasVendorWzHistory?: boolean;
   }): KSeFMatchResult {
     const {
@@ -610,9 +690,10 @@ export class KSeFReconciler {
       driverNotes = [],
       policy = DEFAULT_BIURO_MATCHING_POLICY,
       vendorRuleMode,
+      vendorAliases = [],
       hasVendorWzHistory,
     } = params;
-    const maxVariance = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 5.0;
+    const maxVariance = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 0.0;
     const autoDiscounts = policy.ksef_reconciliation_rules?.auto_approve_discounts ?? true;
     const dateWindowDays = policy.ksef_reconciliation_rules?.date_window_tolerance_days ?? 45;
     const voiceDateWindowDays = policy.voice_rules?.driver_note_date_window_days ?? 2;
@@ -865,6 +946,7 @@ export class KSeFReconciler {
         cand: (typeof candidatePool)[number];
         track: 'RAW' | 'NORMALIZED';
         nameScore: number;
+        matchSource: ProductMatchSource;
         priceTieScore: number;
         wzPrice: number;
       }> = [];
@@ -875,21 +957,21 @@ export class KSeFReconciler {
             ? scoreProductNameMatch(
                 kItem.name,
                 cand.item.raw.name,
-                [],
+                vendorAliases,
                 kItem.name_embedding,
                 cand.item.raw.name_embedding
               )
-            : { matched: false, score: 0 };
+            : { matched: false, score: 0, matchSource: 'NONE' as ProductMatchSource };
         const normEval =
           cand.remainingNormQty > 0.001
             ? scoreProductNameMatch(
                 kItem.name,
                 cand.item.normalized.standard_name,
-                [],
+                vendorAliases,
                 kItem.name_embedding,
                 cand.item.normalized.name_embedding || cand.item.raw.name_embedding
               )
-            : { matched: false, score: 0 };
+            : { matched: false, score: 0, matchSource: 'NONE' as ProductMatchSource };
 
         if (!rawEval.matched && !normEval.matched) continue;
 
@@ -905,17 +987,22 @@ export class KSeFReconciler {
         } else if ((rawEval.matched || normEval.matched) && normUnitCompat && cand.remainingNormQty > 0.001) {
           track = 'NORMALIZED';
         } else {
-          // Niezgodność jednostek (np. 1 op. vs 50 szt.) — nie łączymy ślepo w Trybie 1
           continue;
         }
 
         const nameScore = track === 'RAW'
           ? rawEval.score
           : Math.max(normEval.matched ? normEval.score : 0, rawEval.matched ? rawEval.score : 0);
+        const matchSource: ProductMatchSource =
+          track === 'RAW'
+            ? rawEval.matchSource
+            : normEval.matched && normEval.score >= rawEval.score
+            ? normEval.matchSource
+            : rawEval.matchSource;
         const wzPrice = track === 'RAW' ? cand.item.raw.unit_price_net : cand.item.normalized.unit_price_net;
         const priceTieScore = computePriceTieScore(wzPrice, kItem.unit_price_net, maxVariance);
 
-        rankedCandidates.push({ cand, track, nameScore, priceTieScore, wzPrice });
+        rankedCandidates.push({ cand, track, nameScore, matchSource, priceTieScore, wzPrice });
       }
 
       rankedCandidates.sort((a, b) => {
@@ -934,12 +1021,17 @@ export class KSeFReconciler {
         return a.cand.documentDate.localeCompare(b.cand.documentDate);
       });
 
+      let primaryMatchSource: ProductMatchSource = 'NONE';
+      let hasEmbeddingOnlyMatch = false;
+
       for (const ranked of rankedCandidates) {
         if (accumulatedQty >= kItem.quantity - 0.001) break;
 
-        const { cand, track, wzPrice } = ranked;
+        const { cand, track, wzPrice, matchSource } = ranked;
         const availQty = track === 'RAW' ? cand.remainingRawQty : cand.remainingNormQty;
         if (availQty <= 0.001) continue;
+        if (primaryMatchSource === 'NONE') primaryMatchSource = matchSource;
+        if (matchSource === 'EMBEDDING_ONLY') hasEmbeddingOnlyMatch = true;
 
         const needed = DeterministicMathEngine.roundUnits(kItem.quantity - accumulatedQty);
         const takeQty = Math.min(availQty, needed);
@@ -981,8 +1073,10 @@ export class KSeFReconciler {
         const effectiveVarianceForLimit = autoDiscounts
           ? varianceResult.variancePct
           : Math.abs(varianceResult.variancePct);
-        if (effectiveVarianceForLimit > maxVariance) {
-          priceAlertReason = `🚨 Przekroczono limit tolerancji ceny (${varianceResult.variancePct > 0 ? '+' : ''}${varianceResult.variancePct}% > ${maxVariance}%) względem WZ ${cand.wzNumber}.`;
+        const isStrictPriceIncrease =
+          maxVariance <= 0 && varianceResult.varianceAmount >= 0.01;
+        if (isStrictPriceIncrease || effectiveVarianceForLimit > maxVariance) {
+          priceAlertReason = `🚨 Cena na FV wyższa niż na WZ ${cand.wzNumber} (+${varianceResult.varianceAmount.toFixed(2)} zł / +${varianceResult.variancePct}% > limit ${maxVariance}%). Wymagany Re-OCR lub decyzja Biura.`;
         }
 
         // E6: Walidacja stawki VAT WZ <-> FV
@@ -1049,12 +1143,19 @@ export class KSeFReconciler {
       const effectiveOverallVariance = autoDiscounts
         ? overallVariance.variancePct
         : Math.abs(overallVariance.variancePct);
-      if (priceAlertReason || effectiveOverallVariance > maxVariance) {
+      const isStrictOverallIncrease =
+        maxVariance <= 0 && overallVariance.varianceAmount >= 0.01;
+      if (priceAlertReason || isStrictOverallIncrease || effectiveOverallVariance > maxVariance) {
         status = 'HITL_PRICE_ALERT';
         hasPriceAlert = true;
         alertReason =
           priceAlertReason ||
-          `🚨 Przekroczono limit tolerancji ceny (${overallVariance.variancePct > 0 ? '+' : ''}${overallVariance.variancePct}% > ${maxVariance}%).`;
+          `🚨 Cena na FV wyższa niż na WZ (+${overallVariance.varianceAmount.toFixed(2)} zł / +${overallVariance.variancePct}% > limit ${maxVariance}%).`;
+      } else if (hasEmbeddingOnlyMatch) {
+        status = 'HITL_PRICE_ALERT';
+        hasPriceAlert = true;
+        requiresHitlReview = true;
+        alertReason = `⚠️ Dopasowanie wyłącznie po wektorze (brak wspólnych słów ani wyuczonego aliasu) — zablokowano ciche AUTO_APPROVED, wymaga potwierdzenia Arbitra AI lub Biura.`;
       } else if (missingQty > 0.01) {
         status = 'PARTIAL_MATCH';
         hasPartial = true;
@@ -1081,12 +1182,19 @@ export class KSeFReconciler {
         missing_quantity: missingQty,
         matched_deliveries: matchedDeliveries,
         match_track: primaryTrack,
+        match_source: primaryMatchSource,
         wz_price_net: avgWzPrice,
         variance_pct: overallVariance.variancePct,
         variance_amount: overallVariance.varianceAmount,
         status,
         alert_reason: alertReason,
       });
+    }
+
+    const discountEval = evaluateInvoiceDiscountContext(matchedResults, policy);
+    if (discountEval.flaggedAnomalyCount > 0) {
+      hasPriceAlert = true;
+      requiresHitlReview = true;
     }
 
     let overallStatus: KSeFMatchResult['overall_status'] = 'FULLY_MATCHED';
@@ -1260,6 +1368,7 @@ export class KSeFReconciler {
       found_wz_numbers: foundWzNumbers,
       missing_wz_numbers: missingWzNumbers,
       item_matches: matchedResults,
+      invoice_discount_context: discountEval.context,
       total_net_ksef: ksefInvoice.total_net,
       total_net_wz_matched: matchedTotalNet,
       ...(invoiceDiscountsNet !== 0 ? { invoice_discounts_net: invoiceDiscountsNet } : {}),
@@ -1309,7 +1418,7 @@ export class KSeFReconciler {
       return tier1;
     }
 
-    const maxVariance = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 5.0;
+    const maxVariance = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 0.0;
     const autoDiscounts = policy.ksef_reconciliation_rules?.auto_approve_discounts ?? true;
     const dateWindowDays = policy.ksef_reconciliation_rules?.date_window_tolerance_days ?? 45;
     const sanitizedVendorNip = (ksefInvoice.vendor_nip || '').replace(/\D/g, '');
@@ -1501,6 +1610,7 @@ export class KSeFReconciler {
         cand: PoolEntry;
         track: 'RAW' | 'NORMALIZED';
         nameScore: number;
+        matchSource: ProductMatchSource;
         priceTieScore: number;
         wzPrice: number;
       }> = [];
@@ -1557,10 +1667,16 @@ export class KSeFReconciler {
         const nameScore = track === 'RAW'
           ? rawEval.score
           : Math.max(normEval.matched ? normEval.score : 0, rawEval.matched ? rawEval.score : 0);
+        const matchSource: ProductMatchSource =
+          track === 'RAW'
+            ? rawEval.matchSource
+            : normEval.matched && normEval.score >= rawEval.score
+            ? normEval.matchSource
+            : rawEval.matchSource;
         const wzPrice = track === 'RAW' ? cand.item.raw.unit_price_net : cand.item.normalized.unit_price_net;
         const priceTieScore = computePriceTieScore(wzPrice, kItem.unit_price_net, maxVariance);
 
-        rankedPool.push({ cand, track, nameScore, priceTieScore, wzPrice });
+        rankedPool.push({ cand, track, nameScore, matchSource, priceTieScore, wzPrice });
       }
 
       rankedPool.sort((a, b) => {
@@ -1579,12 +1695,17 @@ export class KSeFReconciler {
         return a.cand.documentDate.localeCompare(b.cand.documentDate);
       });
 
+      let primaryMatchSource2: ProductMatchSource = 'NONE';
+      let hasEmbeddingOnlyMatch2 = false;
+
       for (const ranked of rankedPool) {
         if (accumulatedQty >= kItem.quantity - 0.001) break;
 
-        const { cand, track, wzPrice } = ranked;
+        const { cand, track, wzPrice, matchSource } = ranked;
         const availQty = track === 'RAW' ? cand.remainingRawQty : cand.remainingNormQty;
         if (availQty <= 0.001) continue;
+        if (primaryMatchSource2 === 'NONE') primaryMatchSource2 = matchSource;
+        if (matchSource === 'EMBEDDING_ONLY') hasEmbeddingOnlyMatch2 = true;
 
         const needed = DeterministicMathEngine.roundUnits(kItem.quantity - accumulatedQty);
         const takeQty = Math.min(availQty, needed);
@@ -1765,10 +1886,15 @@ export class KSeFReconciler {
       let alertReason: string;
       const effectiveWorst = autoDiscounts ? worstVariancePct : Math.abs(worstVariancePct);
       const effectiveOverall = autoDiscounts ? overallVariance.variancePct : Math.abs(overallVariance.variancePct);
-      if (effectiveWorst > maxVariance || effectiveOverall > maxVariance) {
+      const isStrictIncrease2 = maxVariance <= 0 && overallVariance.varianceAmount >= 0.01;
+      if (isStrictIncrease2 || effectiveWorst > maxVariance || effectiveOverall > maxVariance) {
         status = 'HITL_PRICE_ALERT';
         hasPriceAlert = true;
-        alertReason = `🚨 Tryb 2: Przekroczono tolerancję ceny (${overallVariance.variancePct > 0 ? '+' : ''}${overallVariance.variancePct}% > ${maxVariance}%).`;
+        alertReason = `🚨 Tryb 2: Cena na FV wyższa niż na WZ (+${overallVariance.varianceAmount.toFixed(2)} zł / +${overallVariance.variancePct}% > limit ${maxVariance}%).`;
+      } else if (hasEmbeddingOnlyMatch2) {
+        status = 'HITL_PRICE_ALERT';
+        hasPriceAlert = true;
+        alertReason = `⚠️ Tryb 2: Dopasowanie wyłącznie po wektorze (brak wspólnych słów / aliasu) — wymaga potwierdzenia Arbitra AI lub Biura.`;
       } else if (missingQty > 0.01) {
         status = 'PARTIAL_MATCH';
         hasPartial = true;
@@ -1791,12 +1917,18 @@ export class KSeFReconciler {
         missing_quantity: missingQty,
         matched_deliveries: matchedDeliveries,
         match_track: primaryTrack,
+        match_source: primaryMatchSource2,
         wz_price_net: avgWzPrice,
         variance_pct: overallVariance.variancePct,
         variance_amount: overallVariance.varianceAmount,
         status,
         alert_reason: alertReason,
       });
+    }
+
+    const discountEval2 = evaluateInvoiceDiscountContext(matchedResults, policy);
+    if (discountEval2.flaggedAnomalyCount > 0) {
+      hasPriceAlert = true;
     }
 
     // Zbierz wolnych kandydatów WZ do ręcznego połączenia nazw (aaa <-> aaab) jeśli zostały braki
@@ -1864,6 +1996,7 @@ export class KSeFReconciler {
     return {
       ...tier1,
       item_matches: tier2Improved || hasDiagnosticHints ? matchedResults : tier1.item_matches,
+      invoice_discount_context: tier2Improved || hasDiagnosticHints ? discountEval2.context : tier1.invoice_discount_context,
       total_net_wz_matched: tier2Improved ? matchedTotalNet : tier1.total_net_wz_matched,
       overall_status: tier2Improved ? overallStatus : tier1.overall_status,
       billing_bucket:

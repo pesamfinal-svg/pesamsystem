@@ -1,4 +1,4 @@
-﻿// src/lib/biuro/ai-test-runner.ts
+// src/lib/biuro/ai-test-runner.ts
 //
 // Izolowany silnik testów wspomaganych przez AI dla modułu Biuro (Vertex AI):
 // - Planer zamienia wgrany plan (.md/.txt) i/lub polecenie w języku naturalnym na kolejkę testów z Wyrocznią.
@@ -7,7 +7,8 @@
 //   uruchamia PRAWDZIWE funkcje produkcyjne z `src/lib/biuro/` w izolowanym sandboxie w pamięci,
 //   sprawdza twarde niezmienniki księgowe i porównuje wynik z kontraktem Wyroczni.
 
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 import {
     businessDaysDiff,
@@ -71,14 +72,10 @@ import type {
     AiTestVerdict,
 } from '@/types/biuro/aiTestRunner.types';
 
-const ai = new GoogleGenAI({
-    vertexai: true,
-    project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-    location: 'global',
-});
+const ai = getVertexAiClient();
 
-const PLANNER_MODEL = 'gemini-2.5-flash';
-const JUDGE_MODEL = 'gemini-2.5-flash';
+const PLANNER_MODEL = AI_MODELS.VISION_PRIMARY;
+const JUDGE_MODEL = AI_MODELS.VISION_PRIMARY;
 
 const VALID_CATEGORIES = new Set<AiTestCaseCategory>([
     'WZ_RECONCILIATION',

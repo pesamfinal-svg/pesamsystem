@@ -5,6 +5,7 @@
 
 import { adminDb } from '@/lib/firebase/admin';
 import { KSeFReconciler, DriverNoteCandidate } from './ksef-reconciler';
+import { runAutonomousInvoiceArbiter } from './invoice-arbiter.agent';
 import {
   applyInvoiceAllocationsToDeliveries,
   resolveInvoiceSiteForAllocation,
@@ -384,7 +385,7 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
       ? [prev.target_site_id]
       : freshSiteMatch.candidates.map(c => c.id);
 
-    const newResult = KSeFReconciler.reconcileWithTier2Fallback({
+    let newResult = KSeFReconciler.reconcileWithTier2Fallback({
       ksefInvoice: {
         invoice_number: prev.invoice_number,
         invoice_date: prev.invoice_date,
@@ -413,6 +414,29 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
       vendorAliases,
       hasVendorWzHistory: openDeliveries.length > 0,
     });
+
+    if (
+      openDeliveries.length > 0 &&
+      (newResult.overall_status === 'PARTIAL_MATCH' ||
+        newResult.overall_status === 'PRICE_DISCREPANCY' ||
+        newResult.overall_status === 'MISSING_WZ_ITEMS')
+    ) {
+      const arbiterOut = await runAutonomousInvoiceArbiter({
+        result: {
+          ...newResult,
+          target_site_id: prev.target_site_id || newResult.target_site_id || null,
+          target_site: prev.target_site || newResult.target_site || null,
+        },
+        deliveries: openDeliveries,
+        policy,
+        persistAliases: true,
+      });
+      newResult = arbiterOut.updatedResult;
+    }
+
+    if (prev.site_assignment_origin) {
+      newResult.site_assignment_origin = prev.site_assignment_origin;
+    }
 
     newResult.invoice_category = prev.invoice_category || 'MATERIAL_PURCHASE';
     if (prev.invoice_discounts_net !== undefined) {

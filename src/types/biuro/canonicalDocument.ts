@@ -1,9 +1,22 @@
 // src/types/biuro/canonicalDocument.ts
 //
 // Zunifikowany Kontrakt Wyjściowy Modułu 1 (Canonical Ingest Contract)
-// Każdy agent roboczy (KSeF, FastPath, Vision, Audio) zwraca dane w tym samym standardzie.
+// Każdy agent roboczy (KSeF, Vision, Audio) zwraca dane w tym samym standardzie.
 
 export type DocumentSourceType = 'KSEF_XML' | 'KSEF_JSON' | 'PDF_DIGITAL' | 'SCAN_VISION' | 'DRIVER_AUDIO';
+
+export interface ItemSemanticProfile {
+  /** Znormalizowana kategoria/typ wyrobu rozpoznany z kontekstu dokumentu, np. "kolek_rozporowy", "paca", "plyta_osb" */
+  category?: string | null;
+  /** Marka lub seria katalogowa, jeśli występuje, np. "Fischer SX", "Stalco", "Atlas Plus" */
+  brand_or_model?: string | null;
+  /** Znormalizowane wymiary fizyczne z sensem w danym przedmiocie, np. "1000x1000 mm", "Ø10x100 mm", "30/30 mm" */
+  dimensions_normalized?: string | null;
+  /** Liczba sztuk/jednostek w 1 opakowaniu (wyłącznie metadana — nigdy nie nadpisuje quantity w Torze RAW!) */
+  pack_qty?: number | null;
+  /** Jednostka zawartości opakowania, np. "szt", "m2", "kg", "l" */
+  pack_unit?: string | null;
+}
 
 export interface CanonicalIngestPayload {
   // Metadane Ingestii (ślad audytowy A2A)
@@ -11,11 +24,11 @@ export interface CanonicalIngestPayload {
     ingest_id: string;             // Unikalny identyfikator procesu (np. ING-20261124-xxxx)
     timestamp: string;             // ISO-8601
     source_type: DocumentSourceType;
-    processed_by_agent: string;    // np. "Agent-KSeF" | "Agent-FastPath" | "Agent-Vision" | "Agent-Audio"
+    processed_by_agent: string;    // np. "Agent-KSeF" | "Agent-Vision" | "Agent-Audio"
     fallback_occurred: boolean;    // Czy zadziałał mechanizm ratunkowy A2A
     fallback_reason?: string;      // Uzasadnienie fallbacku (jeśli wystąpił)
-    cost_usd: number;              // Dokładny szacowany koszt operacji (0.00 dla KSeF i FastPath)
-    confidence_score: number;      // Poziom pewności (1.0 dla KSeF, ~0.95 dla FastPath, ~0.85 dla Vision/Audio)
+    cost_usd: number;              // Dokładny szacowany koszt operacji (0.00 dla KSeF)
+    confidence_score: number;      // Poziom pewności (1.0 dla KSeF, ~0.90 dla Vision/Audio)
     execution_time_ms: number;     // Czas wykonania całego procesu w ms
   };
 
@@ -36,13 +49,14 @@ export interface CanonicalIngestPayload {
       name: string | null;
       nip: string | null;
     };
-    target_site_hint: string | null; // np. "Kielce Przychodnia" (z nagłówka lub głosu)
+    target_site_hint: string | null; // np. "Kielce Przychodnia" (z nagłówka, opisu KSeF lub głosu)
+    site_hint_source?: 'KSEF_DODATKOWY_OPIS' | 'KSEF_PODMIOT3' | 'KSEF_STOPKA' | 'DOCUMENT_TEXT' | 'MANUAL' | null;
     ksef_id?: string | null;         // Numer KSeF faktury (jeśli widnieje)
-    referenced_wz_numbers?: string[]; // Numery WZ wskazane na fakturze (np. Lista dokumentów WZ)
+    referenced_wz_numbers?: string[]; // Numery WZ wskazane na fakturze (np. Fa.WZ lub Lista dokumentów WZ)
     invoice_category?: 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE' | 'UNKNOWN';
   };
 
-  // Surowe pozycje (przed normalizacją w Module 2)
+  // Surowe pozycje (przed normalizacją w Module 2 — Tor RAW odpowiada 1:1 kolumnom na dokumencie)
   items: Array<{
     lp: number;
     raw_name: string;             // np. "regipsy" lub "PROFIL C-50/3 MB"
@@ -52,6 +66,7 @@ export interface CanonicalIngestPayload {
     unit_price_net: number | null;
     total_net: number | null;
     vat_rate: number | null;
+    semantic_profile?: ItemSemanticProfile;
   }>;
 
   // Podsumowanie finansowe

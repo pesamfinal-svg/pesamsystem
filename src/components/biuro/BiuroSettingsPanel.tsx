@@ -2,6 +2,7 @@
 'use client';
 
 import React, { useState, useEffect } from 'react';
+import BiuroSystemIntegrationsCard from './BiuroSystemIntegrationsCard';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 
 interface BiuroSettingsPanelProps {
@@ -664,6 +665,7 @@ export default function BiuroSettingsPanel({ onPolicyUpdated }: BiuroSettingsPan
           </div>
         </div>
       </div>
+      <BiuroSystemIntegrationsCard />
     </div>
   );
 }

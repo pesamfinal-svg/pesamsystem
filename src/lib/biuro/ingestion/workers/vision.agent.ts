@@ -1,19 +1,20 @@
 // src/lib/biuro/ingestion/workers/vision.agent.ts
 //
-// Agent Wizyjny (Slow Path Vision)
-// Odpowiada za odczyt skanów, pogniecionych kartek z kabiny busa, zdjęć JPG/PNG
-// oraz PDF-ów bez cyfrowej warstwy tekstu. Wykorzystuje model Gemini Vision.
+// Zunifikowany Agent Wizyjny (Agent-Vision)
+// Odpowiada za spójny odczyt wszystkich zdjęć WZ, skanów i plików PDF.
+// ZASADY KRYTYCZNE:
+// 1. Tor RAW musi odpowiadać 1:1 kolumnom na dokumencie (KATEGORYCZNY ZAKAZ przeliczania
+//    opakowań na sztuki podczas OCR — np. "1 op. (200 szt.)" -> quantity: 1, raw_unit: "op.").
+// 2. Obok Toru RAW model zwraca elastyczny `semantic_profile` (typ produktu, marka,
+//    znormalizowane wymiary fizyczne z sensem w danym przedmiocie, liczba sztuk w opakowaniu).
 
-import { GoogleGenAI, Type } from '@google/genai';
-import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
+import { Type } from '@google/genai';
+import { CanonicalIngestPayload, type ItemSemanticProfile } from '@/types/biuro/canonicalDocument';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 import { correctOcrItemNames } from '@/lib/biuro/normalization/ocr-name-corrector';
 
-const ai = new GoogleGenAI({
-  vertexai: true,
-  project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-  location: 'global'
-});
+const ai = getVertexAiClient();
 
 export interface VisionOptions {
   fallbackFrom?: string;
@@ -72,6 +73,16 @@ const SINGLE_DOC_SCHEMA = {
           unit_price_net: { type: Type.NUMBER },
           total_net: { type: Type.NUMBER },
           vat_rate: { type: Type.INTEGER },
+          semantic_profile: {
+            type: Type.OBJECT,
+            properties: {
+              category: { type: Type.STRING, nullable: true },
+              brand_or_model: { type: Type.STRING, nullable: true },
+              dimensions_normalized: { type: Type.STRING, nullable: true },
+              pack_qty: { type: Type.NUMBER, nullable: true },
+              pack_unit: { type: Type.STRING, nullable: true },
+            },
+          },
         },
         required: ['lp', 'raw_name', 'quantity', 'raw_unit'],
       },
@@ -103,8 +114,32 @@ interface RawVisionDoc {
   invoice_category?: CanonicalIngestPayload['document']['invoice_category'];
   ksef_id?: string;
   referenced_wz_numbers?: unknown[];
-  items?: Array<{ lp?: number; raw_name?: string; quantity?: number; raw_unit?: string; unit_price_net?: number | null; total_net?: number | null; vat_rate?: number | null }>;
+  items?: Array<{
+    lp?: number;
+    raw_name?: string;
+    quantity?: number;
+    raw_unit?: string;
+    unit_price_net?: number | null;
+    total_net?: number | null;
+    vat_rate?: number | null;
+    semantic_profile?: ItemSemanticProfile | null;
+  }>;
   totals?: { total_net?: number | null; total_vat?: number | null; total_gross?: number | null; currency?: string };
+}
+
+function cleanSemanticProfile(sp?: ItemSemanticProfile | null): ItemSemanticProfile | undefined {
+  if (!sp || typeof sp !== 'object') return undefined;
+  const out: ItemSemanticProfile = {};
+  if (sp.category && String(sp.category).trim()) out.category = String(sp.category).trim();
+  if (sp.brand_or_model && String(sp.brand_or_model).trim()) out.brand_or_model = String(sp.brand_or_model).trim();
+  if (sp.dimensions_normalized && String(sp.dimensions_normalized).trim()) {
+    out.dimensions_normalized = String(sp.dimensions_normalized).trim();
+  }
+  if (typeof sp.pack_qty === 'number' && Number.isFinite(sp.pack_qty) && sp.pack_qty > 0) {
+    out.pack_qty = sp.pack_qty;
+  }
+  if (sp.pack_unit && String(sp.pack_unit).trim()) out.pack_unit = String(sp.pack_unit).trim();
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 function mapRawToCanonical(
@@ -122,7 +157,7 @@ function mapRawToCanonical(
       fallback_occurred: Boolean(options?.fallbackFrom),
       fallback_reason: options?.fallbackReason,
       cost_usd: Math.round(costUsd * 100000) / 100000,
-      confidence_score: 0.88,
+      confidence_score: 0.9,
       execution_time_ms: executionTimeMs,
     },
     document: {
@@ -142,21 +177,26 @@ function mapRawToCanonical(
         nip: rawJson.buyer?.nip?.replace(/\D/g, '') || null,
       },
       target_site_hint: rawJson.target_site_hint ? String(rawJson.target_site_hint).trim() || null : null,
+      site_hint_source: rawJson.target_site_hint ? 'DOCUMENT_TEXT' : null,
       invoice_category: rawJson.invoice_category || 'MATERIAL_PURCHASE',
       ksef_id: rawJson.ksef_id ? String(rawJson.ksef_id).trim() || null : null,
       referenced_wz_numbers: Array.isArray(rawJson.referenced_wz_numbers)
         ? rawJson.referenced_wz_numbers.map((s) => String(s).trim()).filter(Boolean)
         : [],
     },
-    items: (rawJson.items || []).map((it, idx: number) => ({
-      lp: it.lp || idx + 1,
-      raw_name: it.raw_name || `Pozycja ${idx + 1}`,
-      quantity: it.quantity || 0,
-      raw_unit: it.raw_unit || 'szt',
-      unit_price_net: it.unit_price_net ?? null,
-      total_net: it.total_net ?? null,
-      vat_rate: it.vat_rate ?? null,
-    })),
+    items: (rawJson.items || []).map((it, idx: number) => {
+      const sp = cleanSemanticProfile(it.semantic_profile);
+      return {
+        lp: it.lp || idx + 1,
+        raw_name: it.raw_name || `Pozycja ${idx + 1}`,
+        quantity: it.quantity || 0,
+        raw_unit: it.raw_unit || 'szt',
+        unit_price_net: it.unit_price_net ?? null,
+        total_net: it.total_net ?? null,
+        vat_rate: it.vat_rate ?? null,
+        ...(sp ? { semantic_profile: sp } : {}),
+      };
+    }),
     totals: {
       total_net: rawJson.totals?.total_net ?? null,
       total_vat: rawJson.totals?.total_vat ?? null,
@@ -182,20 +222,30 @@ export class VisionWorkerAgent {
     ) ? mimeType : (fileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/jpeg');
 
     const prompt = `Jesteś wyspecjalizowanym Agentem Wizyjnym OCR w systemie budowlanym PESAM.
-Odczytaj dokument(y) z pliku "${fileName}" (może to być wielostronicowy skan PDF zawierający kilka różnych WZ lub faktur).
+Odczytaj dokument(y) z pliku "${fileName}" (może to być zdjęcie z telefonu, skan lub wielostronicowy PDF).
 
 WAŻNA ZASADA DLA WIELOSTRONICOWYCH PDF:
-- Jeśli na kolejnych stronach znajdują się ODDZIELNE dokumenty o różnych numerach (np. strona 1 to WZP/1674/2026/D, strona 2 to WZP/1662/2026/D itd.), zwróć KAŻDY oddzielny dokument jako osobny obiekt w tablicy "documents"!
+- Jeśli na kolejnych stronach znajdują się ODDZIELNE dokumenty o różnych numerach (np. strona 1 to WZP/1674/2026/D, strona 2 to WZP/1662/2026/D), zwróć KAŻDY oddzielny dokument jako osobny obiekt w tablicy "documents".
 - Jeśli jeden dokument zajmuje kilka stron (ten sam numer dokumentu), połącz jego pozycje w jeden obiekt.
-- is_continuation: ustaw true, jeśli strona NIE zaczyna nowego dokumentu (brak własnego nagłówka i numeru nowego dokumentu), lecz jest dalszą częścią tabeli pozycji, podsumowaniem „Razem”, podpisami lub stroną techniczną (np. sam kod QR KSeF) z poprzedniej strony. Na stronie kontynuacji bez tabeli pozycji (np. sam kod QR) ustaw items: [] oraz document_number: "".
+- is_continuation: ustaw true, jeśli strona NIE zaczyna nowego dokumentu (brak własnego nagłówka i numeru nowego dokumentu), lecz jest dalszą częścią tabeli pozycji, podsumowaniem „Razem”, podpisami lub stroną techniczną (np. sam kod QR KSeF). Na stronie kontynuacji bez tabeli ustaw items: [] oraz document_number: "".
 - Jeśli na stronie kontynuacji brak nazwy sprzedawcy lub nabywcy, NIE zgaduj ich — zwróć pusty ciąg/null.
 
-ZASADY EKSTRAKCJI:
-- Odczytaj wszystkie pozycje tabeli materiałowej dla każdego dokumentu (kontekst: polskie hurtownie budowlane, elektryczne, sanitarne, śrubowe).
-- Zachowaj dokładne wymiary, przekroje i liczby z dokumentu (nie zgaduj wymiarów), ale unikaj typowych literówek OCR w polskich słowach (np. "0" zamiast "O", "1" zamiast "l").
-- Liczby: separator dziesiętny to kropka.
-- NIP: same cyfry bez kresek.
-- target_site_hint: szukaj nazwy budowy/miejsca dostawy oraz krótkich kodów (np. "TC") w polach "Komentarz", "Dodatkowy opis", "Treść informacji", "Uwagi", "Miejsce dostawy", "Opis", "Budowa" lub dopiskach ręcznych (np. "RYGLICE", "Kielce", "MAGAZYN", "TC").
+ŻELAZNA ZASADA TORU RAW (KATEGORYCZNY ZAKAZ PRZELICZANIA W LOCIE!):
+- Pola "quantity", "raw_unit", "unit_price_net", "total_net" MUSZĄ odpowiadać DOKŁADNIE liczbom i jednostkom wydrukowanym w kolumnach tabeli na dokumencie!
+- NIGDY nie mnoż ani nie dziel ilości przez liczbę sztuk w opakowaniu! Przykład: jeśli na dokumencie jest nazwa "Wkręty 4,8x35 op. 200 szt.", ilość "1", j.m. "op.", cena netto "45.00", wartość netto "45.00" — ZAWSZE zwróć quantity: 1, raw_unit: "op.", unit_price_net: 45.00, total_net: 45.00 (a informację o 200 szt. wpisz WYŁĄCZNIE do semantic_profile.pack_qty: 200, pack_unit: "szt")!
+- Sprawdź wzrokowo w każdym wierszu czy quantity * unit_price_net ≈ total_net (jeśli jest rabat wierszowy, odczytaj cenę po rabacie z tabeli).
+
+ELASTYCZNY PROFIL SEMANTYCZNY (semantic_profile — rozumienie przedmiotu):
+- Dla każdej pozycji wypełnij "semantic_profile" na podstawie pełnego kontekstu przedmiotu z obrazu:
+  * category: krótki typ wyrobu (np. "paca", "kolek_rozporowy", "wkret", "plyta_osb", "wkladka_zamka", "rura", "zaprawa")
+  * brand_or_model: marka/seria jeśli podano (np. "Fischer SX", "Stalco", "Atlas Plus"), inaczej null
+  * dimensions_normalized: zinterpretuj zapis wymiarów zgodnie z naturą przedmiotu (np. "1000:1000" na płycie/kratce -> "1000x1000 mm", "100:100" -> "100x100 mm", "fi 12" -> "Ø12 mm", "10x100" na kołku -> "Ø10x100 mm", "30/30" na wkładce -> "30/30 mm", "25kg" -> "25 kg")
+  * pack_qty / pack_unit: jeśli nazwa podaje liczbę sztuk/kg/m2 w opakowaniu (np. "op. 200 szt" -> pack_qty: 200, pack_unit: "szt")
+
+POZOSTAŁE ZASADY:
+- Liczby: separator dziesiętny to kropka. NIP: same cyfry bez kresek.
+- target_site_hint: szukaj nazwy budowy/miejsca dostawy oraz dopisków ręcznych długopisem, pieczątek i krótkich kodów (np. "TC", "RYGLICE", "Kielce", "MAGAZYN") w polach "Komentarz", "Dodatkowy opis", "Uwagi", "Miejsce dostawy", "Budowa" lub na marginesach dokumentu.
+- referenced_wz_numbers: dla faktury wyciągnij WSZYSTKIE numery WZ (np. z "Lista dokumentów WZ", "Dotyczy WZ").
 - invoice_category: "MATERIAL_PURCHASE" (materiały/towary) lub "SUBCONTRACTOR_SERVICE" (usługi/robocizna).${
       options?.vendorRulesContext
         ? `\n\nDODATKOWE REGUŁY DOSTAWCÓW OD BIURA:\n${options.vendorRulesContext}`
@@ -205,7 +255,7 @@ ZASADY EKSTRAKCJI:
     const response = await generateContentWithRetry(
       ai,
       {
-        model: 'gemini-2.5-flash',
+        model: AI_MODELS.VISION_PRIMARY,
         contents: [{
           role: 'user',
           parts: [
@@ -228,7 +278,10 @@ ZASADY EKSTRAKCJI:
           },
         },
       },
-      { label: `Vision:${fileName}` }
+      {
+        label: `Vision:${fileName}`,
+        fallbackModels: [AI_MODELS.VISION_FALLBACK],
+      }
     );
 
     let docsRaw: RawVisionDoc[] = [];

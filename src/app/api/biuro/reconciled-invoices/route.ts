@@ -9,6 +9,8 @@ import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/rec
 import { cleanupExpiredBiuroOriginals } from '@/lib/biuro/storage-cleanup';
 import { rollbackInvoiceAllocationsFromDeliveries } from '@/lib/biuro/normalization/delivery-allocations';
 import { KSeFReconciler, type DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
+import { resolveInvoiceDocRef } from '@/lib/biuro/normalization/invoice-id';
+import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { syncLinkedSiteExpensesAmount } from '@/lib/biuro/site-expense-sync';
 import { VendorMemoryAgent } from '@/lib/biuro/normalization/vendor-memory.agent';
 import { saveSiteAliasIfSpecific } from '@/lib/biuro/site-aliases';
@@ -20,6 +22,8 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: Request) {
+  const auth = await verifyApiRequestAuth(req);
+  if (!auth.ok) return auth.response;
   try {
     void cleanupExpiredBiuroOriginals().catch(() => {});
     let vendorNip: string | undefined;
@@ -42,7 +46,9 @@ export async function POST(req: Request) {
   }
 }
 
-export async function GET() {
+export async function GET(req: Request) {
+  const auth = await verifyApiRequestAuth(req);
+  if (!auth.ok) return auth.response;
   try {
     const snap = await adminDb
       .collection('reconciled_invoices')
@@ -65,6 +71,8 @@ export async function GET() {
 }
 
 export async function PATCH(req: Request) {
+  const auth = await verifyApiRequestAuth(req);
+  if (!auth.ok) return auth.response;
   try {
     const body = await req.json();
     const {
@@ -151,11 +159,11 @@ export async function PATCH(req: Request) {
 
       await reconcilePendingInvoicesForVendor(nip);
 
-      const cleanInvId = invoice_number.replace(/[^A-Za-z0-9]/g, '_');
-      const updatedSnap = await adminDb.collection('reconciled_invoices').doc(cleanInvId).get();
+      const resolved = await resolveInvoiceDocRef(nip, invoice_number);
+      const updatedSnap = await resolved.ref.get();
 
       await BiuroLogger.log({
-        run_id: `ALIAS-${cleanInvId}`,
+        run_id: `ALIAS-${resolved.docId}`,
         file_name: invoice_number,
         step: 'VENDOR_ALIAS_LEARNED',
         level: 'SUCCESS',
@@ -168,9 +176,10 @@ export async function PATCH(req: Request) {
       });
     }
 
-    const cleanInvId = invoice_number.replace(/[^A-Za-z0-9]/g, '_');
-    const invRef = adminDb.collection('reconciled_invoices').doc(cleanInvId);
-    const existingSnap = await invRef.get();
+    const resolvedInv = await resolveInvoiceDocRef(vendor_nip, invoice_number);
+    const cleanInvId = resolvedInv.docId;
+    const invRef = resolvedInv.ref;
+    const existingSnap = resolvedInv.snap;
     const existingData = existingSnap.exists ? (existingSnap.data() as KSeFMatchResult) : undefined;
     const nowIso = new Date().toISOString();
 
@@ -322,13 +331,38 @@ export async function PATCH(req: Request) {
       if (target_site !== undefined) updates.target_site = target_site ?? 'Nie przypisano';
     }
 
+    const isPureSiteAssignment =
+      !approve_subcontractor_invoice &&
+      !approve_direct_invoice &&
+      !mark_as_direct_exception &&
+      (target_site_id !== undefined || target_site !== undefined);
+
     if (updates.target_site_id) {
       updates.site_match_status = 'MATCHED';
       updates.site_match_confidence = 100;
       updates.site_match_method = 'MANUAL';
+      updates.site_assignment_origin = 'MONIKA_MANUAL';
     }
 
     await invRef.set(updates, { merge: true });
+
+    // KRYTYCZNY FIX: gdy Monika przypisze budowę do faktury końcowej, natychmiast uruchom parowanie z WZ tej budowy!
+    let reconciledAfterSiteAssign = 0;
+    let refreshedInvoiceAfterAssign: KSeFMatchResult | null = null;
+    if (isPureSiteAssignment && updates.target_site_id) {
+      const targetNip = (vendor_nip || existingData?.vendor_nip || '').replace(/\D/g, '');
+      if (targetNip) {
+        try {
+          reconciledAfterSiteAssign = await reconcilePendingInvoicesForVendor(targetNip);
+          const freshSnap = await invRef.get();
+          if (freshSnap.exists) {
+            refreshedInvoiceAfterAssign = freshSnap.data() as KSeFMatchResult;
+          }
+        } catch (recErr) {
+          console.warn('[API /api/biuro/reconciled-invoices PATCH] Auto-reconcile after site assign warning:', recErr);
+        }
+      }
+    }
 
     if (updates.target_site_id && existingData?.target_site_hint) {
       try {
@@ -428,11 +462,13 @@ export async function PATCH(req: Request) {
 
     return NextResponse.json({
       success: true,
-      overall_status: updates.overall_status ?? existingData?.overall_status,
-      billing_bucket: updates.billing_bucket ?? existingData?.billing_bucket,
-      target_site: updates.target_site ?? existingData?.target_site,
+      overall_status: refreshedInvoiceAfterAssign?.overall_status ?? updates.overall_status ?? existingData?.overall_status,
+      billing_bucket: refreshedInvoiceAfterAssign?.billing_bucket ?? updates.billing_bucket ?? existingData?.billing_bucket,
+      target_site: refreshedInvoiceAfterAssign?.target_site ?? updates.target_site ?? existingData?.target_site,
       manager_signature: updates.manager_signature ?? existingData?.manager_signature,
       saved_direct_vendor_rule: savedDirectVendorRule,
+      reconciled_count: reconciledAfterSiteAssign,
+      updated_invoice: refreshedInvoiceAfterAssign ? { id: invRef.id, ...refreshedInvoiceAfterAssign } : undefined,
     });
   } catch (err: any) {
     console.error('[API /api/biuro/reconciled-invoices PATCH] Error:', err);

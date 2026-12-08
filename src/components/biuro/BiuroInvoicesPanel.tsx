@@ -45,6 +45,7 @@ type InvoiceSegment = 'ALL' | 'DIRECT_KSEF' | 'WITH_WZ' | 'NEEDS_CLASSIFICATION'
 
 export default function BiuroInvoicesPanel({
   invoices,
+  sites,
   deliveries = [],
   driverNotes = [],
   siteExpenses = [],
@@ -63,6 +64,7 @@ export default function BiuroInvoicesPanel({
   const [search, setSearch] = useState('');
   const [recalculating, setRecalculating] = useState(false);
   const [markingDirectNo, setMarkingDirectNo] = useState<string | null>(null);
+  const [assigningSiteInvKey, setAssigningSiteInvKey] = useState<string | null>(null);
 
   const needsDecision = (inv: SavedInvoiceRecord) =>
     inv.overall_status === 'PARTIAL_MATCH' ||
@@ -156,6 +158,33 @@ export default function BiuroInvoicesPanel({
     } else if (target.level === 'INVOICE') {
       setMapDrillWzId(null);
       setSelectedMapInvoiceKey(target.invoiceKey);
+    }
+  };
+
+  const handleQuickAssignInvoiceSite = async (
+    inv: SavedInvoiceRecord,
+    siteId: string,
+    e: React.ChangeEvent<HTMLSelectElement>
+  ) => {
+    e.stopPropagation();
+    const chosen = sites.find(s => s.id === siteId);
+    if (!chosen) return;
+    const key = inv.id || inv.invoice_number;
+    setAssigningSiteInvKey(key);
+    try {
+      await fetch('/api/biuro/reconciled-invoices', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          invoice_number: inv.invoice_number,
+          vendor_nip: inv.vendor_nip,
+          target_site_id: chosen.id,
+          target_site: chosen.name,
+        }),
+      });
+      onRefresh();
+    } finally {
+      setAssigningSiteInvKey(null);
     }
   };
 
@@ -454,27 +483,62 @@ export default function BiuroInvoicesPanel({
                       </div>
                     </td>
 
-                    <td className="p-3.5">
-                      {inv.target_site ? (
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="font-semibold text-slate-800">{inv.target_site}</span>
-                          {(() => {
-                            const cm = getSiteConfidenceMeta(
-                              inv.site_match_confidence,
-                              inv.site_match_method
-                            );
-                            return cm ? (
-                              <span
-                                title={cm.tooltip}
-                                className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${cm.badgeClass}`}
-                              >
-                                {cm.label}
+                    <td className="p-3.5" onClick={(e) => e.stopPropagation()}>
+                      {inv.target_site && inv.target_site !== 'Nie przypisano' ? (
+                        <div className="space-y-1">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-semibold text-slate-800">{inv.target_site}</span>
+                            {inv.site_assignment_origin === 'KSEF_DESCRIPTION' ? (
+                              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold border bg-emerald-50 text-emerald-800 border-emerald-200">
+                                🏷️ Z opisu KSeF
                               </span>
-                            ) : null;
-                          })()}
+                            ) : inv.site_assignment_origin === 'MONIKA_MANUAL' ? (
+                              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold border bg-indigo-50 text-indigo-800 border-indigo-200">
+                                👩 Wybór Biura
+                              </span>
+                            ) : inv.site_assignment_origin === 'WZ_INHERITED' ? (
+                              <span className="px-1.5 py-0.5 rounded-full text-[10px] font-bold border bg-sky-50 text-sky-800 border-sky-200">
+                                🔗 Z WZ
+                              </span>
+                            ) : (
+                              (() => {
+                                const cm = getSiteConfidenceMeta(
+                                  inv.site_match_confidence,
+                                  inv.site_match_method
+                                );
+                                return cm ? (
+                                  <span
+                                    title={cm.tooltip}
+                                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${cm.badgeClass}`}
+                                  >
+                                    {cm.label}
+                                  </span>
+                                ) : null;
+                              })()
+                            )}
+                          </div>
                         </div>
                       ) : (
-                        <span className="text-amber-700 font-semibold">Do wyboru</span>
+                        <div className="flex flex-col gap-1">
+                          <span className="text-[10px] font-bold text-amber-800">
+                            ⚠️ Brak w opisie — wybierz budowę:
+                          </span>
+                          <select
+                            disabled={assigningSiteInvKey === key}
+                            defaultValue=""
+                            onChange={(e) => handleQuickAssignInvoiceSite(inv, e.target.value, e)}
+                            className="px-2 py-1 rounded-lg border border-amber-300 bg-amber-50/70 text-[11px] font-semibold text-slate-800 max-w-[190px] cursor-pointer"
+                          >
+                            <option value="" disabled>
+                              {assigningSiteInvKey === key ? 'Paruję z WZ...' : '— Wybierz budowę —'}
+                            </option>
+                            {sites.map(s => (
+                              <option key={s.id} value={s.id}>
+                                {s.name}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
                       )}
                     </td>
 

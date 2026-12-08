@@ -4,11 +4,16 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { collection, getDocs, orderBy, query } from 'firebase/firestore';
 import { db } from '@/lib/firebase/config';
 import { useAuth } from '@/lib/auth/AuthContext';
-import { compressPlacImage } from '@/lib/plac/image-compress';
+import { assessPlacImageQuality, compressPlacImage } from '@/lib/plac/image-compress';
 import {
+  confirmAndRemovePendingHdUpload,
+  enqueuePendingHdUpload,
   enqueuePendingMeldunek,
+  listPendingHdUploads,
   listPendingMeldunki,
   loadOfflineCache,
+  markPendingHdUploadRetry,
+  markPendingHdUploadStatus,
   removePendingMeldunek,
   saveOfflineCache,
   updatePendingMeldunekStatus,
@@ -352,8 +357,47 @@ export default function PlacMeldunekPage() {
     [user?.uid]
   );
 
+  const syncPendingHdUploads = useCallback(async () => {
+    if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    try {
+      const pendingHd = await listPendingHdUploads();
+      for (const hd of pendingHd) {
+        if (typeof navigator !== 'undefined' && !navigator.onLine) break;
+        await markPendingHdUploadStatus(hd.id, 'UPLOADING');
+        try {
+          const fd = new FormData();
+          hd.original_blobs.forEach((blob, idx) => {
+            fd.append('files', blob, hd.file_names[idx] || `strona_${idx + 1}_hd.jpg`);
+          });
+          fd.append('docType', hd.doc_type);
+          fd.append('docNumber', hd.doc_number);
+          if (hd.reconciliation_id) fd.append('reconciliationId', hd.reconciliation_id);
+          fd.append('eventDate', hd.event_date);
+          if (hd.submitted_by_uid) fd.append('submittedByUid', hd.submitted_by_uid);
+
+          const res = await fetchWithQuickRetry('/api/plac/upload-hd-original', {
+            method: 'POST',
+            body: fd,
+          }, 90000, 0);
+          const json = (await res.json()) as { success?: boolean; confirmed_saved?: boolean; error?: string };
+          if (res.ok && json.success && json.confirmed_saved === true) {
+            await confirmAndRemovePendingHdUpload(hd.id, true);
+          } else {
+            await markPendingHdUploadRetry(hd.id, json.error || `HTTP ${res.status}`);
+          }
+        } catch (err: unknown) {
+          // Błąd LTE / zerwanie połączenia -> NIGDY nie usuwamy z Dexie, zostaje do retry!
+          await markPendingHdUploadRetry(hd.id, err instanceof Error ? err.message : 'Błąd sieci LTE');
+        }
+      }
+    } catch {
+      // ignore IndexedDB errors
+    }
+  }, []);
+
   const syncPendingQueue = useCallback(async () => {
     if (typeof navigator !== 'undefined' && !navigator.onLine) return;
+    void syncPendingHdUploads();
     if (isSyncingQueue) return;
 
     const current = await listPendingMeldunki();
@@ -486,9 +530,17 @@ export default function PlacMeldunekPage() {
     try {
       const added: PhotoPage[] = [];
       for (const rawFile of Array.from(fileList)) {
-        const compressed = await compressPlacImage(rawFile, preset);
+        const [compressed, quality] = await Promise.all([
+          compressPlacImage(rawFile, preset),
+          assessPlacImageQuality(rawFile).catch(() => null),
+        ]);
         const previewUrl = URL.createObjectURL(compressed);
-        added.push({ file: compressed, previewUrl });
+        added.push({
+          file: compressed,
+          originalFile: rawFile,
+          previewUrl,
+          qualityWarning: quality?.warning || null,
+        });
       }
       if (preset === 'RECEIPT') {
         photoPages.forEach(p => URL.revokeObjectURL(p.previewUrl));
@@ -850,9 +902,30 @@ export default function PlacMeldunekPage() {
         success?: boolean;
         error?: string;
         queued_for_biuro_count?: number;
+        reconciled_delivery?: { reconciliation_id?: string };
       };
       if (!res.ok || !json.success) {
         throw new Error(json.error || 'Nie udało się wysłać dokumentu do Biura.');
+      }
+
+      // Zakolejkuj pełne Oryginały HD (100% rozdzielczości) w Dexie i wyślij na Google Drive w tle z bezpiecznym retry
+      const hdBlobs = photoPages.map(p => p.originalFile || p.file);
+      if (hdBlobs.length > 0) {
+        const hdId = `HD-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+        await enqueuePendingHdUpload({
+          id: hdId,
+          doc_type: docPreviewType,
+          doc_number: updatedPayloads[0]?.document?.number || effectiveWzRef || hdId,
+          reconciliation_id: json.reconciled_delivery?.reconciliation_id || null,
+          event_date: updatedPayloads[0]?.document?.issue_date || eventDate,
+          submitted_by_uid: user?.uid || null,
+          original_blobs: hdBlobs,
+          file_names: hdBlobs.map((b, i) => (b instanceof File ? b.name : `strona_${i + 1}_hd.jpg`)),
+          status: 'PENDING',
+          attempts: 0,
+          created_at: new Date().toISOString(),
+        }).catch(() => {});
+        void syncPendingHdUploads();
       }
 
       const totalItemsCount = updatedPayloads.reduce((sum, d) => sum + d.items.length, 0);

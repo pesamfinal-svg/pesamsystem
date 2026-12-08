@@ -129,6 +129,18 @@ export function PhotoCaptureStep({
           </label>
         </div>
 
+        {/* Ostrzeżenie jakości (ostrość / oświetlenie) dla ostatniego zdjęcia */}
+        {photoPages.length > 0 && photoPages[photoPages.length - 1].qualityWarning && (
+          <div className="rounded-2xl border border-[#fbbf24]/70 bg-[#fbbf24]/15 p-3.5 text-left space-y-1">
+            <div className="text-xs font-black uppercase tracking-wider text-[#fbbf24]">
+              ⚠️ Sprawdź czytelność zdjęcia
+            </div>
+            <p className="text-xs text-slate-200 leading-snug">
+              {photoPages[photoPages.length - 1].qualityWarning}
+            </p>
+          </div>
+        )}
+
         {/* Miniatury stron */}
         {photoPages.length > 0 && (
           <div className="space-y-2">

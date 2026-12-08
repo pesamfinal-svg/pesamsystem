@@ -1,24 +1,152 @@
 // src/lib/biuro/ingestion/workers/ksef.agent.ts
 //
-// Agent KSeF (Strukturalny)
-// Parsuje oficjalne pliki XML faktur KSeF (FA_VAT / FA(1) / FA(2)).
+// Agent KSeF (Strukturalny — FA(2) / FA(3) XML + JSON)
 // Deterministyczny, bez halucynacji AI, koszt: 0 zł, czas: ~5 ms.
+// Poprawnie odczytuje:
+// - oficjalną listę dokumentów WZ z `Fa.WZ` oraz z opisów dodatkowych
+// - opis/nazwę budowy z `Fa.DodatkowyOpis`, `Podmiot3` (miejsce dostawy/odbiorca) i `Stopka.Informacje.StopkaFaktury`
+//   (NIE z `P_19`, które w schemacie KSeF jest znacznikiem zwolnienia z VAT!)
+// - wszystkie stawki VAT (`P_13_1`..`P_13_11`, `P_14_1`..`P_14_5`) oraz faktury brutto (`P_9B`/`P_11A`) i rabaty (`P_10`).
 
 import { XMLParser } from 'fast-xml-parser';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
+
+function toArray<T>(val: T | T[] | undefined | null): T[] {
+  if (val === undefined || val === null) return [];
+  return Array.isArray(val) ? val : [val];
+}
+
+function parseNum(val: unknown): number | null {
+  if (typeof val === 'number') return Number.isFinite(val) ? val : null;
+  if (typeof val === 'string') {
+    const cleaned = val.replace(/\s+/g, '').replace(',', '.');
+    if (!cleaned) return null;
+    const n = parseFloat(cleaned);
+    return Number.isFinite(n) ? n : null;
+  }
+  return null;
+}
+
+function round2(n: number): number {
+  return Math.round(n * 100) / 100;
+}
+
+function extractWzNumbersFromText(text: string): string[] {
+  if (!text) return [];
+  const matches = text.match(/\b(?:WZT?|WZP|WZ)[/\-][A-Z0-9/\-]{2,30}\b/gi) || [];
+  return Array.from(new Set(matches.map(m => m.trim())));
+}
+
+function extractSiteHintAndWzFromKsefXml(
+  root: Record<string, any>,
+  fa: Record<string, any>
+): {
+  siteHint: string | null;
+  siteHintSource: CanonicalIngestPayload['document']['site_hint_source'];
+  wzNumbers: string[];
+} {
+  const wzSet = new Set<string>();
+
+  // 1. Oficjalny węzeł Fa.WZ (FA(2) / FA(3))
+  for (const wzNode of toArray(fa.WZ)) {
+    const str = typeof wzNode === 'string' || typeof wzNode === 'number' ? String(wzNode).trim() : '';
+    if (str) wzSet.add(str);
+  }
+  // Również WarunkiTransakcji.Zamowienia / Umowy
+  for (const zam of toArray(fa.WarunkiTransakcji?.Zamowienia)) {
+    if (zam?.NrZamowienia) {
+      for (const found of extractWzNumbersFromText(String(zam.NrZamowienia))) wzSet.add(found);
+    }
+  }
+
+  // 2. Zbierz potencjalne opisy budowy z oficjalnych miejsc w KSeF
+  const dodatkowyOpisList = toArray(fa.DodatkowyOpis);
+  const prioritySiteValues: string[] = [];
+  const fallbackOpisValues: string[] = [];
+
+  for (const entry of dodatkowyOpisList) {
+    const klucz = String(entry?.Klucz || '').trim();
+    const wartosc = String(entry?.Wartosc || '').trim();
+    if (!wartosc) continue;
+
+    for (const wz of extractWzNumbersFromText(`${klucz} ${wartosc}`)) {
+      wzSet.add(wz);
+    }
+
+    if (/(BUDOW|MIEJSCE\s*DOSTAW|OBIEKT|PLAC|INWESTYCJ|PROJEKT|KOMENTARZ|UWAGI|OPIS|DOTYCZY|ODBIOR)/i.test(klucz)) {
+      prioritySiteValues.push(wartosc);
+    } else if (!/^(WZ|NR\s*WZ|TERMIN|KONTO|BANK|TEL|EMAIL)/i.test(klucz)) {
+      fallbackOpisValues.push(wartosc);
+    }
+  }
+
+  if (prioritySiteValues.length > 0) {
+    return {
+      siteHint: prioritySiteValues.join(' | ').slice(0, 220),
+      siteHintSource: 'KSEF_DODATKOWY_OPIS',
+      wzNumbers: Array.from(wzSet),
+    };
+  }
+
+  // 3. Podmiot3 (Odbiorca / Miejsce dostawy, np. Rola = 2 Odbiorca lub 10 Inny)
+  const podmiot3List = toArray(root.Podmiot3);
+  for (const p3 of podmiot3List) {
+    const nazwa = String(p3?.DaneIdentyfikacyjne?.Nazwa || p3?.DaneIdentyfikacyjne?.PelnaNazwa || '').trim();
+    const adres1 = String(p3?.Adres?.AdresL1 || '').trim();
+    const adres2 = String(p3?.Adres?.AdresL2 || '').trim();
+    const combined = [nazwa, adres1, adres2].filter(Boolean).join(', ');
+    if (combined) {
+      return {
+        siteHint: combined.slice(0, 220),
+        siteHintSource: 'KSEF_PODMIOT3',
+        wzNumbers: Array.from(wzSet),
+      };
+    }
+  }
+
+  // 4. Stopka.Informacje.StopkaFaktury
+  const stopkaInfos = toArray(root.Stopka?.Informacje);
+  const stopkaTexts: string[] = [];
+  for (const inf of stopkaInfos) {
+    const txt = String(inf?.StopkaFaktury || '').trim();
+    if (!txt) continue;
+    for (const wz of extractWzNumbersFromText(txt)) wzSet.add(wz);
+    stopkaTexts.push(txt);
+  }
+  if (stopkaTexts.length > 0) {
+    return {
+      siteHint: stopkaTexts.join(' | ').slice(0, 220),
+      siteHintSource: 'KSEF_STOPKA',
+      wzNumbers: Array.from(wzSet),
+    };
+  }
+
+  if (fallbackOpisValues.length > 0) {
+    return {
+      siteHint: fallbackOpisValues.join(' | ').slice(0, 220),
+      siteHintSource: 'KSEF_DODATKOWY_OPIS',
+      wzNumbers: Array.from(wzSet),
+    };
+  }
+
+  return {
+    siteHint: null,
+    siteHintSource: null,
+    wzNumbers: Array.from(wzSet),
+  };
+}
 
 export class KsefWorkerAgent {
   static async process(buffer: Buffer, fileName: string): Promise<CanonicalIngestPayload> {
     const startTime = performance.now();
     const rawContent = buffer.toString('utf-8').trim();
 
-    // ── OBSŁUGA JSON (Format KSeF API / Canonical Payload do testów) ──
+    // ── OBSŁUGA JSON (Format KSeF API / Canonical Payload) ──
     if (rawContent.startsWith('{')) {
       try {
         const json = JSON.parse(rawContent);
         const executionTimeMs = Math.round((performance.now() - startTime) * 100) / 100;
 
-        // Jeśli to już zunifikowany Canonical Ingest Payload (jak z testów lub KSeF API)
         if (json.document && json.items) {
           return {
             meta: {
@@ -29,7 +157,7 @@ export class KsefWorkerAgent {
               fallback_occurred: false,
               cost_usd: 0.0,
               confidence_score: 1.0,
-              execution_time_ms: executionTimeMs
+              execution_time_ms: executionTimeMs,
             },
             document: {
               type: json.document.type || 'WZ',
@@ -40,34 +168,50 @@ export class KsefWorkerAgent {
               corrected_invoice_number: json.document.corrected_invoice_number || null,
               seller: {
                 name: json.document.seller?.name || null,
-                nip: json.document.seller?.nip?.replace(/\D/g, '') || null
+                nip: json.document.seller?.nip?.replace(/\D/g, '') || null,
               },
               buyer: {
                 name: json.document.buyer?.name || null,
-                nip: json.document.buyer?.nip?.replace(/\D/g, '') || null
+                nip: json.document.buyer?.nip?.replace(/\D/g, '') || null,
               },
               target_site_hint: json.document.target_site_hint || null,
+              site_hint_source: json.document.site_hint_source || (json.document.target_site_hint ? 'KSEF_DODATKOWY_OPIS' : null),
               ksef_id: json.document.ksef_id || null,
               referenced_wz_numbers: Array.isArray(json.document.referenced_wz_numbers)
                 ? json.document.referenced_wz_numbers.map((s: unknown) => String(s).trim()).filter(Boolean)
                 : [],
-              invoice_category: json.document.invoice_category || undefined
+              invoice_category: json.document.invoice_category || undefined,
             },
-            items: (json.items || []).map((it: { lp?: number; raw_name?: string; name?: string; quantity?: number | string; raw_unit?: string; unit?: string; unit_price_net?: number | null; total_net?: number | null; vat_rate?: number | null }, index: number) => ({
-              lp: it.lp || index + 1,
-              raw_name: it.raw_name || it.name || `Pozycja ${index + 1}`,
-              quantity: typeof it.quantity === 'number' ? it.quantity : parseFloat(String(it.quantity || 1)),
-              raw_unit: it.raw_unit || it.unit || 'szt',
-              unit_price_net: it.unit_price_net ?? null,
-              total_net: it.total_net ?? null,
-              vat_rate: it.vat_rate ?? null
-            })),
+            items: (json.items || []).map(
+              (
+                it: {
+                  lp?: number;
+                  raw_name?: string;
+                  name?: string;
+                  quantity?: number | string;
+                  raw_unit?: string;
+                  unit?: string;
+                  unit_price_net?: number | null;
+                  total_net?: number | null;
+                  vat_rate?: number | null;
+                },
+                index: number
+              ) => ({
+                lp: it.lp || index + 1,
+                raw_name: it.raw_name || it.name || `Pozycja ${index + 1}`,
+                quantity: typeof it.quantity === 'number' ? it.quantity : parseFloat(String(it.quantity || 1)),
+                raw_unit: it.raw_unit || it.unit || 'szt',
+                unit_price_net: it.unit_price_net ?? null,
+                total_net: it.total_net ?? null,
+                vat_rate: it.vat_rate ?? null,
+              })
+            ),
             totals: {
               total_net: json.totals?.total_net ?? null,
               total_vat: json.totals?.total_vat ?? null,
               total_gross: json.totals?.total_gross ?? null,
-              currency: (json.totals?.currency || 'PLN') as 'PLN' | 'EUR'
-            }
+              currency: (json.totals?.currency || 'PLN') as 'PLN' | 'EUR',
+            },
           };
         }
       } catch (e) {
@@ -75,52 +219,120 @@ export class KsefWorkerAgent {
       }
     }
 
-    // ── OBSŁUGA XML KSeF ──
-    const xmlContent = rawContent;
-
+    // ── OBSŁUGA XML KSeF (FA(2) / FA(3)) ──
     const parser = new XMLParser({
       ignoreAttributes: false,
       attributeNamePrefix: '@_',
       trimValues: true,
-      parseTagValue: true
+      parseTagValue: false, // zachowaj stringi aby nie ucinać zer wiodących w NIP / kodach
     });
 
-    const parsed = parser.parse(xmlContent);
-
-    // KSeF korzeń: Faktura lub ns2:Faktura
-    const root = parsed.Faktura || parsed['ns2:Faktura'] || parsed['crd:Faktura'] || parsed;
+    const parsed = parser.parse(rawContent) as Record<string, any>;
+    const root = parsed.Faktura || parsed['ns2:Faktura'] || parsed['crd:Faktura'] || parsed['tns:Faktura'] || parsed;
     const podmiot1 = root.Podmiot1?.DaneIdentyfikacyjne || {};
     const podmiot2 = root.Podmiot2?.DaneIdentyfikacyjne || {};
     const fa = root.Fa || {};
 
-    // Pozycje faktury KSeF znajdują się w Fa.FaWiersz
-    const rawWiersze = fa.FaWiersz;
-    const wierszeArray: Array<Record<string, unknown>> = Array.isArray(rawWiersze)
-      ? rawWiersze
-      : rawWiersze ? [rawWiersze] : [];
+    const wierszeArray = toArray<Record<string, any>>(fa.FaWiersz);
 
     const items = wierszeArray.map((w, index) => {
-      const quantity = typeof w.P_8B === 'number' ? w.P_8B : parseFloat(String(w.P_8B || '1').replace(',', '.'));
-      const unitPrice = typeof w.P_9A === 'number' ? w.P_9A : parseFloat(String(w.P_9A || '0').replace(',', '.'));
+      const quantity = parseNum(w.P_8B) ?? 1;
+      const vatRateStr = String(w.P_12 ?? '23').replace('%', '').trim().toLowerCase();
+      const vatRate =
+        vatRateStr === 'zw' || vatRateStr === 'np' || vatRateStr === 'oo'
+          ? 0
+          : Number.isNaN(parseInt(vatRateStr, 10))
+          ? 23
+          : parseInt(vatRateStr, 10);
+      const vatFactor = 1 + vatRate / 100;
+
+      // Obsługa netto (P_9A / P_11) oraz faktur liczonych od brutto (P_9B / P_11A) + upust wiersza (P_10)
+      let unitPriceNet = parseNum(w.P_9A);
+      let totalNet = parseNum(w.P_11);
+      const unitPriceGross = parseNum(w.P_9B);
+      const totalGrossLine = parseNum(w.P_11A);
+      const lineDiscount = parseNum(w.P_10);
+
+      if (totalNet === null && totalGrossLine !== null) {
+        totalNet = round2(totalGrossLine / vatFactor);
+      }
+      if (unitPriceNet === null && unitPriceGross !== null) {
+        unitPriceNet = round2(unitPriceGross / vatFactor);
+      }
+      if (lineDiscount !== null && lineDiscount > 0 && unitPriceNet !== null && totalNet !== null) {
+        // Jeśli totalNet jest już po rabacie, wylicz efektywną cenę jednostkową netto po rabacie
+        const expectedBeforeDisc = round2(quantity * unitPriceNet);
+        if (Math.abs(expectedBeforeDisc - totalNet) > 0.05 && quantity > 0) {
+          unitPriceNet = round2(totalNet / quantity);
+        }
+      }
+      if (unitPriceNet === null && totalNet !== null && quantity > 0) {
+        unitPriceNet = round2(totalNet / quantity);
+      }
+      if (totalNet === null && unitPriceNet !== null) {
+        totalNet = round2(quantity * unitPriceNet);
+      }
+
       const lpNum = Number(w.NrWierszaFa) || index + 1;
-      const totalNet = typeof w.P_11 === 'number' ? w.P_11 : parseFloat(String(w.P_11 || '0').replace(',', '.'));
-      const vatRateStr = String(w.P_12 || '23').replace('%', '').trim();
-      const vatRate = isNaN(parseInt(vatRateStr)) ? 23 : parseInt(vatRateStr);
 
       return {
         lp: lpNum,
-        raw_name: String(w.P_7 || `Pozycja ${index + 1}`),
-        quantity: isNaN(quantity) ? 1 : quantity,
-        raw_unit: String(w.P_8A || 'szt'),
-        unit_price_net: isNaN(unitPrice) ? null : unitPrice,
-        total_net: isNaN(totalNet) ? null : totalNet,
-        vat_rate: vatRate
+        raw_name: String(w.P_7 || `Pozycja ${index + 1}`).trim(),
+        quantity,
+        raw_unit: String(w.P_8A || 'szt').trim(),
+        unit_price_net: unitPriceNet,
+        total_net: totalNet,
+        vat_rate: vatRate,
       };
     });
 
-    const totalNet = typeof fa.P_13_1 === 'number' ? fa.P_13_1 : parseFloat(String(fa.P_13_1 || '0').replace(',', '.'));
-    const totalVat = typeof fa.P_14_1 === 'number' ? fa.P_14_1 : parseFloat(String(fa.P_14_1 || '0').replace(',', '.'));
-    const totalGross = typeof fa.P_15 === 'number' ? fa.P_15 : parseFloat(String(fa.P_15 || '0').replace(',', '.'));
+    // Sumowanie wszystkich stawek netto i VAT w KSeF (23%, 8%, 5%, 0%, zw, itp.)
+    const netFields = [
+      'P_13_1', 'P_13_2', 'P_13_3', 'P_13_4', 'P_13_5',
+      'P_13_6_1', 'P_13_6_2', 'P_13_6_3', 'P_13_7', 'P_13_8', 'P_13_9', 'P_13_10', 'P_13_11',
+    ];
+    const vatFields = ['P_14_1', 'P_14_2', 'P_14_3', 'P_14_4', 'P_14_5'];
+
+    let summedNet = 0;
+    let hasAnyNetField = false;
+    for (const f of netFields) {
+      const v = parseNum(fa[f]);
+      if (v !== null) {
+        summedNet += v;
+        hasAnyNetField = true;
+      }
+    }
+
+    let summedVat = 0;
+    let hasAnyVatField = false;
+    for (const f of vatFields) {
+      const v = parseNum(fa[f]);
+      if (v !== null) {
+        summedVat += v;
+        hasAnyVatField = true;
+      }
+    }
+
+    const totalGross = parseNum(fa.P_15);
+    const totalNet = hasAnyNetField
+      ? round2(summedNet)
+      : items.length > 0
+      ? round2(items.reduce((s, it) => s + (it.total_net || 0), 0))
+      : null;
+    const totalVat = hasAnyVatField
+      ? round2(summedVat)
+      : totalGross !== null && totalNet !== null
+      ? round2(totalGross - totalNet)
+      : null;
+
+    const { siteHint, siteHintSource, wzNumbers } = extractSiteHintAndWzFromKsefXml(root, fa);
+
+    const ksefId =
+      String(root.Naglowek?.NumerKSeF || fa.NrKSeF || root['@_ksefNumber'] || '').trim() || null;
+
+    const corrNode = toArray<Record<string, any>>(fa.DaneFaKorygowanej)[0];
+    const isCorrection =
+      String(fa.RodzajFaktury || '').toUpperCase().startsWith('KOR') || Boolean(corrNode?.NrFaKorygowanej);
 
     const executionTimeMs = Math.round((performance.now() - startTime) * 100) / 100;
 
@@ -133,36 +345,35 @@ export class KsefWorkerAgent {
         fallback_occurred: false,
         cost_usd: 0.0,
         confidence_score: 1.0,
-        execution_time_ms: executionTimeMs
+        execution_time_ms: executionTimeMs,
       },
       document: {
-        type: (String(fa.RodzajFaktury || '').toUpperCase().startsWith('KOR') ? 'FAKTURA_KORYGUJACA' : 'FAKTURA') as CanonicalIngestPayload['document']['type'],
-        number: fa.P_2 ? String(fa.P_2) : fileName,
+        type: (isCorrection ? 'FAKTURA_KORYGUJACA' : 'FAKTURA') as CanonicalIngestPayload['document']['type'],
+        number: fa.P_2 ? String(fa.P_2).trim() : fileName,
         issue_date: fa.P_1 ? String(fa.P_1).slice(0, 10) : null,
         delivery_date: fa.P_6 ? String(fa.P_6).slice(0, 10) : null,
-        is_correction: String(fa.RodzajFaktury || '').toUpperCase().startsWith('KOR') || Boolean(fa.DaneFaKorygowanej?.NrFaKorygowanej),
-        corrected_invoice_number: fa.DaneFaKorygowanej?.NrFaKorygowanej
-          ? String(fa.DaneFaKorygowanej.NrFaKorygowanej).trim()
-          : (Array.isArray(fa.DaneFaKorygowanej) && fa.DaneFaKorygowanej[0]?.NrFaKorygowanej
-            ? String(fa.DaneFaKorygowanej[0].NrFaKorygowanej).trim()
-            : null),
+        is_correction: isCorrection,
+        corrected_invoice_number: corrNode?.NrFaKorygowanej ? String(corrNode.NrFaKorygowanej).trim() : null,
         seller: {
-          name: podmiot1.PelnaNazwa || podmiot1.NazwaHandlowa || null,
-          nip: podmiot1.NIP ? String(podmiot1.NIP).replace(/\D/g, '') : null
+          name: String(podmiot1.Nazwa || podmiot1.PelnaNazwa || podmiot1.NazwaHandlowa || '').trim() || null,
+          nip: podmiot1.NIP ? String(podmiot1.NIP).replace(/\D/g, '') : null,
         },
         buyer: {
-          name: podmiot2.PelnaNazwa || podmiot2.NazwaHandlowa || null,
-          nip: podmiot2.NIP ? String(podmiot2.NIP).replace(/\D/g, '') : null
+          name: String(podmiot2.Nazwa || podmiot2.PelnaNazwa || podmiot2.NazwaHandlowa || '').trim() || null,
+          nip: podmiot2.NIP ? String(podmiot2.NIP).replace(/\D/g, '') : null,
         },
-        target_site_hint: fa.P_19 ? String(fa.P_19) : null
+        target_site_hint: siteHint,
+        site_hint_source: siteHintSource,
+        ksef_id: ksefId,
+        referenced_wz_numbers: wzNumbers,
       },
       items,
       totals: {
-        total_net: isNaN(totalNet) ? null : totalNet,
-        total_vat: isNaN(totalVat) ? null : totalVat,
-        total_gross: isNaN(totalGross) ? null : totalGross,
-        currency: (fa.KodWaluty || 'PLN') as 'PLN' | 'EUR'
-      }
+        total_net: totalNet,
+        total_vat: totalVat,
+        total_gross: totalGross,
+        currency: (String(fa.KodWaluty || 'PLN').trim() || 'PLN') as 'PLN' | 'EUR',
+      },
     };
   }
 }

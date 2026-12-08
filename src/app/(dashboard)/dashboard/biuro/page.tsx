@@ -20,6 +20,7 @@ import BiuroAiTestPanel from '@/components/biuro/BiuroAiTestPanel';
 import BiuroRecoveryModal from '@/components/biuro/BiuroRecoveryModal';
 import BiuroDriverNotesPanel, { type DriverNoteRecord } from '@/components/biuro/BiuroDriverNotesPanel';
 import BiuroOrderCompliancePanel from '@/components/biuro/BiuroOrderCompliancePanel';
+import BiuroDecisionMessenger from '@/components/biuro/BiuroDecisionMessenger';
 import type { SystemOrderRecord } from '@/lib/biuro/order-compliance';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
@@ -57,6 +58,7 @@ interface BatchQueueItem {
 
 type MainTab =
   | 'ingest_lab'
+  | 'decision_messenger'
   | 'saved_wz'
   | 'invoices'
   | 'driver_notes'
@@ -82,8 +84,9 @@ export default function BiuroPage() {
   const { user } = useAuth();
   const [activeTab, setActiveTab] = useState<MainTab>('sites_tree');
 
-  // Tryb importu w Biurze oraz licznik/modal kolejki "🚨 Sprawdź"
+  // Tryb importu w Biurze, opcjonalna budowa wybrana przez Monikę oraz licznik/modal kolejki "🚨 Sprawdź"
   const [biuroUploadMode, setBiuroUploadMode] = useState<BiuroUploadMode>('FINAL_INVOICE_FOR_WZ');
+  const [uploadExplicitSiteId, setUploadExplicitSiteId] = useState<string>('');
   const [recoveryPendingCount, setRecoveryPendingCount] = useState<number>(0);
   const [isRecoveryModalOpen, setIsRecoveryModalOpen] = useState<boolean>(false);
 
@@ -421,6 +424,13 @@ export default function BiuroPage() {
       formData.append('file', fileBlob, fileName);
       formData.append('biuroUploadMode', biuroUploadMode);
       formData.append('driverName', actorLabel);
+      if (uploadExplicitSiteId) {
+        const chosenUploadSite = sites.find(s => s.id === uploadExplicitSiteId);
+        if (chosenUploadSite) {
+          formData.append('explicitSiteId', chosenUploadSite.id);
+          formData.append('explicitSiteName', chosenUploadSite.name);
+        }
+      }
       if (user?.uid) formData.append('submittedByUid', user.uid);
       if (force) formData.append('force', 'true');
 
@@ -838,6 +848,35 @@ export default function BiuroPage() {
             <span>Wgraj dokumenty</span>
           </button>
 
+          {(() => {
+            const messengerCount = savedInvoices.filter(
+              inv =>
+                (!inv.target_site_id && inv.overall_status !== 'SUBCONTRACTOR_SERVICE_APPROVED') ||
+                inv.overall_status === 'PRICE_DISCREPANCY' ||
+                inv.overall_status === 'PARTIAL_MATCH' ||
+                inv.overall_status === 'MISSING_WZ_ITEMS' ||
+                inv.billing_bucket === 'NEEDS_CLASSIFICATION'
+            ).length;
+            return (
+              <button
+                type="button"
+                onClick={() => { setActiveTab('decision_messenger'); setIsAdvMenuOpen(false); }}
+                className={`px-4 py-3 text-xs font-bold border-b-2 transition cursor-pointer flex items-center gap-2 ${
+                  activeTab === 'decision_messenger'
+                    ? 'border-rose-600 text-rose-700'
+                    : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+                }`}
+              >
+                <span>💬 Messenger Decyzji</span>
+                {messengerCount > 0 && (
+                  <span className="px-1.5 py-0.5 rounded-full bg-rose-100 text-rose-800 font-mono text-[10px] font-black">
+                    {messengerCount}
+                  </span>
+                )}
+              </button>
+            );
+          })()}
+
           <button
             type="button"
             onClick={() => { setActiveTab('saved_wz'); setIsAdvMenuOpen(false); }}
@@ -1036,6 +1075,17 @@ export default function BiuroPage() {
         </div>
       </div>
 
+      {/* ── WIDOK 1B: ZUNIFIKOWANY MESSENGER DECYZJI (SPLIT-VIEW HD 1:1) ── */}
+      {activeTab === 'decision_messenger' && (
+        <BiuroDecisionMessenger
+          invoices={savedInvoices}
+          deliveries={savedDeliveries}
+          sites={sites}
+          onRefresh={() => void loadAppData()}
+          onOpenInvoiceModal={(inv) => setModalInvoiceKey(inv.id || inv.invoice_number)}
+        />
+      )}
+
       {/* ── WIDOK 1: INGESTIA & AGENT OBSERVABILITY ── */}
       {activeTab === 'ingest_lab' && (
         <div className="space-y-6">
@@ -1098,6 +1148,30 @@ export default function BiuroPage() {
                   Skan WZ, paragon lub faktura bezpośrednia bez WZ (zapis od razu na budowę).
                 </p>
               </button>
+            </div>
+
+            {/* Opcjonalny wybór budowy przez Monikę przy imporcie faktur końcowych / KSeF */}
+            <div className="p-3.5 rounded-xl bg-slate-50 border border-slate-200 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+              <div>
+                <div className="text-xs font-bold text-slate-800">
+                  🏗️ Przypisanie budowy dla wgrywanych dokumentów (opcjonalne)
+                </div>
+                <p className="text-[11px] text-slate-500">
+                  Zostaw „Wykryj z opisu KSeF/dokumentu”, jeśli faktura ma nazwę budowy w opisie — lub wybierz od razu konkretną budowę.
+                </p>
+              </div>
+              <select
+                value={uploadExplicitSiteId}
+                onChange={e => setUploadExplicitSiteId(e.target.value)}
+                className="px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-xs font-semibold text-slate-800 min-w-[220px]"
+              >
+                <option value="">✨ Wykryj automatycznie z opisu</option>
+                {sites.map(s => (
+                  <option key={s.id} value={s.id}>
+                    {s.name}
+                  </option>
+                ))}
+              </select>
             </div>
 
             <div

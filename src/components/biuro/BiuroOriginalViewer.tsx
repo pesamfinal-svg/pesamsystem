@@ -5,6 +5,7 @@ import React, { useState } from 'react';
 
 export interface OriginalViewerTarget {
   storagePath: string;
+  driveFileId?: string | null;
   fileName: string;
   mimeType?: string;
   title?: string;
@@ -20,7 +21,9 @@ export default function BiuroOriginalViewer({ target, onClose }: Props) {
 
   if (!target) return null;
 
-  const previewUrl = `/api/biuro/document-preview?path=${encodeURIComponent(target.storagePath)}`;
+  const previewUrl = target.driveFileId
+    ? `/api/biuro/document-preview?driveFileId=${encodeURIComponent(target.driveFileId)}&path=${encodeURIComponent(target.storagePath)}`
+    : `/api/biuro/document-preview?path=${encodeURIComponent(target.storagePath)}`;
   const isImage =
     target.mimeType?.startsWith('image/') ||
     /\.(png|jpe?g|webp)$/i.test(target.storagePath);
