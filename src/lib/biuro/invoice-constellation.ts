@@ -179,6 +179,7 @@ export interface ConstellationLayoutResult {
   height: number;
   cx: number;
   cy: number;
+  layoutMode: 'RADIAL' | 'HIERARCHICAL';
   positioned: PositionedConstellationNode[];
 }
 
@@ -2037,14 +2038,140 @@ export function paginateConstellationNodes(
 }
 
 /**
- * Deterministyczna geometria radialna (1 pierścień dla <= 8 węzłów, 2 pierścienie dla 9–12).
+ * Deterministyczna geometria sceny:
+ * - Dla Poziomu 2 (INVOICE) i Poziomu 3 (WZ): czytelna hierarchia pionowa warstw:
+ *   Faktura KSeF (góra) -> Dokumenty WZ (środek) -> Meldunek kierowcy / Naprawy (dół).
+ * - Dla Poziomu 1 (SITE / CLUSTER): układ radialny (1 pierścień <= 8, 2 pierścienie 9-12).
  * Wszystkie karty otrzymują dodatnie depthOffsetZ, aby w trybie CSS 3D nigdy nie wpadały za SVG.
  */
 export function computeConstellationGeometry(
   nodes: ConstellationNodeData[],
-  dims: { width?: number; height?: number } = {}
+  dims: { width?: number; height?: number; centerKind?: ConstellationLevelKind } = {}
 ): ConstellationLayoutResult {
   const count = nodes.length;
+  const centerKind = dims.centerKind;
+
+  if (centerKind === 'INVOICE' || centerKind === 'WZ') {
+    const width = dims.width ?? (count > 6 ? 1080 : 960);
+    const height = dims.height ?? (count > 6 ? 780 : 680);
+    const cx = Math.round(width / 2);
+    const cy = centerKind === 'INVOICE' ? Math.round(height * 0.24) : Math.round(height * 0.5);
+    const positioned: PositionedConstellationNode[] = [];
+
+    const spreadRow = (
+      rowNodes: ConstellationNodeData[],
+      y: number,
+      ring: 1 | 2,
+      depthOffsetZ: number,
+      marginRatio = 0.14
+    ) => {
+      const n = rowNodes.length;
+      if (n === 0) return;
+      const leftBound = width * marginRatio;
+      const rightBound = width * (1 - marginRatio);
+      for (let i = 0; i < n; i++) {
+        const x =
+          n === 1
+            ? cx
+            : Math.round(leftBound + (i / (n - 1)) * (rightBound - leftBound));
+        const midX = Math.round((cx + x) / 2);
+        const midY = Math.round((cy + y) / 2);
+        const connectorPath = `M ${cx} ${cy} Q ${midX} ${midY} ${x} ${y}`;
+        positioned.push({
+          node: rowNodes[i],
+          x,
+          y: Math.round(y),
+          ring,
+          angleRad: Math.atan2(y - cy, x - cx),
+          connectorPath,
+          depthOffsetZ,
+        });
+      }
+    };
+
+    if (centerKind === 'INVOICE') {
+      const alertNodes = nodes.filter(
+        n => n.kind === 'MISSING_ITEMS' || n.kind === 'PRICE_ALERT'
+      );
+      const wzNodes = nodes.filter(n => n.kind === 'WZ');
+      const bottomNodes = nodes.filter(
+        n => n.kind !== 'WZ' && n.kind !== 'MISSING_ITEMS' && n.kind !== 'PRICE_ALERT'
+      );
+
+      // Alerty na wysokości faktury (po lewej / prawej stronie centrum)
+      if (alertNodes.length > 0) {
+        alertNodes.forEach((n, idx) => {
+          const side = idx % 2 === 0 ? -1 : 1;
+          const x = Math.round(cx + side * width * 0.34);
+          const y = Math.round(cy + Math.floor(idx / 2) * 110);
+          const midX = Math.round((cx + x) / 2);
+          const midY = Math.round((cy + y) / 2 - 14);
+          positioned.push({
+            node: n,
+            x,
+            y,
+            ring: 1,
+            angleRad: Math.atan2(y - cy, x - cx),
+            connectorPath: `M ${cx} ${cy} Q ${midX} ${midY} ${x} ${y}`,
+            depthOffsetZ: 30,
+          });
+        });
+      }
+
+      // WZ wyraźnie POD fakturą (1 rząd dla <=5, 2 rzędy dla 6+)
+      if (wzNodes.length <= 5) {
+        spreadRow(wzNodes, bottomNodes.length > 0 ? height * 0.58 : height * 0.66, 1, 24);
+      } else {
+        const split = Math.ceil(wzNodes.length / 2);
+        spreadRow(wzNodes.slice(0, split), height * 0.54, 1, 26, 0.12);
+        spreadRow(wzNodes.slice(split), height * 0.76, 2, 18, 0.16);
+      }
+
+      // Meldunki i naprawy na samym dole (warstwa placu)
+      if (bottomNodes.length > 0) {
+        spreadRow(bottomNodes, height * 0.87, 2, 12, 0.22);
+      }
+    } else {
+      // Poziom 3: WZ w centrum -> Faktury KSeF NA GÓRZE, Alerty/Naprawy po bokach, Meldunek NA DOLE
+      const invoiceNodes = nodes.filter(n => n.kind === 'INVOICE');
+      const noteNodes = nodes.filter(n => n.kind === 'DRIVER_NOTE');
+      const sideNodes = nodes.filter(n => n.kind !== 'INVOICE' && n.kind !== 'DRIVER_NOTE');
+
+      // Góra: Faktury KSeF rozliczające tę WZ
+      spreadRow(invoiceNodes, height * 0.17, 1, 34, 0.18);
+
+      // Boki na wysokości WZ: Braki / Naprawy
+      sideNodes.forEach((n, idx) => {
+        const side = idx % 2 === 0 ? -1 : 1;
+        const x = Math.round(cx + side * width * 0.35);
+        const y = Math.round(cy + Math.floor(idx / 2) * 105);
+        const midX = Math.round((cx + x) / 2);
+        const midY = Math.round((cy + y) / 2 - 12);
+        positioned.push({
+          node: n,
+          x,
+          y,
+          ring: 1,
+          angleRad: Math.atan2(y - cy, x - cx),
+          connectorPath: `M ${cx} ${cy} Q ${midX} ${midY} ${x} ${y}`,
+          depthOffsetZ: 24,
+        });
+      });
+
+      // Dół: Meldunek kierowcy / audyt z placu
+      spreadRow(noteNodes, height * 0.83, 2, 12, 0.22);
+    }
+
+    return {
+      width,
+      height,
+      cx,
+      cy,
+      layoutMode: 'HIERARCHICAL',
+      positioned,
+    };
+  }
+
   const twoRings = count > 8;
   const width = dims.width ?? (twoRings ? 1140 : 960);
   const height = dims.height ?? (twoRings ? 840 : 700);
@@ -2113,6 +2240,7 @@ export function computeConstellationGeometry(
     height,
     cx,
     cy,
+    layoutMode: 'RADIAL',
     positioned,
   };
 }

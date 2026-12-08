@@ -9,7 +9,11 @@ import { createHash } from 'crypto';
 import { GoogleGenAI, Type } from '@google/genai';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
-import { createPendingSiteExpense, detectRepairIntentFromNote } from '@/lib/biuro/site-expense-sync';
+import {
+  createPendingSiteExpense,
+  detectRepairIntentFromNote,
+  syncLinkedSiteExpensesAmount,
+} from '@/lib/biuro/site-expense-sync';
 import { generateBatchEmbeddings } from '@/lib/biuro/normalization/item-embedding.service';
 import { getTodayWarsaw } from '@/lib/biuro/date-utils';
 import { classifyDriverNoteAging } from '@/lib/biuro/normalization/driver-note-matcher';
@@ -137,6 +141,7 @@ export async function PATCH(req: Request) {
       repair_item_names?: string[];
       repair_asset_id?: string | null;
       repair_asset_label?: string | null;
+      link_invoice_id?: string | null;
     };
 
     const id = String(body.id || '').trim();
@@ -166,6 +171,74 @@ export async function PATCH(req: Request) {
         },
         { status: 409 }
       );
+    }
+
+    // Ręczne spięcie meldunku kierowcy z fakturą KSeF
+    if (body.link_invoice_id) {
+      const invId = String(body.link_invoice_id).trim();
+      const invRef = adminDb.collection('reconciled_invoices').doc(invId);
+      const invSnap = await invRef.get();
+      if (!invSnap.exists) {
+        return NextResponse.json({ success: false, error: 'Nie znaleziono wskazanej faktury.' }, { status: 404 });
+      }
+      const invData = invSnap.data() as Record<string, any>;
+      const invoiceNumber = String(invData.invoice_number || invId);
+      const nowIso = new Date().toISOString();
+
+      await docRef.set(
+        {
+          matched_document_no: invoiceNumber,
+          matched_document_type: 'FAKTURA',
+          matched_at: nowIso,
+          updated_at_iso: nowIso,
+        },
+        { merge: true }
+      );
+
+      const invPatch: Record<string, any> = {
+        matched_driver_note: {
+          note_id: id,
+          driver_name: existing.driver_name || 'Kierowca',
+          raw_text: existing.raw_text || '',
+          site_hint: existing.site_hint || null,
+          vendor_hint: existing.vendor_hint || null,
+        },
+        updated_at: nowIso,
+      };
+      if (
+        invData.overall_status === 'DIRECT_INVOICE_APPROVED' ||
+        invData.overall_status === 'MISSING_WZ_ITEMS'
+      ) {
+        invPatch.overall_status = 'DIRECT_INVOICE_VOICE_CONFIRMED';
+        invPatch.billing_bucket = 'DIRECT_NO_WZ';
+      }
+      if (!invData.target_site_id && existing.site_id) {
+        invPatch.target_site_id = existing.site_id;
+        invPatch.target_site = existing.site_hint || invData.target_site || null;
+        invPatch.site_match_status = 'MATCHED';
+      }
+      await invRef.set(invPatch, { merge: true });
+
+      if (Number(invData.total_net_ksef || 0) > 0) {
+        await syncLinkedSiteExpensesAmount({
+          linkedNoteIds: [id],
+          amount: Number(invData.total_net_ksef),
+          invoiceNo: invoiceNumber,
+          invoiceItems: Array.isArray(invData.item_matches)
+            ? invData.item_matches.map((m: any) => ({
+                ksef_item_name: m.ksef_item_name,
+                ksef_total_net: m.ksef_total_net,
+                ksef_quantity: m.ksef_quantity,
+                ksef_unit: m.ksef_unit,
+              }))
+            : undefined,
+        }).catch(() => {});
+      }
+
+      return NextResponse.json({
+        success: true,
+        message: `Spięto meldunek z fakturą ${invoiceNumber}.`,
+      });
     }
 
     const nextEventDate =

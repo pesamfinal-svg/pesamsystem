@@ -463,4 +463,42 @@ test('Orbit pagination limits page size to 10 and 2-ring geometry has zero overl
       assert.ok(dist > 110, `Nodes ${i} and ${j} too close: ${dist.toFixed(1)}px`);
     }
   }
+
+  // Hierarchical vertical tiers on Level 3 (WZ): Invoice ABOVE WZ, Driver Note BELOW WZ
+  const wzHier = computeConstellationGeometry(
+    [
+      {
+        id: 'inv-top',
+        kind: 'INVOICE',
+        title: 'FA/350',
+        subtitle: 'Vendor',
+        badgeText: '1 poz.',
+        itemsCount: 1,
+        amountNet: 348,
+        statusTone: 'ok',
+        blinking: false,
+        priorityScore: 15,
+        items: [],
+      },
+      {
+        id: 'note-bottom',
+        kind: 'DRIVER_NOTE',
+        title: 'Meldunek',
+        subtitle: 'Plac',
+        badgeText: 'Kierowca',
+        itemsCount: 1,
+        amountNet: null,
+        statusTone: 'info',
+        blinking: false,
+        priorityScore: 30,
+        items: [],
+      },
+    ],
+    { centerKind: 'WZ' }
+  );
+  assert.equal(wzHier.layoutMode, 'HIERARCHICAL');
+  const invPos = wzHier.positioned.find(p => p.node.id === 'inv-top')!;
+  const notePos = wzHier.positioned.find(p => p.node.id === 'note-bottom')!;
+  assert.ok(invPos.y < wzHier.cy, 'Invoice should be above WZ center');
+  assert.ok(notePos.y > wzHier.cy, 'Driver note should be below WZ center');
 });

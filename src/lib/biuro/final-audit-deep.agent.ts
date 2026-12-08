@@ -187,6 +187,24 @@ function buildCompactSolverPayload(dataset: DeepAuditDataset) {
       };
     });
 
+  const unmatchedNotes = (driverNotes || [])
+    .filter(n => !n.matched_document_no)
+    .filter(n => relevantMonths.has(getYearMonth(toWarsawDateKey(n.event_date || n.created_at_iso))))
+    .slice(0, 50)
+    .map(n => ({
+      id: n.id,
+      date: toWarsawDateKey(n.event_date || n.created_at_iso) || '',
+      driver_name: n.driver_name || '',
+      vendor_hint: n.vendor_hint || null,
+      vendor_nip_hint: n.vendor_nip_hint || null,
+      site_id: n.site_id || null,
+      site_hint: n.site_hint || null,
+      wz_ref: n.wz_ref || null,
+      raw_text: (n.raw_text || '').slice(0, 200),
+    }));
+
+  const hasUnmatchedNotes = unmatchedNotes.length > 0;
+
   const problemStatuses = new Set([
     'MISSING_WZ_ITEMS',
     'PARTIAL_MATCH',
@@ -198,12 +216,17 @@ function buildCompactSolverPayload(dataset: DeepAuditDataset) {
     .filter(inv => {
       const invMonth = inv.billing_month || getYearMonth(inv.delivery_date || inv.invoice_date);
       if (!relevantMonths.has(invMonth)) return false;
+      const isUnlinkedDirectApproved =
+        hasUnmatchedNotes &&
+        inv.overall_status === 'DIRECT_INVOICE_APPROVED' &&
+        !inv.matched_driver_note;
       return (
         problemStatuses.has(inv.overall_status) ||
         inv.billing_bucket === 'NEEDS_CLASSIFICATION' ||
         Boolean(inv.requires_hitl_review) ||
         Boolean(inv.site_conflict) ||
-        (inv.alerts?.length || 0) > 0
+        (inv.alerts?.length || 0) > 0 ||
+        isUnlinkedDirectApproved
       );
     })
     .slice(0, 100)
@@ -226,22 +249,6 @@ function buildCompactSolverPayload(dataset: DeepAuditDataset) {
         unit: it.ksef_unit || '',
         total_net: Number((it.ksef_total_net || 0).toFixed(2)),
       })),
-    }));
-
-  const unmatchedNotes = (driverNotes || [])
-    .filter(n => !n.matched_document_no)
-    .filter(n => relevantMonths.has(getYearMonth(toWarsawDateKey(n.event_date || n.created_at_iso))))
-    .slice(0, 50)
-    .map(n => ({
-      id: n.id,
-      date: toWarsawDateKey(n.event_date || n.created_at_iso) || '',
-      driver_name: n.driver_name || '',
-      vendor_hint: n.vendor_hint || null,
-      vendor_nip_hint: n.vendor_nip_hint || null,
-      site_id: n.site_id || null,
-      site_hint: n.site_hint || null,
-      wz_ref: n.wz_ref || null,
-      raw_text: (n.raw_text || '').slice(0, 200),
     }));
 
   const suspectReceipts = (siteExpenses || [])

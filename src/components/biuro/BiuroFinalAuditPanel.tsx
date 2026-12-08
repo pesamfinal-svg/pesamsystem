@@ -42,6 +42,7 @@ export default function BiuroFinalAuditPanel({
   const [runningAudit, setRunningAudit] = useState<boolean>(false);
   const [runningDeepSolve, setRunningDeepSolve] = useState<boolean>(false);
   const [hasCompletedStandardAudit, setHasCompletedStandardAudit] = useState<boolean>(false);
+  const [hasCompletedDeepSolve, setHasCompletedDeepSolve] = useState<boolean>(false);
   const [phaseA, setPhaseA] = useState<PhaseADeterministicSummary | null>(null);
   const [proposals, setProposals] = useState<FinalAuditProposal[]>([]);
   const [deepGroups, setDeepGroups] = useState<DeepAuditPlanGroup[]>([]);
@@ -127,6 +128,7 @@ export default function BiuroFinalAuditPanel({
         throw new Error(json.error || 'Błąd uruchamiania Głębokiej Analizy (Tor 2).');
       }
       setDeepGroups(Array.isArray(json.groups) ? json.groups : []);
+      setHasCompletedDeepSolve(true);
       if (Array.isArray(json.blackbox_events)) {
         setBlackboxEvents(json.blackbox_events);
       }
@@ -367,7 +369,7 @@ export default function BiuroFinalAuditPanel({
       )}
 
       {/* ── SEKCJA TOR 2: WIELOWARIANTOWE PLANY NAPRAWCZE (SANDBOX PYTHON) ── */}
-      {(deepGroups.length > 0 || runningDeepSolve) && (
+      {(deepGroups.length > 0 || runningDeepSolve || hasCompletedDeepSolve) && (
         <div className="bg-gradient-to-br from-indigo-50/70 via-white to-violet-50/50 border-2 border-indigo-200 rounded-2xl p-5 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
@@ -387,6 +389,15 @@ export default function BiuroFinalAuditPanel({
             <div className="bg-white/90 border border-indigo-200 rounded-xl p-4 text-xs text-indigo-800 font-semibold flex items-center gap-3">
               <span className="animate-spin text-base">⚙️</span>
               <span>Gemini 2.5 Pro uruchamia piaskownicę Pythona i analizuje kombinacje między budowami oraz sąsiednimi miesiącami...</span>
+            </div>
+          )}
+
+          {!runningDeepSolve && hasCompletedDeepSolve && deepGroups.length === 0 && (
+            <div className="bg-white/90 border border-indigo-200 rounded-xl p-4 text-xs text-slate-700 font-medium flex items-center gap-2.5">
+              <span className="text-emerald-600 font-black">✓</span>
+              <span>
+                Tor 2 zakończył analizę: brak wielowariantowych grup do rozwiązania w tym miesiącu. Ewentualne pojedyncze sprawy rozstrzygniesz bezpośrednio w propozycjach Toru 1 lub ręcznie na dokumentach.
+              </span>
             </div>
           )}
 

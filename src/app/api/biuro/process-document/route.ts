@@ -510,9 +510,10 @@ async function processCanonicalDocument(
       }
 
       if (forcedDirectNoWz) {
-        invoiceReconciliation.overall_status = driverConfirmedPhoto
-          ? 'DIRECT_INVOICE_VOICE_CONFIRMED'
-          : 'DIRECT_INVOICE_APPROVED';
+        invoiceReconciliation.overall_status =
+          driverConfirmedPhoto || Boolean(invoiceReconciliation.matched_driver_note)
+            ? 'DIRECT_INVOICE_VOICE_CONFIRMED'
+            : 'DIRECT_INVOICE_APPROVED';
         invoiceReconciliation.billing_bucket = 'DIRECT_NO_WZ';
       } else if (driverConfirmedPhoto && invoiceReconciliation.overall_status === 'MISSING_WZ_ITEMS') {
         invoiceReconciliation.overall_status = 'DIRECT_INVOICE_VOICE_CONFIRMED';

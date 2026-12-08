@@ -38,9 +38,21 @@ interface SiteOption {
   location?: string;
 }
 
+interface LinkableInvoiceOption {
+  id?: string;
+  invoice_number: string;
+  invoice_date: string;
+  vendor_name?: string;
+  vendor_nip?: string;
+  target_site?: string | null;
+  total_net_ksef?: number;
+  matched_driver_note?: { note_id: string } | null;
+}
+
 interface Props {
   sites: SiteOption[];
   initialNotes?: DriverNoteRecord[];
+  invoices?: LinkableInvoiceOption[];
   onRefreshParent?: () => void | Promise<void>;
 }
 
@@ -70,7 +82,7 @@ function agingBadge(aging?: { status: DriverNoteAgingStatus; ageDays: number }) 
   }
 }
 
-export default function BiuroDriverNotesPanel({ sites, initialNotes, onRefreshParent }: Props) {
+export default function BiuroDriverNotesPanel({ sites, initialNotes, invoices = [], onRefreshParent }: Props) {
   const [notes, setNotes] = useState<DriverNoteRecord[]>(initialNotes || []);
   const [loading, setLoading] = useState<boolean>(!initialNotes);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -89,6 +101,39 @@ export default function BiuroDriverNotesPanel({ sites, initialNotes, onRefreshPa
 
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [linkingNoteId, setLinkingNoteId] = useState<string | null>(null);
+  const [selectedLinkInvId, setSelectedLinkInvId] = useState<string>('');
+  const [submittingLinkId, setSubmittingLinkId] = useState<string | null>(null);
+
+  const linkableInvoices = useMemo(
+    () => invoices.filter(inv => !inv.matched_driver_note?.note_id && Boolean(inv.id)),
+    [invoices]
+  );
+
+  const handleLinkInvoice = async (noteId: string) => {
+    if (!selectedLinkInvId) return;
+    setSubmittingLinkId(noteId);
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/biuro/driver-note', {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ id: noteId, link_invoice_id: selectedLinkInvId }),
+      });
+      const json = (await res.json()) as { success?: boolean; error?: string };
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się podpiąć faktury.');
+      }
+      setLinkingNoteId(null);
+      setSelectedLinkInvId('');
+      await fetchNotes();
+      if (onRefreshParent) await onRefreshParent();
+    } catch (err: unknown) {
+      setErrorMsg(err instanceof Error ? err.message : 'Błąd ręcznego podpinania faktury.');
+    } finally {
+      setSubmittingLinkId(null);
+    }
+  };
 
   useEffect(() => {
     if (initialNotes) {
@@ -428,9 +473,33 @@ export default function BiuroDriverNotesPanel({ sites, initialNotes, onRefreshPa
                   {/* Akcje dla niepowiązanych */}
                   {!isMatched && (
                     <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      {linkableInvoices.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingId(null);
+                            setConfirmDeleteId(null);
+                            if (linkingNoteId === note.id) {
+                              setLinkingNoteId(null);
+                              setSelectedLinkInvId('');
+                            } else {
+                              setLinkingNoteId(note.id);
+                              setSelectedLinkInvId(linkableInvoices[0]?.id || '');
+                            }
+                          }}
+                          className="px-3 py-1.5 rounded-lg text-xs font-bold border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 cursor-pointer"
+                        >
+                          {linkingNoteId === note.id ? 'Anuluj podpinanie' : '🔗 Podepnij fakturę'}
+                        </button>
+                      )}
+
                       <button
                         type="button"
-                        onClick={() => (isEditing ? setEditingId(null) : startEdit(note))}
+                        onClick={() => {
+                          setLinkingNoteId(null);
+                          if (isEditing) setEditingId(null);
+                          else startEdit(note);
+                        }}
                         className="px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 cursor-pointer"
                       >
                         {isEditing ? 'Zamknij edycję' : '✏️ Edytuj'}
@@ -470,6 +539,36 @@ export default function BiuroDriverNotesPanel({ sites, initialNotes, onRefreshPa
                     </div>
                   )}
                 </div>
+
+                {/* Ręczne podpięcie faktury KSeF */}
+                {linkingNoteId === note.id && !isMatched && (
+                  <div className="mt-3 pt-3 border-t border-indigo-200 bg-indigo-50/60 p-3 rounded-xl flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex-1 min-w-[240px]">
+                      <label className="block text-[11px] font-bold text-indigo-900 mb-1">
+                        Wybierz fakturę KSeF do spięcia z tym meldunkiem
+                      </label>
+                      <select
+                        value={selectedLinkInvId}
+                        onChange={e => setSelectedLinkInvId(e.target.value)}
+                        className="w-full rounded-lg border border-indigo-300 bg-white px-2.5 py-1.5 text-xs font-mono text-slate-900"
+                      >
+                        {linkableInvoices.map(inv => (
+                          <option key={inv.id} value={inv.id}>
+                            {inv.invoice_number} · {inv.invoice_date} · {inv.vendor_name || inv.vendor_nip} · {(inv.total_net_ksef || 0).toFixed(2)} zł
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                    <button
+                      type="button"
+                      disabled={!selectedLinkInvId || submittingLinkId === note.id}
+                      onClick={() => void handleLinkInvoice(note.id)}
+                      className="px-4 py-2 rounded-lg text-xs font-bold bg-indigo-600 hover:bg-indigo-700 text-white cursor-pointer disabled:opacity-50 mt-4 sm:mt-0"
+                    >
+                      {submittingLinkId === note.id ? 'Spinanie...' : '✓ Zatwierdź spięcie'}
+                    </button>
+                  </div>
+                )}
 
                 {/* Formularz szybkiej edycji */}
                 {isEditing && !isMatched && (

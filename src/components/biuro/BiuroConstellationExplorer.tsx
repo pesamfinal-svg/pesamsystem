@@ -321,28 +321,48 @@ export default function BiuroConstellationExplorer({
   }, [activeSite.name, drillStack]);
 
   const handleDrillDown = (target: ConstellationDrillTarget) => {
-    if (target.level === 'CLUSTER') {
-      setDrillStack(prev => [
-        ...prev,
-        {
-          level: 'CLUSTER',
-          clusterId: target.clusterId,
-          clusterKind: target.clusterKind,
-          label: target.label,
-          vendorKey: target.vendorKey,
-        },
-      ]);
-    } else if (target.level === 'INVOICE') {
-      setDrillStack(prev => [
-        ...prev,
-        { level: 'INVOICE', invoiceKey: target.invoiceKey, label: target.label },
-      ]);
-    } else {
-      setDrillStack(prev => [
+    setDrillStack(prev => {
+      // Deduplikacja ścieżki: jeśli dokument/grupa jest już w breadcrumbs, cofnij do tego poziomu
+      const existingIdx = prev.findIndex(item => {
+        if (item.level !== target.level) return false;
+        if (item.level === 'INVOICE' && target.level === 'INVOICE') {
+          return item.invoiceKey === target.invoiceKey;
+        }
+        if (item.level === 'WZ' && target.level === 'WZ') {
+          return item.reconciliationId === target.reconciliationId;
+        }
+        if (item.level === 'CLUSTER' && target.level === 'CLUSTER') {
+          return item.clusterId === target.clusterId;
+        }
+        return false;
+      });
+      if (existingIdx !== -1) {
+        return prev.slice(0, existingIdx + 1);
+      }
+
+      if (target.level === 'CLUSTER') {
+        return [
+          ...prev,
+          {
+            level: 'CLUSTER',
+            clusterId: target.clusterId,
+            clusterKind: target.clusterKind,
+            label: target.label,
+            vendorKey: target.vendorKey,
+          },
+        ];
+      }
+      if (target.level === 'INVOICE') {
+        return [
+          ...prev,
+          { level: 'INVOICE', invoiceKey: target.invoiceKey, label: target.label },
+        ];
+      }
+      return [
         ...prev,
         { level: 'WZ', reconciliationId: target.reconciliationId, label: target.label },
-      ]);
-    }
+      ];
+    });
   };
 
   const handleBack = () => {

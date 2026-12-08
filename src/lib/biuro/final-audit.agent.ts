@@ -580,6 +580,80 @@ ${JSON.stringify(phaseA, null, 2)}`,
           created_at_warsaw: nowWarsaw,
         });
       }
+      for (const note of phaseA.unmatched_driver_notes.slice(0, 10)) {
+        const noteVendor = (note.vendor_hint || '').toLowerCase().trim();
+        const candidateInv = (dataset.invoices || []).find(inv => {
+          const invMonth = inv.billing_month || getYearMonth(inv.delivery_date || inv.invoice_date);
+          if (invMonth !== dataset.monthKey) return false;
+          if (inv.matched_driver_note?.note_id) return false;
+          const invVendor = (inv.vendor_name || inv.vendor_nip || '').toLowerCase();
+          const vendorOk = !noteVendor || invVendor.includes(noteVendor) || noteVendor.includes(invVendor);
+          const siteOk = !note.site_id || !inv.target_site_id || inv.target_site_id === note.site_id;
+          return vendorOk && siteOk;
+        });
+
+        proposals.push({
+          id: `PROP-${dataset.monthKey}-NOTE-${note.id.replace(/[^A-Z0-9]/gi, '')}`,
+          month_key: dataset.monthKey,
+          category: 'MISSING_LINK_PROPOSAL',
+          severity: candidateInv ? 'HIGH' : 'MEDIUM',
+          title: candidateInv
+            ? `Niepodpięty meldunek (${note.driver_name}) ↔ kandydat ${candidateInv.invoice_number}`
+            : `Niepodpięty meldunek kierowcy: ${note.driver_name} (${note.date || dataset.monthKey})`,
+          description: candidateInv
+            ? `Meldunek z dnia ${note.date} (${note.vendor_hint || 'dostawca'}, ${note.site_hint || 'budowa'}) nie został spięty z dokumentem. W miesiącu ${dataset.monthKey} istnieje pasująca faktura ${candidateInv.invoice_number} (${candidateInv.total_net_ksef.toFixed(2)} zł netto) bez podpiętego meldunku.`
+            : `Meldunek kierowcy z dnia ${note.date} (${note.vendor_hint || 'brak dostawcy'}, tryb: ${note.purchase_mode || 'brak'}) nadal nie ma powiązanej faktury KSeF ani WZ. Treść: „${note.raw_text.slice(0, 140)}”.`,
+          hitl_question: candidateInv
+            ? `Czy spiąć meldunek ${note.driver_name} (${note.date}) z fakturą ${candidateInv.invoice_number}?`
+            : `Czy meldunek kierowcy ${note.driver_name} (${note.date}) czeka jeszcze na dokument, czy należy go podpiąć ręcznie?`,
+          recommended_action: {
+            action_type: 'LINK_DRIVER_NOTE',
+            target_entity_kind: 'DRIVER_NOTE',
+            target_entity_id: note.id,
+            payload: candidateInv
+              ? {
+                  invoice_id: candidateInv.id || candidateInv.invoice_number,
+                  invoice_number: candidateInv.invoice_number,
+                }
+              : undefined,
+          },
+          evidence: {
+            note,
+            candidate_invoice: candidateInv
+              ? {
+                  id: candidateInv.id || candidateInv.invoice_number,
+                  invoice_number: candidateInv.invoice_number,
+                  invoice_date: candidateInv.invoice_date,
+                  vendor_name: candidateInv.vendor_name,
+                  total_net_ksef: candidateInv.total_net_ksef,
+                }
+              : null,
+          },
+          status: 'PENDING',
+          created_at_warsaw: nowWarsaw,
+        });
+      }
+      if (proposals.length === 0) {
+        for (const del of phaseA.open_deliveries.slice(0, 10)) {
+          proposals.push({
+            id: `PROP-${dataset.monthKey}-WZ-${del.wz_number.replace(/[^A-Z0-9]/gi, '')}`,
+            month_key: dataset.monthKey,
+            category: del.has_site_conflict ? 'SITE_CONFLICT_RESOLUTION' : 'MISSING_LINK_PROPOSAL',
+            severity: 'MEDIUM',
+            title: `Otwarta WZ bez faktury: ${del.wz_number} (${del.remaining_net.toFixed(2)} zł)`,
+            description: `Dokument WZ ${del.wz_number} z dnia ${del.date} (${del.vendor_name}, ${del.site_name}) ma nierozliczoną kwotę ${del.remaining_net.toFixed(2)} zł netto.`,
+            hitl_question: `Czy dokument WZ ${del.wz_number} ma już fakturę KSeF w systemie lub czeka na wystawienie?`,
+            recommended_action: {
+              action_type: del.has_site_conflict ? 'RESOLVE_SITE_CONFLICT' : 'LINK_WZ_TO_INVOICE',
+              target_entity_kind: 'WZ',
+              target_entity_id: del.id,
+            },
+            evidence: del,
+            status: 'PENDING',
+            created_at_warsaw: nowWarsaw,
+          });
+        }
+      }
     }
   }
 

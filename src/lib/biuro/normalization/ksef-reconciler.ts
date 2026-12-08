@@ -1127,40 +1127,39 @@ export class KSeFReconciler {
     }
 
     if (matchedItemsCount === 0 && unmatchedItemsCount > 0) {
-      if (vendorRuleMode === 'DIRECT_NO_WZ') {
+      // Brak WZ w bazie — ZAWSZE sprawdź czy kierowca zostawił meldunek „zakup bezpośredni / faktura na KSeF”
+      // (również gdy vendorRuleMode === 'DIRECT_NO_WZ' / tryb Dokument bezpośredni)
+      const noteDiag = this.findMatchingDriverNoteDetailed(ksefInvoice, driverNotes, voiceDateWindowDays);
+      if (noteDiag.alerts.length > 0) {
+        alerts.push(...noteDiag.alerts);
+        if (noteDiag.requiresHitl) requiresHitlReview = true;
+      }
+      const matchedNote = noteDiag.note;
+      if (matchedNote) {
+        overallStatus = 'DIRECT_INVOICE_VOICE_CONFIRMED';
+        billingBucket = 'DIRECT_NO_WZ';
+        matchedDriverNote = {
+          note_id: matchedNote.id,
+          driver_name: matchedNote.driver_name || 'Kierowca',
+          raw_text: matchedNote.raw_text,
+          site_hint: matchedNote.site_hint || null,
+          vendor_hint: matchedNote.vendor_hint || null,
+        };
+        targetSite = matchedNote.site_hint || targetSite;
+        targetSiteId = matchedNote.site_id || targetSiteId;
+      } else if (vendorRuleMode === 'DIRECT_NO_WZ') {
         overallStatus = 'DIRECT_INVOICE_APPROVED';
         billingBucket = 'DIRECT_NO_WZ';
       } else {
-        // Brak WZ w bazie — sprawdź czy kierowca zostawił meldunek „zakup bezpośredni / faktura na KSeF” w oknie ±2 dni robocze
-        const noteDiag = this.findMatchingDriverNoteDetailed(ksefInvoice, driverNotes, voiceDateWindowDays);
-        if (noteDiag.alerts.length > 0) {
-          alerts.push(...noteDiag.alerts);
-          if (noteDiag.requiresHitl) requiresHitlReview = true;
-        }
-        const matchedNote = noteDiag.note;
-        if (matchedNote) {
-          overallStatus = 'DIRECT_INVOICE_VOICE_CONFIRMED';
-          billingBucket = 'DIRECT_NO_WZ';
-          matchedDriverNote = {
-            note_id: matchedNote.id,
-            driver_name: matchedNote.driver_name || 'Kierowca',
-            raw_text: matchedNote.raw_text,
-            site_hint: matchedNote.site_hint || null,
-            vendor_hint: matchedNote.vendor_hint || null,
-          };
-          targetSite = matchedNote.site_hint || null;
-          targetSiteId = matchedNote.site_id || null;
+        overallStatus = 'MISSING_WZ_ITEMS';
+        if (
+          vendorRuleMode === 'REQUIRE_WZ_REF' ||
+          vendorRuleMode === 'AGGREGATE_WZ_NO_REF' ||
+          effectiveHasWzHistory === true
+        ) {
+          billingBucket = 'WITH_WZ';
         } else {
-          overallStatus = 'MISSING_WZ_ITEMS';
-          if (
-            vendorRuleMode === 'REQUIRE_WZ_REF' ||
-            vendorRuleMode === 'AGGREGATE_WZ_NO_REF' ||
-            effectiveHasWzHistory === true
-          ) {
-            billingBucket = 'WITH_WZ';
-          } else {
-            billingBucket = 'NEEDS_CLASSIFICATION';
-          }
+          billingBucket = 'NEEDS_CLASSIFICATION';
         }
       }
     } else if (hasPriceAlert) {
@@ -1917,6 +1916,11 @@ export class KSeFReconciler {
       }
 
       const noteDate = note.event_date || note.created_at_iso?.slice(0, 10);
+      const isDirectKsef =
+        note.purchase_mode === 'DIRECT_KSEF' ||
+        note.wz_ref === 'DIRECT_KSEF' ||
+        /ksef|na\s+faktur/i.test(note.raw_text || '');
+
       // B3: Okno dni roboczych (mostek weekendowy piątek -> poniedziałek)
       const inInvoiceWindow = isCalendarDateInWindow(noteDate, invoice.invoice_date, dateWindowDays, {
         allowWeekendBridge: true,
@@ -1926,7 +1930,21 @@ export class KSeFReconciler {
             allowWeekendBridge: true,
           })
         : false;
-      if (!inInvoiceWindow && !inDeliveryWindow) continue;
+      const inStrictWindow = inInvoiceWindow || inDeliveryWindow;
+
+      // Faktury zbiorcze / koniec miesiąca (np. meldunek 2026-11-06 ↔ FV 2026-11-30):
+      // dla meldunków DIRECT_KSEF dopuszczamy ten sam miesiąc (noteDate <= invoiceDate) przy twardym wymogu dostawca + pozycja.
+      const invEffectiveDate = invoice.delivery_date || invoice.invoice_date;
+      const noteDateKey = toWarsawDateKey(noteDate);
+      const invDateKey = toWarsawDateKey(invEffectiveDate);
+      const inSameMonthDirectFallback =
+        !inStrictWindow &&
+        isDirectKsef &&
+        Boolean(noteDateKey && invDateKey) &&
+        getYearMonth(noteDateKey) === getYearMonth(invDateKey) &&
+        noteDateKey! <= invDateKey!;
+
+      if (!inStrictWindow && !inSameMonthDirectFallback) continue;
 
       const noteNip = (note.vendor_nip_hint || '').replace(/\D/g, '');
       if (noteNip && invoiceNip && noteNip !== invoiceNip) {
@@ -1940,11 +1958,6 @@ export class KSeFReconciler {
       const itemMatches = (note.items || []).some(ni =>
         invoice.items.some(ii => isDriverItemApproxMatching(ii.name, ni.name))
       );
-
-      const isDirectKsef =
-        note.purchase_mode === 'DIRECT_KSEF' ||
-        note.wz_ref === 'DIRECT_KSEF' ||
-        /ksef|na\s+faktur/i.test(note.raw_text || '');
 
       if (!isDirectKsef) {
         // B20/B21: Kierowca wybrał WZ_PENDING/WZ_DELIVERY, a przyszła faktura bezpośrednia bez WZ
@@ -1976,18 +1989,26 @@ export class KSeFReconciler {
         }
       }
 
-      if (vendorMatches || itemMatches) {
+      // Poza wąskim oknem ±2 dni wymagamy jednoczesnej zgodności dostawcy ORAZ min. 1 pozycji
+      const qualifies = inStrictWindow
+        ? vendorMatches || itemMatches
+        : vendorMatches && itemMatches;
+
+      if (qualifies) {
         const minDayDiff = Math.min(
           calendarDateDiffDays(noteDate, invoice.invoice_date),
           invoice.delivery_date ? calendarDateDiffDays(noteDate, invoice.delivery_date) : 999
         );
         const siteExactBonus =
           note.site_id && invCandidateIds.includes(note.site_id) ? 30 : 0;
+        const dayPenalty = inStrictWindow
+          ? minDayDiff * 5
+          : Math.min(minDayDiff, 10) * 2;
         const score =
           (itemMatches ? 100 : 0) +
           (vendorMatches ? 50 : 0) +
           siteExactBonus -
-          minDayDiff * 5;
+          dayPenalty;
 
         scoredCandidates.push({ note, score });
       }

@@ -57,51 +57,136 @@ function formatPln(val: number | null | undefined): string {
   return `${val.toLocaleString('pl-PL', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} zł`;
 }
 
-function getToneClasses(tone: ConstellationNodeData['statusTone'], selected: boolean) {
-  switch (tone) {
-    case 'ok':
-      return {
-        card: selected
-          ? 'border-emerald-400 bg-[#08241d] ring-2 ring-emerald-400/65'
-          : 'border-emerald-500/75 bg-[#0d1726] hover:border-emerald-400',
-        badge: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40',
-        stroke: '#10b981',
-        glow: 'rgba(16, 185, 129, 0.3)',
-      };
-    case 'danger':
-      return {
-        card: selected
-          ? 'border-rose-400 bg-[#2d0a16] ring-2 ring-rose-400/80'
-          : 'border-rose-500 bg-[#230912] hover:border-rose-400',
-        badge: 'bg-rose-500/25 text-rose-200 border-rose-400/60',
-        stroke: '#f43f5e',
-        glow: 'rgba(244, 63, 94, 0.45)',
-      };
-    case 'warning':
-      return {
-        card: selected
-          ? 'border-amber-400 bg-[#291b06] ring-2 ring-amber-400/70'
-          : 'border-amber-500/75 bg-[#161412] hover:border-amber-400',
-        badge: 'bg-amber-500/20 text-amber-300 border-amber-500/50',
-        stroke: '#f59e0b',
-        glow: 'rgba(245, 158, 11, 0.3)',
-      };
-    case 'info':
-      return {
-        card: selected
-          ? 'border-sky-400 bg-[#082032] ring-2 ring-sky-400/70'
-          : 'border-sky-500/75 bg-[#0d192b] hover:border-sky-400',
-        badge: 'bg-sky-500/20 text-sky-300 border-sky-500/40',
-        stroke: '#38bdf8',
-        glow: 'rgba(56, 189, 248, 0.3)',
-      };
+function getNodeVisualTheme(node: ConstellationNodeData, selected: boolean) {
+  // Priorytet 1: Alerty i błędy zawsze wyraźnie czerwone lub bursztynowe
+  if (node.statusTone === 'danger') {
+    return {
+      card: selected
+        ? 'border-rose-400 bg-[#2d0a16] ring-2 ring-rose-400/80'
+        : 'border-rose-500 bg-[#230912] hover:border-rose-400',
+      badge: 'bg-rose-500/25 text-rose-200 border-rose-400/60',
+      topTag: 'text-rose-300',
+      stroke: '#f43f5e',
+      glow: 'rgba(244, 63, 94, 0.45)',
+    };
+  }
+
+  if (node.statusTone === 'warning') {
+    return {
+      card: selected
+        ? 'border-amber-400 bg-[#291b06] ring-2 ring-amber-400/70'
+        : 'border-amber-500/80 bg-[#1a150c] hover:border-amber-400',
+      badge: 'bg-amber-500/20 text-amber-300 border-amber-500/50',
+      topTag: 'text-amber-300',
+      stroke: '#f59e0b',
+      glow: 'rgba(245, 158, 11, 0.32)',
+    };
+  }
+
+  // Priorytet 2: Wyraźne rozróżnienie kolorystyczne wg TYPU dokumentu (FV ≠ WZ ≠ Meldunek ≠ Paragon)
+  if (node.kind === 'WZ') {
+    return {
+      card: selected
+        ? 'border-cyan-300 bg-[#072630] ring-2 ring-cyan-400/75'
+        : 'border-cyan-500/80 bg-[#081b24] hover:border-cyan-300',
+      badge: 'bg-cyan-500/20 text-cyan-200 border-cyan-400/45',
+      topTag: 'text-cyan-300',
+      stroke: '#22d3ee',
+      glow: 'rgba(34, 211, 238, 0.32)',
+    };
+  }
+
+  if (node.kind === 'DRIVER_NOTE') {
+    return {
+      card: selected
+        ? 'border-violet-300 bg-[#1f1238] ring-2 ring-violet-400/75'
+        : 'border-violet-500/80 bg-[#150e28] hover:border-violet-300',
+      badge: 'bg-violet-500/25 text-violet-200 border-violet-400/45',
+      topTag: 'text-violet-300',
+      stroke: '#a78bfa',
+      glow: 'rgba(167, 139, 250, 0.34)',
+    };
+  }
+
+  if (node.kind === 'REPAIR_EXPENSE') {
+    return {
+      card: selected
+        ? 'border-sky-300 bg-[#0b2338] ring-2 ring-sky-400/70'
+        : 'border-sky-500/75 bg-[#0c1a2c] hover:border-sky-300',
+      badge: 'bg-sky-500/20 text-sky-200 border-sky-400/45',
+      topTag: 'text-sky-300',
+      stroke: '#38bdf8',
+      glow: 'rgba(56, 189, 248, 0.3)',
+    };
+  }
+
+  if (node.kind === 'RECEIPT') {
+    return {
+      card: selected
+        ? 'border-teal-300 bg-[#082623] ring-2 ring-teal-400/70'
+        : 'border-teal-500/75 bg-[#0a1d1c] hover:border-teal-300',
+      badge: 'bg-teal-500/20 text-teal-200 border-teal-400/45',
+      topTag: 'text-teal-300',
+      stroke: '#2dd4bf',
+      glow: 'rgba(45, 212, 191, 0.3)',
+    };
+  }
+
+  if (node.kind === 'INVOICE' && node.statusTone === 'info') {
+    return {
+      card: selected
+        ? 'border-indigo-300 bg-[#111938] ring-2 ring-indigo-400/70'
+        : 'border-indigo-400/80 bg-[#0e152b] hover:border-indigo-300',
+      badge: 'bg-indigo-500/25 text-indigo-200 border-indigo-400/45',
+      topTag: 'text-indigo-300',
+      stroke: '#818cf8',
+      glow: 'rgba(129, 140, 248, 0.32)',
+    };
+  }
+
+  if (node.statusTone === 'ok') {
+    return {
+      card: selected
+        ? 'border-emerald-300 bg-[#08261e] ring-2 ring-emerald-400/70'
+        : 'border-emerald-500/80 bg-[#0b1b18] hover:border-emerald-300',
+      badge: 'bg-emerald-500/20 text-emerald-300 border-emerald-500/45',
+      topTag: 'text-emerald-300',
+      stroke: '#10b981',
+      glow: 'rgba(16, 185, 129, 0.3)',
+    };
+  }
+
+  return {
+    card: selected
+      ? 'border-sky-400 bg-[#082032] ring-2 ring-sky-400/70'
+      : 'border-sky-500/75 bg-[#0d192b] hover:border-sky-400',
+    badge: 'bg-sky-500/20 text-sky-300 border-sky-500/40',
+    topTag: 'text-sky-300',
+    stroke: '#38bdf8',
+    glow: 'rgba(56, 189, 248, 0.3)',
+  };
+}
+
+function getNodeTypeLabel(node: ConstellationNodeData): string {
+  switch (node.kind) {
+    case 'INVOICE':
+      return 'FAKTURA KSeF';
+    case 'WZ':
+      return 'DOKUMENT WZ';
+    case 'DRIVER_NOTE':
+      return 'MELDUNEK Z PLACU';
+    case 'RECEIPT':
+      return 'PARAGON';
+    case 'REPAIR_EXPENSE':
+      return 'NAPRAWA W DOK.';
+    case 'MISSING_ITEMS':
+      return 'BRAK POKRYCIA';
+    case 'PRICE_ALERT':
+      return 'ALERT CENY';
+    case 'CLUSTER':
+      return node.clusterKind === 'VENDOR' ? 'DOSTAWCA' : 'GRUPA';
     default:
-      return {
-        card: 'border-slate-700 border-dashed bg-[#0c1322] hover:border-slate-500',
-        badge: 'bg-slate-800 text-slate-400 border-slate-700',
-        stroke: '#475569',
-        glow: 'transparent',
-      };
+      return '';
   }
 }
 
@@ -226,8 +311,8 @@ export default function InvoiceConstellationGraph({
   );
 
   const geometry = useMemo(
-    () => computeConstellationGeometry(pageResult.pageNodes),
-    [pageResult.pageNodes]
+    () => computeConstellationGeometry(pageResult.pageNodes, { centerKind: model.center.kind }),
+    [pageResult.pageNodes, model.center.kind]
   );
 
   const isDense = pageResult.pageNodes.length > 8;
@@ -585,31 +670,89 @@ export default function InvoiceConstellationGraph({
 
                     <circle cx={geometry.cx} cy={geometry.cy} r={175} fill="url(#fv-center-glow)" />
 
-                    <ellipse
-                      cx={geometry.cx}
-                      cy={geometry.cy}
-                      rx={geometry.width * 0.34}
-                      ry={geometry.height * 0.34}
-                      fill="none"
-                      stroke="#1e293b"
-                      strokeWidth="1"
-                      strokeDasharray="4 6"
-                    />
-                    {pageResult.pageNodes.length > 8 && (
-                      <ellipse
-                        cx={geometry.cx}
-                        cy={geometry.cy}
-                        rx={geometry.width * 0.43}
-                        ry={geometry.height * 0.43}
-                        fill="none"
-                        stroke="#1e293b"
-                        strokeWidth="1"
-                        strokeDasharray="4 6"
-                      />
+                    {geometry.layoutMode === 'HIERARCHICAL' ? (
+                      <>
+                        {/* Subtelne linie warstw hierarchii pionowej */}
+                        <line
+                          x1={32}
+                          y1={Math.round(geometry.height * (center.kind === 'INVOICE' ? 0.42 : 0.34))}
+                          x2={geometry.width - 32}
+                          y2={Math.round(geometry.height * (center.kind === 'INVOICE' ? 0.42 : 0.34))}
+                          stroke="#1e293b"
+                          strokeWidth="1"
+                          strokeDasharray="6 6"
+                        />
+                        <line
+                          x1={32}
+                          y1={Math.round(geometry.height * (center.kind === 'INVOICE' ? 0.74 : 0.67))}
+                          x2={geometry.width - 32}
+                          y2={Math.round(geometry.height * (center.kind === 'INVOICE' ? 0.74 : 0.67))}
+                          stroke="#1e293b"
+                          strokeWidth="1"
+                          strokeDasharray="6 6"
+                        />
+                        <text
+                          x={28}
+                          y={26}
+                          fill="#64748b"
+                          fontSize="10"
+                          fontWeight="700"
+                          letterSpacing="1"
+                        >
+                          {center.kind === 'INVOICE' ? '▲ WARSTWA 1 · FAKTURA KSeF' : '▲ WARSTWA 1 · FAKTURA KSeF (ROZLICZENIE)'}
+                        </text>
+                        <text
+                          x={28}
+                          y={Math.round(geometry.height * (center.kind === 'INVOICE' ? 0.42 : 0.34)) + 16}
+                          fill="#22d3ee"
+                          fillOpacity="0.65"
+                          fontSize="10"
+                          fontWeight="700"
+                          letterSpacing="1"
+                        >
+                          {center.kind === 'INVOICE' ? '● WARSTWA 2 · DOKUMENTY WZ' : '● WARSTWA 2 · DOKUMENT WZ (MAGAZYN)'}
+                        </text>
+                        <text
+                          x={28}
+                          y={Math.round(geometry.height * (center.kind === 'INVOICE' ? 0.74 : 0.67)) + 16}
+                          fill="#a78bfa"
+                          fillOpacity="0.7"
+                          fontSize="10"
+                          fontWeight="700"
+                          letterSpacing="1"
+                        >
+                          ▼ WARSTWA 3 · MELDUNEK Z PLACU / NAPRAWY
+                        </text>
+                      </>
+                    ) : (
+                      <>
+                        <ellipse
+                          cx={geometry.cx}
+                          cy={geometry.cy}
+                          rx={geometry.width * 0.34}
+                          ry={geometry.height * 0.34}
+                          fill="none"
+                          stroke="#1e293b"
+                          strokeWidth="1"
+                          strokeDasharray="4 6"
+                        />
+                        {pageResult.pageNodes.length > 8 && (
+                          <ellipse
+                            cx={geometry.cx}
+                            cy={geometry.cy}
+                            rx={geometry.width * 0.43}
+                            ry={geometry.height * 0.43}
+                            fill="none"
+                            stroke="#1e293b"
+                            strokeWidth="1"
+                            strokeDasharray="4 6"
+                          />
+                        )}
+                      </>
                     )}
 
                     {geometry.positioned.map(pos => {
-                      const tone = getToneClasses(pos.node.statusTone, false);
+                      const tone = getNodeVisualTheme(pos.node, false);
                       const isHighlighted =
                         hoveredNodeId === pos.node.id ||
                         (selection.type === 'NODE' && selection.nodeId === pos.node.id);
@@ -679,13 +822,17 @@ export default function InvoiceConstellationGraph({
                       : '0 0 28px rgba(16, 185, 129, 0.28), 0 18px 36px rgba(0, 0, 0, 0.7)',
                   }}
                   className={`absolute z-30 ${
-                    isDense ? 'w-[220px] p-3' : 'w-[244px] p-3.5'
+                    isDense ? 'w-[220px] p-3' : 'w-[248px] p-3.5'
                   } rounded-2xl border-2 text-left transition-all cursor-pointer ${
                     center.hasDiscrepancy
                       ? 'border-rose-500 bg-[#0b1322] ring-4 ring-rose-500/30'
+                      : center.kind === 'WZ'
+                      ? selection.type === 'CENTER'
+                        ? 'border-cyan-400 bg-[#071c26] ring-4 ring-cyan-400/25'
+                        : 'border-cyan-500/85 bg-[#071c26] hover:border-cyan-300'
                       : selection.type === 'CENTER'
-                      ? 'border-emerald-400 bg-[#0b1322] ring-4 ring-emerald-400/25'
-                      : 'border-emerald-500/80 bg-[#0b1322] hover:border-emerald-400'
+                      ? 'border-emerald-400 bg-[#091c18] ring-4 ring-emerald-400/25'
+                      : 'border-emerald-500/80 bg-[#091c18] hover:border-emerald-400'
                   }`}
                 >
                   {center.hasDiscrepancy && (
@@ -761,8 +908,9 @@ export default function InvoiceConstellationGraph({
                 {geometry.positioned.map(pos => {
                   const { node } = pos;
                   const isSelected = selection.type === 'NODE' && selection.nodeId === node.id;
-                  const tone = getToneClasses(node.statusTone, isSelected);
+                  const tone = getNodeVisualTheme(node, isSelected);
                   const canDrill = Boolean(node.drillTarget && onDrillDown);
+                  const typeLabel = getNodeTypeLabel(node);
 
                   return (
                     <button
@@ -791,7 +939,7 @@ export default function InvoiceConstellationGraph({
                             : `0 6px 14px rgba(0,0,0,0.45)`,
                       }}
                       className={`absolute z-20 ${
-                        isDense ? 'w-[148px] px-2.5 py-1.5' : 'w-[168px] px-3 py-2'
+                        isDense ? 'w-[152px] px-2.5 py-1.5' : 'w-[174px] px-3 py-2'
                       } rounded-xl border-2 text-left transition-all cursor-pointer ${tone.card}`}
                     >
                       {node.blinking && (
@@ -799,6 +947,12 @@ export default function InvoiceConstellationGraph({
                           aria-hidden="true"
                           className="pointer-events-none absolute -inset-1 rounded-xl border border-rose-500/80 animate-pulse"
                         />
+                      )}
+
+                      {typeLabel && (
+                        <div className={`text-[9px] font-black uppercase tracking-wider mb-0.5 ${tone.topTag}`}>
+                          {typeLabel}
+                        </div>
                       )}
 
                       <div className="flex items-center justify-between gap-1">
@@ -847,19 +1001,23 @@ export default function InvoiceConstellationGraph({
             <div className="flex flex-wrap items-center gap-3">
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-full bg-emerald-500" />
-                Dopasowane FV / Paragon
+                🧾 Faktura KSeF
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse" />
-                Braki / do decyzji
+                <span className="w-2.5 h-2.5 rounded-full bg-cyan-400" />
+                📦 WZ (rozliczona)
               </span>
               <span className="inline-flex items-center gap-1.5">
                 <span className="w-2.5 h-2.5 rounded-full bg-amber-500" />
-                Luźna WZ / Korekta
+                📦 Luźna WZ / Korekta
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="w-2.5 h-2.5 rounded-full bg-sky-400" />
-                Meldunek / Bez WZ
+                <span className="w-2.5 h-2.5 rounded-full bg-violet-400" />
+                🎙️ Meldunek z placu
+              </span>
+              <span className="inline-flex items-center gap-1.5">
+                <span className="w-2.5 h-2.5 rounded-full bg-rose-500 animate-pulse" />
+                🚨 Braki / do decyzji
               </span>
             </div>
             <span className="text-slate-500">

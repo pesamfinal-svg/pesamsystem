@@ -19,6 +19,8 @@ import BiuroFinalAuditPanel from '@/components/biuro/BiuroFinalAuditPanel';
 import BiuroAiTestPanel from '@/components/biuro/BiuroAiTestPanel';
 import BiuroRecoveryModal from '@/components/biuro/BiuroRecoveryModal';
 import BiuroDriverNotesPanel, { type DriverNoteRecord } from '@/components/biuro/BiuroDriverNotesPanel';
+import BiuroOrderCompliancePanel from '@/components/biuro/BiuroOrderCompliancePanel';
+import type { SystemOrderRecord } from '@/lib/biuro/order-compliance';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
@@ -60,6 +62,7 @@ type MainTab =
   | 'driver_notes'
   | 'sites_tree'
   | 'expenses'
+  | 'order_compliance'
   | 'final_audit'
   | 'ai_tests'
   | 'vendors'
@@ -105,6 +108,7 @@ export default function BiuroPage() {
   const [driverNotes, setDriverNotes] = useState<DriverNoteRecord[]>([]);
   const [siteExpenses, setSiteExpenses] = useState<SiteExpenseRecord[]>([]);
   const [closedMonths, setClosedMonths] = useState<string[]>([]);
+  const [systemOrders, setSystemOrders] = useState<SystemOrderRecord[]>([]);
   const [ingestHistory, setIngestHistory] = useState<IngestHistoryRecord[]>([]);
   const [historySearch, setHistorySearch] = useState('');
   const [showHistory, setShowHistory] = useState(false);
@@ -291,6 +295,40 @@ export default function BiuroPage() {
           }
         } catch {
           // ignore offline
+        }
+      })(),
+
+      // 7. Zamówienia kierowników ze sklepu (kolekcja `orders` — czysto do kontroli dyscypliny)
+      (async () => {
+        try {
+          const qOrders = query(collection(db, 'orders'), orderBy('createdAt', 'desc'));
+          const ordersSnap = await getDocs(qOrders);
+          const loadedOrders: SystemOrderRecord[] = ordersSnap.docs.map(docSnap => {
+            const data = docSnap.data() as Record<string, any>;
+            let createdAtIso = '';
+            if (typeof data.createdAt === 'string') {
+              createdAtIso = data.createdAt;
+            } else if (data.createdAt && typeof data.createdAt.toDate === 'function') {
+              createdAtIso = data.createdAt.toDate().toISOString();
+            } else if (data.createdAt && typeof data.createdAt.seconds === 'number') {
+              createdAtIso = new Date(data.createdAt.seconds * 1000).toISOString();
+            }
+            return {
+              id: docSnap.id,
+              orderId: data.orderId || docSnap.id,
+              siteId: data.siteId || null,
+              siteName: data.siteName || null,
+              orderedBy: data.orderedBy || null,
+              orderedByName: data.orderedByName || null,
+              createdAt: createdAtIso || null,
+              status: data.status || null,
+              notes: data.notes || null,
+              items: Array.isArray(data.items) ? data.items : [],
+            };
+          });
+          setSystemOrders(loadedOrders);
+        } catch (err) {
+          console.warn('Nie udało się pobrać zamówień (orders):', err);
         }
       })(),
     ]);
@@ -882,6 +920,18 @@ export default function BiuroPage() {
                 · {siteExpenses.filter(e => e.approval_status === 'PENDING_CONSERVATOR').length} do akceptacji
               </span>
             )}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => { setActiveTab('order_compliance'); setIsAdvMenuOpen(false); }}
+            className={`px-4 py-3 text-xs font-bold border-b-2 transition cursor-pointer flex items-center gap-2 ${
+              activeTab === 'order_compliance'
+                ? 'border-blue-600 text-blue-700'
+                : 'border-transparent text-slate-600 hover:text-slate-900 hover:border-slate-300'
+            }`}
+          >
+            <span>🛒 Zamówienia vs Zakupy</span>
           </button>
 
           <button
@@ -1849,6 +1899,7 @@ export default function BiuroPage() {
         <BiuroDriverNotesPanel
           sites={sites}
           initialNotes={driverNotes}
+          invoices={savedInvoices}
           onRefreshParent={loadAppData}
         />
       )}
@@ -2009,6 +2060,25 @@ export default function BiuroPage() {
             </div>
           )}
         </div>
+      )}
+
+      {/* ── WIDOK 4B2: ZAMÓWIENIA VS ZAKUPY (KONTROLA DYSCYPLINY, BEZ WPŁYWU NA ROZLICZENIA) ── */}
+      {activeTab === 'order_compliance' && (
+        <BiuroOrderCompliancePanel
+          orders={systemOrders}
+          deliveries={savedDeliveries}
+          invoices={savedInvoices}
+          driverNotes={driverNotes}
+          siteExpenses={siteExpenses}
+          sites={sites}
+          closedMonths={closedMonths}
+          onRefresh={loadAppData}
+          onOpenWz={(del) => setModalWzId(del.reconciliation_id)}
+          onOpenInvoice={(inv) => {
+            setModalReturnWzId(null);
+            setModalInvoiceKey(inv.id || inv.invoice_number);
+          }}
+        />
       )}
 
       {/* ── WIDOK 4C: OSTATECZNE SPRAWDZENIE (CZARNA SKRZYNKA + GEMINI 2.5 PRO) ── */}
