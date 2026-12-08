@@ -29,10 +29,12 @@ export default function BiuroAiTestPanel({
     onJumpToSitesMap,
 }: BiuroAiTestPanelProps = {}) {
     const [e2eMonth, setE2eMonth] = useState<string>(() => new Date().toISOString().slice(0, 7));
-    const [seedingE2e, setSeedingE2e] = useState<boolean>(false);
+    const [e2eCustomPrompt, setE2eCustomPrompt] = useState<string>('');
+    const [seedingE2eMode, setSeedingE2eMode] = useState<'DETERMINISTIC' | 'AI_GEMINI' | null>(null);
     const [clearingE2e, setClearingE2e] = useState<boolean>(false);
     const [e2eSummary, setE2eSummary] = useState<E2eSeedRunSummary | null>(null);
     const [e2eClearMessage, setE2eClearMessage] = useState<string | null>(null);
+    const seedingE2e = seedingE2eMode !== null;
 
     const [planFilename, setPlanFilename] = useState<string | null>(null);
     const [planText, setPlanText] = useState<string>('');
@@ -337,15 +339,19 @@ export default function BiuroAiTestPanel({
         }
     };
 
-    const handleRunE2eSeed = async () => {
-        setSeedingE2e(true);
+    const handleRunE2eSeed = async (mode: 'DETERMINISTIC' | 'AI_GEMINI') => {
+        setSeedingE2eMode(mode);
         setError(null);
         setE2eClearMessage(null);
         try {
             const res = await fetch('/api/biuro/e2e-seed', {
                 method: 'POST',
                 headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ monthKey: e2eMonth }),
+                body: JSON.stringify({
+                    monthKey: e2eMonth,
+                    mode,
+                    customPrompt: mode === 'AI_GEMINI' ? e2eCustomPrompt : undefined,
+                }),
             });
             const json = (await res.json()) as {
                 success?: boolean;
@@ -360,7 +366,7 @@ export default function BiuroAiTestPanel({
         } catch (err) {
             setError(err instanceof Error ? err.message : 'Błąd generowania danych E2E.');
         } finally {
-            setSeedingE2e(false);
+            setSeedingE2eMode(null);
         }
     };
 
@@ -450,10 +456,22 @@ export default function BiuroAiTestPanel({
                         <button
                             type="button"
                             disabled={seedingE2e || clearingE2e}
-                            onClick={() => void handleRunE2eSeed()}
-                            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-black shadow-xs cursor-pointer transition"
+                            onClick={() => void handleRunE2eSeed('DETERMINISTIC')}
+                            className="px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-black shadow-xs cursor-pointer transition"
                         >
-                            {seedingE2e ? '⏳ Generuję i paruję w bazie...' : '🚀 Uruchom generowanie E2E do bazy'}
+                            {seedingE2eMode === 'DETERMINISTIC' ? '⏳ Generuję...' : '🚀 Pakiet bazowy (0 zł)'}
+                        </button>
+
+                        <button
+                            type="button"
+                            disabled={seedingE2e || clearingE2e}
+                            onClick={() => void handleRunE2eSeed('AI_GEMINI')}
+                            className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-black shadow-xs cursor-pointer transition"
+                            title="Gemini 2.5 Flash generuje świeże, realistyczne polskie materiały, synonimy ERP i meldunki kierowców z twardą Wyrocznią matematyczną"
+                        >
+                            {seedingE2eMode === 'AI_GEMINI'
+                                ? '⏳ Gemini 2.5 Flash generuje...'
+                                : '🤖 Generuj przez Gemini 2.5 Flash'}
                         </button>
 
                         {onJumpToSitesMap && e2eSummary && (
@@ -478,6 +496,14 @@ export default function BiuroAiTestPanel({
                     </div>
                 </div>
 
+                <input
+                    type="text"
+                    value={e2eCustomPrompt}
+                    onChange={e => setE2eCustomPrompt(e.target.value)}
+                    placeholder="Opcjonalne wytyczne dla Gemini 2.5 Flash (np. 'zrób zestaw pod dach i elewację, trudne skróty ERP na fakturach, potoczne meldunki z błędami')..."
+                    className="w-full px-3.5 py-2 rounded-xl border border-emerald-200 bg-white text-xs text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+
                 {e2eClearMessage && (
                     <div className="rounded-xl bg-white border border-slate-200 px-3.5 py-2.5 text-xs font-semibold text-slate-700">
                         ✓ {e2eClearMessage}
@@ -488,10 +514,14 @@ export default function BiuroAiTestPanel({
                     <div className="bg-white border border-emerald-200 rounded-xl overflow-hidden">
                         <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
                             <div className="font-bold text-slate-900">
-                                Wynik Wyroczni dla pakietu <span className="font-mono">{e2eSummary.monthKey}</span>:{' '}
+                                Wynik Wyroczni dla pakietu <span className="font-mono">{e2eSummary.monthKey}</span>{' '}
+                                ({e2eSummary.mode === 'AI_GEMINI' ? '🤖 Gemini 2.5 Flash' : '⚡ Bazowy'}):{' '}
                                 <span className={e2eSummary.failedCount === 0 ? 'text-emerald-700 font-black' : 'text-rose-700 font-black'}>
                                     {e2eSummary.passedCount}/{e2eSummary.assertions.length} ZALICZONE
                                 </span>
+                                {e2eSummary.aiThemeSummary && (
+                                    <span className="ml-2 font-normal text-slate-600">· {e2eSummary.aiThemeSummary}</span>
+                                )}
                             </div>
                             <div className="text-[11px] font-mono text-slate-500">
                                 Wgrano do Firestore: {e2eSummary.createdCounts.sites} budowy · {e2eSummary.createdCounts.deliveries} WZ · {e2eSummary.createdCounts.invoices} FV · {e2eSummary.createdCounts.driverNotes} meld. · {e2eSummary.createdCounts.expenses} parag./napr. · {e2eSummary.createdCounts.orders} zam.

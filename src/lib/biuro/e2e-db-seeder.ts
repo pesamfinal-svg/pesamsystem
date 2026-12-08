@@ -7,6 +7,8 @@
 // calculateSiteBiuroCostLedger, buildOrderComplianceReport) i zapisuje wynik w Firestore
 // pod flagą `is_e2e_test_seed: true` (możliwe bezpieczne usunięcie 1 kliknięciem).
 
+import { GoogleGenAI, Type } from '@google/genai';
+import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 import { adminDb } from '@/lib/firebase/admin';
 import { getPreviousYearMonth, getTodayWarsaw, getYearMonth } from '@/lib/biuro/date-utils';
 import { matchSiteFromHint, type SiteRecord } from '@/lib/biuro/site-matcher';
@@ -43,6 +45,8 @@ export interface E2eSeedRunSummary {
   batchId: string;
   monthKey: string;
   prevMonthKey: string;
+  mode: 'DETERMINISTIC' | 'AI_GEMINI';
+  aiThemeSummary?: string;
   createdCounts: {
     sites: number;
     orders: number;
@@ -54,6 +58,170 @@ export interface E2eSeedRunSummary {
   passedCount: number;
   failedCount: number;
   assertions: E2eScenarioAssertion[];
+}
+
+export interface E2eSeedOptions {
+  monthKey?: string;
+  mode?: 'DETERMINISTIC' | 'AI_GEMINI';
+  customPrompt?: string;
+}
+
+interface AiGeneratedThemeContent {
+  themeSummary: string;
+  s1Vendor: string;
+  s1Item1Wz: string;
+  s1Item1Fv: string;
+  s1Item2Wz: string;
+  s1Item2Fv: string;
+  s1DriverNoteText: string;
+  s2Vendor: string;
+  s2ItemWz: string;
+  s2ItemFv: string;
+  s2SideItem: string;
+  s3Vendor: string;
+  s3ItemWz: string;
+  s3ItemFv: string;
+  s4Item1: string;
+  s4Item2: string;
+  s4RepairItem: string;
+  s4RepairAsset: string;
+  s4DriverNoteText: string;
+  s5Vendor: string;
+  s5Item: string;
+  s6Vendor: string;
+  s6Item: string;
+  s7Vendor: string;
+  s7Item: string;
+  s8Vendor: string;
+  s8ServiceName: string;
+  s9ReceiptApprovedTitle: string;
+  s9ReceiptPendingTitle: string;
+  s10PhoneItem: string;
+}
+
+const ai = new GoogleGenAI({
+  vertexai: true,
+  project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
+  location: 'global',
+});
+
+async function generateRealisticAiContent(customPrompt?: string): Promise<AiGeneratedThemeContent | null> {
+  try {
+    // Pobierz opcjonalną małą próbkę z istniejącej bazy (jeśli są już prawdziwe dokumenty)
+    const [delSnap, notesSnap] = await Promise.all([
+      adminDb.collection('reconciled_deliveries').limit(15).get().catch(() => null),
+      adminDb.collection('driver_wz_notes').limit(10).get().catch(() => null),
+    ]);
+
+    const realItems: string[] = [];
+    for (const d of delSnap?.docs || []) {
+      const data = d.data() as ReconciledDelivery & { is_e2e_test_seed?: boolean };
+      if (data.is_e2e_test_seed) continue;
+      for (const it of data.items || []) {
+        if (it.raw?.name && realItems.length < 15) realItems.push(it.raw.name);
+      }
+    }
+    const realNotes: string[] = [];
+    for (const n of notesSnap?.docs || []) {
+      const data = n.data() as { raw_text?: string; is_e2e_test_seed?: boolean };
+      if (data.is_e2e_test_seed) continue;
+      if (data.raw_text && realNotes.length < 5) realNotes.push(data.raw_text.slice(0, 120));
+    }
+
+    const prompt = `Jesteś generatorem realistycznych danych testowych dla polskiej firmy budowlano-remontowej PESAM (hurtownie budowlane typu CMB, Ogrodnik, PSB Mrówka, Castorama, składy stali/betonu/chemii budowlanej).
+Wygeneruj ŚWIEŻY, zróżnicowany zestaw realistycznych polskich nazw hurtowni, towarów budowlanych i potocznych meldunków kierowców.
+WAŻNE ZASADY REALIZMU (żeby testy faktycznie sprawdzały matcher, ale nie były „z dupy”):
+- Dla par WZ ↔ FV (s1Item1Wz/s1Item1Fv, s2ItemWz/s2ItemFv, s3ItemWz/s3ItemFv): używaj tego samego towaru z realistyczną drobną różnicą zapisu ERP (np. WZ: "Klej elastyczny Atlas Geoflex 25kg", FV: "ATLAS GEOFLEX KLEJ ŻELOWY 25KG" — ta sama rzecz, inne słowa/wielkość liter).
+- s3ItemWz i s3ItemFv muszą być materiałem sprzedawanym w rolkach na WZ i w m2 na FV (np. papa termozgrzewalna, membrana dachowa, folia kubełkowa lub siatka elewacyjna).
+- s4DriverNoteText musi być potocznym polskim zgłoszeniem kierowcy po zakupie bez WZ ("faktura poszła na KSeF") wymieniającym w treści s4Item1, s4Item2 i s4RepairItem do naprawy s4RepairAsset.
+- s4RepairItem musi być realistyczną częścią zamienną (np. pasek klinowy, filtr powietrza, świeca zapłonowa, łożysko, wąż hydrauliczny).
+${realItems.length > 0 ? `\nPrzykładowy styl prawdziwych pozycji z bazy PESAM:\n- ${realItems.join('\n- ')}` : ''}
+${realNotes.length > 0 ? `\nPrzykładowy styl prawdziwych meldunków kierowców:\n- ${realNotes.join('\n- ')}` : ''}
+${customPrompt?.trim() ? `\nDodatkowe wytyczne użytkownika:\n${customPrompt.trim()}` : ''}`;
+
+    const res = await generateContentWithRetry(ai, {
+      model: 'gemini-2.5-flash',
+      contents: prompt,
+      config: {
+        temperature: 0.9,
+        responseMimeType: 'application/json',
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            themeSummary: { type: Type.STRING },
+            s1Vendor: { type: Type.STRING },
+            s1Item1Wz: { type: Type.STRING },
+            s1Item1Fv: { type: Type.STRING },
+            s1Item2Wz: { type: Type.STRING },
+            s1Item2Fv: { type: Type.STRING },
+            s1DriverNoteText: { type: Type.STRING },
+            s2Vendor: { type: Type.STRING },
+            s2ItemWz: { type: Type.STRING },
+            s2ItemFv: { type: Type.STRING },
+            s2SideItem: { type: Type.STRING },
+            s3Vendor: { type: Type.STRING },
+            s3ItemWz: { type: Type.STRING },
+            s3ItemFv: { type: Type.STRING },
+            s4Item1: { type: Type.STRING },
+            s4Item2: { type: Type.STRING },
+            s4RepairItem: { type: Type.STRING },
+            s4RepairAsset: { type: Type.STRING },
+            s4DriverNoteText: { type: Type.STRING },
+            s5Vendor: { type: Type.STRING },
+            s5Item: { type: Type.STRING },
+            s6Vendor: { type: Type.STRING },
+            s6Item: { type: Type.STRING },
+            s7Vendor: { type: Type.STRING },
+            s7Item: { type: Type.STRING },
+            s8Vendor: { type: Type.STRING },
+            s8ServiceName: { type: Type.STRING },
+            s9ReceiptApprovedTitle: { type: Type.STRING },
+            s9ReceiptPendingTitle: { type: Type.STRING },
+            s10PhoneItem: { type: Type.STRING },
+          },
+          required: [
+            'themeSummary',
+            's1Vendor',
+            's1Item1Wz',
+            's1Item1Fv',
+            's1Item2Wz',
+            's1Item2Fv',
+            's1DriverNoteText',
+            's2Vendor',
+            's2ItemWz',
+            's2ItemFv',
+            's2SideItem',
+            's3Vendor',
+            's3ItemWz',
+            's3ItemFv',
+            's4Item1',
+            's4Item2',
+            's4RepairItem',
+            's4RepairAsset',
+            's4DriverNoteText',
+            's5Vendor',
+            's5Item',
+            's6Vendor',
+            's6Item',
+            's7Vendor',
+            's7Item',
+            's8Vendor',
+            's8ServiceName',
+            's9ReceiptApprovedTitle',
+            's9ReceiptPendingTitle',
+            's10PhoneItem',
+          ],
+        },
+      },
+    });
+
+    const text = res.text?.trim();
+    if (!text) return null;
+    return JSON.parse(text) as AiGeneratedThemeContent;
+  } catch (err) {
+    console.warn('[e2e-db-seeder] Fallback do pakietu deterministycznego (błąd Gemini 2.5 Flash):', err);
+    return null;
+  }
 }
 
 const E2E_COLLECTIONS = [
@@ -81,13 +249,61 @@ export async function clearE2eSeedData(): Promise<Record<string, number>> {
   return deletedCounts;
 }
 
-export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeedRunSummary> {
+export async function runE2eSeedAndVerify(
+  targetMonthOrOpts?: string | E2eSeedOptions
+): Promise<E2eSeedRunSummary> {
   // Najpierw wyczyść poprzedni pakiet testowy E2E, żeby testy były w 100% powtarzalne
   await clearE2eSeedData();
 
+  const opts: E2eSeedOptions =
+    typeof targetMonthOrOpts === 'string'
+      ? { monthKey: targetMonthOrOpts, mode: 'DETERMINISTIC' }
+      : targetMonthOrOpts || {};
+
+  const requestedMode = opts.mode || 'DETERMINISTIC';
+  const aiContent =
+    requestedMode === 'AI_GEMINI'
+      ? await generateRealisticAiContent(opts.customPrompt)
+      : null;
+  const effectiveMode: 'DETERMINISTIC' | 'AI_GEMINI' = aiContent ? 'AI_GEMINI' : 'DETERMINISTIC';
+
+  const c: AiGeneratedThemeContent = aiContent || {
+    themeSummary: 'Pakiet bazowy PESAM (deterministyczny)',
+    s1Vendor: 'Hurtownia Alfa-Bud Sp. z o.o.',
+    s1Item1Wz: 'Cement portlandzki 25kg',
+    s1Item1Fv: 'Cement portlandzki 25kg',
+    s1Item2Wz: 'Płyta GK zwykła 12.5mm',
+    s1Item2Fv: 'Płyta GK zwykła 12.5mm',
+    s1DriverNoteText: 'Odebrałem 40 worków cementu 25kg z Alfa-Bud na Alfa Szpital Dębica, WZ/E2E/101',
+    s2Vendor: 'Ogrodnik Mix Sp. j.',
+    s2ItemWz: 'Wełna mineralna 15cm',
+    s2ItemFv: 'Wełna mineralna 15cm',
+    s2SideItem: 'Taśma maskująca 25mm',
+    s3Vendor: 'Dach-System Sp. z o.o.',
+    s3ItemWz: 'Papa podkładowa Nexler PYE G200 (rolka 7.5m2)',
+    s3ItemFv: 'Papa podkładowa Nexler PYE G200',
+    s4Item1: 'Akryl biały 280ml',
+    s4Item2: 'Szpachelki do silikonu',
+    s4RepairItem: 'Pasek klinowy AVX 13x950',
+    s4RepairAsset: 'Zagęszczarka Wacker DPU',
+    s4DriverNoteText:
+      'Kupiłem w Ogrodnik Mix akryl biały, szpachelki do silikonu i pasek klinowy do zagęszczarki, bez WZ — faktura poszła na KSeF',
+    s5Vendor: 'Stal-Hurt Sp. z o.o.',
+    s5Item: 'Pręt żebrowany fi 12',
+    s6Vendor: 'Beton-Trans Sp. z o.o.',
+    s6Item: 'Beton towarowy C25/30',
+    s7Vendor: 'Chemia-Bud Sp. z o.o.',
+    s7Item: 'Grunt głęboko penetrujący 10L',
+    s8Vendor: 'Kop-Bud Usługi Ziemne',
+    s8ServiceName: 'Wynajem koparko-ładowarki z operatorem (20 rbh)',
+    s9ReceiptApprovedTitle: '[TEST] Wiertła SDS + kołki rozporowe',
+    s9ReceiptPendingTitle: '[TEST] Rękawice robocze i tarcze (czeka na akceptację)',
+    s10PhoneItem: 'Styropian fasadowy EPS 70 15cm',
+  };
+
   const monthKey =
-    targetMonth && /^\d{4}-\d{2}$/.test(targetMonth)
-      ? targetMonth
+    opts.monthKey && /^\d{4}-\d{2}$/.test(opts.monthKey)
+      ? opts.monthKey
       : getYearMonth(getTodayWarsaw());
   const prevMonthKey = getPreviousYearMonth(monthKey);
   const batchId = `E2E-${monthKey}-${Date.now()}`;
@@ -133,9 +349,9 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
     notes: 'Cement i płyty GK na parter',
     createdAt: `${monthKey}-04T07:30:00Z`,
     items: [
-      { name: 'Cement portlandzki 25kg', quantity: 40, section: 'MATERIAŁY DODATKOWE' },
-      { name: 'Płyta GK zwykła 12.5mm', quantity: 30, section: 'MATERIAŁY DODATKOWE' },
-      { name: 'Papa podkładowa Nexler', quantity: 10, section: 'MATERIAŁY DODATKOWE' },
+      { name: c.s1Item1Wz, quantity: 40, section: 'MATERIAŁY DODATKOWE' },
+      { name: c.s1Item2Wz, quantity: 30, section: 'MATERIAŁY DODATKOWE' },
+      { name: c.s3ItemFv, quantity: 10, section: 'MATERIAŁY DODATKOWE' },
     ],
     is_e2e_test_seed: true,
     test_seed_batch_id: batchId,
@@ -151,13 +367,13 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       created_at_iso: `${monthKey}-05T09:15:00Z`,
       site_id: siteAlfa.id,
       site_hint: siteAlfa.name,
-      vendor_hint: 'Hurtownia Alfa-Bud',
+      vendor_hint: c.s1Vendor,
       vendor_nip_hint: '8720001101',
       purchase_mode: 'WZ_DELIVERY',
       wz_ref: 'WZ/E2E/101',
       declared_line_count: 1,
-      raw_text: 'Odebrałem 40 worków cementu 25kg z Alfa-Bud na Alfa Szpital Dębica, WZ/E2E/101',
-      items: [{ name: 'Cement portlandzki 25kg', quantity: 40, unit: 'szt' }],
+      raw_text: c.s1DriverNoteText,
+      items: [{ name: c.s1Item1Wz, quantity: 40, unit: 'szt' }],
       matched_document_no: null,
       is_e2e_test_seed: true,
       test_seed_batch_id: batchId,
@@ -169,16 +385,16 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       created_at_iso: `${monthKey}-06T11:20:00Z`,
       site_id: siteAlfa.id,
       site_hint: siteAlfa.name,
-      vendor_hint: 'Ogrodnik Mix',
+      vendor_hint: c.s2Vendor,
       vendor_nip_hint: '8720002202',
       purchase_mode: 'DIRECT_KSEF',
       wz_ref: 'DIRECT_KSEF',
       declared_line_count: 3,
-      raw_text: 'Kupiłem w Ogrodnik Mix akryl biały, szpachelki do silikonu i pasek klinowy do zagęszczarki, bez WZ — faktura poszła na KSeF',
+      raw_text: c.s4DriverNoteText,
       items: [
-        { name: 'Akryl biały 280ml', quantity: 2, unit: 'szt' },
-        { name: 'Szpachelki do silikonu', quantity: 1, unit: 'kpl' },
-        { name: 'Pasek klinowy AVX 13x950', quantity: 1, unit: 'szt' },
+        { name: c.s4Item1, quantity: 2, unit: 'szt' },
+        { name: c.s4Item2, quantity: 1, unit: 'kpl' },
+        { name: c.s4RepairItem, quantity: 1, unit: 'szt' },
       ],
       is_repair_expense: true,
       matched_document_no: null,
@@ -337,53 +553,53 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       wzNo: 'WZ/E2E/101',
       date: `${monthKey}-05`,
       vendorNip: '8720001101',
-      vendorName: 'Hurtownia Alfa-Bud Sp. z o.o.',
+      vendorName: c.s1Vendor,
       rawSiteHint: 'Alfa Szpital Dębica',
       driverName: 'Tomasz Zieliński',
-      items: [{ name: 'Cement portlandzki 25kg', qty: 40, unit: 'szt', price: 22 }], // 880 zł
+      items: [{ name: c.s1Item1Wz, qty: 40, unit: 'szt', price: 22 }], // 880 zł
     }),
     buildSeededWz({
       recId: 'REC_E2E_102',
       wzNo: 'WZ/E2E/102',
       date: `${monthKey}-07`,
       vendorNip: '8720001101',
-      vendorName: 'Hurtownia Alfa-Bud Sp. z o.o.',
+      vendorName: c.s1Vendor,
       rawSiteHint: 'Alfa Szpital Dębica',
       driverName: 'Tomasz Zieliński',
-      items: [{ name: 'Płyta GK zwykła 12.5mm', qty: 30, unit: 'szt', price: 30 }], // 900 zł
+      items: [{ name: c.s1Item2Wz, qty: 30, unit: 'szt', price: 30 }], // 900 zł
     }),
-    // S2 + S4: Dostawca mieszany "Ogrodnik Mix" — 2 WZ na Budowie Alfa + 1 WZ na Budowie Beta (ten sam towar!)
+    // S2 + S4: Dostawca mieszany — 2 WZ na Budowie Alfa + 1 WZ na Budowie Beta (ten sam towar!)
     buildSeededWz({
       recId: 'REC_E2E_201_ALFA',
       wzNo: 'WZP/E2E/201',
       date: `${monthKey}-08`,
       vendorNip: '8720002202',
-      vendorName: 'Ogrodnik Mix Sp. j.',
+      vendorName: c.s2Vendor,
       rawSiteHint: 'Alfa Szpital Dębica',
       driverName: 'Tomasz Zieliński',
-      items: [{ name: 'Wełna mineralna 15cm', qty: 10, unit: 'opak', price: 120 }], // 1200 zł
+      items: [{ name: c.s2ItemWz, qty: 10, unit: 'opak', price: 120 }], // 1200 zł
     }),
     buildSeededWz({
       recId: 'REC_E2E_202_ALFA',
       wzNo: 'WZP/E2E/202',
       date: `${monthKey}-10`,
       vendorNip: '8720002202',
-      vendorName: 'Ogrodnik Mix Sp. j.',
+      vendorName: c.s2Vendor,
       rawSiteHint: 'Alfa Szpital Dębica',
       driverName: 'Tomasz Zieliński',
-      items: [{ name: 'Wełna mineralna 15cm', qty: 5, unit: 'opak', price: 120 }], // 600 zł
+      items: [{ name: c.s2ItemWz, qty: 5, unit: 'opak', price: 120 }], // 600 zł
     }),
     buildSeededWz({
       recId: 'REC_E2E_203_BETA',
       wzNo: 'WZP/E2E/203',
       date: `${monthKey}-09`,
       vendorNip: '8720002202',
-      vendorName: 'Ogrodnik Mix Sp. j.',
+      vendorName: c.s2Vendor,
       rawSiteHint: 'Beta Dom Kultury Tuchów',
       driverName: 'Kierowca Telefon',
       items: [
-        { name: 'Wełna mineralna 15cm', qty: 15, unit: 'opak', price: 120 }, // 1800 zł (identyczna ilość jak suma Alfa!)
-        { name: 'Taśma maskująca 25mm', qty: 5, unit: 'szt', price: 8 }, // 40 zł — test kolizji z Direct KSeF!
+        { name: c.s2ItemWz, qty: 15, unit: 'opak', price: 120 }, // 1800 zł (identyczna ilość jak suma Alfa!)
+        { name: c.s2SideItem, qty: 5, unit: 'szt', price: 8 }, // 40 zł — test kolizji z Direct KSeF!
       ],
     }),
     // S3: Przelicznik jednostek (10 rolek = 75 m2) -> faktura rozliczy tylko 45 m2 (6 rolek), 4 rolki zostaną otwarte!
@@ -392,16 +608,16 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       wzNo: 'WZT/E2E/301',
       date: `${monthKey}-11`,
       vendorNip: '8720003303',
-      vendorName: 'Dach-System Sp. z o.o.',
+      vendorName: c.s3Vendor,
       rawSiteHint: 'Alfa Szpital Dębica',
       driverName: 'Tomasz Zieliński',
       items: [
         {
-          name: 'Papa podkładowa Nexler PYE G200 (rolka 7.5m2)',
+          name: c.s3ItemWz,
           qty: 10,
           unit: 'rol',
           price: 150, // 1500 zł (20 zł / m2)
-          normName: 'Papa podkładowa Nexler PYE G200',
+          normName: c.s3ItemFv,
           normQty: 75,
           normUnit: 'm2',
           multiplier: 7.5,
@@ -414,10 +630,10 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       wzNo: 'WZ/E2E/PREV-99',
       date: `${prevMonthKey}-28`,
       vendorNip: '8720005505',
-      vendorName: 'Stal-Hurt Sp. z o.o.',
+      vendorName: c.s5Vendor,
       rawSiteHint: 'Beta Dom Kultury Tuchów',
       driverName: 'Tomasz Zieliński',
-      items: [{ name: 'Pręt żebrowany fi 12', qty: 2000, unit: 'kg', price: 3.2, normUnit: 'kg' }], // 6400 zł
+      items: [{ name: c.s5Item, qty: 2000, unit: 'kg', price: 3.2, normUnit: 'kg' }], // 6400 zł
     }),
     // S6: 1 z 2 WZ (druga WZ/E2E/602 celowo nie istnieje w bazie!)
     buildSeededWz({
@@ -425,10 +641,10 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       wzNo: 'WZ/E2E/601',
       date: `${monthKey}-14`,
       vendorNip: '8720006606',
-      vendorName: 'Beton-Trans Sp. z o.o.',
+      vendorName: c.s6Vendor,
       rawSiteHint: 'Beta Dom Kultury Tuchów',
       driverName: 'Kierowca Telefon',
-      items: [{ name: 'Beton towarowy C25/30', qty: 8, unit: 'm3', price: 350, normUnit: 'm3' }], // 2800 zł
+      items: [{ name: c.s6Item, qty: 8, unit: 'm3', price: 350, normUnit: 'm3' }], // 2800 zł
     }),
     // S7: WZ do testu różnicy ceny (WZ po 20 zł, FV przyjdzie po 25 zł = +25%)
     buildSeededWz({
@@ -436,10 +652,10 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       wzNo: 'WZ/E2E/701',
       date: `${monthKey}-16`,
       vendorNip: '8720007707',
-      vendorName: 'Chemia-Bud Sp. z o.o.',
+      vendorName: c.s7Vendor,
       rawSiteHint: 'Beta Dom Kultury Tuchów',
       driverName: 'Kierowca Telefon',
-      items: [{ name: 'Grunt głęboko penetrujący 10L', qty: 20, unit: 'szt', price: 20 }], // 400 zł
+      items: [{ name: c.s7Item, qty: 20, unit: 'szt', price: 20 }], // 400 zł
     }),
     // S10: Luźna WZ kupiona „na telefon” bez zamówienia w `orders` (>= 300 zł)
     buildSeededWz({
@@ -447,10 +663,10 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       wzNo: 'WZ/E2E/999-TEL',
       date: `${monthKey}-19`,
       vendorNip: '8720001101',
-      vendorName: 'Hurtownia Alfa-Bud Sp. z o.o.',
+      vendorName: c.s1Vendor,
       rawSiteHint: 'Beta Dom Kultury Tuchów',
       driverName: 'Kierowca Telefon',
-      items: [{ name: 'Styropian fasadowy EPS 70 15cm', qty: 25, unit: 'opak', price: 50 }], // 1250 zł
+      items: [{ name: c.s10PhoneItem, qty: 25, unit: 'opak', price: 50 }], // 1250 zł
     }),
   ];
 
@@ -480,7 +696,7 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       id: 'e2e_exp_receipt_approved',
       siteId: siteAlfa.id,
       siteName: siteAlfa.name,
-      title: '[TEST] Wiertła SDS + kołki rozporowe',
+      title: c.s9ReceiptApprovedTitle,
       amount: 180,
       date: `${monthKey}-12`,
       source_type: 'PARAGON',
@@ -496,7 +712,7 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       id: 'e2e_exp_receipt_pending',
       siteId: siteAlfa.id,
       siteName: siteAlfa.name,
-      title: '[TEST] Rękawice robocze i tarcze (czeka na akceptację)',
+      title: c.s9ReceiptPendingTitle,
       amount: 95,
       date: `${monthKey}-15`,
       source_type: 'PARAGON',
@@ -512,8 +728,8 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       id: 'e2e_exp_repair_in_direct_fv',
       siteId: siteAlfa.id,
       siteName: siteAlfa.name,
-      title: '[TEST] Pasek klinowy zagęszczarki (w koszcie FV Direct)',
-      repair_asset_label: 'Zagęszczarka Wacker DPU',
+      title: `[TEST] ${c.s4RepairItem} (w koszcie FV Direct)`,
+      repair_asset_label: c.s4RepairAsset,
       amount: 45,
       date: `${monthKey}-06`,
       source_type: 'KSEF_VOICE_REPAIR',
@@ -521,7 +737,7 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       linked_note_id: 'e2e_note_direct_ksef_nov6',
       approval_status: 'PENDING_CONSERVATOR',
       category: 'NAPRAWA',
-      vendor_name: 'Ogrodnik Mix Sp. j.',
+      vendor_name: c.s2Vendor,
       reportedByName: 'Marek Nowak',
       createdAt: `${monthKey}-06T11:21:00Z`,
       is_e2e_test_seed: true,
@@ -666,29 +882,29 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       invoice_number: `FV/E2E/${monthKey}/01-WZ`,
       invoice_date: `${monthKey}-15`,
       vendor_nip: '8720001101',
-      vendor_name: 'Hurtownia Alfa-Bud Sp. z o.o.',
+      vendor_name: c.s1Vendor,
       target_site_hint: 'Alfa Szpital Dębica',
       referenced_wz_numbers: ['WZ/E2E/101', 'WZ/E2E/102'],
       items: [
-        { name: 'Cement portlandzki 25kg', quantity: 40, unit: 'szt', unit_price_net: 22, total_net: 880 },
-        { name: 'Płyta GK zwykła 12.5mm', quantity: 30, unit: 'szt', unit_price_net: 30, total_net: 900 },
+        { name: c.s1Item1Fv, quantity: 40, unit: 'szt', unit_price_net: 22, total_net: 880 },
+        { name: c.s1Item2Fv, quantity: 30, unit: 'szt', unit_price_net: 30, total_net: 900 },
       ],
       total_net: 1780,
     },
   });
 
-  // S2: FV agregująca bez numerów WZ (15 opak wełny = 10 + 5 na Budowie Alfa = 1800 zł; Budowa Beta ma też 15 opak!)
+  // S2: FV agregująca bez numerów WZ (15 opak = 10 + 5 na Budowie Alfa = 1800 zł; Budowa Beta ma też 15 opak!)
   const invS2 = await processSeededInvoice({
     docId: 'E2E_FV_S2_AGGREGATE_SITE',
     input: {
       invoice_number: `FV/E2E/${monthKey}/02-AGREG`,
       invoice_date: `${monthKey}-20`,
       vendor_nip: '8720002202',
-      vendor_name: 'Ogrodnik Mix Sp. j.',
+      vendor_name: c.s2Vendor,
       target_site_hint: 'Budowa: Alfa Szpital Dębica',
       referenced_wz_numbers: [],
       items: [
-        { name: 'Wełna mineralna 15cm', quantity: 15, unit: 'opak', unit_price_net: 120, total_net: 1800 },
+        { name: c.s2ItemFv, quantity: 15, unit: 'opak', unit_price_net: 120, total_net: 1800 },
       ],
       total_net: 1800,
     },
@@ -701,32 +917,32 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       invoice_number: `FV/E2E/${monthKey}/03-M2`,
       invoice_date: `${monthKey}-22`,
       vendor_nip: '8720003303',
-      vendor_name: 'Dach-System Sp. z o.o.',
+      vendor_name: c.s3Vendor,
       target_site_hint: 'Alfa Szpital Dębica',
       referenced_wz_numbers: ['WZT/E2E/301'],
       items: [
-        { name: 'Papa podkładowa Nexler PYE G200', quantity: 45, unit: 'm2', unit_price_net: 20, total_net: 900 },
+        { name: c.s3ItemFv, quantity: 45, unit: 'm2', unit_price_net: 20, total_net: 900 },
       ],
       total_net: 900,
     },
   });
 
   // S4: FV bezpośrednia (zakup kierowcy DIRECT_KSEF z 6. dnia miesiąca, faktura przyszła 28. dnia = +22 dni,
-  //     u dostawcy mieszanego Ogrodnik Mix, który ma otwartą WZ z taśmą maskującą!)
+  //     u dostawcy mieszanego, który ma otwartą WZ z taśmą/drobną pozycją!)
   const invS4 = await processSeededInvoice({
     docId: 'E2E_FV_S4_DIRECT_KSEF_22DAYS',
     input: {
       invoice_number: `FV/E2E/${monthKey}/04-DIRECT`,
       invoice_date: `${monthKey}-28`,
       vendor_nip: '8720002202',
-      vendor_name: 'Ogrodnik Mix Sp. j.',
+      vendor_name: c.s2Vendor,
       target_site_hint: null,
       referenced_wz_numbers: [],
       items: [
-        { name: 'Akryl biały 280ml', quantity: 2, unit: 'szt', unit_price_net: 15, total_net: 30 },
-        { name: 'Szpachelki do silikonu kpl', quantity: 1, unit: 'kpl', unit_price_net: 25, total_net: 25 },
-        { name: 'Pasek klinowy AVX 13x950', quantity: 1, unit: 'szt', unit_price_net: 45, total_net: 45 },
-        { name: 'Taśma maskująca 25mm', quantity: 1, unit: 'szt', unit_price_net: 8, total_net: 8 },
+        { name: c.s4Item1, quantity: 2, unit: 'szt', unit_price_net: 15, total_net: 30 },
+        { name: c.s4Item2, quantity: 1, unit: 'kpl', unit_price_net: 25, total_net: 25 },
+        { name: c.s4RepairItem, quantity: 1, unit: 'szt', unit_price_net: 45, total_net: 45 },
+        { name: c.s2SideItem, quantity: 1, unit: 'szt', unit_price_net: 8, total_net: 8 },
       ],
       total_net: 108,
     },
@@ -740,28 +956,28 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       invoice_date: `${monthKey}-03`,
       delivery_date: `${prevMonthKey}-28`,
       vendor_nip: '8720005505',
-      vendor_name: 'Stal-Hurt Sp. z o.o.',
+      vendor_name: c.s5Vendor,
       target_site_hint: 'Beta Dom Kultury Tuchów',
       referenced_wz_numbers: ['WZ/E2E/PREV-99'],
       items: [
-        { name: 'Pręt żebrowany fi 12', quantity: 2000, unit: 'kg', unit_price_net: 3.2, total_net: 6400 },
+        { name: c.s5Item, quantity: 2000, unit: 'kg', unit_price_net: 3.2, total_net: 6400 },
       ],
       total_net: 6400,
     },
   });
 
-  // S6: FV z brakującą drugą WZ (powołuje się na WZ/E2E/601 i WZ/E2E/602, na 16 m3 betonu, w bazie tylko 8 m3)
+  // S6: FV z brakującą drugą WZ (powołuje się na WZ/E2E/601 i WZ/E2E/602, na 16 m3, w bazie tylko 8 m3)
   const invS6 = await processSeededInvoice({
     docId: 'E2E_FV_S6_MISSING_WZ',
     input: {
       invoice_number: `FV/E2E/${monthKey}/06-BRAK-WZ`,
       invoice_date: `${monthKey}-24`,
       vendor_nip: '8720006606',
-      vendor_name: 'Beton-Trans Sp. z o.o.',
+      vendor_name: c.s6Vendor,
       target_site_hint: 'Beta Dom Kultury Tuchów',
       referenced_wz_numbers: ['WZ/E2E/601', 'WZ/E2E/602'],
       items: [
-        { name: 'Beton towarowy C25/30', quantity: 16, unit: 'm3', unit_price_net: 350, total_net: 5600 },
+        { name: c.s6Item, quantity: 16, unit: 'm3', unit_price_net: 350, total_net: 5600 },
       ],
       total_net: 5600,
     },
@@ -774,11 +990,11 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       invoice_number: `FV/E2E/${monthKey}/07-CENA`,
       invoice_date: `${monthKey}-26`,
       vendor_nip: '8720007707',
-      vendor_name: 'Chemia-Bud Sp. z o.o.',
+      vendor_name: c.s7Vendor,
       target_site_hint: 'Beta Dom Kultury Tuchów',
       referenced_wz_numbers: ['WZ/E2E/701'],
       items: [
-        { name: 'Grunt głęboko penetrujący 10L', quantity: 20, unit: 'szt', unit_price_net: 25, total_net: 500 },
+        { name: c.s7Item, quantity: 20, unit: 'szt', unit_price_net: 25, total_net: 500 },
       ],
       total_net: 500,
     },
@@ -792,10 +1008,10 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
       invoice_number: `FV/E2E/${monthKey}/08-USLUGA`,
       invoice_date: `${monthKey}-27`,
       vendor_nip: '8720008808',
-      vendor_name: 'Kop-Bud Usługi Ziemne',
+      vendor_name: c.s8Vendor,
       target_site_hint: 'Alfa Szpital Dębica',
       items: [
-        { name: 'Wynajem koparko-ładowarki z operatorem (20 rbh)', quantity: 20, unit: 'szt', unit_price_net: 160, total_net: 3200 },
+        { name: c.s8ServiceName, quantity: 20, unit: 'szt', unit_price_net: 160, total_net: 3200 },
       ],
       total_net: 3200,
     },
@@ -958,6 +1174,8 @@ export async function runE2eSeedAndVerify(targetMonth?: string): Promise<E2eSeed
     batchId,
     monthKey,
     prevMonthKey,
+    mode: effectiveMode,
+    aiThemeSummary: c.themeSummary,
     createdCounts: {
       sites: 2,
       orders: 1,

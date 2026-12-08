@@ -13,6 +13,8 @@ export const dynamic = 'force-dynamic';
 export async function POST(req: Request) {
   try {
     let monthKey: string | undefined;
+    let mode: 'DETERMINISTIC' | 'AI_GEMINI' = 'DETERMINISTIC';
+    let customPrompt: string | undefined;
     try {
       const text = await req.text();
       if (text) {
@@ -20,12 +22,18 @@ export async function POST(req: Request) {
         if (typeof body?.monthKey === 'string') {
           monthKey = body.monthKey.trim();
         }
+        if (body?.mode === 'AI_GEMINI') {
+          mode = 'AI_GEMINI';
+        }
+        if (typeof body?.customPrompt === 'string') {
+          customPrompt = body.customPrompt.trim();
+        }
       }
     } catch {
       // empty body -> default month
     }
 
-    const summary = await runE2eSeedAndVerify(monthKey);
+    const summary = await runE2eSeedAndVerify({ monthKey, mode, customPrompt });
     return NextResponse.json({ success: true, summary });
   } catch (err: unknown) {
     console.error('[API /api/biuro/e2e-seed POST] Error:', err);
