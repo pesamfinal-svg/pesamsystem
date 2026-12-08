@@ -176,6 +176,23 @@ export async function PATCH(req: Request) {
       updated_at: nowIso,
     };
 
+    // Bug 5 fix: przy zmianie faktury na bezpośrednią (bez WZ) lub usługową podwykonawcy
+    // zawsze cofnij ewentualne wcześniejsze alokacje na otwartych dokumentach WZ.
+    if (approve_subcontractor_invoice || approve_direct_invoice || mark_as_direct_exception) {
+      const prevDeliveryIds = Array.from(
+        new Set(
+          (existingData?.item_matches || [])
+            .flatMap(m => (m.matched_deliveries || []).map(d => d.reconciliation_id))
+            .filter(Boolean)
+        )
+      );
+      if (prevDeliveryIds.length > 0 || (existingData?.found_wz_numbers?.length || 0) > 0) {
+        await rollbackInvoiceAllocationsFromDeliveries(invoice_number, prevDeliveryIds);
+        updates.total_net_wz_matched = 0;
+        updates.found_wz_numbers = [];
+      }
+    }
+
     if (approve_subcontractor_invoice) {
       updates.overall_status = 'SUBCONTRACTOR_SERVICE_APPROVED';
       updates.invoice_category = 'SUBCONTRACTOR_SERVICE';
@@ -367,6 +384,40 @@ export async function DELETE(req: Request) {
       );
       if (invData.invoice_number) {
         await rollbackInvoiceAllocationsFromDeliveries(invData.invoice_number, deliveryIds);
+      }
+
+      // Bug 3 fix: zwolnij powiązane meldunki kierowcy w `driver_wz_notes`, żeby nie wisiały przypięte do usuniętej faktury
+      try {
+        const noteIdsToRelease = new Set<string>();
+        if (invData.matched_driver_note?.note_id) {
+          noteIdsToRelease.add(invData.matched_driver_note.note_id);
+        }
+        const matchKeys = Array.from(new Set([invData.invoice_number, id].filter(Boolean)));
+        for (const key of matchKeys) {
+          const notesSnap = await adminDb
+            .collection('driver_wz_notes')
+            .where('matched_document_no', '==', key)
+            .get();
+          for (const nd of notesSnap.docs) noteIdsToRelease.add(nd.id);
+        }
+        await Promise.all(
+          Array.from(noteIdsToRelease).map(noteId =>
+            adminDb
+              .collection('driver_wz_notes')
+              .doc(noteId)
+              .set(
+                {
+                  matched_document_no: null,
+                  matched_document_type: null,
+                  matched_at: null,
+                },
+                { merge: true }
+              )
+              .catch(() => {})
+          )
+        );
+      } catch (noteErr) {
+        console.warn('[API /api/biuro/reconciled-invoices DELETE] driver_wz_notes release warning:', noteErr);
       }
     }
 

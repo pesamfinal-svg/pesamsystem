@@ -1903,11 +1903,19 @@ export function buildWzConstellationModel(
 
   const allRows: ConstellationCenterRow[] = items.map(it => {
     const rawQty = Number(it.raw?.quantity || 0);
-    const billedRaw =
-      typeof it.billed_raw_qty === 'number'
-        ? it.billed_raw_qty
-        : (it.invoice_allocations || []).reduce((acc, a) => acc + (Number(a.quantity) || 0), 0);
-    const remQty = Math.max(0, rawQty - billedRaw);
+    const remQty =
+      typeof it.remaining_quantity === 'number' && Number.isFinite(it.remaining_quantity)
+        ? Math.max(0, it.remaining_quantity)
+        : typeof it.billed_quantity === 'number' && Number.isFinite(it.billed_quantity)
+        ? Math.max(0, rawQty - it.billed_quantity)
+        : Math.max(
+            0,
+            rawQty -
+              (typeof it.billed_raw_qty === 'number'
+                ? it.billed_raw_qty
+                : (it.invoice_allocations || []).reduce((acc, a) => acc + (Number(a.quantity) || 0), 0))
+          );
+    const billedRaw = Math.max(0, rawQty - remQty);
     const invRefs = Array.from(new Set((it.invoice_allocations || []).map(a => a.invoice_number)));
 
     if (

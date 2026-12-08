@@ -145,7 +145,17 @@ export async function DELETE(req: Request) {
 
     const docRef = adminDb.collection('reconciled_deliveries').doc(id);
     const docSnap = await docRef.get();
-    const sourceWzId = docSnap.exists ? (docSnap.data() as ReconciledDelivery)?.metadata?.source_wz_id : null;
+    const deletedDelivery = docSnap.exists ? (docSnap.data() as ReconciledDelivery) : undefined;
+    const sourceWzId = deletedDelivery?.metadata?.source_wz_id || null;
+    const vendorNip = deletedDelivery?.parties?.vendor?.nip || null;
+    const linkedInvoiceNos = Array.from(
+      new Set([
+        ...(deletedDelivery?.financial_summary?.ksef_matched_invoice_nos || []),
+        ...(deletedDelivery?.financial_summary?.ksef_matched_invoice_no
+          ? [deletedDelivery.financial_summary.ksef_matched_invoice_no]
+          : []),
+      ].filter(Boolean))
+    );
 
     await docRef.delete();
 
@@ -172,6 +182,23 @@ export async function DELETE(req: Request) {
         }
       } catch (cleanupErr) {
         console.warn('[API /api/biuro/reconciled-deliveries DELETE] driver_wz_notes cleanup warning:', cleanupErr);
+      }
+    }
+
+    // Bug 2 fix: przelicz faktury, które były rozliczone z tą usuniętą WZ (żeby nie wisiały jako FULLY_MATCHED "widmo")
+    if (linkedInvoiceNos.length > 0) {
+      try {
+        for (const invNo of linkedInvoiceNos) {
+          const cleanInvId = invNo.replace(/[^A-Za-z0-9]/g, '_');
+          const invRef = adminDb.collection('reconciled_invoices').doc(cleanInvId);
+          const invSnap = await invRef.get();
+          if (invSnap.exists && invSnap.data()?.overall_status === 'FULLY_MATCHED') {
+            await invRef.update({ overall_status: 'PARTIAL_MATCH' });
+          }
+        }
+        await reconcilePendingInvoicesForVendor(vendorNip || undefined);
+      } catch (recErr) {
+        console.warn('[API /api/biuro/reconciled-deliveries DELETE] invoice re-reconcile warning:', recErr);
       }
     }
 

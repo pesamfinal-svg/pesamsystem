@@ -84,19 +84,19 @@ export function getInvoiceStatusMeta(
       };
     case 'DIRECT_INVOICE_VOICE_CONFIRMED':
       return {
-        shortLabel: '🎙️ Zakup kierowcy (potw. głosem)',
-        bannerLabel: '🎙️ Zakup bezpośredni bez WZ — potwierdzony meldunkiem kierowcy',
-        pillClass: 'bg-emerald-100 text-emerald-900 border-emerald-300',
-        bannerClass: 'bg-emerald-50 border-emerald-400 text-emerald-950',
-        badgeClass: 'bg-emerald-700 text-white',
+        shortLabel: '🎙️ Bezpośrednia (meldunek ✓)',
+        bannerLabel: '🎙️ Faktura bezpośrednia bez WZ — potwierdzona meldunkiem kierowcy',
+        pillClass: 'bg-sky-100 text-sky-900 border-sky-300',
+        bannerClass: 'bg-sky-50 border-sky-400 text-sky-950',
+        badgeClass: 'bg-sky-700 text-white',
       };
     case 'DIRECT_INVOICE_APPROVED':
       return {
-        shortLabel: '✅ Zakup bezpośredni (zatw.)',
-        bannerLabel: '✅ Zatwierdzono ręcznie jako zakup bezpośredni na fakturę (bez WZ)',
-        pillClass: 'bg-emerald-100 text-emerald-800 border-emerald-300',
-        bannerClass: 'bg-emerald-50 border-emerald-300 text-emerald-900',
-        badgeClass: 'bg-emerald-600 text-white',
+        shortLabel: '⚡ Bezpośrednia (bez WZ)',
+        bannerLabel: '⚡ Faktura bezpośrednia bez WZ — zatwierdzona na budowę',
+        pillClass: 'bg-sky-100 text-sky-800 border-sky-300',
+        bannerClass: 'bg-sky-50 border-sky-300 text-sky-900',
+        badgeClass: 'bg-sky-600 text-white',
       };
     case 'SUBCONTRACTOR_SERVICE_PENDING':
       return {
@@ -108,11 +108,11 @@ export function getInvoiceStatusMeta(
       };
     case 'SUBCONTRACTOR_SERVICE_APPROVED':
       return {
-        shortLabel: '✅ Usługa zatwierdzona',
+        shortLabel: '👷 Usługa (zatw.)',
         bannerLabel: '👷✅ Faktura Podwykonawcy zatwierdzona na budowę (bez WZ)',
-        pillClass: 'bg-emerald-100 text-emerald-800 border-emerald-300',
-        bannerClass: 'bg-emerald-50 border-emerald-300 text-emerald-900',
-        badgeClass: 'bg-emerald-600 text-white',
+        pillClass: 'bg-indigo-100 text-indigo-900 border-indigo-300',
+        bannerClass: 'bg-indigo-50 border-indigo-400 text-indigo-950',
+        badgeClass: 'bg-indigo-700 text-white',
       };
     case 'PARTIAL_MATCH':
       return {

@@ -305,8 +305,10 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
       ksefInvoice: {
         invoice_number: prev.invoice_number,
         invoice_date: prev.invoice_date,
+        delivery_date: prev.delivery_date ?? null,
         vendor_nip: nip,
         vendor_name: prev.vendor_name,
+        buyer_nip: prev.buyer_nip ?? null,
         ksef_id: prev.ksef_id || null,
         target_site_hint: prev.target_site || rawInvHint,
         site_candidate_ids: effectiveSiteCandidateIds,
@@ -330,6 +332,15 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
     });
 
     newResult.invoice_category = prev.invoice_category || 'MATERIAL_PURCHASE';
+    if (prev.invoice_discounts_net !== undefined) {
+      newResult.invoice_discounts_net = prev.invoice_discounts_net;
+    }
+    if (prev.post_close_adjustment) {
+      newResult.post_close_adjustment = true;
+      if (prev.billing_month) {
+        newResult.billing_month = prev.billing_month;
+      }
+    }
     newResult.site_match_status = freshSiteMatch.status;
     newResult.suggested_site_id = freshSiteMatch.matchedSiteId;
     newResult.suggested_site_name = freshSiteMatch.matchedSiteId ? freshSiteMatch.matchedSiteName : null;

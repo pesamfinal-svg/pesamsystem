@@ -307,6 +307,8 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
     currentStatus === 'SUBCONTRACTOR_SERVICE_APPROVED' ||
     result.invoice_category === 'SUBCONTRACTOR_SERVICE';
 
+  const skipWzMatching = isSubcontractor || isDirectInvoice;
+
   const natureMeta = getDocumentNatureMeta(isSubcontractor ? 'SUBCONTRACTOR_SERVICE' : (result.invoice_category || 'MATERIAL_PURCHASE'));
 
   const hasExplicitWzRefs = (result.referenced_wz_numbers?.length || 0) > 0;
@@ -358,9 +360,15 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
         <div className="text-right font-mono shrink-0">
           <div className="text-[11px] uppercase font-bold opacity-70">Wartość netto FV</div>
           <div className="text-lg font-black">{result.total_net_ksef.toFixed(2)} zł</div>
-          <div className="text-[11px]">
-            Pokryte przez WZ: <b>{result.total_net_wz_matched.toFixed(2)} zł</b>
-          </div>
+          {!skipWzMatching ? (
+            <div className="text-[11px]">
+              Pokryte przez WZ: <b>{result.total_net_wz_matched.toFixed(2)} zł</b>
+            </div>
+          ) : (
+            <div className="text-[11px] font-sans font-semibold opacity-85">
+              {isSubcontractor ? 'Usługa (bez WZ)' : 'Zakup bezpośredni (bez WZ)'}
+            </div>
+          )}
         </div>
       </div>
 
@@ -501,8 +509,8 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
         </div>
       )}
 
-      {/* Sekcja referencji WZ z faktury (ukryta dla usług podwykonawców) */}
-      {!isSubcontractor && (
+      {/* Sekcja referencji WZ z faktury (ukryta dla faktur bezpośrednich bez WZ i usług podwykonawców) */}
+      {!skipWzMatching && (
         <div className="p-5 border-b border-slate-100 bg-slate-50/70 space-y-2">
         <div className="text-xs font-extrabold text-slate-700 uppercase tracking-wide">
           {hasExplicitWzRefs
@@ -537,8 +545,50 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
         </div>
       )}
 
-      {/* Tabela pozycji faktury i pokrycia ilościowego */}
+      {/* Tabela pozycji faktury */}
       <div className="overflow-x-auto">
+        {skipWzMatching ? (
+          <table className="w-full text-left text-xs border-collapse">
+            <thead>
+              <tr className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px] border-b border-slate-200">
+                <th className="p-3">Pozycja z Faktury</th>
+                <th className="p-3 text-right">Ilość na FV</th>
+                <th className="p-3 text-right">Cena netto</th>
+                <th className="p-3 text-right">Wartość netto</th>
+                <th className="p-3">Tryb rozliczenia</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {result.item_matches.map((item, idx) => (
+                <tr key={idx} className="hover:bg-slate-50/80 align-top">
+                  <td className="p-3 font-semibold text-slate-900 max-w-md">
+                    {item.ksef_item_name}
+                  </td>
+                  <td className="p-3 text-right font-mono font-bold text-slate-800 whitespace-nowrap">
+                    {item.ksef_quantity} {item.ksef_unit}
+                  </td>
+                  <td className="p-3 text-right font-mono text-slate-700 whitespace-nowrap">
+                    {item.ksef_price_net.toFixed(2)} zł
+                  </td>
+                  <td className="p-3 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                    {item.ksef_total_net.toFixed(2)} zł
+                  </td>
+                  <td className="p-3 whitespace-nowrap">
+                    <span
+                      className={`inline-block px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                        isSubcontractor
+                          ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                          : 'bg-sky-50 text-sky-800 border-sky-200'
+                      }`}
+                    >
+                      {isSubcontractor ? '👷 Usługa (bez WZ)' : '⚡ Bezpośrednia (bez WZ)'}
+                    </span>
+                  </td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        ) : (
         <table className="w-full text-left text-xs border-collapse">
           <thead>
             <tr className="bg-slate-100 text-slate-600 font-bold uppercase text-[10px] border-b border-slate-200">
@@ -829,6 +879,7 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
             })}
           </tbody>
         </table>
+        )}
       </div>
 
       {/* Bilans zbiorczy pozycji u dostawcy */}

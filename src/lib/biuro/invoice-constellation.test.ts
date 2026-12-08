@@ -11,7 +11,7 @@ import {
   resolveDefaultBillingMonth,
   type ConstellationDriverNoteInput,
 } from './invoice-constellation';
-import { calculateSiteBiuroCostLedger } from './site-cost-ledger';
+import { calculateSiteBiuroCostLedger, getDeliveryRemainingNet } from './site-cost-ledger';
 import type { KSeFMatchResult, ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
 
@@ -501,4 +501,50 @@ test('Orbit pagination limits page size to 10 and 2-ring geometry has zero overl
   const notePos = wzHier.positioned.find(p => p.node.id === 'note-bottom')!;
   assert.ok(invPos.y < wzHier.cy, 'Invoice should be above WZ center');
   assert.ok(notePos.y > wzHier.cy, 'Driver note should be below WZ center');
+});
+
+test('getDeliveryRemainingNet does not double-count NORMALIZED track items where billed_raw_qty is 0', () => {
+  const normPartialWz = makeDelivery({
+    reconciliation_id: 'REC-NORM-1',
+    items: [
+      {
+        lp: 1,
+        canonical_id: 'papa-m2',
+        raw: { name: 'Papa rolka', quantity: 5, unit: 'rol', unit_price_net: 100, total_net: 500 },
+        normalized: { standard_name: 'Papa m2', quantity: 50, unit: 'm2', unit_price_net: 10, total_net: 500 },
+        conversion: { multiplier: 10, formula: '1 rol = 10 m2', source: 'VENDOR_PROFILE_CACHE' },
+        billed_raw_qty: 0,
+        billed_norm_qty: 50,
+        billed_quantity: 5,
+        remaining_quantity: 0,
+        invoice_allocations: [
+          { invoice_number: 'FV/1', quantity: 50, match_track: 'NORMALIZED', allocated_at: '2026-11-20T10:00:00Z' },
+        ],
+      },
+      {
+        lp: 2,
+        canonical_id: 'lepik',
+        raw: { name: 'Lepik 10kg', quantity: 2, unit: 'szt', unit_price_net: 80, total_net: 160 },
+        normalized: { standard_name: 'Lepik 10kg', quantity: 2, unit: 'szt', unit_price_net: 80, total_net: 160 },
+        conversion: { multiplier: 1, formula: '1:1', source: 'DEFAULT_1TO1' },
+        billed_raw_qty: 0,
+        billed_norm_qty: 0,
+        billed_quantity: 0,
+        remaining_quantity: 2,
+        invoice_allocations: [],
+      },
+    ],
+    financial_summary: {
+      total_net_wz: 660,
+      total_vat_wz: 151.8,
+      total_gross_wz: 811.8,
+      ksef_matched_invoice_no: 'FV/1',
+      ksef_matched_invoice_nos: ['FV/1'],
+      billing_status: 'PARTIALLY_BILLED',
+      budget_status: 'CHARGED_TO_SITE',
+    },
+  });
+
+  // Only item 2 (2 * 80 = 160) should remain unbilled — item 1 (500) was fully billed via NORMALIZED track!
+  assert.equal(getDeliveryRemainingNet(normPartialWz), 160);
 });

@@ -136,15 +136,32 @@ export function getDeliveryRemainingNet(delivery: ReconciledDelivery): number {
 
   if (summary.billing_status === 'PARTIALLY_BILLED' || (hasAnyInvoice && summary.billing_status !== 'OPEN')) {
     const items = delivery.items || [];
-    if (items.length > 0 && items.some(it => typeof it.billed_raw_qty === 'number' || (it.invoice_allocations?.length || 0) > 0)) {
+    if (
+      items.length > 0 &&
+      items.some(
+        it =>
+          typeof it.remaining_quantity === 'number' ||
+          typeof it.billed_quantity === 'number' ||
+          typeof it.billed_raw_qty === 'number' ||
+          (it.invoice_allocations?.length || 0) > 0
+      )
+    ) {
       let remaining = 0;
       for (const it of items) {
         const rawQty = Number(it.raw?.quantity || 0);
-        const billedRaw =
-          typeof it.billed_raw_qty === 'number'
-            ? it.billed_raw_qty
-            : (it.invoice_allocations || []).reduce((acc, a) => acc + (Number(a.quantity) || 0), 0);
-        const remQty = Math.max(0, rawQty - billedRaw);
+        let remQty: number;
+        if (typeof it.remaining_quantity === 'number' && Number.isFinite(it.remaining_quantity)) {
+          // Najbardziej wiarygodne pole (uwzględnia zarówno tor RAW jak i NORMALIZED z przelicznikiem)
+          remQty = Math.max(0, it.remaining_quantity);
+        } else if (typeof it.billed_quantity === 'number' && Number.isFinite(it.billed_quantity)) {
+          remQty = Math.max(0, rawQty - it.billed_quantity);
+        } else {
+          const billedRaw =
+            typeof it.billed_raw_qty === 'number'
+              ? it.billed_raw_qty
+              : (it.invoice_allocations || []).reduce((acc, a) => acc + (Number(a.quantity) || 0), 0);
+          remQty = Math.max(0, rawQty - billedRaw);
+        }
         const unitPrice = Number(it.raw?.unit_price_net || 0);
         remaining += remQty * unitPrice;
       }

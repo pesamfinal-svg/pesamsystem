@@ -4,7 +4,7 @@
 import React from 'react';
 import type { SavedInvoiceRecord } from './BiuroInvoicesPanel';
 import InvoiceReconciliationCard from './InvoiceReconciliationCard';
-import { isDirectNoWzInvoice } from '@/lib/biuro/document-labels';
+import { isDirectNoWzInvoice, isSubcontractorInvoice } from '@/lib/biuro/document-labels';
 import type { OriginalViewerTarget } from './BiuroOriginalViewer';
 
 interface SiteOption {
@@ -119,9 +119,19 @@ export default function BiuroInvoiceModal({
                 {(invoice.total_net_ksef || 0).toFixed(2)} zł{' '}
                 <span className="text-xs font-semibold text-slate-500">netto</span>
               </div>
-              <div className="text-xs font-semibold text-emerald-700">
-                Pokryte z WZ: {(invoice.total_net_wz_matched || 0).toFixed(2)} zł
-              </div>
+              {isDirectNoWzInvoice(invoice) ? (
+                <div className="text-xs font-semibold text-sky-700">
+                  ⚡ Zakup bezpośredni (bez WZ)
+                </div>
+              ) : isSubcontractorInvoice(invoice) ? (
+                <div className="text-xs font-semibold text-indigo-700">
+                  👷 Usługa podwykonawcy (bez WZ)
+                </div>
+              ) : (
+                <div className="text-xs font-semibold text-emerald-700">
+                  Pokryte z WZ: {(invoice.total_net_wz_matched || 0).toFixed(2)} zł
+                </div>
+              )}
             </div>
             <button
               type="button"
