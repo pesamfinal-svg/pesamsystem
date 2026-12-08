@@ -6,6 +6,8 @@ import type { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types'
 import type { SavedInvoiceRecord } from './BiuroInvoicesPanel';
 import type { OriginalViewerTarget } from './BiuroOriginalViewer';
 import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
+import type { DriverNoteRecord } from './BiuroDriverNotesPanel';
+import BiuroConstellationExplorer from './BiuroConstellationExplorer';
 import {
   isDirectNoWzInvoice,
   isSubcontractorInvoice,
@@ -27,7 +29,9 @@ interface Props {
   sites: SiteOption[];
   deliveries: ReconciledDelivery[];
   invoices: SavedInvoiceRecord[];
+  driverNotes?: DriverNoteRecord[];
   siteExpenses?: SiteExpenseRecord[];
+  closedMonths?: string[];
   onOpenWz: (delivery: ReconciledDelivery) => void;
   onOpenInvoice: (invoice: SavedInvoiceRecord) => void;
   onOpenOriginal?: (target: OriginalViewerTarget) => void;
@@ -37,11 +41,14 @@ export default function BiuroSitesTreePanel({
   sites,
   deliveries,
   invoices,
+  driverNotes = [],
   siteExpenses = [],
+  closedMonths = [],
   onOpenWz,
   onOpenInvoice,
   onOpenOriginal,
 }: Props) {
+  const [viewMode, setViewMode] = useState<'MAP' | 'TREE'>('MAP');
   const [siteSearch, setSiteSearch] = useState('');
   const [selectedSiteKey, setSelectedSiteKey] = useState<string>(sites[0]?.id || 'UNASSIGNED');
   const [expandedInvoices, setExpandedInvoices] = useState<Record<string, boolean>>({});
@@ -207,7 +214,64 @@ export default function BiuroSitesTreePanel({
     : 0;
 
   return (
-    <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+    <div className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div>
+          <h2 className="text-sm font-black text-slate-900">
+            Budowy i dopasowania — {viewMode === 'MAP' ? 'Mapa Powiązań (Budowa → Grupa → Faktura → WZ)' : 'Lista drzewa'}
+          </h2>
+          <p className="text-xs text-slate-500">
+            {viewMode === 'MAP'
+              ? '1× klik na węzeł pokazuje szczegóły po prawej · 2× klik (lub „Rozwiń →”) schodzi poziom niżej'
+              : 'Klasyczny widok drzewa faktur, otwartych WZ i paragonów na budowie'}
+          </p>
+        </div>
+
+        <div
+          role="group"
+          aria-label="Tryb widoku budów"
+          className="inline-flex rounded-xl bg-slate-200/80 p-1 border border-slate-300"
+        >
+          <button
+            type="button"
+            onClick={() => setViewMode('MAP')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+              viewMode === 'MAP'
+                ? 'bg-slate-900 text-white shadow-xs'
+                : 'text-slate-700 hover:text-slate-950'
+            }`}
+          >
+            🕸️ Mapa powiązań
+          </button>
+          <button
+            type="button"
+            onClick={() => setViewMode('TREE')}
+            className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+              viewMode === 'TREE'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-700 hover:text-slate-950'
+            }`}
+          >
+            📋 Lista drzewa
+          </button>
+        </div>
+      </div>
+
+      {viewMode === 'MAP' ? (
+        <BiuroConstellationExplorer
+          sites={sites}
+          selectedSiteId={selectedSiteKey}
+          onSelectSite={setSelectedSiteKey}
+          invoices={invoices}
+          deliveries={deliveries}
+          driverNotes={driverNotes}
+          siteExpenses={siteExpenses}
+          closedMonths={closedMonths}
+          onOpenInvoiceModal={inv => onOpenInvoice(inv as SavedInvoiceRecord)}
+          onOpenWzModal={onOpenWz}
+        />
+      ) : (
+        <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
       {/* Lewa kolumna: lista budów */}
       <div className="lg:col-span-4 bg-white border border-slate-200 rounded-2xl p-4 space-y-3 h-fit">
         <div className="text-xs font-extrabold text-slate-900">Wybierz budowę</div>
@@ -674,6 +738,8 @@ export default function BiuroSitesTreePanel({
               </div>
             )}
           </div>
+        </div>
+      )}
         </div>
       )}
     </div>

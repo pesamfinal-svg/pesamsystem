@@ -2,7 +2,16 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
-import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
+import type { KSeFMatchResult, ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
+import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
+import type { DriverNoteRecord } from './BiuroDriverNotesPanel';
+import InvoiceConstellationGraph, { type ConstellationBreadcrumb } from './InvoiceConstellationGraph';
+import {
+  buildInvoiceConstellationModel,
+  buildWzConstellationModel,
+  getInvoiceUniqueKey,
+  type ConstellationDrillTarget,
+} from '@/lib/biuro/invoice-constellation';
 import {
   getInvoiceStatusMeta,
   getSiteConfidenceMeta,
@@ -21,8 +30,13 @@ export interface SavedInvoiceRecord extends KSeFMatchResult {
 interface Props {
   invoices: SavedInvoiceRecord[];
   sites: Array<{ id: string; name: string; location?: string }>;
+  deliveries?: ReconciledDelivery[];
+  driverNotes?: DriverNoteRecord[];
+  siteExpenses?: SiteExpenseRecord[];
+  closedMonths?: string[];
   onRefresh: () => void;
   onOpenInvoice: (invoice: SavedInvoiceRecord) => void;
+  onOpenWz?: (delivery: ReconciledDelivery) => void;
   onOpenOriginal?: (target: OriginalViewerTarget) => void;
   onGoToUpload?: () => void;
 }
@@ -31,11 +45,19 @@ type InvoiceSegment = 'ALL' | 'DIRECT_KSEF' | 'WITH_WZ' | 'NEEDS_CLASSIFICATION'
 
 export default function BiuroInvoicesPanel({
   invoices,
+  deliveries = [],
+  driverNotes = [],
+  siteExpenses = [],
+  closedMonths = [],
   onRefresh,
   onOpenInvoice,
+  onOpenWz,
   onOpenOriginal,
   onGoToUpload,
 }: Props) {
+  const [viewMode, setViewMode] = useState<'LIST' | 'MAP'>('LIST');
+  const [selectedMapInvoiceKey, setSelectedMapInvoiceKey] = useState<string | null>(null);
+  const [mapDrillWzId, setMapDrillWzId] = useState<string | null>(null);
   const [segment, setSegment] = useState<InvoiceSegment>('ALL');
   const [onlyNeedsDecision, setOnlyNeedsDecision] = useState(false);
   const [search, setSearch] = useState('');
@@ -70,6 +92,72 @@ export default function BiuroInvoicesPanel({
       return true;
     });
   }, [invoices, segment, onlyNeedsDecision, search]);
+
+  const selectedMapInvoice = useMemo(() => {
+    if (filtered.length === 0) return null;
+    if (selectedMapInvoiceKey) {
+      const found = filtered.find(inv => getInvoiceUniqueKey(inv) === selectedMapInvoiceKey);
+      if (found) return found;
+    }
+    return filtered[0];
+  }, [filtered, selectedMapInvoiceKey]);
+
+  const mapDrillDelivery = useMemo(() => {
+    if (!mapDrillWzId) return null;
+    return (
+      deliveries.find(d => d.reconciliation_id === mapDrillWzId) ||
+      deliveries.find(d => d.metadata.source_wz_id === mapDrillWzId) ||
+      null
+    );
+  }, [deliveries, mapDrillWzId]);
+
+  const mapModel = useMemo(() => {
+    if (mapDrillDelivery) {
+      return buildWzConstellationModel(mapDrillDelivery, {
+        invoices,
+        driverNotes,
+        siteExpenses,
+        closedMonths,
+      });
+    }
+    if (selectedMapInvoice) {
+      return buildInvoiceConstellationModel(selectedMapInvoice, {
+        deliveries,
+        driverNotes,
+        siteExpenses,
+        closedMonths,
+      });
+    }
+    return undefined;
+  }, [mapDrillDelivery, selectedMapInvoice, invoices, deliveries, driverNotes, siteExpenses, closedMonths]);
+
+  const mapBreadcrumbs = useMemo<ConstellationBreadcrumb[]>(() => {
+    if (!selectedMapInvoice) return [];
+    const base: ConstellationBreadcrumb[] = [
+      {
+        kind: 'INVOICE',
+        label: selectedMapInvoice.invoice_number,
+        onClick: () => setMapDrillWzId(null),
+      },
+    ];
+    if (mapDrillDelivery) {
+      base.push({
+        kind: 'WZ',
+        label: mapDrillDelivery.metadata.source_wz_id || mapDrillDelivery.reconciliation_id,
+        onClick: () => undefined,
+      });
+    }
+    return base;
+  }, [selectedMapInvoice, mapDrillDelivery]);
+
+  const handleMapDrillDown = (target: ConstellationDrillTarget) => {
+    if (target.level === 'WZ') {
+      setMapDrillWzId(target.reconciliationId);
+    } else if (target.level === 'INVOICE') {
+      setMapDrillWzId(null);
+      setSelectedMapInvoiceKey(target.invoiceKey);
+    }
+  };
 
   const handleMarkDirectException = async (inv: SavedInvoiceRecord, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -159,6 +247,35 @@ export default function BiuroInvoicesPanel({
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div
+            role="group"
+            aria-label="Tryb widoku faktur"
+            className="inline-flex rounded-xl bg-slate-200/80 p-0.5 border border-slate-300"
+          >
+            <button
+              type="button"
+              onClick={() => setViewMode('MAP')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                viewMode === 'MAP'
+                  ? 'bg-slate-900 text-white shadow-xs'
+                  : 'text-slate-700 hover:text-slate-950'
+              }`}
+            >
+              🕸️ Mapa powiązań
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode('LIST')}
+              className={`px-2.5 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                viewMode === 'LIST'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-700 hover:text-slate-950'
+              }`}
+            >
+              📋 Lista
+            </button>
+          </div>
+
           <button
             type="button"
             onClick={() => setOnlyNeedsDecision((v) => !v)}
@@ -198,11 +315,91 @@ export default function BiuroInvoicesPanel({
         </div>
       </div>
 
-      {/* Tabela faktur */}
+      {/* Tabela faktur lub Mapa powiązań */}
       {filtered.length === 0 ? (
         <div className="p-10 text-center text-xs text-slate-500 space-y-1">
           <div className="font-bold text-slate-700 text-sm">Brak faktur spełniających kryteria</div>
           <p>Zmień filtr lub wgraj dokument w zakładce „Wgraj dokumenty”.</p>
+        </div>
+      ) : viewMode === 'MAP' ? (
+        <div className="p-4 grid grid-cols-1 lg:grid-cols-[260px_minmax(0,1fr)] gap-4 items-start bg-slate-50/50">
+          <aside className="bg-white rounded-2xl border border-slate-200 p-2.5 space-y-1.5 max-h-[680px] overflow-y-auto">
+            <div className="px-2 py-1 text-[11px] font-black uppercase tracking-wider text-slate-500">
+              Faktury ({filtered.length})
+            </div>
+            {filtered.map(inv => {
+              const key = getInvoiceUniqueKey(inv);
+              const isSelected = selectedMapInvoice && getInvoiceUniqueKey(selectedMapInvoice) === key;
+              const isAlert = needsDecision(inv);
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  onClick={() => {
+                    setSelectedMapInvoiceKey(key);
+                    setMapDrillWzId(null);
+                  }}
+                  className={`w-full text-left p-2.5 rounded-xl border transition cursor-pointer ${
+                    isSelected
+                      ? 'bg-blue-50/80 border-blue-400 shadow-xs'
+                      : 'bg-white border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className={`font-mono text-xs font-black truncate ${isSelected ? 'text-blue-700' : 'text-slate-900'}`}>
+                      {inv.invoice_number}
+                    </span>
+                    {isAlert && (
+                      <span className="w-2 h-2 rounded-full bg-rose-500 animate-pulse shrink-0" />
+                    )}
+                  </div>
+                  <div className="text-[11px] text-slate-600 truncate mt-0.5">
+                    {inv.vendor_name || inv.vendor_nip}
+                  </div>
+                  <div className="flex items-center justify-between gap-2 mt-1 text-[10px] text-slate-500 font-mono">
+                    <span>{inv.delivery_date || inv.invoice_date}</span>
+                    <span className="font-bold text-slate-800">{(inv.total_net_ksef || 0).toFixed(2)} zł</span>
+                  </div>
+                </button>
+              );
+            })}
+          </aside>
+
+          <div className="min-w-0">
+            <InvoiceConstellationGraph
+              model={mapModel}
+              invoice={selectedMapInvoice || undefined}
+              deliveries={deliveries}
+              driverNotes={driverNotes}
+              siteExpenses={siteExpenses}
+              closedMonths={closedMonths}
+              breadcrumbs={mapBreadcrumbs}
+              onDrillDown={handleMapDrillDown}
+              onBack={mapDrillDelivery ? () => setMapDrillWzId(null) : undefined}
+              onOpenCurrentCenterModal={
+                mapDrillDelivery && onOpenWz
+                  ? () => onOpenWz(mapDrillDelivery)
+                  : selectedMapInvoice
+                  ? () => onOpenInvoice(selectedMapInvoice)
+                  : undefined
+              }
+              openCurrentCenterLabel={
+                mapDrillDelivery
+                  ? `Otwórz pełną WZ ${mapDrillDelivery.metadata.source_wz_id} →`
+                  : selectedMapInvoice
+                  ? `Otwórz pełną FV ${selectedMapInvoice.invoice_number} →`
+                  : undefined
+              }
+              onOpenInvoiceDetails={inv => onOpenInvoice(inv as SavedInvoiceRecord)}
+              onOpenWz={recId => {
+                const found =
+                  deliveries.find(d => d.reconciliation_id === recId) ||
+                  deliveries.find(d => d.metadata.source_wz_id === recId);
+                if (found && onOpenWz) onOpenWz(found);
+              }}
+              onSearchMissingWz={inv => onOpenInvoice(inv as SavedInvoiceRecord)}
+            />
+          </div>
         </div>
       ) : (
         <div className="overflow-x-auto">

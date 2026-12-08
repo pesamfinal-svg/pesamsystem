@@ -104,6 +104,7 @@ export default function BiuroPage() {
   const [savedInvoices, setSavedInvoices] = useState<SavedInvoiceRecord[]>([]);
   const [driverNotes, setDriverNotes] = useState<DriverNoteRecord[]>([]);
   const [siteExpenses, setSiteExpenses] = useState<SiteExpenseRecord[]>([]);
+  const [closedMonths, setClosedMonths] = useState<string[]>([]);
   const [ingestHistory, setIngestHistory] = useState<IngestHistoryRecord[]>([]);
   const [historySearch, setHistorySearch] = useState('');
   const [showHistory, setShowHistory] = useState(false);
@@ -268,6 +269,25 @@ export default function BiuroPage() {
           const jsonNotes = (await resNotes.json()) as { success?: boolean; data?: DriverNoteRecord[] };
           if (jsonNotes.success && Array.isArray(jsonNotes.data)) {
             setDriverNotes(jsonNotes.data);
+          }
+        } catch {
+          // ignore offline
+        }
+      })(),
+
+      // 6. Zamknięte miesiące rozliczeniowe (biuro_closed_months)
+      (async () => {
+        try {
+          const resClosed = await fetch('/api/biuro/month-closing', { cache: 'no-store' });
+          const jsonClosed = (await resClosed.json()) as {
+            success?: boolean;
+            closed_months?: Array<{ id?: string; month_key?: string }>;
+          };
+          if (jsonClosed.success && Array.isArray(jsonClosed.closed_months)) {
+            const keys = jsonClosed.closed_months
+              .map(m => m.month_key || m.id || '')
+              .filter(k => /^\d{4}-\d{2}$/.test(k));
+            setClosedMonths(Array.from(new Set(keys)));
           }
         } catch {
           // ignore offline
@@ -1806,8 +1826,13 @@ export default function BiuroPage() {
         <BiuroInvoicesPanel
           invoices={savedInvoices}
           sites={sites}
+          deliveries={savedDeliveries}
+          driverNotes={driverNotes}
+          siteExpenses={siteExpenses}
+          closedMonths={closedMonths}
           onRefresh={loadAppData}
           onOpenOriginal={(target) => setOriginalViewer(target)}
+          onOpenWz={(del) => setModalWzId(del.reconciliation_id)}
           onGoToUpload={() => {
             setActiveTab('ingest_lab');
             setIsAdvMenuOpen(false);
@@ -1833,7 +1858,9 @@ export default function BiuroPage() {
           sites={sites}
           deliveries={savedDeliveries}
           invoices={savedInvoices}
+          driverNotes={driverNotes}
           siteExpenses={siteExpenses}
+          closedMonths={closedMonths}
           onOpenWz={(del) => setModalWzId(del.reconciliation_id)}
           onOpenInvoice={(inv) => {
             setModalReturnWzId(null);
