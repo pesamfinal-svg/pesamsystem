@@ -157,7 +157,10 @@ export default function PlacMeldunekPage() {
   const [ksefDraftItemText, setKsefDraftItemText] = useState('');
   const [ksefExtraNote, setKsefExtraNote] = useState('');
   const [ksefIsRepair, setKsefIsRepair] = useState(false);
-  const [ksefVoiceFollowupMissing, setKsefVoiceFollowupMissing] = useState<Array<'vendor' | 'items'>>([]);
+  const [ksefRepairItemNames, setKsefRepairItemNames] = useState<string[]>([]);
+  const [ksefRepairAssetId, setKsefRepairAssetId] = useState<string | null>(null);
+  const [ksefRepairAssetLabel, setKsefRepairAssetLabel] = useState<string | null>(null);
+  const [ksefRepairReason, setKsefRepairReason] = useState('');
   const [editSuccessToast, setEditSuccessToast] = useState<string | null>(null);
 
   // Nagrywanie audio (wyłącznie opcjonalny opis do zdjęcia lub dyktowanie numeru WZ)
@@ -324,6 +327,15 @@ export default function PlacMeldunekPage() {
       if (typeof item.is_repair_expense === 'boolean') {
         noteFd.append('is_repair_expense', String(item.is_repair_expense));
       }
+      if (item.repair_item_names && item.repair_item_names.length > 0) {
+        noteFd.append('repair_item_names', JSON.stringify(item.repair_item_names));
+      }
+      if (item.repair_asset_id) {
+        noteFd.append('repair_asset_id', item.repair_asset_id);
+      }
+      if (item.repair_asset_label) {
+        noteFd.append('repair_asset_label', item.repair_asset_label);
+      }
       if (item.driver_note_comment) {
         noteFd.append('purpose_note', item.driver_note_comment);
       }
@@ -430,6 +442,10 @@ export default function PlacMeldunekPage() {
     setKsefDraftItemText('');
     setKsefExtraNote('');
     setKsefIsRepair(false);
+    setKsefRepairItemNames([]);
+    setKsefRepairAssetId(null);
+    setKsefRepairAssetLabel(null);
+    setKsefRepairReason('');
     setSubmittedSummary(null);
     setErrorMsg(null);
     setOfflineFallbackReady(null);
@@ -528,7 +544,9 @@ export default function PlacMeldunekPage() {
             extraNote: ksefExtraNote,
           })
         : '',
-      driver_note_comment: isKsefNoPaper ? ksefExtraNote.trim() : driverNoteComment.trim(),
+      driver_note_comment: isKsefNoPaper
+        ? [ksefRepairReason.trim(), ksefExtraNote.trim()].filter(Boolean).join(' • ')
+        : driverNoteComment.trim(),
       driver_name: driverName,
       pre_parsed_items: isKsefNoPaper ? effectiveKsefItems : undefined,
       is_repair_expense: isKsefNoPaper
@@ -536,6 +554,9 @@ export default function PlacMeldunekPage() {
           ? isRepairOverride
           : ksefIsRepair
         : undefined,
+      repair_item_names: isKsefNoPaper && ksefRepairItemNames.length > 0 ? ksefRepairItemNames : undefined,
+      repair_asset_id: isKsefNoPaper ? ksefRepairAssetId : undefined,
+      repair_asset_label: isKsefNoPaper ? ksefRepairAssetLabel : undefined,
       audio_blob: null,
       image_blobs: isKsefNoPaper ? [] : photoPages.map(p => p.file),
       status: 'PENDING_SYNC',
@@ -589,6 +610,10 @@ export default function PlacMeldunekPage() {
         extraNote: ksefExtraNote,
       });
 
+      const combinedPurposeNote = [ksefRepairReason.trim(), ksefExtraNote.trim()]
+        .filter(Boolean)
+        .join(' • ');
+
       const res = await fetchWithQuickRetry('/api/biuro/driver-note', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -604,7 +629,10 @@ export default function PlacMeldunekPage() {
           raw_text: rawText,
           skip_ai: true,
           is_repair_expense: effectiveRepair,
-          purpose_note: ksefExtraNote.trim() || undefined,
+          repair_item_names: effectiveRepair ? ksefRepairItemNames : [],
+          repair_asset_id: effectiveRepair ? ksefRepairAssetId : null,
+          repair_asset_label: effectiveRepair ? ksefRepairAssetLabel : null,
+          purpose_note: combinedPurposeNote || undefined,
         }),
       });
       const json = (await res.json()) as { success?: boolean; error?: string };
@@ -985,9 +1013,9 @@ export default function PlacMeldunekPage() {
     }
   };
 
-  // Transkrypcja wyłącznie do notatki przy zdjęciu, dyktowania numeru WZ lub faktury KSeF bez wydruku
+  // Transkrypcja wyłącznie do notatki przy zdjęciu lub dyktowania numeru WZ
   const callVoiceHelperForPhoto = async (
-    stepMode: 'DOC_NUMBER_VOICE' | 'DOC_NOTE_VOICE' | 'KSEF_NO_PAPER_VOICE',
+    stepMode: 'DOC_NUMBER_VOICE' | 'DOC_NOTE_VOICE',
     blob: Blob
   ) => {
     setIsParsingAi(true);
@@ -996,33 +1024,15 @@ export default function PlacMeldunekPage() {
       const fd = new FormData();
       fd.append('step', 'FOLLOWUP');
       fd.append('activeSites', JSON.stringify(sites));
-      fd.append(
-        'knownVendors',
-        JSON.stringify(
-          stepMode === 'KSEF_NO_PAPER_VOICE'
-            ? DEFAULT_VENDOR_TILES.map(v => v.label)
-            : ([] as string[])
-        )
-      );
+      fd.append('knownVendors', JSON.stringify([]));
       fd.append(
         'currentDraft',
-        JSON.stringify(
-          stepMode === 'KSEF_NO_PAPER_VOICE'
-            ? {
-                site_id: selectedSiteId || null,
-                site_hint: displaySiteName,
-                vendor_hint: ksefVendorHint || null,
-                purchase_mode: 'DIRECT_KSEF',
-                items: ksefItems,
-                is_repair_expense: ksefIsRepair,
-              }
-            : {
-                site_id: selectedSiteId || null,
-                site_hint: displaySiteName,
-                wz_ref: wzRef || null,
-                items: [] as ParsedItem[],
-              }
-        )
+        JSON.stringify({
+          site_id: selectedSiteId || null,
+          site_hint: displaySiteName,
+          wz_ref: wzRef || null,
+          items: [] as ParsedItem[],
+        })
       );
       fd.append('audio', blob, 'voice.webm');
 
@@ -1035,38 +1045,9 @@ export default function PlacMeldunekPage() {
         error?: string;
         wz_ref?: string;
         transcript?: string;
-        vendor_hint?: string | null;
-        items?: ParsedItem[];
-        is_repair_expense?: boolean;
-        resolved_event_date?: string | null;
       };
       if (!res.ok || !json.success) {
         throw new Error(json.error || 'Nie udało się rozpoznać nagrania.');
-      }
-
-      if (stepMode === 'KSEF_NO_PAPER_VOICE') {
-        const nextVendor = json.vendor_hint ? json.vendor_hint : ksefVendorHint;
-        const nextItemsCount =
-          ksefItems.length + (Array.isArray(json.items) ? json.items.length : 0);
-
-        if (json.vendor_hint) {
-          setKsefVendorHint(json.vendor_hint);
-        }
-        if (Array.isArray(json.items) && json.items.length > 0) {
-          setKsefItems(prev => [...prev, ...json.items!]);
-        }
-        if (typeof json.is_repair_expense === 'boolean' && json.is_repair_expense) {
-          setKsefIsRepair(true);
-        }
-        if (json.resolved_event_date && /^\d{4}-\d{2}-\d{2}$/.test(json.resolved_event_date)) {
-          setEventDate(json.resolved_event_date);
-        }
-
-        const missing: Array<'vendor' | 'items'> = [];
-        if (!nextVendor.trim()) missing.push('vendor');
-        if (nextItemsCount === 0) missing.push('items');
-        setKsefVoiceFollowupMissing(missing);
-        return;
       }
 
       if (stepMode === 'DOC_NUMBER_VOICE') {
@@ -1097,7 +1078,7 @@ export default function PlacMeldunekPage() {
   };
 
   const startRecording = async (
-    ctx: 'DOC_NUMBER_VOICE' | 'DOC_NOTE_VOICE' | 'KSEF_NO_PAPER_VOICE'
+    ctx: 'DOC_NUMBER_VOICE' | 'DOC_NOTE_VOICE'
   ) => {
     setErrorMsg(null);
     setOfflineFallbackReady(null);
@@ -1271,7 +1252,10 @@ export default function PlacMeldunekPage() {
         <InvoiceChoiceStep
           onSelectPaper={() => pushStep('PHOTO_CAPTURE')}
           onSelectKsef={() => {
-            setKsefVoiceFollowupMissing([]);
+            setKsefRepairItemNames([]);
+            setKsefRepairAssetId(null);
+            setKsefRepairAssetLabel(null);
+            setKsefRepairReason('');
             pushStep('KSEF_NO_PAPER');
           }}
         />
@@ -1332,10 +1316,13 @@ export default function PlacMeldunekPage() {
         <KsefNoPaperStep
           siteId={selectedSiteId}
           siteName={displaySiteName}
+          sites={sites}
           eventDate={eventDate}
+          onChangeEventDate={setEventDate}
           vendorHint={ksefVendorHint}
           onChangeVendorHint={setKsefVendorHint}
           items={ksefItems}
+          onSetItems={setKsefItems}
           onAddItems={newItems => setKsefItems(prev => [...prev, ...newItems])}
           onRemoveItem={idx => setKsefItems(prev => prev.filter((_, i) => i !== idx))}
           draftItemText={ksefDraftItemText}
@@ -1344,17 +1331,18 @@ export default function PlacMeldunekPage() {
           onChangeExtraNote={setKsefExtraNote}
           isRepairExpense={ksefIsRepair}
           onToggleRepairExpense={setKsefIsRepair}
-          recordingContext={recordingContext}
-          recordingSec={recordingSec}
-          isParsingAi={isParsingAi}
+          repairItemNames={ksefRepairItemNames}
+          onChangeRepairItemNames={setKsefRepairItemNames}
+          repairAssetId={ksefRepairAssetId}
+          repairAssetLabel={ksefRepairAssetLabel}
+          onChangeRepairAsset={(id, label) => {
+            setKsefRepairAssetId(id);
+            setKsefRepairAssetLabel(label);
+          }}
+          repairReason={ksefRepairReason}
+          onChangeRepairReason={setKsefRepairReason}
           submitting={submitting}
           isOnline={isOnline}
-          voiceFollowupMissing={ksefVoiceFollowupMissing}
-          onToggleRecord={() =>
-            recordingContext === 'KSEF_NO_PAPER_VOICE'
-              ? stopRecording()
-              : void startRecording('KSEF_NO_PAPER_VOICE')
-          }
           onSubmitOnline={(effectiveItems, isRepairOverride) =>
             void handleSubmitKsefNoPaper(effectiveItems, isRepairOverride)
           }

@@ -26,6 +26,9 @@ export interface PendingMeldunek {
   driver_name: string;
   pre_parsed_items?: Array<{ name: string; quantity: number | null; unit: string | null }>;
   is_repair_expense?: boolean;
+  repair_item_names?: string[];
+  repair_asset_id?: string | null;
+  repair_asset_label?: string | null;
   audio_blob?: Blob | null;
   image_blobs: Blob[];
   status: 'PENDING_SYNC' | 'SYNCING' | 'ERROR';

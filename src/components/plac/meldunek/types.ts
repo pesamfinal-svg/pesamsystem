@@ -16,6 +16,10 @@ export interface ParsedItem {
   name: string;
   quantity: number | null;
   unit: string | null;
+  suggested_repair?: boolean;
+  suggested_asset_id?: string | null;
+  suggested_asset_label?: string | null;
+  repair_reason_suggestion?: string | null;
 }
 
 export interface DriverNoteItem {

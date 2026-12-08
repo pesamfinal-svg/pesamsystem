@@ -97,6 +97,22 @@ export async function DELETE(req: Request) {
     }
 
     await adminDb.collection('driver_wz_notes').doc(id).delete();
+
+    // Usuń powiązany wydatek w site_expenses jeśli nadal oczekuje u Konserwatora
+    try {
+      const linkedExpSnap = await adminDb
+        .collection('site_expenses')
+        .where('linked_note_id', '==', id)
+        .get();
+      await Promise.all(
+        linkedExpSnap.docs
+          .filter(d => d.data()?.approval_status === 'PENDING_CONSERVATOR')
+          .map(d => d.ref.delete())
+      );
+    } catch (expErr) {
+      console.warn('[driver-note DELETE] Błąd usuwania powiązanego site_expenses:', expErr);
+    }
+
     return NextResponse.json({ success: true, message: `Usunięto meldunek (${id}).` });
   } catch (err: any) {
     return NextResponse.json(
@@ -118,6 +134,9 @@ export async function PATCH(req: Request) {
       raw_text?: string;
       purpose_note?: string | null;
       is_repair_expense?: boolean;
+      repair_item_names?: string[];
+      repair_asset_id?: string | null;
+      repair_asset_label?: string | null;
     };
 
     const id = String(body.id || '').trim();
@@ -186,6 +205,23 @@ export async function PATCH(req: Request) {
       typeof body.is_repair_expense === 'boolean'
         ? body.is_repair_expense
         : Boolean(existing.is_repair_expense);
+    const nextRepairItemNames: string[] = Array.isArray(body.repair_item_names)
+      ? body.repair_item_names.map(s => String(s || '').trim()).filter(Boolean)
+      : Array.isArray(existing.repair_item_names)
+        ? existing.repair_item_names.map((s: unknown) => String(s || '').trim()).filter(Boolean)
+        : [];
+    const nextRepairAssetId =
+      body.repair_asset_id !== undefined
+        ? body.repair_asset_id
+          ? String(body.repair_asset_id).trim()
+          : null
+        : existing.repair_asset_id || null;
+    const nextRepairAssetLabel =
+      body.repair_asset_label !== undefined
+        ? body.repair_asset_label
+          ? String(body.repair_asset_label).trim()
+          : null
+        : existing.repair_asset_label || null;
 
     const purchaseMode = existing.purchase_mode === 'DIRECT_KSEF' ? 'DIRECT_KSEF' : 'WZ_DELIVERY';
     let nextRawText = body.raw_text !== undefined ? String(body.raw_text).trim() : String(existing.raw_text || '');
@@ -230,6 +266,9 @@ export async function PATCH(req: Request) {
       raw_text: nextRawText,
       purpose_note: nextPurposeNote,
       is_repair_expense: nextIsRepair,
+      repair_item_names: nextRepairItemNames,
+      repair_asset_id: nextRepairAssetId,
+      repair_asset_label: nextRepairAssetLabel,
       dedup_hash: dedupHash,
       ...(noteEmbedding ? { note_embedding: noteEmbedding } : {}),
       updated_at_iso: nowIso,
@@ -239,13 +278,29 @@ export async function PATCH(req: Request) {
     try {
       const linkedExpSnap = await adminDb
         .collection('site_expenses')
-        .where('linkedNoteId', '==', id)
+        .where('linked_note_id', '==', id)
         .get();
 
+      const selectedRepairSet = new Set(nextRepairItemNames.map(s => s.toLowerCase()));
+      const repairOnlyItems =
+        selectedRepairSet.size > 0
+          ? nextItems.filter(i => selectedRepairSet.has(i.name.toLowerCase()))
+          : nextItems;
+      const effectiveRepairItems =
+        repairOnlyItems.length > 0
+          ? repairOnlyItems
+          : nextRepairItemNames.map(name => ({ name, quantity: null, unit: null }));
+
       const titleFromItems =
-        nextItems.length > 0
-          ? nextItems.slice(0, 2).map(i => i.name).join(', ')
+        effectiveRepairItems.length > 0
+          ? effectiveRepairItems.slice(0, 2).map(i => i.name).join(', ')
           : nextPurposeNote || 'Zakup naprawczy (zgłoszenie kierowcy)';
+
+      const repairItemsPreview = effectiveRepairItems.map(i => ({
+        name: i.name,
+        ...(i.quantity !== null && i.quantity !== undefined ? { quantity: i.quantity } : {}),
+        ...(i.unit ? { unit: i.unit } : {}),
+      }));
 
       if (!linkedExpSnap.empty) {
         await Promise.all(
@@ -258,14 +313,13 @@ export async function PATCH(req: Request) {
               date: nextEventDate,
               siteId: nextSiteId || nextSiteHint || expData.siteId || 'UNASSIGNED',
               siteName: nextSiteHint || nextSiteId || expData.siteName || 'Budowa',
-              vendorName: nextVendorHint,
+              vendor_name: nextVendorHint,
               notes: nextPurposeNote || nextRawText,
               title: titleFromItems,
-              itemsPreview: nextItems.map(i => ({
-                name: i.name,
-                quantity: i.quantity ?? undefined,
-                unit: i.unit ?? undefined,
-              })),
+              items_preview: repairItemsPreview,
+              repair_item_names: nextRepairItemNames,
+              repair_asset_id: nextRepairAssetId,
+              repair_asset_label: nextRepairAssetLabel,
               updatedAt: nowIso,
             });
           })
@@ -286,11 +340,10 @@ export async function PATCH(req: Request) {
           linkedDocNo: existing.wz_ref ? String(existing.wz_ref).toUpperCase() : null,
           linkedNoteId: id,
           vendorName: nextVendorHint,
-          itemsPreview: nextItems.map(i => ({
-            name: i.name,
-            quantity: i.quantity ?? undefined,
-            unit: i.unit ?? undefined,
-          })),
+          itemsPreview: repairItemsPreview,
+          repairItemNames: nextRepairItemNames,
+          repairAssetId: nextRepairAssetId,
+          repairAssetLabel: nextRepairAssetLabel,
           reportedByName: driverName,
         });
       }
@@ -338,6 +391,9 @@ export async function POST(req: Request) {
     let skipAi = false;
     let explicitIsRepairExpense: boolean | null = null;
     let explicitPurposeNote: string | null = null;
+    let explicitRepairItemNames: string[] = [];
+    let explicitRepairAssetId: string | null = null;
+    let explicitRepairAssetLabel: string | null = null;
     let audioBuffer: Buffer | null = null;
     let audioMime = 'audio/webm';
 
@@ -368,6 +424,22 @@ export async function POST(req: Request) {
       if (repairFlag === 'true') explicitIsRepairExpense = true;
       else if (repairFlag === 'false') explicitIsRepairExpense = false;
       explicitPurposeNote = ((formData.get('purpose_note') as string) || '').trim() || null;
+      const repairItemsRaw = formData.get('repair_item_names') as string | null;
+      if (repairItemsRaw) {
+        try {
+          const parsed = JSON.parse(repairItemsRaw);
+          if (Array.isArray(parsed)) {
+            explicitRepairItemNames = parsed.map(s => String(s || '').trim()).filter(Boolean);
+          }
+        } catch {
+          explicitRepairItemNames = repairItemsRaw
+            .split(',')
+            .map(s => s.trim())
+            .filter(Boolean);
+        }
+      }
+      explicitRepairAssetId = ((formData.get('repair_asset_id') as string) || '').trim() || null;
+      explicitRepairAssetLabel = ((formData.get('repair_asset_label') as string) || '').trim() || null;
 
       const audioFile = formData.get('audio') as File | null;
       if (audioFile && audioFile.size > 0) {
@@ -394,6 +466,13 @@ export async function POST(req: Request) {
         explicitIsRepairExpense = body.is_repair_expense;
       }
       if (body.purpose_note) explicitPurposeNote = String(body.purpose_note).trim() || null;
+      if (Array.isArray(body.repair_item_names)) {
+        explicitRepairItemNames = body.repair_item_names
+          .map((s: unknown) => String(s || '').trim())
+          .filter(Boolean);
+      }
+      if (body.repair_asset_id) explicitRepairAssetId = String(body.repair_asset_id).trim() || null;
+      if (body.repair_asset_label) explicitRepairAssetLabel = String(body.repair_asset_label).trim() || null;
     }
 
     if (!rawText && !audioBuffer && !(preParsedItems && preParsedItems.length > 0)) {
@@ -577,6 +656,9 @@ Wyciągnij dokładnie:
       site_id: siteId || null,
       purpose_note: explicitPurposeNote || null,
       is_repair_expense: explicitIsRepairExpense ?? false,
+      ...(explicitRepairItemNames.length > 0 ? { repair_item_names: explicitRepairItemNames } : {}),
+      ...(explicitRepairAssetId ? { repair_asset_id: explicitRepairAssetId } : {}),
+      ...(explicitRepairAssetLabel ? { repair_asset_label: explicitRepairAssetLabel } : {}),
       source: audioBuffer ? 'VOICE_AUDIO' : preParsedItems ? 'WIZARD_PARSED' : 'MANUAL_TEXT',
       event_date: eventDate,
       matched_document_no: null,
@@ -593,9 +675,19 @@ Wyciągnij dokładnie:
           : await detectRepairIntentFromNote(finalText);
 
       if (repairEval.is_repair_expense && (siteId || siteHint)) {
+        const selectedRepairSet = new Set(explicitRepairItemNames.map(s => s.toLowerCase()));
+        const repairOnlyItems =
+          selectedRepairSet.size > 0
+            ? parsedItems.filter(i => selectedRepairSet.has(i.name.toLowerCase()))
+            : parsedItems;
+        const effectiveRepairItems =
+          repairOnlyItems.length > 0
+            ? repairOnlyItems
+            : explicitRepairItemNames.map(name => ({ name, quantity: null, unit: null }));
+
         const titleFromItems =
-          parsedItems.length > 0
-            ? parsedItems.slice(0, 2).map(i => i.name).join(', ')
+          effectiveRepairItems.length > 0
+            ? effectiveRepairItems.slice(0, 2).map(i => i.name).join(', ')
             : repairEval.purpose_note || 'Zakup naprawczy (zgłoszenie kierowcy)';
 
         await createPendingSiteExpense({
@@ -613,11 +705,14 @@ Wyciągnij dokładnie:
           linkedDocNo: wzRef ? wzRef.toUpperCase() : null,
           linkedNoteId: docRef.id,
           vendorName: vendorHint,
-          itemsPreview: parsedItems.map(i => ({
+          itemsPreview: effectiveRepairItems.map(i => ({
             name: i.name,
             quantity: i.quantity ?? undefined,
             unit: i.unit ?? undefined,
           })),
+          repairItemNames: explicitRepairItemNames,
+          repairAssetId: explicitRepairAssetId,
+          repairAssetLabel: explicitRepairAssetLabel,
           reportedByName: driverName || 'Kierowca',
         });
       }

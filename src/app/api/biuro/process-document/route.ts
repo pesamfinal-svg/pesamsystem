@@ -616,6 +616,12 @@ async function processCanonicalDocument(
           linkedNoteIds: matchedNoteIdsForExpenses,
           amount: invoiceReconciliation.total_net_ksef,
           invoiceNo: invoiceNumber,
+          invoiceItems: (invoiceReconciliation.item_matches || []).map(m => ({
+            ksef_item_name: m.ksef_item_name,
+            ksef_total_net: m.ksef_total_net,
+            ksef_quantity: m.ksef_quantity,
+            ksef_unit: m.ksef_unit,
+          })),
         }).catch(() => { });
       }
 

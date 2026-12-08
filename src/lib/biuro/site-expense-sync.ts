@@ -10,6 +10,10 @@ import type { SiteExpenseSourceFile, SiteExpenseSourceType } from '@/types/biuro
 import { getTodayWarsaw } from '@/lib/biuro/date-utils';
 import { parsePolishCurrencyAmount } from '@/lib/biuro/site-cost-ledger';
 import { recordBlackboxEvent } from '@/lib/biuro/blackbox-ledger';
+import {
+  computeRepairItemsAmountFromInvoice,
+  type InvoiceItemForRepairMatch,
+} from '@/lib/biuro/repair-amount-matcher';
 
 export { parsePolishCurrencyAmount };
 
@@ -105,6 +109,9 @@ export interface CreatePendingSiteExpenseParams {
   postCloseAdjustment?: boolean;
   sourceFile?: SiteExpenseSourceFile | null;
   itemsPreview?: Array<{ name: string; quantity?: number; unit?: string; total_net?: number | null }>;
+  repairItemNames?: string[];
+  repairAssetId?: string | null;
+  repairAssetLabel?: string | null;
   reportedByName?: string;
   reportedByUid?: string;
 }
@@ -149,6 +156,11 @@ export async function createPendingSiteExpense(params: CreatePendingSiteExpenseP
     ...(params.imageHash ? { image_hash: params.imageHash } : {}),
     ...(params.vehicleId ? { vehicle_id: params.vehicleId } : {}),
     ...(params.vehicleLabel ? { vehicle_label: params.vehicleLabel } : {}),
+    ...(params.repairItemNames && params.repairItemNames.length > 0
+      ? { repair_item_names: params.repairItemNames }
+      : {}),
+    ...(params.repairAssetId ? { repair_asset_id: params.repairAssetId } : {}),
+    ...(params.repairAssetLabel ? { repair_asset_label: params.repairAssetLabel } : {}),
     ...(params.receiptAlert ? { receipt_alert: params.receiptAlert } : {}),
     ...(params.postCloseAdjustment ? { post_close_adjustment: true } : {}),
     source_file: params.sourceFile ?? null,
@@ -188,12 +200,28 @@ export async function syncLinkedSiteExpensesAmount(opts: {
   amountByDocId?: Record<string, number>;
   amountByDocNo?: Record<string, number>;
   invoiceNo?: string;
+  invoiceItems?: InvoiceItemForRepairMatch[];
 }): Promise<number> {
-  const { linkedDocIds = [], linkedDocNos = [], linkedNoteIds = [], amount, amountByDocId, amountByDocNo } = opts;
+  const {
+    linkedDocIds = [],
+    linkedDocNos = [],
+    linkedNoteIds = [],
+    amount,
+    amountByDocId,
+    amountByDocNo,
+    invoiceItems = [],
+  } = opts;
   if (!Number.isFinite(amount) || amount <= 0) return 0;
 
   const roundedFallbackAmount = Math.round(amount * 100) / 100;
-  const matchedRefs = new Map<string, { ref: FirebaseFirestore.DocumentReference; targetAmount: number }>();
+  const matchedRefs = new Map<
+    string,
+    {
+      ref: FirebaseFirestore.DocumentReference;
+      targetAmount: number;
+      amountNeedsConfirmation?: boolean;
+    }
+  >();
 
   const collect = async (field: 'linked_doc_id' | 'linked_doc_no' | 'linked_note_id', values: string[]) => {
     const cleanValues = Array.from(new Set(values.map(v => v?.trim()).filter(Boolean)));
@@ -207,10 +235,28 @@ export async function syncLinkedSiteExpensesAmount(opts: {
               (data.linked_doc_id && amountByDocId?.[data.linked_doc_id]) ||
               (data.linked_doc_no && amountByDocNo?.[data.linked_doc_no]) ||
               roundedFallbackAmount;
-            matchedRefs.set(doc.id, {
-              ref: doc.ref,
-              targetAmount: Math.round(perDocAmount * 100) / 100,
-            });
+
+            const repairItemNames = Array.isArray(data.repair_item_names)
+              ? data.repair_item_names.map((s: unknown) => String(s || '').trim()).filter(Boolean)
+              : [];
+
+            if (repairItemNames.length > 0) {
+              const matchRes = computeRepairItemsAmountFromInvoice({
+                repairItemNames,
+                invoiceItems,
+                fallbackTotalAmount: perDocAmount,
+              });
+              matchedRefs.set(doc.id, {
+                ref: doc.ref,
+                targetAmount: matchRes.amount,
+                amountNeedsConfirmation: matchRes.amountNeedsConfirmation,
+              });
+            } else {
+              matchedRefs.set(doc.id, {
+                ref: doc.ref,
+                targetAmount: Math.round(perDocAmount * 100) / 100,
+              });
+            }
           }
         }
       } catch {
@@ -226,11 +272,14 @@ export async function syncLinkedSiteExpensesAmount(opts: {
   ]);
 
   let updated = 0;
-  for (const { ref, targetAmount } of matchedRefs.values()) {
+  for (const { ref, targetAmount, amountNeedsConfirmation } of matchedRefs.values()) {
     await ref.update({
       amount: targetAmount,
       awaiting_amount: false,
       amount_synced_at: new Date().toISOString(),
+      ...(typeof amountNeedsConfirmation === 'boolean'
+        ? { amount_needs_confirmation: amountNeedsConfirmation }
+        : {}),
       ...(opts.invoiceNo ? { amount_synced_from_invoice: opts.invoiceNo } : {}),
     });
     updated++;

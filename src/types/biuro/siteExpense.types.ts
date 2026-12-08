@@ -34,6 +34,10 @@ export interface SiteExpenseRecord {
   linked_doc_no?: string | null;
   linked_note_id?: string | null;
   vendor_name?: string | null;
+  repair_item_names?: string[];
+  repair_asset_id?: string | null;
+  repair_asset_label?: string | null;
+  amount_needs_confirmation?: boolean;
   source_file?: SiteExpenseSourceFile | null;
   items_preview?: Array<{
     name: string;
