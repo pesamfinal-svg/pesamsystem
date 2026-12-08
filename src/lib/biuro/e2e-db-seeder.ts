@@ -7,7 +7,8 @@
 // calculateSiteBiuroCostLedger, buildOrderComplianceReport) i zapisuje wynik w Firestore
 // pod flagą `is_e2e_test_seed: true` (możliwe bezpieczne usunięcie 1 kliknięciem).
 
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 import { adminDb } from '@/lib/firebase/admin';
 import { getPreviousYearMonth, getTodayWarsaw, getYearMonth } from '@/lib/biuro/date-utils';
@@ -19,6 +20,8 @@ import {
   type DriverNoteCandidate,
   type KSeFInvoiceInput,
 } from '@/lib/biuro/normalization/ksef-reconciler';
+import { runAutonomousInvoiceArbiter } from '@/lib/biuro/normalization/invoice-arbiter.agent';
+import { buildInvoiceDocId } from '@/lib/biuro/normalization/invoice-id';
 import {
   applyInvoiceAllocationsToDeliveries,
   resolveInvoiceSiteForAllocation,
@@ -99,11 +102,7 @@ interface AiGeneratedThemeContent {
   s10PhoneItem: string;
 }
 
-const ai = new GoogleGenAI({
-  vertexai: true,
-  project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-  location: 'global',
-});
+const ai = getVertexAiClient();
 
 async function generateRealisticAiContent(customPrompt?: string): Promise<AiGeneratedThemeContent | null> {
   try {
@@ -139,87 +138,94 @@ ${realItems.length > 0 ? `\nPrzykładowy styl prawdziwych pozycji z bazy PESAM:\
 ${realNotes.length > 0 ? `\nPrzykładowy styl prawdziwych meldunków kierowców:\n- ${realNotes.join('\n- ')}` : ''}
 ${customPrompt?.trim() ? `\nDodatkowe wytyczne użytkownika:\n${customPrompt.trim()}` : ''}`;
 
-    const res = await generateContentWithRetry(ai, {
-      model: 'gemini-2.5-flash',
-      contents: prompt,
-      config: {
-        temperature: 0.9,
-        responseMimeType: 'application/json',
-        responseSchema: {
-          type: Type.OBJECT,
-          properties: {
-            themeSummary: { type: Type.STRING },
-            s1Vendor: { type: Type.STRING },
-            s1Item1Wz: { type: Type.STRING },
-            s1Item1Fv: { type: Type.STRING },
-            s1Item2Wz: { type: Type.STRING },
-            s1Item2Fv: { type: Type.STRING },
-            s1DriverNoteText: { type: Type.STRING },
-            s2Vendor: { type: Type.STRING },
-            s2ItemWz: { type: Type.STRING },
-            s2ItemFv: { type: Type.STRING },
-            s2SideItem: { type: Type.STRING },
-            s3Vendor: { type: Type.STRING },
-            s3ItemWz: { type: Type.STRING },
-            s3ItemFv: { type: Type.STRING },
-            s4Item1: { type: Type.STRING },
-            s4Item2: { type: Type.STRING },
-            s4RepairItem: { type: Type.STRING },
-            s4RepairAsset: { type: Type.STRING },
-            s4DriverNoteText: { type: Type.STRING },
-            s5Vendor: { type: Type.STRING },
-            s5Item: { type: Type.STRING },
-            s6Vendor: { type: Type.STRING },
-            s6Item: { type: Type.STRING },
-            s7Vendor: { type: Type.STRING },
-            s7Item: { type: Type.STRING },
-            s8Vendor: { type: Type.STRING },
-            s8ServiceName: { type: Type.STRING },
-            s9ReceiptApprovedTitle: { type: Type.STRING },
-            s9ReceiptPendingTitle: { type: Type.STRING },
-            s10PhoneItem: { type: Type.STRING },
+    const res = await generateContentWithRetry(
+      ai,
+      {
+        model: AI_MODELS.VISION_PRIMARY,
+        contents: prompt,
+        config: {
+          temperature: 0.9,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              themeSummary: { type: Type.STRING },
+              s1Vendor: { type: Type.STRING },
+              s1Item1Wz: { type: Type.STRING },
+              s1Item1Fv: { type: Type.STRING },
+              s1Item2Wz: { type: Type.STRING },
+              s1Item2Fv: { type: Type.STRING },
+              s1DriverNoteText: { type: Type.STRING },
+              s2Vendor: { type: Type.STRING },
+              s2ItemWz: { type: Type.STRING },
+              s2ItemFv: { type: Type.STRING },
+              s2SideItem: { type: Type.STRING },
+              s3Vendor: { type: Type.STRING },
+              s3ItemWz: { type: Type.STRING },
+              s3ItemFv: { type: Type.STRING },
+              s4Item1: { type: Type.STRING },
+              s4Item2: { type: Type.STRING },
+              s4RepairItem: { type: Type.STRING },
+              s4RepairAsset: { type: Type.STRING },
+              s4DriverNoteText: { type: Type.STRING },
+              s5Vendor: { type: Type.STRING },
+              s5Item: { type: Type.STRING },
+              s6Vendor: { type: Type.STRING },
+              s6Item: { type: Type.STRING },
+              s7Vendor: { type: Type.STRING },
+              s7Item: { type: Type.STRING },
+              s8Vendor: { type: Type.STRING },
+              s8ServiceName: { type: Type.STRING },
+              s9ReceiptApprovedTitle: { type: Type.STRING },
+              s9ReceiptPendingTitle: { type: Type.STRING },
+              s10PhoneItem: { type: Type.STRING },
+            },
+            required: [
+              'themeSummary',
+              's1Vendor',
+              's1Item1Wz',
+              's1Item1Fv',
+              's1Item2Wz',
+              's1Item2Fv',
+              's1DriverNoteText',
+              's2Vendor',
+              's2ItemWz',
+              's2ItemFv',
+              's2SideItem',
+              's3Vendor',
+              's3ItemWz',
+              's3ItemFv',
+              's4Item1',
+              's4Item2',
+              's4RepairItem',
+              's4RepairAsset',
+              's4DriverNoteText',
+              's5Vendor',
+              's5Item',
+              's6Vendor',
+              's6Item',
+              's7Vendor',
+              's7Item',
+              's8Vendor',
+              's8ServiceName',
+              's9ReceiptApprovedTitle',
+              's9ReceiptPendingTitle',
+              's10PhoneItem',
+            ],
           },
-          required: [
-            'themeSummary',
-            's1Vendor',
-            's1Item1Wz',
-            's1Item1Fv',
-            's1Item2Wz',
-            's1Item2Fv',
-            's1DriverNoteText',
-            's2Vendor',
-            's2ItemWz',
-            's2ItemFv',
-            's2SideItem',
-            's3Vendor',
-            's3ItemWz',
-            's3ItemFv',
-            's4Item1',
-            's4Item2',
-            's4RepairItem',
-            's4RepairAsset',
-            's4DriverNoteText',
-            's5Vendor',
-            's5Item',
-            's6Vendor',
-            's6Item',
-            's7Vendor',
-            's7Item',
-            's8Vendor',
-            's8ServiceName',
-            's9ReceiptApprovedTitle',
-            's9ReceiptPendingTitle',
-            's10PhoneItem',
-          ],
         },
       },
-    });
+      {
+        label: 'E2eSeederTheme',
+        fallbackModels: [AI_MODELS.VISION_FALLBACK],
+      }
+    );
 
     const text = res.text?.trim();
     if (!text) return null;
     return JSON.parse(text) as AiGeneratedThemeContent;
   } catch (err) {
-    console.warn('[e2e-db-seeder] Fallback do pakietu deterministycznego (błąd Gemini 2.5 Flash):', err);
+    console.warn('[e2e-db-seeder] Fallback do pakietu deterministycznego (błąd Gemini):', err);
     return null;
   }
 }
@@ -404,15 +410,37 @@ export async function runE2eSeedAndVerify(
     {
       id: 'e2e_note_unmatched_waiting',
       driver_name: 'Marek Nowak',
-      event_date: `${monthKey}-25`,
-      created_at_iso: `${monthKey}-25T14:00:00Z`,
+      event_date: `${monthKey}-08`,
+      created_at_iso: `${monthKey}-08T14:00:00Z`,
       site_id: siteAlfa.id,
       site_hint: siteAlfa.name,
       vendor_hint: 'Sklep Metalowy Śrubex',
+      vendor_nip_hint: '8729904404',
       purchase_mode: 'DIRECT_KSEF',
       wz_ref: 'DIRECT_KSEF',
       raw_text: 'Kupiłem tarcze do cięcia betonu 230mm, faktura poszła na KSeF (jeszcze nie przyszła z KSeF)',
       items: [{ name: 'Tarcza diamentowa 230mm', quantity: 3, unit: 'szt' }],
+      matched_document_no: null,
+      is_e2e_test_seed: true,
+      test_seed_batch_id: batchId,
+    },
+    {
+      id: 'e2e_note_wz_1401',
+      driver_name: 'Jan Kowalski',
+      event_date: `${monthKey}-18`,
+      created_at_iso: `${monthKey}-18T08:40:00Z`,
+      site_id: siteBeta.id,
+      site_hint: siteBeta.name,
+      vendor_hint: 'Sanit-Instal Test Sp. z o.o.',
+      vendor_nip_hint: '8720014141',
+      purchase_mode: 'WZ_DELIVERY',
+      wz_ref: 'WZ/E2E/1401',
+      declared_line_count: 2,
+      raw_text: 'Odebrałem rury kanalizacyjne PVC 110 (15 szt) i kolana 110 (10 szt) z Sanit-Instal na Beta Tuchów, WZ/E2E/1401',
+      items: [
+        { name: 'Rura kanalizacyjna PVC fi 110 2m', quantity: 15, unit: 'szt' },
+        { name: 'Kolano kanalizacyjne PVC fi 110', quantity: 10, unit: 'szt' },
+      ],
       matched_document_no: null,
       is_e2e_test_seed: true,
       test_seed_batch_id: batchId,
@@ -500,10 +528,10 @@ export async function runE2eSeedAndVerify(
       driver_audit: bestNote
         ? bestNote.verification
         : {
-            verification_method: params.driverName ? 'DRIVER_APP_PHOTO_CONFIRMED' : 'NONE',
-            is_physically_confirmed: Boolean(params.driverName),
-            driver_name: params.driverName,
-          },
+          verification_method: params.driverName ? 'DRIVER_APP_PHOTO_CONFIRMED' : 'NONE',
+          is_physically_confirmed: Boolean(params.driverName),
+          driver_name: params.driverName,
+        },
       items: params.items.map((it, idx) => {
         const mult = it.multiplier ?? 1;
         const normQty = it.normQty ?? Math.round(it.qty * mult * 1000) / 1000;
@@ -668,6 +696,65 @@ export async function runE2eSeedAndVerify(
       driverName: 'Kierowca Telefon',
       items: [{ name: c.s10PhoneItem, qty: 25, unit: 'opak', price: 50 }], // 1250 zł
     }),
+    // S11: „Ogrodnik” — 2 pozycje kotwiczące + 2 pace o różnych cenach (15 zł i 17 zł) bez kodów EAN
+    buildSeededWz({
+      recId: 'REC_E2E_1101_OGRODNIK',
+      wzNo: 'WZ/E2E/1101',
+      date: `${monthKey}-17`,
+      vendorNip: '8720011111',
+      vendorName: 'PHU Ogrodnik Test Sp. j.',
+      rawSiteHint: 'Beta Dom Kultury Tuchów',
+      driverName: 'Tomasz Zieliński',
+      items: [
+        { name: 'Zaprawa murarska M10 25kg', qty: 10, unit: 'szt', price: 20 }, // 200 zł
+        { name: 'Grunt uniwersalny głęboki 5L', qty: 4, unit: 'szt', price: 50 }, // 200 zł
+        { name: 'Paca pcv do zacierania', qty: 1, unit: 'szt', price: 15 }, // 15 zł
+        { name: 'Paca pcv do zacierania', qty: 1, unit: 'szt', price: 17 }, // 17 zł
+      ],
+    }),
+    // S12: Twarda zasada „Ani grosza drożej” (WZ 240,00 zł vs FV 240,01 zł = +0,01 zł)
+    buildSeededWz({
+      recId: 'REC_E2E_1201_GROSZ',
+      wzNo: 'WZ/E2E/1201',
+      date: `${monthKey}-17`,
+      vendorNip: '8720012121',
+      vendorName: 'Elektro-Hurt Test Sp. z o.o.',
+      rawSiteHint: 'Beta Dom Kultury Tuchów',
+      driverName: 'Jan Kowalski',
+      items: [
+        { name: 'Przewód instalacyjny YDYp 3x2.5 750V', qty: 5, unit: 'szt', price: 240 }, // 1200 zł
+      ],
+    }),
+    // S13: Anomalia rabatowa -75% na pojedynczej pozycji (pomylone opakowanie / sztuka)
+    buildSeededWz({
+      recId: 'REC_E2E_1301_ANOMALIA',
+      wzNo: 'WZ/E2E/1301',
+      date: `${monthKey}-18`,
+      vendorNip: '8720013131',
+      vendorName: 'Technik-Mix Test Sp. z o.o.',
+      rawSiteHint: 'Beta Dom Kultury Tuchów',
+      driverName: 'Jan Kowalski',
+      items: [
+        { name: 'Kołek rozporowy 8x80 op.100', qty: 4, unit: 'opak', price: 40 }, // 160 zł
+        { name: 'Piana montażowa PU 750ml', qty: 10, unit: 'szt', price: 25 }, // 250 zł
+        { name: 'Czyścik do piany PU 500ml', qty: 4, unit: 'szt', price: 20 }, // 80 zł
+        { name: 'Wkręty ciesielskie talerzowe 8x140', qty: 2, unit: 'opak', price: 100 }, // 200 zł
+      ],
+    }),
+    // S14: Otwarta WZ na Budowie Beta czekająca na fakturę KSeF BEZ nazwy budowy w opisie (do kliknięcia przez Monikę!)
+    buildSeededWz({
+      recId: 'REC_E2E_1401_MONIKA_BETA',
+      wzNo: 'WZ/E2E/1401',
+      date: `${monthKey}-18`,
+      vendorNip: '8720014141',
+      vendorName: 'Sanit-Instal Test Sp. z o.o.',
+      rawSiteHint: 'Beta Dom Kultury Tuchów',
+      driverName: 'Jan Kowalski',
+      items: [
+        { name: 'Rura kanalizacyjna PVC fi 110 2m', qty: 15, unit: 'szt', price: 32 }, // 480 zł
+        { name: 'Kolano kanalizacyjne PVC fi 110', qty: 10, unit: 'szt', price: 9.5 }, // 95 zł
+      ],
+    }),
   ];
 
   await Promise.all(
@@ -749,12 +836,13 @@ export async function runE2eSeedAndVerify(
     expensesToSeed.map(e => adminDb.collection('site_expenses').doc(e.id).set(e))
   );
 
-  // ── 6. Faktury przepuszczane przez PRAWDZIWY `KSeFReconciler` + zapis alokacji na WZ ──
+  // ── 6. Faktury przepuszczane przez PRAWDZIWY `KSeFReconciler` + `runAutonomousInvoiceArbiter` + zapis alokacji na WZ ──
   const processSeededInvoice = async (params: {
-    docId: string;
+    docId?: string;
     input: Omit<KSeFInvoiceInput, 'site_match_status' | 'site_candidate_ids'>;
     isSubcontractor?: boolean;
   }): Promise<KSeFMatchResult & { id: string }> => {
+    const effectiveDocId = buildInvoiceDocId(params.input.vendor_nip, params.input.invoice_number);
     const siteRes = matchSiteFromHint(params.input.target_site_hint, allSites, siteAliases);
 
     if (params.isSubcontractor) {
@@ -774,6 +862,7 @@ export async function runE2eSeedAndVerify(
         target_site_id: siteRes.matchedSiteId,
         target_site_hint: params.input.target_site_hint || null,
         site_match_status: siteRes.status,
+        site_assignment_origin: siteRes.matchedSiteId ? 'KSEF_DESCRIPTION' : 'UNASSIGNED',
         suggested_site_id: siteRes.matchedSiteId,
         suggested_site_name: siteRes.matchedSiteName,
         site_candidates: siteRes.candidates,
@@ -797,8 +886,8 @@ export async function runE2eSeedAndVerify(
         is_e2e_test_seed: true,
         test_seed_batch_id: batchId,
       };
-      await adminDb.collection('reconciled_invoices').doc(params.docId).set(subRes);
-      return { id: params.docId, ...(subRes as unknown as KSeFMatchResult) };
+      await adminDb.collection('reconciled_invoices').doc(effectiveDocId).set(subRes);
+      return { id: effectiveDocId, ...(subRes as unknown as KSeFMatchResult) };
     }
 
     const vendorDelSnap = await adminDb
@@ -816,7 +905,7 @@ export async function runE2eSeedAndVerify(
       ...(d.data() as Omit<DriverNoteCandidate, 'id'>),
     }));
 
-    const result = KSeFReconciler.reconcileWithTier2Fallback({
+    let result = KSeFReconciler.reconcileWithTier2Fallback({
       ksefInvoice: {
         ...params.input,
         site_match_status: siteRes.status,
@@ -837,9 +926,37 @@ export async function runE2eSeedAndVerify(
       result.target_site_id = siteRes.matchedSiteId;
       result.target_site = siteRes.matchedSiteName;
     }
+
+    if (siteRes.status === 'MATCHED' && siteRes.matchedSiteId) {
+      result.site_assignment_origin = 'KSEF_DESCRIPTION';
+    } else if (result.matched_driver_note?.note_id && result.target_site_id) {
+      result.site_assignment_origin = 'DRIVER_APP';
+    } else if (result.target_site_id) {
+      result.site_assignment_origin = 'WZ_INHERITED';
+    } else {
+      result.site_assignment_origin = 'UNASSIGNED';
+    }
+
+    // Uruchom Autonomicznego Arbitra (w trybie DETERMINISTIC bez płatnego wywołania LLM -> 0 zł, ~1 ms)
+    if (
+      openDels.length > 0 &&
+      (result.overall_status === 'PARTIAL_MATCH' ||
+        result.overall_status === 'PRICE_DISCREPANCY' ||
+        result.overall_status === 'MISSING_WZ_ITEMS')
+    ) {
+      const arbiterOut = await runAutonomousInvoiceArbiter({
+        result,
+        deliveries: openDels,
+        policy: DEFAULT_BIURO_MATCHING_POLICY,
+        persistAliases: false,
+        allowLlmCall: effectiveMode === 'AI_GEMINI',
+      });
+      result = arbiterOut.updatedResult;
+    }
+
     result.manager_signature = { is_signed: false };
 
-    await adminDb.collection('reconciled_invoices').doc(params.docId).set({
+    await adminDb.collection('reconciled_invoices').doc(effectiveDocId).set({
       ...result,
       updated_at: nowIso,
       is_e2e_test_seed: true,
@@ -862,7 +979,7 @@ export async function runE2eSeedAndVerify(
         .collection('site_expenses')
         .doc('e2e_exp_repair_in_direct_fv')
         .set({ linked_doc_no: result.invoice_number }, { merge: true })
-        .catch(() => {});
+        .catch(() => { });
     }
 
     const resolvedSite = resolveInvoiceSiteForAllocation(result);
@@ -872,12 +989,11 @@ export async function runE2eSeedAndVerify(
       resolvedSite
     );
 
-    return { id: params.docId, ...result };
+    return { id: effectiveDocId, ...result };
   };
 
   // S1: FV z jawną listą WZ (880 + 900 = 1780 zł)
   const invS1 = await processSeededInvoice({
-    docId: 'E2E_FV_S1_EXPLICIT_WZ',
     input: {
       invoice_number: `FV/E2E/${monthKey}/01-WZ`,
       invoice_date: `${monthKey}-15`,
@@ -895,7 +1011,6 @@ export async function runE2eSeedAndVerify(
 
   // S2: FV agregująca bez numerów WZ (15 opak = 10 + 5 na Budowie Alfa = 1800 zł; Budowa Beta ma też 15 opak!)
   const invS2 = await processSeededInvoice({
-    docId: 'E2E_FV_S2_AGGREGATE_SITE',
     input: {
       invoice_number: `FV/E2E/${monthKey}/02-AGREG`,
       invoice_date: `${monthKey}-20`,
@@ -912,7 +1027,6 @@ export async function runE2eSeedAndVerify(
 
   // S3: FV w m2 (45 m2 po 20 zł = 900 zł) rozliczająca częściowo WZ wystawioną w rolkach (10 rol = 75 m2)
   const invS3 = await processSeededInvoice({
-    docId: 'E2E_FV_S3_DUAL_PARTIAL_WZ',
     input: {
       invoice_number: `FV/E2E/${monthKey}/03-M2`,
       invoice_date: `${monthKey}-22`,
@@ -930,7 +1044,6 @@ export async function runE2eSeedAndVerify(
   // S4: FV bezpośrednia (zakup kierowcy DIRECT_KSEF z 6. dnia miesiąca, faktura przyszła 28. dnia = +22 dni,
   //     u dostawcy mieszanego, który ma otwartą WZ z taśmą/drobną pozycją!)
   const invS4 = await processSeededInvoice({
-    docId: 'E2E_FV_S4_DIRECT_KSEF_22DAYS',
     input: {
       invoice_number: `FV/E2E/${monthKey}/04-DIRECT`,
       invoice_date: `${monthKey}-28`,
@@ -950,7 +1063,6 @@ export async function runE2eSeedAndVerify(
 
   // S5: FV z przełomu miesięcy (wystawiona 03. bieżącego mies., delivery_date 28. poprzedniego mies.)
   const invS5 = await processSeededInvoice({
-    docId: 'E2E_FV_S5_CROSS_MONTH',
     input: {
       invoice_number: `FV/E2E/${monthKey}/05-PRZELOM`,
       invoice_date: `${monthKey}-03`,
@@ -968,7 +1080,6 @@ export async function runE2eSeedAndVerify(
 
   // S6: FV z brakującą drugą WZ (powołuje się na WZ/E2E/601 i WZ/E2E/602, na 16 m3, w bazie tylko 8 m3)
   const invS6 = await processSeededInvoice({
-    docId: 'E2E_FV_S6_MISSING_WZ',
     input: {
       invoice_number: `FV/E2E/${monthKey}/06-BRAK-WZ`,
       invoice_date: `${monthKey}-24`,
@@ -985,7 +1096,6 @@ export async function runE2eSeedAndVerify(
 
   // S7: FV z zawyżoną ceną względem WZ (WZ 20 zł vs FV 25 zł = +25%)
   const invS7 = await processSeededInvoice({
-    docId: 'E2E_FV_S7_PRICE_ALERT',
     input: {
       invoice_number: `FV/E2E/${monthKey}/07-CENA`,
       invoice_date: `${monthKey}-26`,
@@ -1002,7 +1112,6 @@ export async function runE2eSeedAndVerify(
 
   // S8: FV usługowa podwykonawcy
   const invS8 = await processSeededInvoice({
-    docId: 'E2E_FV_S8_SUBCONTRACTOR',
     isSubcontractor: true,
     input: {
       invoice_number: `FV/E2E/${monthKey}/08-USLUGA`,
@@ -1014,6 +1123,84 @@ export async function runE2eSeedAndVerify(
         { name: c.s8ServiceName, quantity: 20, unit: 'szt', unit_price_net: 160, total_net: 3200 },
       ],
       total_net: 3200,
+    },
+  });
+
+  // S11: „Ogrodnik” — rabat -10% na całej fakturze + 2 pace o różnych cenach (15 zł -> 13,50 zł i 17 zł -> 15,30 zł) bez EAN i bez numerów WZ
+  const invS11 = await processSeededInvoice({
+    input: {
+      invoice_number: `FV/E2E/${monthKey}/11-OGRODNIK`,
+      invoice_date: `${monthKey}-27`,
+      vendor_nip: '8720011111',
+      vendor_name: 'PHU Ogrodnik Test Sp. j.',
+      target_site_hint: 'Beta Dom Kultury Tuchów',
+      referenced_wz_numbers: [],
+      items: [
+        { name: 'Zaprawa murarska M10 25kg', quantity: 10, unit: 'szt', unit_price_net: 18, total_net: 180 },
+        { name: 'Grunt uniwersalny głęboki 5L', quantity: 4, unit: 'szt', unit_price_net: 45, total_net: 180 },
+        { name: 'Narzędzie tynkarskie Stalco S-38110', quantity: 1, unit: 'szt', unit_price_net: 13.5, total_net: 13.5 },
+        { name: 'Narzędzie tynkarskie Stalco S-38112', quantity: 1, unit: 'szt', unit_price_net: 15.3, total_net: 15.3 },
+      ],
+      total_net: 388.8,
+    },
+  });
+
+  // S12: Twarda zasada „Ani grosza drożej” (+0,01 zł/szt -> trafia do 💬 Messengera Decyzji)
+  const invS12 = await processSeededInvoice({
+    input: {
+      invoice_number: `FV/E2E/${monthKey}/12-GROSZ`,
+      invoice_date: `${monthKey}-27`,
+      vendor_nip: '8720012121',
+      vendor_name: 'Elektro-Hurt Test Sp. z o.o.',
+      target_site_hint: 'Beta Dom Kultury Tuchów',
+      referenced_wz_numbers: ['WZ/E2E/1201'],
+      items: [
+        {
+          name: 'Przewód instalacyjny YDYp 3x2.5 750V',
+          quantity: 5,
+          unit: 'szt',
+          unit_price_net: 240.01,
+          total_net: 1200.05,
+        },
+      ],
+      total_net: 1200.05,
+    },
+  });
+
+  // S13: Anomalia rabatowa -75% na pojedynczej pozycji (pomylone opakowanie -> zablokowane w 💬 Messengerze Decyzji)
+  const invS13 = await processSeededInvoice({
+    input: {
+      invoice_number: `FV/E2E/${monthKey}/13-ANOMALIA`,
+      invoice_date: `${monthKey}-28`,
+      vendor_nip: '8720013131',
+      vendor_name: 'Technik-Mix Test Sp. z o.o.',
+      target_site_hint: 'Beta Dom Kultury Tuchów',
+      referenced_wz_numbers: ['WZ/E2E/1301'],
+      items: [
+        { name: 'Kołek rozporowy 8x80 op.100', quantity: 4, unit: 'opak', unit_price_net: 40, total_net: 160 },
+        { name: 'Piana montażowa PU 750ml', quantity: 10, unit: 'szt', unit_price_net: 25, total_net: 250 },
+        { name: 'Czyścik do piany PU 500ml', quantity: 4, unit: 'szt', unit_price_net: 20, total_net: 80 },
+        { name: 'Wkręty ciesielskie talerzowe 8x140', quantity: 2, unit: 'opak', unit_price_net: 25, total_net: 50 },
+      ],
+      total_net: 540,
+    },
+  });
+
+  // S14: Zadanie interaktywne dla Moniki — faktura KSeF BEZ nazwy budowy w opisie i BEZ numeru WZ
+  // (gdy Monika wskaże [TEST] Beta Dom Kultury Tuchów, system sam zepnie ją z WZ/E2E/1401 na 575,00 zł!)
+  const invS14 = await processSeededInvoice({
+    input: {
+      invoice_number: `FV/E2E/${monthKey}/14-MONIKA-KSEF`,
+      invoice_date: `${monthKey}-28`,
+      vendor_nip: '8720014141',
+      vendor_name: 'Sanit-Instal Test Sp. z o.o.',
+      target_site_hint: null,
+      referenced_wz_numbers: [],
+      items: [
+        { name: 'Rura kanalizacyjna PVC fi 110 2m', quantity: 15, unit: 'szt', unit_price_net: 32, total_net: 480 },
+        { name: 'Kolano kanalizacyjne PVC fi 110', quantity: 10, unit: 'szt', unit_price_net: 9.5, total_net: 95 },
+      ],
+      total_net: 575,
     },
   });
 
@@ -1166,6 +1353,48 @@ export async function runE2eSeedAndVerify(
       actual: `${phoneRow?.status || 'BRAK'} (${phoneRow?.driverName || '-'})`,
       passed: phoneRow?.status === 'NO_ORDER' && phoneRow?.driverName === 'Kierowca Telefon',
     },
+    {
+      id: 'S11',
+      title: 'Kazus „Ogrodnika”: rabat -10% na całej FV + 2 różne ceny tego samego towaru (15/17 zł → 13,50/15,30 zł) bez EAN',
+      scenarioCategory: 'DISCOUNT_CONTEXT + AI_ARBITER',
+      expected: 'FULLY_MATCHED · 388,80 zł · WZ/E2E/1101 FULLY_BILLED · rabat -10%',
+      actual: `${invS11.overall_status} · ${invS11.total_net_wz_matched.toFixed(2)} zł · WZ: ${byRecId.get('REC_E2E_1101_OGRODNIK')?.financial_summary.billing_status} · rabat: -${(invS11.invoice_discount_context?.median_discount_pct ?? 0).toFixed(1)}%`,
+      passed:
+        invS11.overall_status === 'FULLY_MATCHED' &&
+        Math.abs(invS11.total_net_wz_matched - 388.8) < 0.01 &&
+        byRecId.get('REC_E2E_1101_OGRODNIK')?.financial_summary.billing_status === 'FULLY_BILLED',
+    },
+    {
+      id: 'S12',
+      title: 'Twarda zasada „Ani grosza drożej”: WZ 240,00 zł vs FV 240,01 zł (+0,01 zł/szt) → blokada do 💬 Messengera Decyzji',
+      scenarioCategory: 'STRICT_PLUS_1_GROSZ_BLOCK',
+      expected: 'PRICE_DISCREPANCY (zablokowana podwyżka +0,01 zł)',
+      actual: `${invS12.overall_status} · status poz.: ${invS12.item_matches[0]?.status}`,
+      passed:
+        invS12.overall_status === 'PRICE_DISCREPANCY' &&
+        invS12.item_matches[0]?.status === 'HITL_PRICE_ALERT',
+    },
+    {
+      id: 'S13',
+      title: 'Anomalia rabatowa -75% na 1 pozycji przy 0% na reszcie FV (ochrona przed pomylonym przelicznikiem opakowania)',
+      scenarioCategory: 'DISCOUNT_OUTLIER_GUARD',
+      expected: 'PRICE_DISCREPANCY · discount_anomaly = true na poz. 4',
+      actual: `${invS13.overall_status} · anomaly poz. 4: ${Boolean(invS13.item_matches[3]?.discount_anomaly)}`,
+      passed:
+        invS13.overall_status === 'PRICE_DISCREPANCY' &&
+        Boolean(invS13.item_matches[3]?.discount_anomaly),
+    },
+    {
+      id: 'S14',
+      title: 'Interaktywne zadanie dla Moniki: FV KSeF bez budowy w opisie czeka na wybór [TEST] Beta Tuchów (podpowiedź WZ/E2E/1401)',
+      scenarioCategory: 'MONIKA_KSEF_SITE_PICK',
+      expected: 'MISSING_WZ_ITEMS · origin = UNASSIGNED · podpowiedź WZ/E2E/1401 na Beta Tuchów',
+      actual: `${invS14.overall_status} · origin = ${invS14.site_assignment_origin} · podpowiedź: ${invS14.arbiter_diagnosis?.pending_decisions?.[0]?.suggested_wz_number || 'BRAK'}`,
+      passed:
+        invS14.overall_status === 'MISSING_WZ_ITEMS' &&
+        invS14.site_assignment_origin === 'UNASSIGNED' &&
+        invS14.arbiter_diagnosis?.pending_decisions?.[0]?.suggested_wz_number === 'WZ/E2E/1401',
+    },
   ];
 
   const passedCount = assertions.filter(a => a.passed).length;
@@ -1181,7 +1410,7 @@ export async function runE2eSeedAndVerify(
       orders: 1,
       driverNotes: rawDriverNotes.length,
       deliveries: deliveriesToSeed.length,
-      invoices: 8,
+      invoices: 12,
       expenses: expensesToSeed.length,
     },
     passedCount,

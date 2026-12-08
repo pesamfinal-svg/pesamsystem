@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Faktura xmlns="http://crd.gov.pl/wzor/2023/06/29/12648/">
+  <Naglowek>
+    <KodFormularza kodSystemowy="FA (2)" wersjaSchemy="1-0E">FA</KodFormularza>
+    <WariantFormularza>2</WariantFormularza>
+    <DataWytworzeniaFa>2026-12-12T10:00:00Z</DataWytworzeniaFa>
+  </Naglowek>
+  <Podmiot1>
+    <DaneIdentyfikacyjne>
+      <NIP>8729901101</NIP>
+      <Nazwa>PHU Ogrodnik Ręczny Test Sp. j.</Nazwa>
+    </DaneIdentyfikacyjne>
+  </Podmiot1>
+  <Podmiot2>
+    <DaneIdentyfikacyjne>
+      <NIP>8722223344</NIP>
+      <Nazwa>PESAM Sp. z o.o.</Nazwa>
+    </DaneIdentyfikacyjne>
+  </Podmiot2>
+  <Fa>
+    <KodWaluty>PLN</KodWaluty>
+    <P_1>2026-12-12</P_1>
+    <P_2>FV/MANUAL/01-OGRODNIK</P_2>
+    <P_6>2026-12-09</P_6>
+    <P_13_1>622.80</P_13_1>
+    <P_14_1>143.24</P_14_1>
+    <P_15>766.04</P_15>
+    <DodatkowyOpis>
+      <Klucz>Budowa</Klucz>
+      <Wartosc>Beta Dom Kultury Tuchów</Wartosc>
+    </DodatkowyOpis>
+    <FaWiersz>
+      <NrWierszaFa>1</NrWierszaFa>
+      <P_7>Klej do płytek Atlas Geoflex 25kg</P_7>
+      <P_8A>szt</P_8A>
+      <P_8B>10</P_8B>
+      <P_9A>45.00</P_9A>
+      <P_11>450.00</P_11>
+      <P_12>23</P_12>
+    </FaWiersz>
+    <FaWiersz>
+      <NrWierszaFa>2</NrWierszaFa>
+      <P_7>Fuga elastyczna Mapei Ultracolor 5kg</P_7>
+      <P_8A>szt</P_8A>
+      <P_8B>4</P_8B>
+      <P_9A>36.00</P_9A>
+      <P_11>144.00</P_11>
+      <P_12>23</P_12>
+    </FaWiersz>
+    <FaWiersz>
+      <NrWierszaFa>3</NrWierszaFa>
+      <P_7>Narzędzie tynkarskie Stalco S-38110</P_7>
+      <P_8A>szt</P_8A>
+      <P_8B>1</P_8B>
+      <P_9A>13.50</P_9A>
+      <P_11>13.50</P_11>
+      <P_12>23</P_12>
+    </FaWiersz>
+    <FaWiersz>
+      <NrWierszaFa>4</NrWierszaFa>
+      <P_7>Narzędzie tynkarskie Stalco S-38112</P_7>
+      <P_8A>szt</P_8A>
+      <P_8B>1</P_8B>
+      <P_9A>15.30</P_9A>
+      <P_11>15.30</P_11>
+      <P_12>23</P_12>
+    </FaWiersz>
+  </Fa>
+</Faktura>

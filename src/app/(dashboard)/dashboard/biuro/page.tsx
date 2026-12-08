@@ -2171,6 +2171,9 @@ export default function BiuroPage() {
         <BiuroAiTestPanel
           onRefreshParent={loadAppData}
           onJumpToSitesMap={() => setActiveTab('sites_tree')}
+          onJumpToInvoices={() => setActiveTab('invoices')}
+          onJumpToDecisionMessenger={() => setActiveTab('decision_messenger')}
+          onJumpToDriverNotes={() => setActiveTab('driver_notes')}
         />
       )}
 

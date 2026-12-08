@@ -1,0 +1,61 @@
+{
+  "document": {
+    "type": "WZ",
+    "number": "WZ/MANUAL/01",
+    "issue_date": "2026-12-09",
+    "delivery_date": "2026-12-09",
+    "seller": {
+      "name": "PHU Ogrodnik Ręczny Test Sp. j.",
+      "nip": "8729901101"
+    },
+    "buyer": {
+      "name": "PESAM Sp. z o.o.",
+      "nip": "8722223344"
+    },
+    "target_site_hint": "Beta Dom Kultury Tuchów"
+  },
+  "items": [
+    {
+      "lp": 1,
+      "raw_name": "Klej do płytek Atlas Geoflex 25kg",
+      "quantity": 10,
+      "raw_unit": "szt",
+      "unit_price_net": 50.0,
+      "total_net": 500.0,
+      "vat_rate": 23
+    },
+    {
+      "lp": 2,
+      "raw_name": "Fuga elastyczna Mapei Ultracolor 5kg",
+      "quantity": 4,
+      "raw_unit": "szt",
+      "unit_price_net": 40.0,
+      "total_net": 160.0,
+      "vat_rate": 23
+    },
+    {
+      "lp": 3,
+      "raw_name": "Paca pcv z gąbką",
+      "quantity": 1,
+      "raw_unit": "szt",
+      "unit_price_net": 15.0,
+      "total_net": 15.0,
+      "vat_rate": 23
+    },
+    {
+      "lp": 4,
+      "raw_name": "Paca pcv z gąbką",
+      "quantity": 1,
+      "raw_unit": "szt",
+      "unit_price_net": 17.0,
+      "total_net": 17.0,
+      "vat_rate": 23
+    }
+  ],
+  "totals": {
+    "total_net": 692.0,
+    "total_vat": 159.16,
+    "total_gross": 851.16,
+    "currency": "PLN"
+  }
+}

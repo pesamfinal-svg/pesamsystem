@@ -474,8 +474,21 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
       newResult.target_site = freshSiteMatch.matchedSiteName;
     }
 
+    const prevWithMeta = prev as KSeFMatchResult & {
+      is_e2e_test_seed?: boolean;
+      test_seed_batch_id?: string;
+    };
+
     await adminDb.collection('reconciled_invoices').doc(invDoc.id).set({
       ...newResult,
+      ...(prevWithMeta.is_e2e_test_seed
+        ? {
+            is_e2e_test_seed: true,
+            ...(prevWithMeta.test_seed_batch_id
+              ? { test_seed_batch_id: prevWithMeta.test_seed_batch_id }
+              : {}),
+          }
+        : {}),
       updated_at: new Date().toISOString(),
     });
     updatedCount++;

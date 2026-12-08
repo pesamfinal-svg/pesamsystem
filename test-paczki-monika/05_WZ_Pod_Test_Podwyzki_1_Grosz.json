@@ -1,0 +1,34 @@
+{
+  "document": {
+    "type": "WZ",
+    "number": "WZ/MANUAL/05",
+    "issue_date": "2026-12-09",
+    "delivery_date": "2026-12-09",
+    "seller": {
+      "name": "Kolor-Farb Ręczny Test Sp. z o.o.",
+      "nip": "8729903303"
+    },
+    "buyer": {
+      "name": "PESAM Sp. z o.o.",
+      "nip": "8722223344"
+    },
+    "target_site_hint": "Alfa Szpital Dębica"
+  },
+  "items": [
+    {
+      "lp": 1,
+      "raw_name": "Farba lateksowa biała Beckers 10L",
+      "quantity": 10,
+      "raw_unit": "szt",
+      "unit_price_net": 85.0,
+      "total_net": 850.0,
+      "vat_rate": 23
+    }
+  ],
+  "totals": {
+    "total_net": 850.0,
+    "total_vat": 195.5,
+    "total_gross": 1045.5,
+    "currency": "PLN"
+  }
+}

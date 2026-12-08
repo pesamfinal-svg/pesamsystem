@@ -13,13 +13,18 @@
 
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
 
 import {
   KSeFReconciler,
   scoreProductNameMatch,
   type KSeFInvoiceInput,
 } from '@/lib/biuro/normalization/ksef-reconciler';
-import { resolveUnambiguousDiscountMathPairs } from '@/lib/biuro/normalization/invoice-arbiter.agent';
+import {
+  resolveUnambiguousDiscountMathPairs,
+  runAutonomousInvoiceArbiter,
+} from '@/lib/biuro/normalization/invoice-arbiter.agent';
 import { GatekeeperAgent } from '@/lib/biuro/ingestion/gatekeeper.agent';
 import { KsefWorkerAgent } from '@/lib/biuro/ingestion/workers/ksef.agent';
 import { IngestionRouterAgent } from '@/lib/biuro/ingestion/router.agent';
@@ -507,4 +512,238 @@ test('8. Router PDF -> zawsze Agent-Vision, unikalny klucz faktur NIP__NR i Rada
   assert.equal(radarAlerts.length, 1);
   assert.equal(radarAlerts[0].kind, 'CROSS_SITE_SPREAD');
   assert.equal(radarAlerts[0].diff_pln, 8);
+});
+
+test('Paczka plików test-paczki-monika (01..07): wszystkie JSON i XML KSeF przechodzą Gatekeepera i dają oczekiwany wynik Wyroczni', async () => {
+  const packDir = path.join(process.cwd(), 'test-paczki-monika');
+  const readPack = (name: string) => fs.readFileSync(path.join(packDir, name));
+
+  const files = [
+    '01_WZ_Ogrodnik_2_Ceny_Pacy.json',
+    '02_KSeF_FV_Ogrodnik_Rabat10_AutoZielone.xml',
+    '03_WZ_Hurtownia_Pod_KSeF_Bez_Budowy.json',
+    '04_KSeF_FV_Bez_Budowy_Zadanie_Dla_Moniki.xml',
+    '05_WZ_Pod_Test_Podwyzki_1_Grosz.json',
+    '06_KSeF_FV_Podwyzka_1_Grosz_Blokada_Messenger.xml',
+    '07_KSeF_FV_Pod_Meldunek_Kierowcy_Srubex.xml',
+  ];
+
+  const payloads = new Map<string, CanonicalIngestPayload>();
+  for (const fname of files) {
+    const payload = await KsefWorkerAgent.process(readPack(fname), fname);
+    const gk = GatekeeperAgent.validate(payload);
+    assert.equal(gk.isValid, true, `Plik ${fname} nie przeszedł Gatekeepera: ${gk.reason}`);
+    payloads.set(fname, payload);
+  }
+
+  // 1) 01 + 02: Ogrodnik (-10% + 2 ceny pacy 15/17 -> 13.50/15.30) -> FULLY_MATCHED (622.80 zł)
+  const p01 = payloads.get('01_WZ_Ogrodnik_2_Ceny_Pacy.json')!;
+  const p02 = payloads.get('02_KSeF_FV_Ogrodnik_Rabat10_AutoZielone.xml')!;
+  const wz01 = makeWz({
+    id: 'REC_MANUAL_01',
+    wzNo: p01.document.number!,
+    nip: p01.document.seller.nip!,
+    siteId: 'e2e_site_beta_tuchow',
+    siteName: '[TEST] Beta Dom Kultury Tuchów',
+    date: p01.document.issue_date!,
+    items: p01.items.map(it => ({
+      lp: it.lp,
+      name: it.raw_name,
+      qty: it.quantity,
+      unit: it.raw_unit,
+      price: it.unit_price_net!,
+    })),
+  });
+  let res02 = KSeFReconciler.reconcileWithTier2Fallback({
+    ksefInvoice: {
+      invoice_number: p02.document.number!,
+      invoice_date: p02.document.issue_date!,
+      vendor_nip: p02.document.seller.nip!,
+      vendor_name: p02.document.seller.name || '',
+      target_site_hint: p02.document.target_site_hint,
+      site_candidate_ids: ['e2e_site_beta_tuchow'],
+      referenced_wz_numbers: p02.document.referenced_wz_numbers || [],
+      items: p02.items.map(it => ({
+        name: it.raw_name,
+        quantity: it.quantity,
+        unit: it.raw_unit,
+        unit_price_net: it.unit_price_net!,
+        total_net: it.total_net!,
+      })),
+      total_net: p02.totals.total_net!,
+    },
+    deliveries: [wz01],
+    policy: DEFAULT_BIURO_MATCHING_POLICY,
+    hasVendorWzHistory: true,
+  });
+  res02.target_site_id = 'e2e_site_beta_tuchow';
+  res02.target_site = '[TEST] Beta Dom Kultury Tuchów';
+  const arb02 = await runAutonomousInvoiceArbiter({
+    result: res02,
+    deliveries: [wz01],
+    allowLlmCall: false,
+    persistAliases: false,
+  });
+  assert.equal(arb02.updatedResult.overall_status, 'FULLY_MATCHED');
+  assert.equal(arb02.updatedResult.total_net_wz_matched, 622.8);
+
+  // 2) 03 + 04: KSeF bez budowy -> MISSING_WZ_ITEMS z podpowiedzią WZ/MANUAL/03 -> po wyborze budowy przez Monikę: FULLY_MATCHED (760.00 zł)
+  const p03 = payloads.get('03_WZ_Hurtownia_Pod_KSeF_Bez_Budowy.json')!;
+  const p04 = payloads.get('04_KSeF_FV_Bez_Budowy_Zadanie_Dla_Moniki.xml')!;
+  const wz03 = makeWz({
+    id: 'REC_MANUAL_03',
+    wzNo: p03.document.number!,
+    nip: p03.document.seller.nip!,
+    siteId: 'e2e_site_beta_tuchow',
+    siteName: '[TEST] Beta Dom Kultury Tuchów',
+    date: p03.document.issue_date!,
+    items: p03.items.map(it => ({
+      lp: it.lp,
+      name: it.raw_name,
+      qty: it.quantity,
+      unit: it.raw_unit,
+      price: it.unit_price_net!,
+    })),
+  });
+  const res04Before = KSeFReconciler.reconcileWithTier2Fallback({
+    ksefInvoice: {
+      invoice_number: p04.document.number!,
+      invoice_date: p04.document.issue_date!,
+      vendor_nip: p04.document.seller.nip!,
+      vendor_name: p04.document.seller.name || '',
+      target_site_hint: p04.document.target_site_hint,
+      site_candidate_ids: [],
+      referenced_wz_numbers: [],
+      items: p04.items.map(it => ({
+        name: it.raw_name,
+        quantity: it.quantity,
+        unit: it.raw_unit,
+        unit_price_net: it.unit_price_net!,
+        total_net: it.total_net!,
+      })),
+      total_net: p04.totals.total_net!,
+    },
+    deliveries: [wz03],
+    policy: DEFAULT_BIURO_MATCHING_POLICY,
+    hasVendorWzHistory: true,
+  });
+  assert.equal(res04Before.overall_status, 'MISSING_WZ_ITEMS');
+  const arb04Before = await runAutonomousInvoiceArbiter({
+    result: res04Before,
+    deliveries: [wz03],
+    allowLlmCall: false,
+    persistAliases: false,
+  });
+  assert.equal(arb04Before.updatedResult.arbiter_diagnosis?.pending_decisions?.[0]?.suggested_wz_number, 'WZ/MANUAL/03');
+
+  // Monika wybiera budowę [TEST] Beta Dom Kultury Tuchów:
+  const res04AfterMonika = KSeFReconciler.reconcileWithTier2Fallback({
+    ksefInvoice: {
+      invoice_number: p04.document.number!,
+      invoice_date: p04.document.issue_date!,
+      vendor_nip: p04.document.seller.nip!,
+      vendor_name: p04.document.seller.name || '',
+      target_site_hint: '[TEST] Beta Dom Kultury Tuchów',
+      site_candidate_ids: ['e2e_site_beta_tuchow'],
+      referenced_wz_numbers: [],
+      items: p04.items.map(it => ({
+        name: it.raw_name,
+        quantity: it.quantity,
+        unit: it.raw_unit,
+        unit_price_net: it.unit_price_net!,
+        total_net: it.total_net!,
+      })),
+      total_net: p04.totals.total_net!,
+    },
+    deliveries: [wz03],
+    policy: DEFAULT_BIURO_MATCHING_POLICY,
+    hasVendorWzHistory: true,
+  });
+  assert.equal(res04AfterMonika.overall_status, 'FULLY_MATCHED');
+  assert.equal(res04AfterMonika.total_net_wz_matched, 760);
+
+  // 3) 05 + 06: +0.01 zł -> PRICE_DISCREPANCY
+  const p05 = payloads.get('05_WZ_Pod_Test_Podwyzki_1_Grosz.json')!;
+  const p06 = payloads.get('06_KSeF_FV_Podwyzka_1_Grosz_Blokada_Messenger.xml')!;
+  const wz05 = makeWz({
+    id: 'REC_MANUAL_05',
+    wzNo: p05.document.number!,
+    nip: p05.document.seller.nip!,
+    siteId: 'e2e_site_alfa_debica',
+    siteName: '[TEST] Alfa Szpital Dębica',
+    date: p05.document.issue_date!,
+    items: p05.items.map(it => ({
+      lp: it.lp,
+      name: it.raw_name,
+      qty: it.quantity,
+      unit: it.raw_unit,
+      price: it.unit_price_net!,
+    })),
+  });
+  const res06 = KSeFReconciler.reconcileWithTier2Fallback({
+    ksefInvoice: {
+      invoice_number: p06.document.number!,
+      invoice_date: p06.document.issue_date!,
+      vendor_nip: p06.document.seller.nip!,
+      vendor_name: p06.document.seller.name || '',
+      target_site_hint: p06.document.target_site_hint,
+      site_candidate_ids: ['e2e_site_alfa_debica'],
+      referenced_wz_numbers: p06.document.referenced_wz_numbers || [],
+      items: p06.items.map(it => ({
+        name: it.raw_name,
+        quantity: it.quantity,
+        unit: it.raw_unit,
+        unit_price_net: it.unit_price_net!,
+        total_net: it.total_net!,
+      })),
+      total_net: p06.totals.total_net!,
+    },
+    deliveries: [wz05],
+    policy: DEFAULT_BIURO_MATCHING_POLICY,
+    hasVendorWzHistory: true,
+  });
+  assert.equal(res06.overall_status, 'PRICE_DISCREPANCY');
+
+  // 4) 07: FV KSeF Śrubex -> spina się z oczekującym meldunkiem kierowcy Marka Nowaka (DIRECT_INVOICE_VOICE_CONFIRMED, 195.00 zł)
+  const p07 = payloads.get('07_KSeF_FV_Pod_Meldunek_Kierowcy_Srubex.xml')!;
+  const res07 = KSeFReconciler.reconcileWithTier2Fallback({
+    ksefInvoice: {
+      invoice_number: p07.document.number!,
+      invoice_date: p07.document.issue_date!,
+      vendor_nip: p07.document.seller.nip!,
+      vendor_name: p07.document.seller.name || '',
+      target_site_hint: p07.document.target_site_hint,
+      site_candidate_ids: [],
+      referenced_wz_numbers: [],
+      items: p07.items.map(it => ({
+        name: it.raw_name,
+        quantity: it.quantity,
+        unit: it.raw_unit,
+        unit_price_net: it.unit_price_net!,
+        total_net: it.total_net!,
+      })),
+      total_net: p07.totals.total_net!,
+    },
+    deliveries: [],
+    driverNotes: [
+      {
+        id: 'e2e_note_unmatched_waiting',
+        driver_name: 'Marek Nowak',
+        event_date: '2026-12-08',
+        site_id: 'e2e_site_alfa_debica',
+        site_hint: '[TEST] Alfa Szpital Dębica',
+        vendor_hint: 'Sklep Metalowy Śrubex',
+        vendor_nip_hint: '8729904404',
+        purchase_mode: 'DIRECT_KSEF',
+        wz_ref: 'DIRECT_KSEF',
+        raw_text: 'Kupiłem tarcze do cięcia betonu 230mm, faktura poszła na KSeF',
+        items: [{ name: 'Tarcza diamentowa 230mm', quantity: 3, unit: 'szt' }],
+        matched_document_no: null,
+      },
+    ],
+    policy: DEFAULT_BIURO_MATCHING_POLICY,
+    hasVendorWzHistory: false,
+  });
+  assert.equal(res07.overall_status, 'DIRECT_INVOICE_VOICE_CONFIRMED');
+  assert.equal(res07.target_site_id, 'e2e_site_alfa_debica');
 });

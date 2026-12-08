@@ -1,0 +1,38 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Faktura xmlns="http://crd.gov.pl/wzor/2023/06/29/12648/">
+  <Naglowek>
+    <KodFormularza kodSystemowy="FA (2)" wersjaSchemy="1-0E">FA</KodFormularza>
+    <WariantFormularza>2</WariantFormularza>
+    <DataWytworzeniaFa>2026-12-10T15:00:00Z</DataWytworzeniaFa>
+  </Naglowek>
+  <Podmiot1>
+    <DaneIdentyfikacyjne>
+      <NIP>8729904404</NIP>
+      <Nazwa>Sklep Metalowy Śrubex Sp. z o.o.</Nazwa>
+    </DaneIdentyfikacyjne>
+  </Podmiot1>
+  <Podmiot2>
+    <DaneIdentyfikacyjne>
+      <NIP>8722223344</NIP>
+      <Nazwa>PESAM Sp. z o.o.</Nazwa>
+    </DaneIdentyfikacyjne>
+  </Podmiot2>
+  <Fa>
+    <KodWaluty>PLN</KodWaluty>
+    <P_1>2026-12-10</P_1>
+    <P_2>FV/MANUAL/07-SRUBEX-KSEF</P_2>
+    <P_6>2026-12-08</P_6>
+    <P_13_1>195.00</P_13_1>
+    <P_14_1>44.85</P_14_1>
+    <P_15>239.85</P_15>
+    <FaWiersz>
+      <NrWierszaFa>1</NrWierszaFa>
+      <P_7>Tarcza diamentowa do betonu 230mm</P_7>
+      <P_8A>szt</P_8A>
+      <P_8B>3</P_8B>
+      <P_9A>65.00</P_9A>
+      <P_11>195.00</P_11>
+      <P_12>23</P_12>
+    </FaWiersz>
+  </Fa>
+</Faktura>

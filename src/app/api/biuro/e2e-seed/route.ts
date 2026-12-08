@@ -5,12 +5,16 @@
 // - DELETE -> usuwa wyłącznie rekordy z flagą `is_e2e_test_seed === true`
 
 import { NextResponse } from 'next/server';
+import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { clearE2eSeedData, runE2eSeedAndVerify } from '@/lib/biuro/e2e-db-seeder';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: Request) {
+  const auth = await verifyApiRequestAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     let monthKey: string | undefined;
     let mode: 'DETERMINISTIC' | 'AI_GEMINI' = 'DETERMINISTIC';
@@ -47,7 +51,10 @@ export async function POST(req: Request) {
   }
 }
 
-export async function DELETE() {
+export async function DELETE(req: Request) {
+  const auth = await verifyApiRequestAuth(req);
+  if (!auth.ok) return auth.response;
+
   try {
     const deletedCounts = await clearE2eSeedData();
     return NextResponse.json({ success: true, deletedCounts });

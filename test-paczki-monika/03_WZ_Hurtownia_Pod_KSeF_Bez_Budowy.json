@@ -1,0 +1,43 @@
+{
+  "document": {
+    "type": "WZ",
+    "number": "WZ/MANUAL/03",
+    "issue_date": "2026-12-09",
+    "delivery_date": "2026-12-09",
+    "seller": {
+      "name": "Instal-Bud Ręczny Test Sp. z o.o.",
+      "nip": "8729902202"
+    },
+    "buyer": {
+      "name": "PESAM Sp. z o.o.",
+      "nip": "8722223344"
+    },
+    "target_site_hint": "Beta Dom Kultury Tuchów"
+  },
+  "items": [
+    {
+      "lp": 1,
+      "raw_name": "Rura wielowarstwowa PEX 16x2.0 krążek 100m",
+      "quantity": 2,
+      "raw_unit": "szt",
+      "unit_price_net": 260.0,
+      "total_net": 520.0,
+      "vat_rate": 23
+    },
+    {
+      "lp": 2,
+      "raw_name": "Złączka zaprasowywana PEX 16x1/2",
+      "quantity": 20,
+      "raw_unit": "szt",
+      "unit_price_net": 12.0,
+      "total_net": 240.0,
+      "vat_rate": 23
+    }
+  ],
+  "totals": {
+    "total_net": 760.0,
+    "total_vat": 174.8,
+    "total_gross": 934.8,
+    "currency": "PLN"
+  }
+}

@@ -12,6 +12,9 @@ import type { E2eSeedRunSummary } from '@/lib/biuro/e2e-db-seeder';
 interface BiuroAiTestPanelProps {
     onRefreshParent?: () => void | Promise<void>;
     onJumpToSitesMap?: () => void;
+    onJumpToInvoices?: () => void;
+    onJumpToDecisionMessenger?: () => void;
+    onJumpToDriverNotes?: () => void;
 }
 
 type CaseFilter = 'ALL' | 'FAILED' | 'PASSED' | 'PENDING';
@@ -27,6 +30,9 @@ const STATUS_LABELS: Record<AiTestCaseStatus, string> = {
 export default function BiuroAiTestPanel({
     onRefreshParent,
     onJumpToSitesMap,
+    onJumpToInvoices,
+    onJumpToDecisionMessenger,
+    onJumpToDriverNotes,
 }: BiuroAiTestPanelProps = {}) {
     const [e2eMonth, setE2eMonth] = useState<string>(() => new Date().toISOString().slice(0, 7));
     const [e2eCustomPrompt, setE2eCustomPrompt] = useState<string>('');
@@ -434,11 +440,11 @@ export default function BiuroAiTestPanel({
                                 ⚡ Szybki Generator Dokumentów E2E do Bazy (0 zł · ~1 sek. · bez OCR)
                             </h2>
                             <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
-                                10 scenariuszy z ustaloną Wyrocznią
+                                14 scenariuszy z ustaloną Wyrocznią
                             </span>
                         </div>
                         <p className="text-xs text-slate-600 mt-1">
-                            Tworzy 2 osobne budowy testowe (<code>[TEST] Alfa Szpital Dębica</code> i <code>[TEST] Beta Dom Kultury Tuchów</code>), wgrywa WZ, meldunki kierowców (w tym zakup <strong>DIRECT_KSEF „jak na paragon, bez WZ” +22 dni przed FV</strong>), przeliczenia jednostek (rolki ↔ m²), przełom miesięcy, braki WZ, różnicę ceny, usługę podwykonawcy, paragony i zamówienia — przepuszcza je przez <strong>prawdziwe silniki rozliczające</strong> i pozwala od razu przeklikać wynik na Mapie Powiązań oraz w tabelach.
+                            Tworzy 2 osobne budowy testowe (<code>[TEST] Alfa Szpital Dębica</code> i <code>[TEST] Beta Dom Kultury Tuchów</code>), wgrywa WZ, meldunki kierowców (w tym zakup <strong>DIRECT_KSEF „jak na paragon, bez WZ” +22 dni przed FV</strong>), kazus <strong>„Ogrodnika” (-10% + 2 ceny pacy 15/17 zł bez EAN)</strong>, blokadę <strong>+0,01 zł</strong>, anomalię <strong>-75%</strong> oraz <strong>interaktywną fakturę KSeF bez budowy dla Moniki (S14)</strong> — przepuszcza je przez prawdziwe silniki i pozwala od razu klikać jak Monika!
                         </p>
                     </div>
 
@@ -467,11 +473,11 @@ export default function BiuroAiTestPanel({
                             disabled={seedingE2e || clearingE2e}
                             onClick={() => void handleRunE2eSeed('AI_GEMINI')}
                             className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-black shadow-xs cursor-pointer transition"
-                            title="Gemini 2.5 Flash generuje świeże, realistyczne polskie materiały, synonimy ERP i meldunki kierowców z twardą Wyrocznią matematyczną"
+                            title="Gemini 3.5 Flash generuje świeże, realistyczne polskie materiały, synonimy ERP i meldunki kierowców + uruchamia Arbitra AI"
                         >
                             {seedingE2eMode === 'AI_GEMINI'
-                                ? '⏳ Gemini 2.5 Flash generuje...'
-                                : '🤖 Generuj przez Gemini 2.5 Flash'}
+                                ? '⏳ Gemini 3.5 Flash generuje...'
+                                : '🤖 Generuj przez Gemini 3.5 Flash'}
                         </button>
 
                         {onJumpToSitesMap && e2eSummary && (
@@ -500,7 +506,7 @@ export default function BiuroAiTestPanel({
                     type="text"
                     value={e2eCustomPrompt}
                     onChange={e => setE2eCustomPrompt(e.target.value)}
-                    placeholder="Opcjonalne wytyczne dla Gemini 2.5 Flash (np. 'zrób zestaw pod dach i elewację, trudne skróty ERP na fakturach, potoczne meldunki z błędami')..."
+                    placeholder="Opcjonalne wytyczne dla Gemini 3.5 Flash (np. 'zrób zestaw pod dach i elewację, trudne skróty ERP na fakturach, potoczne meldunki z błędami')..."
                     className="w-full px-3.5 py-2 rounded-xl border border-emerald-200 bg-white text-xs text-slate-800 outline-none focus:ring-2 focus:ring-indigo-500"
                 />
 
@@ -515,7 +521,7 @@ export default function BiuroAiTestPanel({
                         <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
                             <div className="font-bold text-slate-900">
                                 Wynik Wyroczni dla pakietu <span className="font-mono">{e2eSummary.monthKey}</span>{' '}
-                                ({e2eSummary.mode === 'AI_GEMINI' ? '🤖 Gemini 2.5 Flash' : '⚡ Bazowy'}):{' '}
+                                ({e2eSummary.mode === 'AI_GEMINI' ? '🤖 Gemini 3.5 Flash' : '⚡ Bazowy'}):{' '}
                                 <span className={e2eSummary.failedCount === 0 ? 'text-emerald-700 font-black' : 'text-rose-700 font-black'}>
                                     {e2eSummary.passedCount}/{e2eSummary.assertions.length} ZALICZONE
                                 </span>
@@ -564,6 +570,63 @@ export default function BiuroAiTestPanel({
                                     ))}
                                 </tbody>
                             </table>
+                        </div>
+
+                        <div className="p-4 bg-indigo-50/70 border-t border-indigo-100 space-y-3">
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div className="text-xs font-black text-indigo-950">
+                                    👩 Przeklikaj teraz wgrany pakiet dokładnie tak jak Monika:
+                                </div>
+                                <div className="flex flex-wrap items-center gap-2">
+                                    {onJumpToInvoices && (
+                                        <button
+                                            type="button"
+                                            onClick={onJumpToInvoices}
+                                            className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-bold cursor-pointer transition"
+                                        >
+                                            📄 1. Otwórz Faktury (S11, S14) →
+                                        </button>
+                                    )}
+                                    {onJumpToDecisionMessenger && (
+                                        <button
+                                            type="button"
+                                            onClick={onJumpToDecisionMessenger}
+                                            className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold cursor-pointer transition"
+                                        >
+                                            💬 2. Otwórz Messenger Decyzji (S7, S12, S13, S14) →
+                                        </button>
+                                    )}
+                                    {onJumpToDriverNotes && (
+                                        <button
+                                            type="button"
+                                            onClick={onJumpToDriverNotes}
+                                            className="px-3 py-1.5 rounded-lg bg-white hover:bg-slate-50 border border-indigo-200 text-indigo-900 text-[11px] font-bold cursor-pointer transition"
+                                        >
+                                            🎙️ 3. Meldunki Kierowców →
+                                        </button>
+                                    )}
+                                    {onJumpToSitesMap && (
+                                        <button
+                                            type="button"
+                                            onClick={onJumpToSitesMap}
+                                            className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer transition"
+                                        >
+                                            🕸️ 4. Mapa Powiązań i Koszty (8568,00 zł) →
+                                        </button>
+                                    )}
+                                </div>
+                            </div>
+                            <ol className="list-decimal list-inside text-[11px] text-slate-700 space-y-1">
+                                <li>
+                                    <strong>Test przypisania budowy KSeF (S14):</strong> Wejdź w <strong>Faktury</strong> lub <strong>💬 Messenger Decyzji</strong>, znajdź <code>FV/E2E/{e2eSummary.monthKey}/14-MONIKA-KSEF</code> (ma żółty znaczek <code>⚠️ Brak w opisie — wybierz budowę</code> i podpowiedź Arbitra o <code>WZ/E2E/1401</code>) → wybierz z listy <code>[TEST] Beta Dom Kultury Tuchów</code> → faktura <strong>natychmiast sama zepnie się na zielono (575,00 zł)</strong> ze znaczkiem <code>👩 Przypisała Monika</code>!
+                                </li>
+                                <li>
+                                    <strong>Test „Ani grosza drożej” (S12) i anomalii -75% (S13):</strong> W zakładce <strong>💬 Messenger Decyzji</strong> kliknij <code>FV/E2E/{e2eSummary.monthKey}/12-GROSZ</code> (+0,01 zł/szt) oraz <code>13-ANOMALIA</code> (-75% na wkrętach) i przetestuj przyciski 1-kliknięcia (akceptacja różnicy lub wstrzymanie).
+                                </li>
+                                <li>
+                                    <strong>Test kazusu „Ogrodnika” (S11) i zakupu bez WZ (S4):</strong> W zakładce <strong>Faktury</strong> kliknij <code>11-OGRODNIK</code> (zobaczysz automatycznie spięte obie pace 15/17 zł → 13,50/15,30 zł przy rabacie -10%) oraz <code>04-DIRECT</code> (zobaczysz spięty meldunek głosowy Marka Nowaka +22 dni bez WZ).
+                                </li>
+                            </ol>
                         </div>
                     </div>
                 )}

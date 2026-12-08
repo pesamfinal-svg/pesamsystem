@@ -125,8 +125,15 @@ export async function runAutonomousInvoiceArbiter(params: {
   deliveries: ReconciledDelivery[];
   policy?: BiuroMatchingPolicy;
   persistAliases?: boolean;
+  allowLlmCall?: boolean;
 }): Promise<ArbiterResolutionResult> {
-  const { result, deliveries, policy = DEFAULT_BIURO_MATCHING_POLICY, persistAliases = true } = params;
+  const {
+    result,
+    deliveries,
+    policy = DEFAULT_BIURO_MATCHING_POLICY,
+    persistAliases = true,
+    allowLlmCall = true,
+  } = params;
 
   const problemIndices: number[] = [];
   for (let i = 0; i < (result.item_matches || []).length; i++) {
@@ -148,6 +155,15 @@ export async function runAutonomousInvoiceArbiter(params: {
   const sanitizedNip = (result.vendor_nip || '').replace(/\D/g, '');
   const invSiteId = result.target_site_id || null;
 
+  // Uwzględnij ilości już zarezerwowane w pamięci przez pozostałe (już spasowane) linie tej samej faktury!
+  const inFlightUsedByKey = new Map<string, number>();
+  for (const m of result.item_matches || []) {
+    for (const md of m.matched_deliveries || []) {
+      const key = `${md.reconciliation_id}#${md.lp}`;
+      inFlightUsedByKey.set(key, (inFlightUsedByKey.get(key) || 0) + (md.quantity || 0));
+    }
+  }
+
   // Zbierz wolne pozycje z otwartych WZ tego dostawcy (ta sama budowa + inne budowy do wykrycia pomyłki)
   const candidates: ArbiterCandidateWzItem[] = [];
   for (const d of deliveries) {
@@ -156,10 +172,12 @@ export async function runAutonomousInvoiceArbiter(params: {
     const wzNo = d.metadata?.source_wz_id || d.reconciliation_id;
     const dSiteId = d.parties?.target_site_id || null;
     const dSiteName = d.parties?.target_site || 'Nie przypisano';
-    const sameSite = !invSiteId || !dSiteId || dSiteId === invSiteId;
+    const sameSite = invSiteId ? !dSiteId || dSiteId === invSiteId : !dSiteId;
 
     for (const it of d.items || []) {
-      const rem = typeof it.remaining_quantity === 'number' ? it.remaining_quantity : it.raw.quantity;
+      const baseRem = typeof it.remaining_quantity === 'number' ? it.remaining_quantity : it.raw.quantity;
+      const inFlightUsed = inFlightUsedByKey.get(`${d.reconciliation_id}#${it.lp}`) || 0;
+      const rem = baseRem - inFlightUsed;
       if (rem <= 0.001) continue;
       candidates.push({
         reconciliation_id: d.reconciliation_id,
@@ -236,7 +254,7 @@ export async function runAutonomousInvoiceArbiter(params: {
 
   const pendingDecisions: NonNullable<KSeFMatchResult['arbiter_diagnosis']>['pending_decisions'] = [];
 
-  if (remainingProblemIndices.length > 0 && candidates.length > 0) {
+  if (allowLlmCall && remainingProblemIndices.length > 0 && candidates.length > 0) {
     try {
       const needsBrandSearch = remainingProblemIndices.some(({ m }) =>
         hasSpecificBrandOrModel(m.ksef_item_name)
@@ -453,9 +471,17 @@ ${JSON.stringify(candidates.slice(0, 60), null, 2)}
         else nextOverallStatus = 'FULLY_MATCHED';
       }
 
+      const updatedFoundWz = Array.from(
+        new Set([
+          ...(result.found_wz_numbers || []),
+          ...updatedMatches.flatMap(m => (m.matched_deliveries || []).map(md => md.wz_number)).filter(Boolean),
+        ])
+      );
+
       return {
         updatedResult: {
           ...result,
+          found_wz_numbers: updatedFoundWz,
           item_matches: updatedMatches,
           total_net_wz_matched: autoResolvedCount > 0 ? matchedNet : result.total_net_wz_matched,
           overall_status: nextOverallStatus,
@@ -476,8 +502,54 @@ ${JSON.stringify(candidates.slice(0, 60), null, 2)}
     }
   }
 
-  // Jeśli Krok 1 (matematyka rabatu) rozwiązał pozycje, zaktualizuj wynik nawet bez wywołania LLM
-  if (autoResolvedCount > 0) {
+  // Deterministyczna diagnoza pomocnicza dla Messengera Decyzji (np. gdy LLM wyłączony lub niedostępny)
+  if (pendingDecisions.length === 0 && remainingProblemIndices.length > 0) {
+    for (const { m, idx } of remainingProblemIndices) {
+      if (m.status === 'HITL_PRICE_ALERT') {
+        const isDiscAnomaly = Boolean(m.discount_anomaly);
+        pendingDecisions.push({
+          item_index: idx,
+          invoice_item_name: m.ksef_item_name,
+          issue_kind: isDiscAnomaly ? 'DISCOUNT_ANOMALY' : 'PRICE_INCREASE',
+          explanation_pl:
+            m.alert_reason ||
+            (isDiscAnomaly
+              ? 'Anomalia rabatowa względem pozostałych pozycji faktury (sprawdź przelicznik opakowania).'
+              : 'Cena na fakturze jest wyższa niż cena na WZ (wymagana decyzja).'),
+          suggested_wz_id: m.matched_reconciled_id || null,
+          suggested_wz_number: m.matched_deliveries?.[0]?.wz_number || null,
+          confidence: 1,
+        });
+      } else if (m.status === 'UNMATCHED') {
+        const crossSiteMatch = candidates.find(
+          c =>
+            !c.same_site &&
+            Boolean(c.site_id) &&
+            Math.abs(c.remaining_qty - m.ksef_quantity) <= 0.01 &&
+            Math.abs(c.unit_price_net - m.ksef_price_net) <= 0.02
+        );
+        if (crossSiteMatch) {
+          pendingDecisions.push({
+            item_index: idx,
+            invoice_item_name: m.ksef_item_name,
+            issue_kind: 'WRONG_SITE_WZ',
+            explanation_pl: !invSiteId
+              ? `Faktura nie ma budowy w opisie KSeF, ale pasująca WZ (${crossSiteMatch.wz_number}) czeka na budowie ${crossSiteMatch.site_name}.`
+              : `Pasująca pozycja znajduje się na WZ ${crossSiteMatch.wz_number} przypisanej do budowy ${crossSiteMatch.site_name}.`,
+            suggested_wz_id: crossSiteMatch.reconciliation_id,
+            suggested_wz_number: crossSiteMatch.wz_number,
+            suggested_wz_item_name: crossSiteMatch.raw_name,
+            suggested_site_id: crossSiteMatch.site_id,
+            suggested_site_name: crossSiteMatch.site_name,
+            confidence: 0.96,
+          });
+        }
+      }
+    }
+  }
+
+  // Jeśli Krok 1 (matematyka rabatu) rozwiązał pozycje lub wygenerowano diagnozę dla Moniki, zaktualizuj wynik
+  if (autoResolvedCount > 0 || pendingDecisions.length > 0) {
     const hasAnyAlert = updatedMatches.some(m => m.status === 'HITL_PRICE_ALERT');
     const hasAnyUnmatched = updatedMatches.some(
       m => m.status === 'UNMATCHED' || m.status === 'PARTIAL_MATCH' || m.status === 'UNIT_MISMATCH'
@@ -487,19 +559,32 @@ ${JSON.stringify(candidates.slice(0, 60), null, 2)}
         .filter(m => m.matched_quantity_total > 0)
         .reduce((s, m) => s + m.matched_quantity_total * m.ksef_price_net, 0)
     );
+    const updatedFoundWz = Array.from(
+      new Set([
+        ...(result.found_wz_numbers || []),
+        ...updatedMatches.flatMap(m => (m.matched_deliveries || []).map(md => md.wz_number)).filter(Boolean),
+      ])
+    );
     return {
       updatedResult: {
         ...result,
+        found_wz_numbers: updatedFoundWz,
         item_matches: updatedMatches,
-        total_net_wz_matched: matchedNet,
-        overall_status: hasAnyAlert
-          ? 'PRICE_DISCREPANCY'
-          : hasAnyUnmatched
-          ? 'PARTIAL_MATCH'
-          : 'FULLY_MATCHED',
+        total_net_wz_matched: autoResolvedCount > 0 ? matchedNet : result.total_net_wz_matched,
+        overall_status:
+          autoResolvedCount > 0
+            ? hasAnyAlert
+              ? 'PRICE_DISCREPANCY'
+              : hasAnyUnmatched
+              ? 'PARTIAL_MATCH'
+              : 'FULLY_MATCHED'
+            : result.overall_status,
         arbiter_diagnosis: {
           ran_at: new Date().toISOString(),
-          summary_pl: `Arbiter rozstrzygnął automatycznie ${autoResolvedCount} poz. z matematyki rabatu całej faktury.`,
+          summary_pl:
+            autoResolvedCount > 0
+              ? `Arbiter rozstrzygnął automatycznie ${autoResolvedCount} poz. z matematyki rabatu całej faktury.`
+              : `Arbiter przygotował ${pendingDecisions.length} podpowiedzi do decyzji Moniki.`,
           auto_resolved_count: autoResolvedCount,
           pending_decisions: pendingDecisions,
         },

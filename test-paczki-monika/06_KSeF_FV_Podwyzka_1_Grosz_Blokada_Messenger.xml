@@ -1,0 +1,43 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Faktura xmlns="http://crd.gov.pl/wzor/2023/06/29/12648/">
+  <Naglowek>
+    <KodFormularza kodSystemowy="FA (2)" wersjaSchemy="1-0E">FA</KodFormularza>
+    <WariantFormularza>2</WariantFormularza>
+    <DataWytworzeniaFa>2026-12-12T12:00:00Z</DataWytworzeniaFa>
+  </Naglowek>
+  <Podmiot1>
+    <DaneIdentyfikacyjne>
+      <NIP>8729903303</NIP>
+      <Nazwa>Kolor-Farb Ręczny Test Sp. z o.o.</Nazwa>
+    </DaneIdentyfikacyjne>
+  </Podmiot1>
+  <Podmiot2>
+    <DaneIdentyfikacyjne>
+      <NIP>8722223344</NIP>
+      <Nazwa>PESAM Sp. z o.o.</Nazwa>
+    </DaneIdentyfikacyjne>
+  </Podmiot2>
+  <Fa>
+    <KodWaluty>PLN</KodWaluty>
+    <P_1>2026-12-12</P_1>
+    <P_2>FV/MANUAL/05-GROSZ</P_2>
+    <P_6>2026-12-09</P_6>
+    <P_13_1>850.10</P_13_1>
+    <P_14_1>195.52</P_14_1>
+    <P_15>1045.62</P_15>
+    <WZ>WZ/MANUAL/05</WZ>
+    <DodatkowyOpis>
+      <Klucz>Budowa</Klucz>
+      <Wartosc>Alfa Szpital Dębica</Wartosc>
+    </DodatkowyOpis>
+    <FaWiersz>
+      <NrWierszaFa>1</NrWierszaFa>
+      <P_7>Farba lateksowa biała Beckers 10L</P_7>
+      <P_8A>szt</P_8A>
+      <P_8B>10</P_8B>
+      <P_9A>85.01</P_9A>
+      <P_11>850.10</P_11>
+      <P_12>23</P_12>
+    </FaWiersz>
+  </Fa>
+</Faktura>
