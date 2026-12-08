@@ -1166,8 +1166,58 @@ export class KSeFReconciler {
       overallStatus = 'PRICE_DISCREPANCY';
       billingBucket = 'WITH_WZ';
     } else if (hasPartial || unmatchedItemsCount > 0 || missingWzNumbers.length > 0) {
-      overallStatus = 'PARTIAL_MATCH';
-      billingBucket = 'WITH_WZ';
+      // Jeśli faktura NIE wymienia żadnych numerów WZ, a dopasowanie do otwartych WZ tego dostawcy jest niepełne
+      // (np. przypadkowa zbieżność 1 drobnej pozycji typu „taśma” z otwartą WZ u dostawcy mieszanego),
+      // sprawdź czy kierowca nie zgłosił zakupu bezpośredniego DIRECT_KSEF dla tej faktury.
+      let overriddenByDirectNote = false;
+      if (referencedWzNumbers.length === 0 && missingWzNumbers.length === 0) {
+        const noteDiag = this.findMatchingDriverNoteDetailed(ksefInvoice, driverNotes, voiceDateWindowDays);
+        const candNote = noteDiag.note;
+        if (candNote && (candNote.items?.length || 0) > 0) {
+          const noteHits = (candNote.items || []).filter(ni =>
+            ksefInvoice.items.some(ii => isDriverItemApproxMatching(ii.name, ni.name))
+          ).length;
+          const noteCoverage = noteHits / Math.max(1, candNote.items?.length || 1);
+          const wzCoverage = matchedItemsCount / Math.max(1, ksefInvoice.items.length);
+          if (noteHits >= 1 && noteCoverage >= 0.5 && noteCoverage > wzCoverage) {
+            overriddenByDirectNote = true;
+            overallStatus = 'DIRECT_INVOICE_VOICE_CONFIRMED';
+            billingBucket = 'DIRECT_NO_WZ';
+            matchedDriverNote = {
+              note_id: candNote.id,
+              driver_name: candNote.driver_name || 'Kierowca',
+              raw_text: candNote.raw_text,
+              site_hint: candNote.site_hint || null,
+              vendor_hint: candNote.vendor_hint || null,
+            };
+            targetSite = candNote.site_hint || targetSite;
+            targetSiteId = candNote.site_id || targetSiteId;
+            matchedTotalNet = 0;
+            foundWzNumbers.length = 0;
+            for (let idx = 0; idx < matchedResults.length; idx++) {
+              const prevIt = matchedResults[idx];
+              matchedResults[idx] = {
+                ...prevIt,
+                matched_reconciled_id: undefined,
+                matched_lp: undefined,
+                matched_quantity_total: 0,
+                missing_quantity: prevIt.ksef_quantity,
+                matched_deliveries: [],
+                match_track: 'UNMATCHED',
+                wz_price_net: null,
+                variance_pct: null,
+                variance_amount: null,
+                status: 'UNMATCHED',
+              };
+            }
+          }
+        }
+      }
+
+      if (!overriddenByDirectNote) {
+        overallStatus = 'PARTIAL_MATCH';
+        billingBucket = 'WITH_WZ';
+      }
     }
 
     if (siteConflict && overallStatus === 'FULLY_MATCHED') {
@@ -1888,7 +1938,7 @@ export class KSeFReconciler {
    * Szuka meldunku kierowcy typu „kupiłem w punkcie A na budowę X, faktura na KSeF”
    * z pełną diagnostyką B3, B8-B10, B14-B17, B20-B21.
    */
-  private static findMatchingDriverNoteDetailed(
+  public static findMatchingDriverNoteDetailed(
     invoice: KSeFInvoiceInput,
     driverNotes: DriverNoteCandidate[],
     dateWindowDays: number

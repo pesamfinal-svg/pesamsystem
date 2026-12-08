@@ -7,6 +7,12 @@ import type {
     AiTestRunRecord,
     AiTestRunSummary,
 } from '@/types/biuro/aiTestRunner.types';
+import type { E2eSeedRunSummary } from '@/lib/biuro/e2e-db-seeder';
+
+interface BiuroAiTestPanelProps {
+    onRefreshParent?: () => void | Promise<void>;
+    onJumpToSitesMap?: () => void;
+}
 
 type CaseFilter = 'ALL' | 'FAILED' | 'PASSED' | 'PENDING';
 
@@ -18,7 +24,16 @@ const STATUS_LABELS: Record<AiTestCaseStatus, string> = {
     SKIPPED: 'Pominięty',
 };
 
-export default function BiuroAiTestPanel() {
+export default function BiuroAiTestPanel({
+    onRefreshParent,
+    onJumpToSitesMap,
+}: BiuroAiTestPanelProps = {}) {
+    const [e2eMonth, setE2eMonth] = useState<string>(() => new Date().toISOString().slice(0, 7));
+    const [seedingE2e, setSeedingE2e] = useState<boolean>(false);
+    const [clearingE2e, setClearingE2e] = useState<boolean>(false);
+    const [e2eSummary, setE2eSummary] = useState<E2eSeedRunSummary | null>(null);
+    const [e2eClearMessage, setE2eClearMessage] = useState<string | null>(null);
+
     const [planFilename, setPlanFilename] = useState<string | null>(null);
     const [planText, setPlanText] = useState<string>('');
     const [customInstruction, setCustomInstruction] = useState<string>('');
@@ -322,6 +337,57 @@ export default function BiuroAiTestPanel() {
         }
     };
 
+    const handleRunE2eSeed = async () => {
+        setSeedingE2e(true);
+        setError(null);
+        setE2eClearMessage(null);
+        try {
+            const res = await fetch('/api/biuro/e2e-seed', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ monthKey: e2eMonth }),
+            });
+            const json = (await res.json()) as {
+                success?: boolean;
+                summary?: E2eSeedRunSummary;
+                error?: string;
+            };
+            if (!res.ok || !json.success || !json.summary) {
+                throw new Error(json.error || 'Nie udało się wygenerować pakietu E2E.');
+            }
+            setE2eSummary(json.summary);
+            if (onRefreshParent) await onRefreshParent();
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Błąd generowania danych E2E.');
+        } finally {
+            setSeedingE2e(false);
+        }
+    };
+
+    const handleClearE2eSeed = async () => {
+        setClearingE2e(true);
+        setError(null);
+        try {
+            const res = await fetch('/api/biuro/e2e-seed', { method: 'DELETE' });
+            const json = (await res.json()) as {
+                success?: boolean;
+                deletedCounts?: Record<string, number>;
+                error?: string;
+            };
+            if (!res.ok || !json.success) {
+                throw new Error(json.error || 'Nie udało się usunąć danych testowych E2E.');
+            }
+            const totalDeleted = Object.values(json.deletedCounts || {}).reduce((a, b) => a + b, 0);
+            setE2eSummary(null);
+            setE2eClearMessage(`Usunięto ${totalDeleted} rekordów testowych E2E (dane produkcyjne pozostały nienaruszone).`);
+            if (onRefreshParent) await onRefreshParent();
+        } catch (err) {
+            setError(err instanceof Error ? err.message : 'Błąd czyszczenia danych E2E.');
+        } finally {
+            setClearingE2e(false);
+        }
+    };
+
     const handleDeleteRun = async (runId: string) => {
         try {
             const res = await fetch(`/api/biuro/ai-test-runner?runId=${encodeURIComponent(runId)}`, {
@@ -353,6 +419,126 @@ export default function BiuroAiTestPanel() {
 
     return (
         <div className="space-y-5">
+            {/* Szybki Generator Pakietu Testowego E2E do bazy Firestore (bez czekania na OCR) */}
+            <div className="bg-gradient-to-br from-emerald-50/70 via-white to-sky-50/60 border-2 border-emerald-200 rounded-2xl p-6 space-y-4 shadow-xs">
+                <div className="flex flex-col xl:flex-row xl:items-center xl:justify-between gap-4">
+                    <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                            <h2 className="text-base font-black text-slate-900">
+                                ⚡ Szybki Generator Dokumentów E2E do Bazy (0 zł · ~1 sek. · bez OCR)
+                            </h2>
+                            <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-300">
+                                10 scenariuszy z ustaloną Wyrocznią
+                            </span>
+                        </div>
+                        <p className="text-xs text-slate-600 mt-1">
+                            Tworzy 2 osobne budowy testowe (<code>[TEST] Alfa Szpital Dębica</code> i <code>[TEST] Beta Dom Kultury Tuchów</code>), wgrywa WZ, meldunki kierowców (w tym zakup <strong>DIRECT_KSEF „jak na paragon, bez WZ” +22 dni przed FV</strong>), przeliczenia jednostek (rolki ↔ m²), przełom miesięcy, braki WZ, różnicę ceny, usługę podwykonawcy, paragony i zamówienia — przepuszcza je przez <strong>prawdziwe silniki rozliczające</strong> i pozwala od razu przeklikać wynik na Mapie Powiązań oraz w tabelach.
+                        </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <div className="flex items-center gap-1.5 bg-white border border-slate-300 rounded-xl px-2.5 py-1.5">
+                            <span className="text-[11px] font-bold text-slate-600">Miesiąc:</span>
+                            <input
+                                type="month"
+                                value={e2eMonth}
+                                onChange={e => setE2eMonth(e.target.value)}
+                                className="text-xs font-mono font-bold text-slate-900 outline-none"
+                            />
+                        </div>
+
+                        <button
+                            type="button"
+                            disabled={seedingE2e || clearingE2e}
+                            onClick={() => void handleRunE2eSeed()}
+                            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-black shadow-xs cursor-pointer transition"
+                        >
+                            {seedingE2e ? '⏳ Generuję i paruję w bazie...' : '🚀 Uruchom generowanie E2E do bazy'}
+                        </button>
+
+                        {onJumpToSitesMap && e2eSummary && (
+                            <button
+                                type="button"
+                                onClick={onJumpToSitesMap}
+                                className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer transition"
+                            >
+                                🕸️ Otwórz na Mapie Powiązań →
+                            </button>
+                        )}
+
+                        <button
+                            type="button"
+                            disabled={seedingE2e || clearingE2e}
+                            onClick={() => void handleClearE2eSeed()}
+                            className="px-3.5 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 disabled:opacity-50 text-rose-700 text-xs font-bold cursor-pointer transition"
+                            title="Usuwa wyłącznie rekordy wygenerowane przez ten generator (is_e2e_test_seed = true)"
+                        >
+                            {clearingE2e ? 'Czyszczenie...' : '🧹 Usuń dane testowe E2E'}
+                        </button>
+                    </div>
+                </div>
+
+                {e2eClearMessage && (
+                    <div className="rounded-xl bg-white border border-slate-200 px-3.5 py-2.5 text-xs font-semibold text-slate-700">
+                        ✓ {e2eClearMessage}
+                    </div>
+                )}
+
+                {e2eSummary && (
+                    <div className="bg-white border border-emerald-200 rounded-xl overflow-hidden">
+                        <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+                            <div className="font-bold text-slate-900">
+                                Wynik Wyroczni dla pakietu <span className="font-mono">{e2eSummary.monthKey}</span>:{' '}
+                                <span className={e2eSummary.failedCount === 0 ? 'text-emerald-700 font-black' : 'text-rose-700 font-black'}>
+                                    {e2eSummary.passedCount}/{e2eSummary.assertions.length} ZALICZONE
+                                </span>
+                            </div>
+                            <div className="text-[11px] font-mono text-slate-500">
+                                Wgrano do Firestore: {e2eSummary.createdCounts.sites} budowy · {e2eSummary.createdCounts.deliveries} WZ · {e2eSummary.createdCounts.invoices} FV · {e2eSummary.createdCounts.driverNotes} meld. · {e2eSummary.createdCounts.expenses} parag./napr. · {e2eSummary.createdCounts.orders} zam.
+                            </div>
+                        </div>
+
+                        <div className="overflow-x-auto">
+                            <table className="w-full text-left text-xs border-collapse">
+                                <thead>
+                                    <tr className="bg-slate-50/70 text-[10px] uppercase font-bold text-slate-500 border-b border-slate-200">
+                                        <th className="p-2.5">ID</th>
+                                        <th className="p-2.5">Scenariusz</th>
+                                        <th className="p-2.5">Oczekiwany wynik (Wyrocznia)</th>
+                                        <th className="p-2.5">Rzeczywisty wynik w bazie</th>
+                                        <th className="p-2.5 text-right">Status</th>
+                                    </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                    {e2eSummary.assertions.map(a => (
+                                        <tr key={a.id} className={a.passed ? 'hover:bg-slate-50/60' : 'bg-rose-50/60'}>
+                                            <td className="p-2.5 font-mono font-black text-slate-800">{a.id}</td>
+                                            <td className="p-2.5">
+                                                <div className="font-bold text-slate-900">{a.title}</div>
+                                                <div className="text-[10px] text-slate-500">{a.scenarioCategory}</div>
+                                            </td>
+                                            <td className="p-2.5 font-mono text-[11px] text-slate-700">{a.expected}</td>
+                                            <td className="p-2.5 font-mono text-[11px] text-slate-900">{a.actual}</td>
+                                            <td className="p-2.5 text-right whitespace-nowrap">
+                                                {a.passed ? (
+                                                    <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 font-bold text-[10px]">
+                                                        ✅ ZALICZONE
+                                                    </span>
+                                                ) : (
+                                                    <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-800 font-bold text-[10px]">
+                                                        ❌ BŁĄD
+                                                    </span>
+                                                )}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+                )}
+            </div>
+
             {/* Nagłówek i konfiguracja testów */}
             <div className="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
                 <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-4">

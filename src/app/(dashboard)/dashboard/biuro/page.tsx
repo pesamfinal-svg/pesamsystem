@@ -2093,7 +2093,12 @@ export default function BiuroPage() {
       )}
 
       {/* ── WIDOK 4D: TESTY AI ── */}
-      {activeTab === 'ai_tests' && <BiuroAiTestPanel />}
+      {activeTab === 'ai_tests' && (
+        <BiuroAiTestPanel
+          onRefreshParent={loadAppData}
+          onJumpToSitesMap={() => setActiveTab('sites_tree')}
+        />
+      )}
 
       {/* ── MODAL POTWIERDZENIA WEJŚCIA DO KOSZTOWNYCH TESTÓW AI ── */}
       {isAiTestsConfirmOpen && (

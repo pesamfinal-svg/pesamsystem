@@ -184,6 +184,89 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
     : adminDb.collection('reconciled_invoices').limit(500);
 
   const invSnap = await invQuery.get();
+
+  // KROK B0: Dla faktur bezpośrednich DIRECT_INVOICE_APPROVED bez podpiętego meldunku (np. wgranych wcześniej)
+  // sprawdź czy w driver_wz_notes czeka pasujący meldunek DIRECT_KSEF — bez ruszania dokumentów WZ!
+  if (driverNotes.length > 0) {
+    for (const invDoc of invSnap.docs) {
+      const data = invDoc.data() as KSeFMatchResult;
+      if (
+        (data.overall_status === 'DIRECT_INVOICE_APPROVED' || data.billing_bucket === 'DIRECT_NO_WZ') &&
+        !data.matched_driver_note?.note_id
+      ) {
+        const noteDiag = KSeFReconciler.findMatchingDriverNoteDetailed(
+          {
+            invoice_number: data.invoice_number,
+            invoice_date: data.invoice_date,
+            delivery_date: data.delivery_date || null,
+            vendor_nip: (data.vendor_nip || '').replace(/\D/g, ''),
+            vendor_name: data.vendor_name,
+            target_site_hint: data.target_site || data.target_site_hint || null,
+            site_candidate_ids: data.target_site_id ? [data.target_site_id] : [],
+            items: (data.item_matches || []).map(m => ({
+              name: m.ksef_item_name,
+              quantity: m.ksef_quantity,
+              unit: m.ksef_unit,
+              unit_price_net: m.ksef_price_net,
+              total_net: m.ksef_total_net,
+            })),
+            total_net: data.total_net_ksef || 0,
+          },
+          driverNotes,
+          (policy as { voiceDateWindowDays?: number }).voiceDateWindowDays ?? 2
+        );
+        if (noteDiag.note) {
+          const nowIso = new Date().toISOString();
+          const patch: Record<string, unknown> = {
+            overall_status: 'DIRECT_INVOICE_VOICE_CONFIRMED',
+            billing_bucket: 'DIRECT_NO_WZ',
+            matched_driver_note: {
+              note_id: noteDiag.note.id,
+              driver_name: noteDiag.note.driver_name || 'Kierowca',
+              raw_text: noteDiag.note.raw_text,
+              site_hint: noteDiag.note.site_hint || null,
+              vendor_hint: noteDiag.note.vendor_hint || null,
+            },
+            updated_at: nowIso,
+          };
+          if (!data.target_site_id && noteDiag.note.site_id) {
+            patch.target_site_id = noteDiag.note.site_id;
+            patch.target_site = noteDiag.note.site_hint || data.target_site || null;
+            patch.site_match_status = 'MATCHED';
+          }
+          await invDoc.ref.set(patch, { merge: true });
+          await adminDb
+            .collection('driver_wz_notes')
+            .doc(noteDiag.note.id)
+            .set(
+              {
+                matched_document_no: data.invoice_number,
+                matched_document_type: 'FAKTURA',
+                matched_at: nowIso,
+              },
+              { merge: true }
+            )
+            .catch(() => {});
+          noteDiag.note.matched_document_no = data.invoice_number;
+          if ((data.total_net_ksef || 0) > 0) {
+            void syncLinkedSiteExpensesAmount({
+              linkedNoteIds: [noteDiag.note.id],
+              amount: data.total_net_ksef,
+              invoiceNo: data.invoice_number,
+              invoiceItems: (data.item_matches || []).map(m => ({
+                ksef_item_name: m.ksef_item_name,
+                ksef_total_net: m.ksef_total_net,
+                ksef_quantity: m.ksef_quantity,
+                ksef_unit: m.ksef_unit,
+              })),
+            }).catch(() => {});
+          }
+          updatedCount++;
+        }
+      }
+    }
+  }
+
   const pendingDocs = invSnap.docs
     .filter(d => {
       const data = d.data() as KSeFMatchResult;

@@ -8,6 +8,8 @@ import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
 import { cleanupExpiredBiuroOriginals } from '@/lib/biuro/storage-cleanup';
 import { rollbackInvoiceAllocationsFromDeliveries } from '@/lib/biuro/normalization/delivery-allocations';
+import { KSeFReconciler, type DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
+import { syncLinkedSiteExpensesAmount } from '@/lib/biuro/site-expense-sync';
 import { VendorMemoryAgent } from '@/lib/biuro/normalization/vendor-memory.agent';
 import { saveSiteAliasIfSpecific } from '@/lib/biuro/site-aliases';
 import type { SiteRecord } from '@/lib/biuro/site-matcher';
@@ -218,6 +220,84 @@ export async function PATCH(req: Request) {
         updates.target_site = 'Nie przypisano';
       }
       updates.approved_at = nowIso;
+
+      // Jeśli przy ręcznym zatwierdzeniu jako faktura bezpośrednia w bazie czeka niepowiązany meldunek DIRECT_KSEF, podepnij go automatycznie
+      if (existingData && !existingData.matched_driver_note?.note_id) {
+        try {
+          const notesSnap = await adminDb.collection('driver_wz_notes').limit(200).get();
+          const candidateNotes: DriverNoteCandidate[] = notesSnap.docs.map(d => ({
+            id: d.id,
+            ...(d.data() as Omit<DriverNoteCandidate, 'id'>),
+          }));
+          const effectiveSiteId =
+            (target_site_id !== undefined ? target_site_id : existingData.target_site_id) || null;
+          const noteDiag = KSeFReconciler.findMatchingDriverNoteDetailed(
+            {
+              invoice_number: existingData.invoice_number,
+              invoice_date: existingData.invoice_date,
+              delivery_date: existingData.delivery_date || null,
+              vendor_nip: existingData.vendor_nip,
+              vendor_name: existingData.vendor_name,
+              target_site_hint:
+                (target_site !== undefined ? target_site : existingData.target_site) ||
+                existingData.target_site_hint ||
+                null,
+              site_candidate_ids: effectiveSiteId ? [effectiveSiteId] : [],
+              items: (existingData.item_matches || []).map(m => ({
+                name: m.ksef_item_name,
+                quantity: m.ksef_quantity,
+                unit: m.ksef_unit,
+                unit_price_net: m.ksef_price_net,
+                total_net: m.ksef_total_net,
+              })),
+              total_net: existingData.total_net_ksef || 0,
+            },
+            candidateNotes,
+            2
+          );
+          if (noteDiag.note) {
+            updates.overall_status = 'DIRECT_INVOICE_VOICE_CONFIRMED';
+            updates.matched_driver_note = {
+              note_id: noteDiag.note.id,
+              driver_name: noteDiag.note.driver_name || 'Kierowca',
+              raw_text: noteDiag.note.raw_text,
+              site_hint: noteDiag.note.site_hint || null,
+              vendor_hint: noteDiag.note.vendor_hint || null,
+            };
+            if (!updates.target_site_id && noteDiag.note.site_id) {
+              updates.target_site_id = noteDiag.note.site_id;
+              updates.target_site = noteDiag.note.site_hint || updates.target_site;
+            }
+            await adminDb
+              .collection('driver_wz_notes')
+              .doc(noteDiag.note.id)
+              .set(
+                {
+                  matched_document_no: existingData.invoice_number,
+                  matched_document_type: 'FAKTURA',
+                  matched_at: nowIso,
+                },
+                { merge: true }
+              )
+              .catch(() => {});
+            if ((existingData.total_net_ksef || 0) > 0) {
+              void syncLinkedSiteExpensesAmount({
+                linkedNoteIds: [noteDiag.note.id],
+                amount: existingData.total_net_ksef,
+                invoiceNo: existingData.invoice_number,
+                invoiceItems: (existingData.item_matches || []).map(m => ({
+                  ksef_item_name: m.ksef_item_name,
+                  ksef_total_net: m.ksef_total_net,
+                  ksef_quantity: m.ksef_quantity,
+                  ksef_unit: m.ksef_unit,
+                })),
+              }).catch(() => {});
+            }
+          }
+        } catch {
+          // ignore auto-note lookup failure
+        }
+      }
     }
 
     if (approve_manager_invoice) {
