@@ -606,6 +606,8 @@ export async function approveRecoveryItem(params: {
                         verified_by: params.approvedByName || 'Biuro',
                         verified_by_uid: params.approvedByUid || null,
                     },
+                    ...(item.manager_signature?.is_signed ? { manager_signature: item.manager_signature } : {}),
+                    ...(item.manager_dispute ? { manager_dispute: item.manager_dispute } : {}),
                     ...(item.source_file
                     ? {
                         source_file: {
@@ -653,9 +655,10 @@ export async function approveRecoveryItem(params: {
                         verified_by: params.approvedByName || 'Biuro',
                         verified_by_uid: params.approvedByUid || null,
                     },
-                    manager_signature: {
-                        is_signed: false,
-                    },
+                    manager_signature: item.manager_signature?.is_signed
+                        ? item.manager_signature
+                        : { is_signed: false },
+                    ...(item.manager_dispute ? { manager_dispute: item.manager_dispute } : {}),
                 },
                 { merge: true }
             );
@@ -716,6 +719,8 @@ export async function approveRecoveryItem(params: {
                     verified_by: params.approvedByName || 'Biuro',
                     verified_by_uid: params.approvedByUid || null,
                 },
+                ...(item.manager_signature?.is_signed ? { manager_signature: item.manager_signature } : {}),
+                ...(item.manager_dispute ? { manager_dispute: item.manager_dispute } : {}),
             },
             { merge: true }
         );
@@ -781,9 +786,10 @@ export async function approveRecoveryItem(params: {
                     verified_by: params.approvedByName || 'Biuro',
                     verified_by_uid: params.approvedByUid || null,
                 },
-                manager_signature: {
-                    is_signed: false,
-                },
+                manager_signature: item.manager_signature?.is_signed
+                    ? item.manager_signature
+                    : { is_signed: false },
+                ...(item.manager_dispute ? { manager_dispute: item.manager_dispute } : {}),
             };
 
             await invRef.set({ ...record, updated_at: new Date().toISOString() });
@@ -866,9 +872,12 @@ export async function approveRecoveryItem(params: {
                 verified_by: params.approvedByName || 'Biuro',
                 verified_by_uid: params.approvedByUid || null,
             };
-            reconciled.manager_signature = {
-                is_signed: false,
-            };
+            reconciled.manager_signature = item.manager_signature?.is_signed
+                ? item.manager_signature
+                : { is_signed: false };
+            if (item.manager_dispute) {
+                reconciled.manager_dispute = item.manager_dispute;
+            }
 
             await invRef.set({ ...reconciled, updated_at: new Date().toISOString() });
             const allocSite = resolveInvoiceSiteForAllocation(reconciled);

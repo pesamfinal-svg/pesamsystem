@@ -6,6 +6,7 @@
 // - baza zweryfikowanych kontrahentów (`biuro_verified_vendors`) ze zmiennymi szkieletami WZ
 
 import type { CanonicalIngestPayload } from './canonicalDocument';
+import type { ManagerSignatureInfo, ManagerDisputeInfo } from './reconciledDelivery.types';
 
 export type DriverSubmissionMode = 'WZ' | 'DIRECT_NO_WZ' | 'PARAGON';
 
@@ -131,6 +132,8 @@ export interface RecoveryQueueItem {
     resolution_target_collection?: 'reconciled_deliveries' | 'reconciled_invoices' | 'site_expenses' | null;
     resolution_target_id?: string | null;
     rejection_reason?: string | null;
+    manager_signature?: ManagerSignatureInfo;
+    manager_dispute?: ManagerDisputeInfo | null;
 }
 
 export interface VerifiedVendorProfile {

@@ -76,20 +76,6 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                                 if ((rawPerms.manageRoles || fetchedRoleName.toLowerCase().includes('admin') || userData.roleId === 'admin') && rawPerms.useChatAI === undefined) {
                                     rawPerms.useChatAI = true;
                                 }
-                                if (rawPerms.manageRoles || fetchedRoleName.toLowerCase().includes('admin') || userData.roleId === 'admin') {
-                                    const placKeys = [
-                                        'placMeldunek',
-                                        'placZamowienia',
-                                        'placProtokol',
-                                        'placZwrotBezProtokolu',
-                                        'placResztki',
-                                        'placInwentaryzacja',
-                                        'placTarnow',
-                                    ];
-                                    for (const k of placKeys) {
-                                        if (rawPerms[k] === undefined) rawPerms[k] = true;
-                                    }
-                                }
                                 fetchedRolePermissions = rawPerms;
                             }
                         }

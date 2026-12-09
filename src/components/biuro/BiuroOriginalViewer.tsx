@@ -2,6 +2,7 @@
 'use client';
 
 import React, { useState } from 'react';
+import ZoomableImage from './ZoomableImage';
 
 export interface OriginalViewerTarget {
   storagePath: string;
@@ -72,14 +73,9 @@ export default function BiuroOriginalViewer({ target, onClose }: Props) {
         </div>
       </div>
 
-      <div className="flex-1 bg-slate-100 overflow-auto flex items-center justify-center p-2">
+      <div className="flex-1 bg-slate-100 overflow-hidden flex items-center justify-center p-2">
         {isImage ? (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img
-            src={previewUrl}
-            alt={target.fileName}
-            className="max-w-full max-h-full object-contain rounded shadow"
-          />
+          <ZoomableImage src={previewUrl} alt={target.fileName} />
         ) : (
           <iframe
             src={previewUrl}

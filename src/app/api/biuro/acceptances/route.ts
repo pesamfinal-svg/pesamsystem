@@ -19,12 +19,13 @@ import type {
   ManagerDisputeMessage,
 } from '@/types/biuro/reconciledDelivery.types';
 import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
+import type { RecoveryQueueItem } from '@/types/biuro/recoveryQueue.types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export type AcceptanceDocType = 'WZ' | 'PARAGON' | 'DIRECT_INVOICE' | 'FINAL_INVOICE';
-export type AcceptanceCollectionType = 'WZ' | 'PARAGON' | 'INVOICE';
+export type AcceptanceCollectionType = 'WZ' | 'PARAGON' | 'INVOICE' | 'RECOVERY_QUEUE';
 
 export interface AcceptanceDocItem {
   docType: AcceptanceDocType;
@@ -56,6 +57,7 @@ export interface AcceptanceDocItem {
   } | null;
   biuroVerified: boolean;
   biuroVerifiedBy?: string | null;
+  awaitingBiuro?: boolean;
   managerSignature?: {
     is_signed: boolean;
     signed_at?: string;
@@ -322,6 +324,77 @@ function mapInvoiceToItem(
   };
 }
 
+function mapRecoveryToItem(
+  docId: string,
+  item: RecoveryQueueItem,
+  siteNameMap: Map<string, string>
+): AcceptanceDocItem {
+  const draft = item.draft_contract;
+  const siteId = draft?.target_site_id || null;
+  const siteName =
+    (siteId && siteNameMap.get(siteId)) || draft?.target_site_name || 'Nie przypisano';
+  const docType: AcceptanceDocType =
+    draft?.doc_kind === 'PARAGON'
+      ? 'PARAGON'
+      : draft?.doc_kind === 'FAKTURA_BEZ_WZ'
+      ? 'DIRECT_INVOICE'
+      : draft?.doc_kind === 'FAKTURA_KONCOWA'
+      ? 'FINAL_INVOICE'
+      : 'WZ';
+
+  const driverText =
+    draft?.driver_comment ||
+    item.driver_audio_transcript ||
+    item.driver_note_text ||
+    draft?.purpose_note ||
+    null;
+
+  const netSum =
+    draft?.total_net ??
+    (draft?.items || []).reduce((acc, it) => acc + Number(it.total_net || 0), 0);
+
+  return {
+    docType,
+    collectionType: 'RECOVERY_QUEUE',
+    docId,
+    docNumber: draft?.document_number || item.source_file?.file_name || docId,
+    date: draft?.issue_date || (item.created_at || '').slice(0, 10) || '-',
+    vendorName: draft?.vendor_name || draft?.vendor_nip || 'Dostawca (w kolejce Biura)',
+    siteId,
+    siteName,
+    amountNet: Number(netSum || 0),
+    amountGross:
+      draft?.total_gross !== null && draft?.total_gross !== undefined
+        ? Number(draft.total_gross)
+        : null,
+    driverReport: driverText
+      ? {
+          driverName: item.submitted_by_name || null,
+          text: driverText,
+        }
+      : null,
+    items: (draft?.items || []).map((it) => ({
+      name: it.raw_name || 'Pozycja',
+      quantity: it.quantity,
+      unit: it.raw_unit,
+      unitPriceNet: it.unit_price_net ?? null,
+      totalNet: it.total_net ?? null,
+    })),
+    sourceFile: item.source_file
+      ? {
+          storage_path: item.source_file.storage_path,
+          file_name: item.source_file.file_name,
+          mime_type: item.source_file.mime_type,
+        }
+      : null,
+    biuroVerified: false,
+    biuroVerifiedBy: null,
+    awaitingBiuro: true,
+    managerSignature: item.manager_signature || null,
+    dispute: item.manager_dispute || null,
+  };
+}
+
 export async function GET(req: Request) {
   const resolved = await resolveActor(req);
   if (!resolved.ok) return resolved.response;
@@ -332,10 +405,11 @@ export async function GET(req: Request) {
     const { searchParams } = new URL(req.url);
     const countOnly = searchParams.get('countOnly') === '1';
 
-    const [delSnap, invSnap, expSnap, sitesSnap, usersSnap] = await Promise.all([
+    const [delSnap, invSnap, expSnap, recSnap, sitesSnap, usersSnap] = await Promise.all([
       adminDb.collection('reconciled_deliveries').limit(400).get(),
       adminDb.collection('reconciled_invoices').limit(400).get(),
       adminDb.collection('site_expenses').limit(400).get(),
+      adminDb.collection('biuro_recovery_queue').where('status', '==', 'PENDING').limit(300).get(),
       adminDb.collection('sites').get(),
       actor.isBiuroOrBoss && !countOnly ? adminDb.collection('users').get() : Promise.resolve(null),
     ]);
@@ -347,6 +421,7 @@ export async function GET(req: Request) {
     }
 
     const allDocs: AcceptanceDocItem[] = [];
+    const seenExpenseIds = new Set<string>();
 
     for (const d of delSnap.docs) {
       allDocs.push(mapWzToItem(d.id, d.data() as ReconciledDelivery, siteNameMap));
@@ -355,12 +430,21 @@ export async function GET(req: Request) {
     for (const d of expSnap.docs) {
       const exp = d.data() as SiteExpenseRecord;
       if (exp.source_type === 'PARAGON' || exp.linked_doc_type === 'PARAGON') {
+        seenExpenseIds.add(d.id);
         allDocs.push(mapExpenseToItem(d.id, exp, siteNameMap));
       }
     }
 
     for (const d of invSnap.docs) {
       allDocs.push(mapInvoiceToItem(d.id, d.data() as KSeFMatchResult, siteNameMap));
+    }
+
+    for (const d of recSnap.docs) {
+      const rec = d.data() as RecoveryQueueItem;
+      if (rec.linked_site_expense_id && seenExpenseIds.has(rec.linked_site_expense_id)) {
+        continue;
+      }
+      allDocs.push(mapRecoveryToItem(d.id, rec, siteNameMap));
     }
 
     allDocs.sort((a, b) => (b.date || '').localeCompare(a.date || ''));
@@ -538,7 +622,7 @@ export async function POST(req: Request) {
       !action ||
       !['SIGN', 'DISPUTE', 'REPLY_DISPUTE'].includes(action) ||
       !collectionType ||
-      !['WZ', 'PARAGON', 'INVOICE'].includes(collectionType) ||
+      !['WZ', 'PARAGON', 'INVOICE', 'RECOVERY_QUEUE'].includes(collectionType) ||
       !docId ||
       docId.includes('/') ||
       docId.includes('..')
@@ -554,6 +638,8 @@ export async function POST(req: Request) {
         ? 'reconciled_deliveries'
         : collectionType === 'PARAGON'
         ? 'site_expenses'
+        : collectionType === 'RECOVERY_QUEUE'
+        ? 'biuro_recovery_queue'
         : 'reconciled_invoices';
 
     const docRef = adminDb.collection(colName).doc(docId);
@@ -572,6 +658,9 @@ export async function POST(req: Request) {
       siteId = parties?.target_site_id || null;
     } else if (collectionType === 'PARAGON') {
       siteId = typeof docData.siteId === 'string' ? docData.siteId : null;
+    } else if (collectionType === 'RECOVERY_QUEUE') {
+      const draft = docData.draft_contract as { target_site_id?: string | null } | undefined;
+      siteId = draft?.target_site_id || null;
     } else {
       siteId = typeof docData.target_site_id === 'string' ? docData.target_site_id : null;
     }

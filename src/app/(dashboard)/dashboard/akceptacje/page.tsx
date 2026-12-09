@@ -1,14 +1,15 @@
 // src/app/(dashboard)/dashboard/akceptacje/page.tsx
 'use client';
 
-import React, { useState, useEffect, useCallback } from 'react';
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
 import { useAuth } from '@/lib/auth/AuthContext';
 import BiuroOriginalViewer, {
   type OriginalViewerTarget,
 } from '@/components/biuro/BiuroOriginalViewer';
+import ZoomableImage from '@/components/biuro/ZoomableImage';
 
 type AcceptanceDocType = 'WZ' | 'PARAGON' | 'DIRECT_INVOICE' | 'FINAL_INVOICE';
-type AcceptanceCollectionType = 'WZ' | 'PARAGON' | 'INVOICE';
+type AcceptanceCollectionType = 'WZ' | 'PARAGON' | 'INVOICE' | 'RECOVERY_QUEUE';
 
 interface DisputeMessage {
   id: string;
@@ -59,6 +60,7 @@ interface AcceptanceDocItem {
   } | null;
   biuroVerified: boolean;
   biuroVerifiedBy?: string | null;
+  awaitingBiuro?: boolean;
   managerSignature?: {
     is_signed: boolean;
     signed_at?: string;
@@ -134,6 +136,10 @@ function docTypeLabel(docType: AcceptanceDocType): string {
   }
 }
 
+function getDocKey(doc: Pick<AcceptanceDocItem, 'collectionType' | 'docId'>): string {
+  return `${doc.collectionType}:${doc.docId}`;
+}
+
 export default function CentrumAkceptacjiPage() {
   const { firebaseUser } = useAuth();
 
@@ -144,12 +150,22 @@ export default function CentrumAkceptacjiPage() {
 
   const [viewMode, setViewMode] = useState<'MANAGER' | 'BIURO'>('MANAGER');
   const [managerTab, setManagerTab] = useState<ManagerTabKey>('WZ');
+  const [selectedSiteFilter, setSelectedSiteFilter] = useState<string>('ALL');
+  const [selectedDocKey, setSelectedDocKey] = useState<string | null>(null);
   const [biuroTab, setBiuroTab] = useState<BiuroTabKey>('PENDING_MANAGERS');
   const [disputeFilter, setDisputeFilter] = useState<'OPEN' | 'ALL'>('OPEN');
 
   const [busyDocKey, setBusyDocKey] = useState<string | null>(null);
-  const [expandedItemsMap, setExpandedItemsMap] = useState<Record<string, boolean>>({});
   const [expandedManagers, setExpandedManagers] = useState<Record<string, boolean>>({});
+
+  // Podgląd oryginału obok przetworzonego dokumentu (bezpieczny Blob URL z tokenem Firebase)
+  const [inlinePreview, setInlinePreview] = useState<{
+    key: string;
+    url: string | null;
+    isImage: boolean;
+    loading: boolean;
+    error: string | null;
+  }>({ key: '', url: null, isImage: false, loading: false, error: null });
 
   // Modal zgłoszenia uwagi / odrzucenia przez kierownika
   const [disputeModalDoc, setDisputeModalDoc] = useState<AcceptanceDocItem | null>(null);
@@ -158,7 +174,7 @@ export default function CentrumAkceptacjiPage() {
   // Odpowiedzi Biura w zakładce Uwagi od kierowników
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
 
-  // Podgląd oryginału PDF / zdjęcia
+  // Pełnoekranowy podgląd oryginału (dla przycisku Powiększ / widoku Biura)
   const [viewerTarget, setViewerTarget] = useState<OriginalViewerTarget | null>(null);
 
   const fetchAcceptances = useCallback(async () => {
@@ -199,6 +215,111 @@ export default function CentrumAkceptacjiPage() {
     const t = setTimeout(() => setToast(null), 4500);
     return () => clearTimeout(t);
   }, [toast]);
+
+  const rawManagerList: AcceptanceDocItem[] = useMemo(() => {
+    if (!data) return [];
+    if (managerTab === 'WZ') return data.managerQueue.wz;
+    if (managerTab === 'PARAGON') return data.managerQueue.paragony;
+    if (managerTab === 'DIRECT_INVOICE') return data.managerQueue.directInvoices;
+    return data.managerQueue.finalInvoices;
+  }, [data, managerTab]);
+
+  const availableSitesInTab = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const d of rawManagerList) {
+      if (d.siteId) map.set(d.siteId, d.siteName);
+    }
+    return Array.from(map.entries()).map(([id, name]) => ({ id, name }));
+  }, [rawManagerList]);
+
+  const filteredManagerList = useMemo(() => {
+    if (selectedSiteFilter === 'ALL') return rawManagerList;
+    return rawManagerList.filter((d) => d.siteId === selectedSiteFilter);
+  }, [rawManagerList, selectedSiteFilter]);
+
+  // Automatyczny wybór pierwszego dokumentu na liście (lub kolejnego po podpisie)
+  const selectedDoc: AcceptanceDocItem | null = useMemo(() => {
+    if (filteredManagerList.length === 0) return null;
+    if (selectedDocKey) {
+      const found = filteredManagerList.find((d) => getDocKey(d) === selectedDocKey);
+      if (found) return found;
+    }
+    return filteredManagerList[0];
+  }, [filteredManagerList, selectedDocKey]);
+
+  // Ładowanie oryginalnego pliku (PDF / zdjęcie) obok przetworzonego dokumentu
+  useEffect(() => {
+    let active = true;
+    let createdObjectUrl: string | null = null;
+
+    if (!selectedDoc || !firebaseUser) {
+      setInlinePreview({ key: '', url: null, isImage: false, loading: false, error: null });
+      return;
+    }
+
+    const sf = selectedDoc.sourceFile;
+    if (!sf?.storage_path && !sf?.drive_file_id) {
+      setInlinePreview({
+        key: getDocKey(selectedDoc),
+        url: null,
+        isImage: false,
+        loading: false,
+        error: null,
+      });
+      return;
+    }
+
+    const key = getDocKey(selectedDoc);
+    const previewEndpoint = sf.drive_file_id
+      ? `/api/biuro/document-preview?driveFileId=${encodeURIComponent(sf.drive_file_id)}&path=${encodeURIComponent(sf.storage_path || '')}`
+      : `/api/biuro/document-preview?path=${encodeURIComponent(sf.storage_path)}`;
+
+    const isImgHint =
+      Boolean(sf.mime_type?.startsWith('image/')) ||
+      /\.(png|jpe?g|webp|gif)$/i.test(sf.storage_path || sf.file_name || '');
+
+    setInlinePreview({ key, url: null, isImage: isImgHint, loading: true, error: null });
+
+    (async () => {
+      try {
+        const token = await firebaseUser.getIdToken();
+        const res = await fetch(previewEndpoint, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) {
+          throw new Error('Nie udało się załadować oryginału dokumentu.');
+        }
+        const blob = await res.blob();
+        if (!active) return;
+        const mime = blob.type || sf.mime_type || '';
+        const isImg = mime.startsWith('image/') || isImgHint;
+        createdObjectUrl = URL.createObjectURL(blob);
+        setInlinePreview({
+          key,
+          url: createdObjectUrl,
+          isImage: isImg,
+          loading: false,
+          error: null,
+        });
+      } catch (err) {
+        if (!active) return;
+        setInlinePreview({
+          key,
+          url: null,
+          isImage: isImgHint,
+          loading: false,
+          error: err instanceof Error ? err.message : 'Błąd podglądu oryginału.',
+        });
+      }
+    })();
+
+    return () => {
+      active = false;
+      if (createdObjectUrl) {
+        URL.revokeObjectURL(createdObjectUrl);
+      }
+    };
+  }, [selectedDoc, firebaseUser]);
 
   const sendAction = async (payload: {
     action: 'SIGN' | 'DISPUTE' | 'REPLY_DISPUTE';
@@ -277,7 +398,7 @@ export default function CentrumAkceptacjiPage() {
   };
 
   const handleBiuroReply = async (doc: AcceptanceDocItem, closeCase: boolean) => {
-    const key = `${doc.collectionType}:${doc.docId}`;
+    const key = getDocKey(doc);
     const comment = (replyDrafts[key] || '').trim();
     if (!comment && !closeCase) {
       setToast({ kind: 'error', text: 'Wpisz odpowiedź przed wysłaniem.' });
@@ -301,7 +422,7 @@ export default function CentrumAkceptacjiPage() {
     }
   };
 
-  const openOriginal = (doc: AcceptanceDocItem) => {
+  const openOriginalFullscreen = (doc: AcceptanceDocItem) => {
     if (!doc.sourceFile?.storage_path && !doc.sourceFile?.drive_file_id) return;
     setViewerTarget({
       storagePath: doc.sourceFile.storage_path || '',
@@ -315,31 +436,21 @@ export default function CentrumAkceptacjiPage() {
   const hasManagedSites = (data?.actor.managedSiteIds.length || 0) > 0;
   const isBiuroOrBoss = Boolean(data?.actor.isBiuroOrBoss);
 
-  const activeManagerList: AcceptanceDocItem[] = data
-    ? managerTab === 'WZ'
-      ? data.managerQueue.wz
-      : managerTab === 'PARAGON'
-      ? data.managerQueue.paragony
-      : managerTab === 'DIRECT_INVOICE'
-      ? data.managerQueue.directInvoices
-      : data.managerQueue.finalInvoices
-    : [];
-
   const filteredDisputes = (data?.biuroView?.disputes || []).filter((d) =>
     disputeFilter === 'OPEN' ? d.dispute?.status === 'OPEN' : true
   );
 
   return (
-    <div className="p-6 md:p-8 max-w-7xl mx-auto space-y-6">
+    <div className="p-4 md:p-6 max-w-[1680px] mx-auto space-y-5">
       {/* Nagłówek */}
-      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-5 rounded-2xl border border-slate-200 shadow-xs">
+      <div className="flex flex-col md:flex-row md:items-center justify-between gap-4 bg-white p-4 md:p-5 rounded-2xl border border-slate-200 shadow-xs">
         <div>
-          <h1 className="text-2xl font-black text-slate-900 flex items-center gap-2.5">
+          <h1 className="text-xl md:text-2xl font-black text-slate-900 flex items-center gap-2.5">
             <span>📬</span>
             <span>Centrum Akceptacji</span>
           </h1>
           <p className="text-xs text-slate-500 mt-1">
-            Podpisy kierowników budów oraz bezpośrednia komunikacja z Biurem w sprawie WZ, paragonów i faktur.
+            Podpisy kierowników budów (niezależnie od statusu weryfikacji Biura) oraz bezpośrednia komunikacja z Biurem.
           </p>
         </div>
 
@@ -422,7 +533,7 @@ export default function CentrumAkceptacjiPage() {
           </p>
         </div>
       ) : viewMode === 'MANAGER' && hasManagedSites ? (
-        /* ── WIDOK KIEROWNIKA BUDOWY ── */
+        /* ── WIDOK KIEROWNIKA BUDOWY (MASTER-DETAIL + SPLIT VIEW OBOK SIEBIE) ── */
         <div className="space-y-4">
           {/* 4 zakładki zgodnie z kolejnością obiegu */}
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
@@ -463,8 +574,12 @@ export default function CentrumAkceptacjiPage() {
                 <button
                   key={tab.key}
                   type="button"
-                  onClick={() => setManagerTab(tab.key)}
-                  className={`p-3.5 rounded-2xl border text-left transition cursor-pointer ${
+                  onClick={() => {
+                    setManagerTab(tab.key);
+                    setSelectedSiteFilter('ALL');
+                    setSelectedDocKey(null);
+                  }}
+                  className={`p-3 rounded-2xl border text-left transition cursor-pointer ${
                     active
                       ? 'bg-blue-600 text-white border-blue-600 shadow-sm'
                       : 'bg-white text-slate-800 border-slate-200 hover:border-blue-300'
@@ -484,7 +599,7 @@ export default function CentrumAkceptacjiPage() {
                       {tab.count}
                     </span>
                   </div>
-                  <div className="text-xs font-extrabold mt-2 leading-tight">{tab.title}</div>
+                  <div className="text-xs font-extrabold mt-1.5 leading-tight">{tab.title}</div>
                   <div className={`text-[11px] mt-0.5 ${active ? 'text-blue-100' : 'text-slate-500'}`}>
                     {tab.subtitle}
                   </div>
@@ -493,8 +608,7 @@ export default function CentrumAkceptacjiPage() {
             })}
           </div>
 
-          {/* Lista dokumentów w wybranej zakładce */}
-          {activeManagerList.length === 0 ? (
+          {filteredManagerList.length === 0 ? (
             <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center space-y-2">
               <div className="text-4xl">✅</div>
               <div className="text-sm font-bold text-slate-800">
@@ -505,202 +619,335 @@ export default function CentrumAkceptacjiPage() {
               </p>
             </div>
           ) : (
-            <div className="space-y-4">
-              {activeManagerList.map((doc) => {
-                const key = `${doc.collectionType}:${doc.docId}`;
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4 items-start">
+              {/* LEWY PANEL: Przewijana lista wielu dokumentów (WZ / Paragony / Faktury) */}
+              <div className="lg:col-span-3 bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col lg:max-h-[calc(100vh-250px)]">
+                <div className="p-3 bg-slate-50 border-b border-slate-200 space-y-2 shrink-0">
+                  <div className="flex items-center justify-between text-xs font-extrabold text-slate-700">
+                    <span>Dokumenty do podpisu</span>
+                    <span className="px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 text-[11px] font-black">
+                      {filteredManagerList.length}
+                    </span>
+                  </div>
+                  {availableSitesInTab.length > 1 && (
+                    <select
+                      value={selectedSiteFilter}
+                      onChange={(e) => {
+                        setSelectedSiteFilter(e.target.value);
+                        setSelectedDocKey(null);
+                      }}
+                      className="w-full px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-lg font-semibold text-slate-700 outline-none focus:ring-2 focus:ring-blue-500"
+                    >
+                      <option value="ALL">Wszystkie moje budowy ({rawManagerList.length})</option>
+                      {availableSitesInTab.map((s) => (
+                        <option key={s.id} value={s.id}>
+                          📍 {s.name}
+                        </option>
+                      ))}
+                    </select>
+                  )}
+                </div>
+
+                <div className="divide-y divide-slate-100 overflow-y-auto flex-1">
+                  {filteredManagerList.map((doc) => {
+                    const key = getDocKey(doc);
+                    const isSelected = selectedDoc && getDocKey(selectedDoc) === key;
+                    return (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => setSelectedDocKey(key)}
+                        className={`w-full text-left p-3.5 transition cursor-pointer border-l-4 ${
+                          isSelected
+                            ? 'bg-blue-50/80 border-l-blue-600'
+                            : 'bg-white hover:bg-slate-50 border-l-transparent'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="font-mono text-xs font-black text-slate-900 truncate">
+                            {doc.docNumber}
+                          </span>
+                          <span className="font-mono text-xs font-bold text-slate-800 shrink-0">
+                            {doc.amountNet.toFixed(2)} zł
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-600 truncate mt-0.5">
+                          {doc.vendorName}
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 text-[10px] font-bold truncate max-w-[140px]">
+                            📍 {doc.siteName}
+                          </span>
+                          <span className="text-[10px] text-slate-400 font-mono">{doc.date}</span>
+                        </div>
+                        <div className="flex flex-wrap items-center gap-1.5 mt-1.5">
+                          {doc.awaitingBiuro ? (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-bold">
+                              ⏳ Czeka też na Biuro
+                            </span>
+                          ) : doc.biuroVerified ? (
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold">
+                              ✓ Biuro OK
+                            </span>
+                          ) : null}
+                          {doc.dispute?.status === 'OPEN' && (
+                            <span className="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[10px] font-bold">
+                              💬 Uwaga
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* PRAWY OBSZAR ROBOCZY: Przetworzony dokument OBOK Oryginału (PDF / Zdjęcie) */}
+              {selectedDoc && (() => {
+                const key = getDocKey(selectedDoc);
                 const isBusy = busyDocKey === key;
-                const showAllItems = expandedItemsMap[key] || doc.items.length <= 5;
-                const visibleItems = showAllItems ? doc.items : doc.items.slice(0, 5);
                 const hasOriginal = Boolean(
-                  doc.sourceFile?.storage_path || doc.sourceFile?.drive_file_id
+                  selectedDoc.sourceFile?.storage_path || selectedDoc.sourceFile?.drive_file_id
                 );
 
                 return (
-                  <div
-                    key={key}
-                    className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden"
-                  >
-                    {/* Nagłówek dokumentu */}
-                    <div className="p-4 md:p-5 bg-slate-50/70 border-b border-slate-200 flex flex-col md:flex-row md:items-center justify-between gap-3">
-                      <div className="space-y-1">
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="font-mono text-sm font-black text-slate-900">
-                            {doc.docNumber}
-                          </span>
-                          <span className="px-2.5 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-blue-800 text-[11px] font-bold">
-                            📍 {doc.siteName}
-                          </span>
-                          {doc.biuroVerified && (
-                            <span className="px-2.5 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[11px] font-bold">
-                              ✓ Zweryfikowało Biuro{doc.biuroVerifiedBy ? ` (${doc.biuroVerifiedBy})` : ''}
-                            </span>
-                          )}
-                          {doc.dispute?.status === 'OPEN' && (
-                            <span className="px-2.5 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[11px] font-bold">
-                              💬 Zgłoszono uwagę — czeka na Biuro
-                            </span>
-                          )}
-                        </div>
-                        <div className="text-xs text-slate-600 flex flex-wrap items-center gap-3">
-                          <span className="font-semibold text-slate-800">{doc.vendorName}</span>
-                          <span className="font-mono text-slate-500">Data: {doc.date}</span>
-                          <span className="text-rose-600 font-bold">❌ Czeka na podpis kierownika</span>
-                        </div>
-                      </div>
-
-                      <div className="text-left md:text-right font-mono shrink-0">
-                        <div className="text-base font-black text-slate-900">
-                          {doc.amountNet.toFixed(2)} zł{' '}
-                          <span className="text-xs font-semibold text-slate-500">
-                            {doc.docType === 'PARAGON' ? 'brutto' : 'netto'}
-                          </span>
-                        </div>
-                        {doc.amountGross !== null &&
-                          doc.amountGross !== undefined &&
-                          doc.docType !== 'PARAGON' && (
-                            <div className="text-xs font-bold text-emerald-700">
-                              {doc.amountGross.toFixed(2)} zł brutto
+                  <div className="lg:col-span-9 grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+                    {/* KOLUMNA 1: Przetworzona WZ / Faktura / Paragon + Przyciski decyzji */}
+                    <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col xl:max-h-[calc(100vh-250px)]">
+                      {/* Nagłówek + przyciski decyzji na górze */}
+                      <div className="p-4 bg-slate-50 border-b border-slate-200 space-y-3 shrink-0">
+                        <div className="flex items-start justify-between gap-3">
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono text-base font-black text-slate-900">
+                                {selectedDoc.docNumber}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-blue-800 text-[11px] font-bold">
+                                📍 {selectedDoc.siteName}
+                              </span>
                             </div>
-                          )}
-                      </div>
-                    </div>
-
-                    {/* Treść: meldunek kierowcy + pozycje + historia uwag */}
-                    <div className="p-4 md:p-5 space-y-4">
-                      {doc.driverReport?.text && (
-                        <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 text-xs space-y-1">
-                          <div className="font-bold text-indigo-900">
-                            🎙️ Meldunek kierowcy
-                            {doc.driverReport.driverName ? ` (${doc.driverReport.driverName})` : ''}
+                            <div className="text-xs text-slate-600 flex flex-wrap items-center gap-2">
+                              <span className="font-semibold text-slate-800">{selectedDoc.vendorName}</span>
+                              <span>·</span>
+                              <span className="font-mono text-slate-500">{selectedDoc.date}</span>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2 pt-0.5">
+                              <span className="text-[11px] font-bold text-rose-600">
+                                ❌ Czeka na podpis kierownika
+                              </span>
+                              {selectedDoc.awaitingBiuro && (
+                                <span className="px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-bold">
+                                  ⏳ Biuro jeszcze nie weryfikowało — możesz już podpisać
+                                </span>
+                              )}
+                              {selectedDoc.biuroVerified && (
+                                <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-700 text-[10px] font-bold">
+                                  ✓ Zweryfikowało Biuro{selectedDoc.biuroVerifiedBy ? ` (${selectedDoc.biuroVerifiedBy})` : ''}
+                                </span>
+                              )}
+                            </div>
                           </div>
-                          <p className="text-indigo-950/90 leading-relaxed">
-                            {doc.driverReport.text}
-                          </p>
-                        </div>
-                      )}
 
-                      {doc.items.length > 0 && (
-                        <div className="overflow-x-auto border border-slate-200 rounded-xl">
-                          <table className="w-full text-left text-xs border-collapse">
-                            <thead>
-                              <tr className="bg-slate-50 text-slate-500 font-bold uppercase text-[10px] border-b border-slate-200">
-                                <th className="p-2.5 w-10">#</th>
-                                <th className="p-2.5">Pozycja</th>
-                                <th className="p-2.5 text-right">Ilość</th>
-                                <th className="p-2.5 text-right">Wartość netto</th>
-                              </tr>
-                            </thead>
-                            <tbody className="divide-y divide-slate-100">
-                              {visibleItems.map((it, idx) => (
-                                <tr key={`${key}-item-${idx}`}>
-                                  <td className="p-2.5 font-mono text-slate-400">{idx + 1}</td>
-                                  <td className="p-2.5 font-medium text-slate-800">{it.name}</td>
-                                  <td className="p-2.5 text-right font-mono text-slate-700">
-                                    {it.quantity !== undefined ? it.quantity : '—'} {it.unit || ''}
-                                  </td>
-                                  <td className="p-2.5 text-right font-mono font-semibold text-slate-800">
-                                    {it.totalNet !== null && it.totalNet !== undefined
-                                      ? `${Number(it.totalNet).toFixed(2)} zł`
-                                      : '—'}
-                                  </td>
-                                </tr>
-                              ))}
-                            </tbody>
-                          </table>
-                          {doc.items.length > 5 && (
-                            <button
-                              type="button"
-                              onClick={() =>
-                                setExpandedItemsMap((prev) => ({
-                                  ...prev,
-                                  [key]: !showAllItems,
-                                }))
-                              }
-                              className="w-full py-2 bg-slate-50 hover:bg-slate-100 text-[11px] font-bold text-blue-700 border-t border-slate-200 cursor-pointer"
-                            >
-                              {showAllItems
-                                ? 'Zwiń listę pozycji'
-                                : `Pokaż wszystkie pozycje (${doc.items.length})`}
-                            </button>
-                          )}
-                        </div>
-                      )}
-
-                      {doc.dispute?.messages && doc.dispute.messages.length > 0 && (
-                        <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2">
-                          <div className="text-[11px] font-bold text-amber-900 uppercase">
-                            💬 Korespondencja z Biurem
-                          </div>
-                          <div className="space-y-1.5">
-                            {doc.dispute.messages.map((m) => (
-                              <div
-                                key={m.id}
-                                className={`p-2.5 rounded-lg text-xs ${
-                                  m.author_role === 'BIURO'
-                                    ? 'bg-white border border-blue-200 text-slate-800'
-                                    : 'bg-amber-100/70 border border-amber-200 text-amber-950'
-                                }`}
-                              >
-                                <div className="flex items-center justify-between text-[10px] font-bold opacity-75 mb-0.5">
-                                  <span>
-                                    {m.author_role === 'BIURO' ? '🏢 Biuro' : '👷 Kierownik'}:{' '}
-                                    {m.author_name}
-                                  </span>
-                                  <span>{m.created_at.slice(0, 16).replace('T', ' ')}</span>
+                          <div className="text-right font-mono shrink-0">
+                            <div className="text-base font-black text-slate-900">
+                              {selectedDoc.amountNet.toFixed(2)} zł
+                            </div>
+                            <div className="text-[10px] font-semibold text-slate-500">
+                              {selectedDoc.docType === 'PARAGON' ? 'brutto' : 'netto'}
+                            </div>
+                            {selectedDoc.amountGross !== null &&
+                              selectedDoc.amountGross !== undefined &&
+                              selectedDoc.docType !== 'PARAGON' && (
+                                <div className="text-[11px] font-bold text-emerald-700">
+                                  {selectedDoc.amountGross.toFixed(2)} zł brutto
                                 </div>
-                                <div>{m.text}</div>
-                              </div>
-                            ))}
+                              )}
                           </div>
                         </div>
-                      )}
 
-                      {/* Pasek akcji */}
-                      <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-100">
-                        <div>
-                          {hasOriginal ? (
-                            <button
-                              type="button"
-                              onClick={() => openOriginal(doc)}
-                              className="px-3.5 py-2 rounded-xl bg-white hover:bg-blue-50 border border-blue-200 text-xs font-bold text-blue-700 cursor-pointer transition inline-flex items-center gap-1.5"
-                            >
-                              <span>👁️</span>
-                              <span>Oryginał PDF / Zdjęcie</span>
-                            </button>
-                          ) : (
-                            <span className="text-[11px] text-slate-400">
-                              Brak podglądu oryginału pliku
-                            </span>
-                          )}
-                        </div>
+                        {/* Przyciski decyzji kierownika */}
+                        <div className="flex flex-wrap items-center gap-2 pt-1">
+                          <button
+                            type="button"
+                            disabled={isBusy}
+                            onClick={() => void handleSignDoc(selectedDoc)}
+                            className="flex-1 min-w-[180px] px-4 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold shadow-xs cursor-pointer transition disabled:opacity-50"
+                          >
+                            {isBusy ? '⏳ Zapisywanie...' : '✅ Potwierdzam (Podpisz)'}
+                          </button>
 
-                        <div className="flex flex-wrap items-center gap-2.5">
                           <button
                             type="button"
                             disabled={isBusy}
                             onClick={() => {
-                              setDisputeModalDoc(doc);
+                              setDisputeModalDoc(selectedDoc);
                               setDisputeComment('');
                             }}
-                            className="px-4 py-2 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-bold cursor-pointer transition disabled:opacity-50"
+                            className="px-4 py-2.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-extrabold cursor-pointer transition disabled:opacity-50"
                           >
                             💬 Zgłoś uwagę / Odrzuć
                           </button>
-
-                          <button
-                            type="button"
-                            disabled={isBusy}
-                            onClick={() => void handleSignDoc(doc)}
-                            className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-bold shadow-xs cursor-pointer transition disabled:opacity-50"
-                          >
-                            {isBusy ? '⏳ Zapisywanie...' : '✅ Potwierdzam (Podpisz)'}
-                          </button>
                         </div>
+                      </div>
+
+                      {/* Przewijana zawartość: meldunek kierowcy, pozycje, korespondencja */}
+                      <div className="p-4 space-y-4 overflow-y-auto flex-1">
+                        {selectedDoc.driverReport?.text && (
+                          <div className="p-3 rounded-xl bg-indigo-50/70 border border-indigo-200 text-xs space-y-1">
+                            <div className="font-bold text-indigo-900">
+                              🎙️ Meldunek kierowcy
+                              {selectedDoc.driverReport.driverName
+                                ? ` (${selectedDoc.driverReport.driverName})`
+                                : ''}
+                            </div>
+                            <p className="text-indigo-950/90 leading-relaxed">
+                              {selectedDoc.driverReport.text}
+                            </p>
+                          </div>
+                        )}
+
+                        <div className="space-y-2">
+                          <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
+                            Pozycje przetworzonego dokumentu ({selectedDoc.items.length})
+                          </div>
+                          {selectedDoc.items.length === 0 ? (
+                            <div className="p-4 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-xs text-slate-500 text-center">
+                              Brak odczytanych pozycji — sprawdź oryginał po prawej.
+                            </div>
+                          ) : (
+                            <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                              <table className="w-full text-left text-xs border-collapse">
+                                <thead>
+                                  <tr className="bg-slate-50 text-slate-500 font-bold uppercase text-[10px] border-b border-slate-200">
+                                    <th className="p-2 w-8">#</th>
+                                    <th className="p-2">Pozycja</th>
+                                    <th className="p-2 text-right">Ilość</th>
+                                    <th className="p-2 text-right">Netto</th>
+                                  </tr>
+                                </thead>
+                                <tbody className="divide-y divide-slate-100">
+                                  {selectedDoc.items.map((it, idx) => (
+                                    <tr key={`${key}-item-${idx}`}>
+                                      <td className="p-2 font-mono text-slate-400">{idx + 1}</td>
+                                      <td className="p-2 font-medium text-slate-800">{it.name}</td>
+                                      <td className="p-2 text-right font-mono text-slate-700 whitespace-nowrap">
+                                        {it.quantity !== undefined ? it.quantity : '—'} {it.unit || ''}
+                                      </td>
+                                      <td className="p-2 text-right font-mono font-semibold text-slate-800 whitespace-nowrap">
+                                        {it.totalNet !== null && it.totalNet !== undefined
+                                          ? `${Number(it.totalNet).toFixed(2)} zł`
+                                          : '—'}
+                                      </td>
+                                    </tr>
+                                  ))}
+                                </tbody>
+                              </table>
+                            </div>
+                          )}
+                        </div>
+
+                        {selectedDoc.dispute?.messages && selectedDoc.dispute.messages.length > 0 && (
+                          <div className="p-3 rounded-xl bg-amber-50/70 border border-amber-200 space-y-2">
+                            <div className="text-[11px] font-bold text-amber-900 uppercase">
+                              💬 Korespondencja z Biurem
+                            </div>
+                            <div className="space-y-1.5">
+                              {selectedDoc.dispute.messages.map((m) => (
+                                <div
+                                  key={m.id}
+                                  className={`p-2.5 rounded-lg text-xs ${
+                                    m.author_role === 'BIURO'
+                                      ? 'bg-white border border-blue-200 text-slate-800'
+                                      : 'bg-amber-100/70 border border-amber-200 text-amber-950'
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between text-[10px] font-bold opacity-75 mb-0.5">
+                                    <span>
+                                      {m.author_role === 'BIURO' ? '🏢 Biuro' : '👷 Kierownik'}:{' '}
+                                      {m.author_name}
+                                    </span>
+                                    <span>{m.created_at.slice(0, 16).replace('T', ' ')}</span>
+                                  </div>
+                                  <div>{m.text}</div>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* KOLUMNA 2: Oryginał dokumentu (Zdjęcie / PDF) ZAWSZE OBOK */}
+                    <div className="bg-white rounded-2xl border border-slate-200 shadow-xs overflow-hidden flex flex-col h-[560px] xl:h-[calc(100vh-250px)]">
+                      <div className="px-4 py-3 bg-slate-900 text-white flex items-center justify-between gap-2 shrink-0">
+                        <div className="min-w-0">
+                          <div className="text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                            Oryginał dokumentu (Zdjęcie / PDF)
+                          </div>
+                          <div className="text-xs font-bold truncate">
+                            {selectedDoc.sourceFile?.file_name || selectedDoc.docNumber}
+                          </div>
+                        </div>
+                        {hasOriginal && (
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => openOriginalFullscreen(selectedDoc)}
+                              className="px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-[11px] font-semibold text-slate-100 border border-slate-700 cursor-pointer"
+                            >
+                              ⛶ Pełny ekran
+                            </button>
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex-1 bg-slate-100 overflow-hidden flex items-center justify-center p-2">
+                        {!hasOriginal ? (
+                          <div className="text-center p-8 space-y-2 text-slate-500">
+                            <div className="text-4xl">📄</div>
+                            <div className="text-xs font-bold text-slate-700">
+                              Brak załączonego zdjęcia lub PDF
+                            </div>
+                            <p className="text-[11px]">
+                              Ten dokument nie posiada pliku źródłowego w archiwum.
+                            </p>
+                          </div>
+                        ) : inlinePreview.loading ? (
+                          <div className="text-xs font-semibold text-slate-500">
+                            ⏳ Ładowanie oryginału...
+                          </div>
+                        ) : inlinePreview.error ? (
+                          <div className="text-center p-6 space-y-2">
+                            <div className="text-xs font-bold text-rose-700">
+                              ❌ {inlinePreview.error}
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => openOriginalFullscreen(selectedDoc)}
+                              className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-700 cursor-pointer"
+                            >
+                              Spróbuj otworzyć w oknie podglądu
+                            </button>
+                          </div>
+                        ) : inlinePreview.url ? (
+                          inlinePreview.isImage ? (
+                            <ZoomableImage
+                              src={inlinePreview.url}
+                              alt={selectedDoc.sourceFile?.file_name || selectedDoc.docNumber}
+                            />
+                          ) : (
+                            <iframe
+                              src={inlinePreview.url}
+                              title={selectedDoc.sourceFile?.file_name || selectedDoc.docNumber}
+                              className="w-full h-full border-0 rounded bg-white"
+                            />
+                          )
+                        ) : null}
                       </div>
                     </div>
                   </div>
                 );
-              })}
+              })()}
             </div>
           )}
         </div>
@@ -827,7 +1074,7 @@ export default function CentrumAkceptacjiPage() {
                               <div className="pt-2 border-t border-slate-100 space-y-1.5">
                                 {st.docs.map((doc) => (
                                   <div
-                                    key={`${doc.collectionType}:${doc.docId}`}
+                                    key={getDocKey(doc)}
                                     className="flex flex-wrap items-center justify-between gap-2 text-xs py-1.5 px-2.5 rounded-lg bg-slate-50"
                                   >
                                     <div className="flex flex-wrap items-center gap-2">
@@ -840,6 +1087,11 @@ export default function CentrumAkceptacjiPage() {
                                       <span className="text-slate-500">
                                         {doc.vendorName} · {doc.date}
                                       </span>
+                                      {doc.awaitingBiuro && (
+                                        <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-bold">
+                                          ⏳ W kolejce Sprawdź
+                                        </span>
+                                      )}
                                     </div>
                                     <div className="flex items-center gap-2.5">
                                       <span className="font-mono font-bold text-slate-800">
@@ -849,7 +1101,7 @@ export default function CentrumAkceptacjiPage() {
                                         doc.sourceFile?.drive_file_id) && (
                                         <button
                                           type="button"
-                                          onClick={() => openOriginal(doc)}
+                                          onClick={() => openOriginalFullscreen(doc)}
                                           className="px-2 py-1 rounded bg-white border border-blue-200 text-blue-700 text-[11px] font-bold hover:bg-blue-50 cursor-pointer"
                                         >
                                           👁️ Oryginał
@@ -905,7 +1157,7 @@ export default function CentrumAkceptacjiPage() {
                 </div>
               ) : (
                 filteredDisputes.map((doc) => {
-                  const key = `${doc.collectionType}:${doc.docId}`;
+                  const key = getDocKey(doc);
                   const isBusy = busyDocKey === key;
                   const isOpen = doc.dispute?.status === 'OPEN';
                   const hasOriginal = Boolean(
@@ -950,7 +1202,7 @@ export default function CentrumAkceptacjiPage() {
                         {hasOriginal && (
                           <button
                             type="button"
-                            onClick={() => openOriginal(doc)}
+                            onClick={() => openOriginalFullscreen(doc)}
                             className="px-3 py-1.5 rounded-xl bg-white hover:bg-blue-50 border border-blue-200 text-xs font-bold text-blue-700 cursor-pointer"
                           >
                             👁️ Podgląd oryginału
@@ -1099,7 +1351,7 @@ export default function CentrumAkceptacjiPage() {
         </div>
       )}
 
-      {/* Podgląd oryginału PDF / zdjęcia */}
+      {/* Podgląd oryginału pełnoekranowy */}
       <BiuroOriginalViewer target={viewerTarget} onClose={() => setViewerTarget(null)} />
     </div>
   );
