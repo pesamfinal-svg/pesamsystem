@@ -18,6 +18,18 @@ export interface ItemSemanticProfile {
   pack_unit?: string | null;
 }
 
+export interface DocumentPaymentSignals {
+  /** Czy widnieje sekcja "Do zapłaty" / "Pozostaje do zapłaty" */
+  has_amount_due_label?: boolean;
+  amount_due_gross?: number | null;
+  payment_method?: 'TRANSFER' | 'CASH' | 'CARD' | 'PAID' | 'UNKNOWN';
+  payment_due_text?: string | null;
+  has_bank_account_iban?: boolean;
+  has_vat_rate_breakdown?: boolean;
+  has_fiscal_receipt_header?: boolean;
+  has_release_signatures?: boolean;
+}
+
 export interface CanonicalIngestPayload {
   // Metadane Ingestii (ślad audytowy A2A)
   meta: {
@@ -34,7 +46,7 @@ export interface CanonicalIngestPayload {
 
   // Dane nagłówkowe
   document: {
-    type: 'WZ' | 'FAKTURA' | 'FAKTURA_KORYGUJACA' | 'NOTATKA_KIEROWCY' | 'NIEZNANY';
+    type: 'WZ' | 'FAKTURA' | 'FAKTURA_KORYGUJACA' | 'UMOWA_ZLECENIE' | 'NOTATKA_KIEROWCY' | 'NIEZNANY';
     number: string | null;         // np. "WZT/963/11/2026/DE"
     issue_date: string | null;     // format "YYYY-MM-DD" (P_1 / data wystawienia)
     delivery_date?: string | null; // format "YYYY-MM-DD" (P_6 / data dostawy lub wykonania usługi)
@@ -50,6 +62,12 @@ export interface CanonicalIngestPayload {
       nip: string | null;
     };
     target_site_hint: string | null; // np. "Kielce Przychodnia" (z nagłówka, opisu KSeF lub głosu)
+    /** Surowy napis budowy odczytany z wnętrza dokumentu (nigdy nienadpisywany wyborem z listy!) */
+    printed_site_hint?: string | null;
+    /** ID oficjalnej budowy wybranej z listy przez kierownika/kierowcę lub Monikę */
+    declared_site_id?: string | null;
+    /** Oficjalna nazwa wybranej budowy z listy */
+    declared_site_name?: string | null;
     site_hint_source?: 'KSEF_DODATKOWY_OPIS' | 'KSEF_PODMIOT3' | 'KSEF_STOPKA' | 'DOCUMENT_TEXT' | 'MANUAL' | null;
     ksef_id?: string | null;         // Numer KSeF faktury (jeśli widnieje)
     referenced_wz_numbers?: string[]; // Numery WZ wskazane na fakturze (np. Fa.WZ lub Lista dokumentów WZ)
@@ -58,6 +76,8 @@ export interface CanonicalIngestPayload {
     raw_document_title?: string | null;
     /** Semantyczna natura dokumentu wydania oceniona wyłącznie z jego treści (bez patrzenia na nazwę pliku) */
     delivery_nature?: 'STANDARD_RELEASE' | 'PRE_INVOICE_RESERVATION_OR_ORDER';
+    /** Sygnały płatności i księgowości z treści dokumentu (dla Autoklasyfikatora V2) */
+    payment_signals?: DocumentPaymentSignals;
   };
 
   // Surowe pozycje (przed normalizacją w Module 2 — Tor RAW odpowiada 1:1 kolumnom na dokumencie)
@@ -70,6 +90,9 @@ export interface CanonicalIngestPayload {
     unit_price_net: number | null;
     total_net: number | null;
     vat_rate: number | null;
+    gtin?: string | null;         // Kod EAN/GTIN z tabeli lub KSeF FaWiersz.GTIN
+    pkwiu?: string | null;        // Kod PKWiU z tabeli lub KSeF FaWiersz.PKWiU
+    discount_pct?: number | null; // Rabat wierszowy % (jeśli wydrukowany)
     semantic_profile?: ItemSemanticProfile;
   }>;
 

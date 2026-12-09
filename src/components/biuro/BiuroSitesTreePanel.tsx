@@ -36,6 +36,7 @@ interface Props {
   onOpenWz: (delivery: ReconciledDelivery) => void;
   onOpenInvoice: (invoice: SavedInvoiceRecord) => void;
   onOpenOriginal?: (target: OriginalViewerTarget) => void;
+  onOpenV2SiteSettlement?: (siteId: string, siteName: string) => void;
 }
 
 export default function BiuroSitesTreePanel({
@@ -48,6 +49,7 @@ export default function BiuroSitesTreePanel({
   onOpenWz,
   onOpenInvoice,
   onOpenOriginal,
+  onOpenV2SiteSettlement,
 }: Props) {
   const [viewMode, setViewMode] = useState<'MAP' | 'TREE'>('MAP');
   const [siteSearch, setSiteSearch] = useState('');
@@ -250,11 +252,24 @@ export default function BiuroSitesTreePanel({
           </p>
         </div>
 
-        <div
-          role="group"
-          aria-label="Tryb widoku budów"
-          className="inline-flex rounded-xl bg-slate-200/80 p-1 border border-slate-300"
-        >
+        <div className="flex flex-wrap items-center gap-2">
+          {onOpenV2SiteSettlement && selectedSiteKey && selectedSiteKey !== 'UNASSIGNED' && (
+            <button
+              type="button"
+              onClick={() => {
+                const currentSite = sites.find(s => s.id === selectedSiteKey);
+                onOpenV2SiteSettlement(selectedSiteKey, currentSite?.name || selectedSiteKey);
+              }}
+              className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black shadow-xs transition cursor-pointer"
+            >
+              🧠 Rozlicz budowę (V2)
+            </button>
+          )}
+          <div
+            role="group"
+            aria-label="Tryb widoku budów"
+            className="inline-flex rounded-xl bg-slate-200/80 p-1 border border-slate-300"
+          >
           <button
             type="button"
             onClick={() => setViewMode('MAP')}
@@ -277,6 +292,7 @@ export default function BiuroSitesTreePanel({
           >
             📋 Lista drzewa
           </button>
+          </div>
         </div>
       </div>
 

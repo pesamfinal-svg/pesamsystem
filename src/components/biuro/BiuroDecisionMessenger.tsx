@@ -8,8 +8,9 @@
 
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import type { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
+import type { OnOpenMessageV2Response } from '@/types/biuro/knowledgeGraph.types';
 import type { SavedInvoiceRecord } from './BiuroInvoicesPanel';
 
 interface SiteOption {
@@ -69,6 +70,8 @@ export default function BiuroDecisionMessenger({
   const [chosenSiteId, setChosenSiteId] = useState<string>('');
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
+  const [v2Context, setV2Context] = useState<OnOpenMessageV2Response | null>(null);
+  const [v2Loading, setV2Loading] = useState(false);
 
   const activeInvoice = useMemo(() => {
     if (threads.length === 0) return null;
@@ -78,6 +81,70 @@ export default function BiuroDecisionMessenger({
     }
     return threads[0];
   }, [threads, selectedKey]);
+
+  // Wyzwalacz V2 „Na otwarcie wiadomości w Messengerze”:
+  // dociąga 2. Tok i aktualne nitki Grafu właśnie dla tego dokumentu, jeśli czekał jeszcze w paczce
+  useEffect(() => {
+    const docId = activeInvoice?.id || activeInvoice?.invoice_number;
+    if (!docId) {
+      setV2Context(null);
+      return;
+    }
+    let cancelled = false;
+    setV2Loading(true);
+    setV2Context(null);
+
+    fetch('/api/biuro/v2/on-open-message', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        sourceCollection: 'reconciled_invoices',
+        sourceDocId: docId,
+      }),
+    })
+      .then(r => r.json())
+      .then((json: OnOpenMessageV2Response) => {
+        if (!cancelled && json?.success) {
+          setV2Context(json);
+        }
+      })
+      .catch(() => {})
+      .finally(() => {
+        if (!cancelled) setV2Loading(false);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [activeInvoice?.id, activeInvoice?.invoice_number]);
+
+  const handleConfirmV2BridgeOneClick = async () => {
+    if (!activeInvoice || !v2Context?.nodeId || !v2Context.pendingBridgeProposals?.length) return;
+    setBusyAction('V2_CONFIRM_BRIDGE');
+    setFeedbackMsg(null);
+    try {
+      const res = await fetch('/api/biuro/v2/confirm-bridge', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          invoiceNodeId: v2Context.nodeId,
+          invoiceDocId: activeInvoice.id || activeInvoice.invoice_number,
+          bridges: v2Context.pendingBridgeProposals,
+        }),
+      });
+      const json = (await res.json()) as { success?: boolean; message?: string; error?: string };
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się zatwierdzić mostka V2.');
+      }
+      setFeedbackMsg(`✅ ${json.message || 'Zapięto na zielono i zapisano trwały mostek w Grafie.'}`);
+      setV2Context(prev => (prev ? { ...prev, pendingBridgeProposals: [] } : null));
+      onRefresh();
+    } catch (err: unknown) {
+      setFeedbackMsg(`❌ ${err instanceof Error ? err.message : 'Błąd zatwierdzania mostka V2.'}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
 
   const candidateWzsForActive = useMemo(() => {
     if (!activeInvoice) return [];
@@ -311,6 +378,61 @@ export default function BiuroDecisionMessenger({
           {feedbackMsg && (
             <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs font-semibold text-slate-800">
               {feedbackMsg}
+            </div>
+          )}
+
+          {/* Karta Grafu Wiedzy V2 (uruchamiana na otwarcie wiadomości) */}
+          {v2Loading && (
+            <div className="px-3.5 py-2 rounded-xl border border-indigo-200 bg-indigo-50/50 text-[11px] font-semibold text-indigo-800">
+              Analizuję nitki Grafu V2 dla otwartego dokumentu...
+            </div>
+          )}
+
+          {!v2Loading && v2Context?.classification && (
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-3.5 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-black uppercase">
+                    Graf V2 · {v2Context.classification.group}
+                  </span>
+                  <span className="text-[11px] font-mono text-slate-600">
+                    {v2Context.candidateEdgesCount} nitek w Grafie
+                    {v2Context.enrichmentPerformedNow ? ' · wzbogacono teraz' : ''}
+                  </span>
+                </div>
+                <span
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                    v2Context.classification.certainty === 'CERTAIN'
+                      ? 'bg-emerald-100 text-emerald-800'
+                      : 'bg-amber-100 text-amber-900'
+                  }`}
+                >
+                  {v2Context.classification.certainty === 'CERTAIN'
+                    ? 'Rozpoznano automatycznie'
+                    : 'Szara strefa — wybierz 1 z 2'}
+                </span>
+              </div>
+              <p className="text-xs text-slate-700">{v2Context.classification.evidence_summary_pl}</p>
+
+              {v2Context.pendingMonikaBridgeExplanationPl && (
+                <div className="rounded-lg border border-emerald-200 bg-white p-3 space-y-2">
+                  <p className="text-xs font-medium text-slate-800 leading-relaxed">
+                    {v2Context.pendingMonikaBridgeExplanationPl}
+                  </p>
+                  {v2Context.pendingBridgeProposals && v2Context.pendingBridgeProposals.length > 0 && (
+                    <button
+                      type="button"
+                      disabled={busyAction === 'V2_CONFIRM_BRIDGE'}
+                      onClick={handleConfirmV2BridgeOneClick}
+                      className="px-3.5 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-black cursor-pointer"
+                    >
+                      {busyAction === 'V2_CONFIRM_BRIDGE'
+                        ? 'Zapisuję mostek...'
+                        : 'Tak — zepnij na zielono i zapamiętaj powiązanie (1 klik)'}
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
           )}
 

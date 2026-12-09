@@ -27,6 +27,11 @@ import {
     findBusinessDuplicate,
 } from '@/lib/biuro/recovery-queue.service';
 import { matchSiteFromHint, type SiteAliasRule, type SiteRecord } from '@/lib/biuro/site-matcher';
+import {
+    hasStrongInvoiceOrContractContentSignals,
+    resolveDocKindFromModes,
+} from '@/lib/biuro/doc-kind-resolver';
+export { hasStrongInvoiceOrContractContentSignals, resolveDocKindFromModes };
 
 export interface EvaluateIngestionGateParams {
     payload: CanonicalIngestPayload;
@@ -60,27 +65,6 @@ export interface IngestionGateOutcome {
     draftContract: RecoveryDraftContract;
 }
 
-export function resolveDocKindFromModes(params: {
-    payload: CanonicalIngestPayload;
-    driverSubmissionMode?: DriverSubmissionMode | null;
-    biuroUploadMode?: BiuroUploadMode | null;
-}): RecoveryDraftContract['doc_kind'] {
-    if (params.driverSubmissionMode === 'PARAGON') return 'PARAGON';
-    if (params.driverSubmissionMode === 'DIRECT_NO_WZ') return 'FAKTURA_BEZ_WZ';
-    if (params.driverSubmissionMode === 'WZ') return 'WZ';
-
-    const rawType = params.payload.document?.type;
-    if (params.biuroUploadMode === 'FINAL_INVOICE_FOR_WZ') {
-        return rawType === 'WZ' ? 'WZ' : 'FAKTURA_KONCOWA';
-    }
-    if (params.biuroUploadMode === 'DIRECT_DOCUMENT') {
-        if (rawType === 'WZ') return 'WZ';
-        return 'FAKTURA_BEZ_WZ';
-    }
-
-    return rawType === 'WZ' ? 'WZ' : 'FAKTURA_KONCOWA';
-}
-
 export async function evaluateIngestionGate(
     params: EvaluateIngestionGateParams
 ): Promise<IngestionGateOutcome> {
@@ -100,8 +84,11 @@ export async function evaluateIngestionGate(
         biuroUploadMode: params.biuroUploadMode,
     });
 
-    // Wymuszenie spójności typu w payloadzie przy trybach bezpośrednich Kierowcy
-    if (docKind === 'WZ') {
+    // Wymuszenie spójności typu w payloadzie — bez zamazywania prawdziwej faktury/umowy błędnym kafelkiem kierownika
+    const strongContentCheck = hasStrongInvoiceOrContractContentSignals(payload);
+    if (strongContentCheck.overrideType === 'UMOWA_ZLECENIE') {
+        payload.document.type = 'UMOWA_ZLECENIE';
+    } else if (docKind === 'WZ' && strongContentCheck.overrideType !== 'FAKTURA') {
         payload.document.type = 'WZ';
     } else if (docKind === 'FAKTURA_BEZ_WZ' || docKind === 'FAKTURA_KONCOWA') {
         if (payload.document.type === 'NIEZNANY' || payload.document.type === 'NOTATKA_KIEROWCY') {

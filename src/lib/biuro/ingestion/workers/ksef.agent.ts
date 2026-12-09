@@ -274,6 +274,8 @@ export class KsefWorkerAgent {
       }
 
       const lpNum = Number(w.NrWierszaFa) || index + 1;
+      const rawGtin = String(w.GTIN || w.UU_ID || '').trim() || null;
+      const rawPkwiu = String(w.PKWiU || '').trim() || null;
 
       return {
         lp: lpNum,
@@ -283,6 +285,8 @@ export class KsefWorkerAgent {
         unit_price_net: unitPriceNet,
         total_net: totalNet,
         vat_rate: vatRate,
+        ...(rawGtin ? { gtin: rawGtin } : {}),
+        ...(rawPkwiu ? { pkwiu: rawPkwiu } : {}),
       };
     });
 
@@ -327,6 +331,29 @@ export class KsefWorkerAgent {
 
     const { siteHint, siteHintSource, wzNumbers } = extractSiteHintAndWzFromKsefXml(root, fa);
 
+    // Wyciągnij deterministyczne sygnały płatności z węzła Fa.Platnosc
+    const platnosc = fa.Platnosc || {};
+    const formaPlatnosci = String(platnosc.FormaPlatnosci || '').trim();
+    const terminNode = toArray<Record<string, any>>(platnosc.TerminPlatnosci)[0];
+    const rachunekNode = toArray<Record<string, any>>(platnosc.RachunekBankowy)[0];
+    const paymentMethod: 'TRANSFER' | 'CASH' | 'CARD' | 'PAID' | 'UNKNOWN' =
+      platnosc.Zaplacono === '1' || platnosc.Zaplacono === 1
+        ? 'PAID'
+        : formaPlatnosci === '6'
+        ? 'TRANSFER'
+        : formaPlatnosci === '2'
+        ? 'CARD'
+        : formaPlatnosci === '1'
+        ? 'CASH'
+        : rachunekNode?.NrRB
+        ? 'TRANSFER'
+        : 'UNKNOWN';
+    const paymentDueText = terminNode?.Termin
+      ? `Termin: ${String(terminNode.Termin).slice(0, 10)}`
+      : terminNode?.TerminOpis
+      ? String(terminNode.TerminOpis)
+      : null;
+
     const ksefId =
       String(root.Naglowek?.NumerKSeF || fa.NrKSeF || root['@_ksefNumber'] || '').trim() || null;
 
@@ -363,9 +390,20 @@ export class KsefWorkerAgent {
           nip: podmiot2.NIP ? String(podmiot2.NIP).replace(/\D/g, '') : null,
         },
         target_site_hint: siteHint,
+        printed_site_hint: siteHint,
         site_hint_source: siteHintSource,
         ksef_id: ksefId,
         referenced_wz_numbers: wzNumbers,
+        payment_signals: {
+          has_amount_due_label: totalGross !== null && totalGross > 0,
+          amount_due_gross: totalGross,
+          payment_method: paymentMethod,
+          payment_due_text: paymentDueText,
+          has_bank_account_iban: Boolean(rachunekNode?.NrRB),
+          has_vat_rate_breakdown: hasAnyNetField || hasAnyVatField,
+          has_fiscal_receipt_header: false,
+          has_release_signatures: false,
+        },
       },
       items,
       totals: {

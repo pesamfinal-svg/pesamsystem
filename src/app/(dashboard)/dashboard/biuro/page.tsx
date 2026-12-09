@@ -21,6 +21,7 @@ import BiuroRecoveryModal from '@/components/biuro/BiuroRecoveryModal';
 import BiuroDriverNotesPanel, { type DriverNoteRecord } from '@/components/biuro/BiuroDriverNotesPanel';
 import BiuroOrderCompliancePanel from '@/components/biuro/BiuroOrderCompliancePanel';
 import BiuroDecisionMessenger from '@/components/biuro/BiuroDecisionMessenger';
+import BiuroV2SiteSettlementModal from '@/components/biuro/BiuroV2SiteSettlementModal';
 import type { SystemOrderRecord } from '@/lib/biuro/order-compliance';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
@@ -89,6 +90,7 @@ export default function BiuroPage() {
   const [uploadExplicitSiteId, setUploadExplicitSiteId] = useState<string>('');
   const [recoveryPendingCount, setRecoveryPendingCount] = useState<number>(0);
   const [isRecoveryModalOpen, setIsRecoveryModalOpen] = useState<boolean>(false);
+  const [v2SettleTarget, setV2SettleTarget] = useState<{ siteId: string; siteName: string } | null>(null);
 
   // Stan przetwarzania dokumentu w Ingestion Gateway A2A
   const [isProcessing, setIsProcessing] = useState(false);
@@ -2031,6 +2033,19 @@ export default function BiuroPage() {
             setModalInvoiceKey(inv.id || inv.invoice_number);
           }}
           onOpenOriginal={(target) => setOriginalViewer(target)}
+          onOpenV2SiteSettlement={(siteId, siteName) => setV2SettleTarget({ siteId, siteName })}
+        />
+      )}
+
+      {v2SettleTarget && (
+        <BiuroV2SiteSettlementModal
+          isOpen={Boolean(v2SettleTarget)}
+          siteId={v2SettleTarget.siteId}
+          siteName={v2SettleTarget.siteName}
+          sites={sites}
+          onClose={() => setV2SettleTarget(null)}
+          onCompleted={() => void loadAppData()}
+          onOpenMessenger={() => setActiveTab('decision_messenger')}
         />
       )}
 

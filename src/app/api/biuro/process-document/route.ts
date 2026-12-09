@@ -26,7 +26,7 @@ import { Module2Orchestrator } from '@/lib/biuro/normalization/module2-orchestra
 import { KSeFReconciler, DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
 import { runAutonomousReconciliationOrchestrator } from '@/lib/biuro/normalization/reconciliation-orchestrator.agent';
 import type { VendorBillingHints } from '@/types/biuro/recoveryQueue.types';
-import { resolveInvoiceDocRef } from '@/lib/biuro/normalization/invoice-id';
+import { buildInvoiceDocId, resolveInvoiceDocRef } from '@/lib/biuro/normalization/invoice-id';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { findBestDriverNoteForWz } from '@/lib/biuro/normalization/driver-note-matcher';
 import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
@@ -62,6 +62,8 @@ import { DeterministicMathEngine } from '@/lib/biuro/normalization/deterministic
 import { evaluateIngestionGate } from '@/lib/biuro/ingestion-gate';
 import { buildDraftContractFromPayload, enqueueRecoveryItem } from '@/lib/biuro/recovery-queue.service';
 import type { BiuroUploadMode, DriverSubmissionMode } from '@/types/biuro/recoveryQueue.types';
+import { recordDriverWzVendorSiteHint } from '@/lib/biuro/vendor-site-aliases.service';
+import { enqueueDocumentForV2Enrichment } from '@/lib/biuro/v2/enrichment-queue.service';
 
 function resolveEffectiveTotalNet(payload: CanonicalIngestPayload): number {
   const rawTotal = payload.totals?.total_net;
@@ -969,7 +971,12 @@ export async function POST(req: Request) {
       ) {
         biuroUploadMode = jsonBody.biuroUploadMode;
       }
+      if (finalPayload?.document && !finalPayload.document.printed_site_hint) {
+        finalPayload.document.printed_site_hint = finalPayload.document.target_site_hint || null;
+      }
       if (explicitSiteName && finalPayload?.document) {
+        finalPayload.document.declared_site_id = explicitSiteId || null;
+        finalPayload.document.declared_site_name = explicitSiteName;
         finalPayload.document.target_site_hint = explicitSiteName;
       }
       if (explicitWzRef && finalPayload?.document && !finalPayload.document.number) {
@@ -1409,7 +1416,12 @@ export async function POST(req: Request) {
         }
       }
 
+      if (finalPayload?.document && !finalPayload.document.printed_site_hint) {
+        finalPayload.document.printed_site_hint = finalPayload.document.target_site_hint || null;
+      }
       if (explicitSiteName && finalPayload?.document) {
+        finalPayload.document.declared_site_id = explicitSiteId || null;
+        finalPayload.document.declared_site_name = explicitSiteName;
         finalPayload.document.target_site_hint = explicitSiteName;
       }
       if (explicitWzRef && finalPayload?.document && !finalPayload.document.number) {
@@ -1682,6 +1694,19 @@ export async function POST(req: Request) {
             queueReasons: gateOutcome.queueReasons,
             siteExpenseId: queuedItem.linked_site_expense_id || null,
           });
+          // V2: Zakolejkuj dokument w paczkowym 2. Toku bez opóźniania 1. strzału
+          void enqueueDocumentForV2Enrichment({
+            source_collection: 'biuro_recovery_queue',
+            source_doc_id: queuedItem.id,
+            document_number: gateOutcome.draftContract.document_number || null,
+            vendor_nip: gateOutcome.draftContract.vendor_nip || null,
+            vendor_name: gateOutcome.draftContract.vendor_name || null,
+            declared_site_id: gateOutcome.resolvedSiteId || explicitSiteId || null,
+            printed_site_hint: gatedPayload.document?.printed_site_hint || null,
+            storage_path: sourceFile?.storage_path || null,
+            mime_type: sourceFile?.mime_type || originalMimeType || null,
+            driver_clicked_mode: driverSubmissionMode || null,
+          }).catch(() => {});
           continue;
         }
 
@@ -1754,6 +1779,50 @@ export async function POST(req: Request) {
           detectedDiscountOrTransportNet: gateOutcome.secondPassReport.detected_discount_or_transport_net ?? null,
         });
         processedResults.push(res);
+
+        // V2: Zapisz alias budowy z WZ kierowcy (np. "TC", "ściana na Stomilu" -> wybrana z listy budowa)
+        const v2SiteId = gateOutcome.resolvedSiteId || explicitSiteId || res.reconciledDelivery?.parties.target_site_id || null;
+        const v2SiteName = gateOutcome.resolvedSiteName || explicitSiteName || res.reconciledDelivery?.parties.target_site || null;
+        const v2PrintedHint = gatedPayload.document?.printed_site_hint || null;
+        if (v2SiteId && v2SiteName && v2PrintedHint && res.reconciledDelivery) {
+          void recordDriverWzVendorSiteHint({
+            vendorNip: res.reconciledDelivery.parties?.vendor?.nip || gatedPayload.document?.seller?.nip || null,
+            vendorName: res.reconciledDelivery.parties?.vendor?.name || gatedPayload.document?.seller?.name || null,
+            printedSiteHint: v2PrintedHint,
+            chosenSiteId: v2SiteId,
+            chosenSiteName: v2SiteName,
+            wzNumber: res.reconciledDelivery.metadata?.source_wz_id || res.documentNumber || null,
+          }).catch(() => {});
+        }
+
+        // V2: Dopisz zapisany dokument do kolejki paczkowej 2. Toku (automatycznie rusza po 10 plikach)
+        const v2SourceCollection = res.reconciledDelivery
+          ? 'reconciled_deliveries'
+          : res.invoiceReconciliation
+          ? 'reconciled_invoices'
+          : null;
+        const v2SourceDocId = res.reconciledDelivery
+          ? res.reconciledDelivery.reconciliation_id
+          : res.invoiceReconciliation
+          ? buildInvoiceDocId(
+              res.invoiceReconciliation.vendor_nip || gatedPayload.document?.seller?.nip || '',
+              res.invoiceReconciliation.invoice_number || res.documentNumber || ''
+            )
+          : null;
+        if (v2SourceCollection && v2SourceDocId) {
+          void enqueueDocumentForV2Enrichment({
+            source_collection: v2SourceCollection,
+            source_doc_id: v2SourceDocId,
+            document_number: res.documentNumber || gatedPayload.document?.number || null,
+            vendor_nip: gatedPayload.document?.seller?.nip || null,
+            vendor_name: gatedPayload.document?.seller?.name || null,
+            declared_site_id: v2SiteId,
+            printed_site_hint: v2PrintedHint,
+            storage_path: sourceFile?.storage_path || null,
+            mime_type: sourceFile?.mime_type || originalMimeType || null,
+            driver_clicked_mode: driverSubmissionMode || null,
+          }).catch(() => {});
+        }
 
         // Gdy kierowca zatwierdził dokument ze zdjęcia: zapisz powiązany wpis w driver_wz_notes (dla WZ)
         // oraz utwórz oczekujący wpis w site_expenses, jeśli notatka wskazuje na naprawę/wymianę sprzętu

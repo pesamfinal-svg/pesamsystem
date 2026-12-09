@@ -7,6 +7,10 @@ import BiuroSmartPairingView from '@/components/biuro/BiuroSmartPairingView';
 import type { SavedInvoiceRecord } from '@/components/biuro/BiuroInvoicesPanel';
 import type { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import type {
+    AccountingGroupV2,
+    OnOpenMessageV2Response,
+} from '@/types/biuro/knowledgeGraph.types';
+import type {
     RecoveryDraftContract,
     RecoveryDraftContractItem,
     RecoveryQueueItem,
@@ -135,6 +139,8 @@ export default function BiuroRecoveryModal({
     const [draft, setDraft] = useState<RecoveryDraftContract | null>(null);
     const [rejectionReason, setRejectionReason] = useState('');
     const [zoomedPreviewUrl, setZoomedPreviewUrl] = useState<string | null>(null);
+    const [v2QueueInsight, setV2QueueInsight] = useState<OnOpenMessageV2Response | null>(null);
+    const [v2QueueLoading, setV2QueueLoading] = useState(false);
 
     const onResolvedRef = useRef(onResolved);
     useEffect(() => {
@@ -223,6 +229,52 @@ export default function BiuroRecoveryModal({
             setDraft(null);
         }
     }, [selectedItem]);
+
+    // Wyzwalacz V2 na otwarcie wiadomości w kolejce: natychmiast klasyfikuje grupę księgową po cechach z kartki
+    useEffect(() => {
+        if (!isOpen || !selectedItem?.id || selectedItem.status !== 'PENDING') {
+            setV2QueueInsight(null);
+            return;
+        }
+        let cancelled = false;
+        setV2QueueLoading(true);
+        setV2QueueInsight(null);
+
+        fetch('/api/biuro/v2/on-open-message', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+                sourceCollection: 'biuro_recovery_queue',
+                sourceDocId: selectedItem.id,
+            }),
+        })
+            .then(r => r.json())
+            .then((json: OnOpenMessageV2Response) => {
+                if (!cancelled && json?.success) {
+                    setV2QueueInsight(json);
+                }
+            })
+            .catch(() => {})
+            .finally(() => {
+                if (!cancelled) setV2QueueLoading(false);
+            });
+
+        return () => {
+            cancelled = true;
+        };
+    }, [isOpen, selectedItem?.id, selectedItem?.status]);
+
+    const applyV2GroupChoiceToDraft = (group: AccountingGroupV2) => {
+        const nextKind: RecoveryDraftContract['doc_kind'] =
+            group === 'WZ_DELIVERY' || group === 'RESERVATION_PRE_DOC'
+                ? 'WZ'
+                : group === 'FISCAL_RECEIPT'
+                ? 'PARAGON'
+                : group === 'FINAL_INVOICE_FOR_WZ'
+                ? 'FAKTURA_KONCOWA'
+                : 'FAKTURA_BEZ_WZ';
+        setDraft(prev => (prev ? { ...prev, doc_kind: nextKind } : prev));
+    };
 
     if (!isOpen) return null;
 
@@ -1038,6 +1090,50 @@ export default function BiuroRecoveryModal({
 
                                     {/* Edytor pól kontraktu */}
                                     <div className="xl:col-span-7 space-y-3">
+                                        {/* Autoklasyfikator V2 (pyta tylko przy EITHER_OR_ASK_MONIKA) */}
+                                        {v2QueueLoading && (
+                                            <div className="rounded-lg border border-indigo-200 bg-indigo-50/50 px-3 py-2 text-[11px] font-semibold text-indigo-800">
+                                                Graf V2 analizuje sygnały z dokumentu („Do zapłaty”, przelew, VAT, otwarte WZ)...
+                                            </div>
+                                        )}
+                                        {!v2QueueLoading && v2QueueInsight?.classification && (
+                                            <div
+                                                className={`rounded-xl border p-3 space-y-2 ${
+                                                    v2QueueInsight.classification.certainty === 'CERTAIN'
+                                                        ? 'border-emerald-200 bg-emerald-50/60'
+                                                        : 'border-amber-300 bg-amber-50/70'
+                                                }`}
+                                            >
+                                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                                    <span className="text-[11px] font-black text-slate-900">
+                                                        {v2QueueInsight.classification.certainty === 'CERTAIN'
+                                                            ? `✅ Autoklasyfikacja V2: ${v2QueueInsight.classification.group}`
+                                                            : '⚖️ Sytuacja dwuznaczna („tak albo tak”) — wybierz 1 z 2:'}
+                                                    </span>
+                                                    <span className="text-[10px] font-mono text-slate-600">
+                                                        {v2QueueInsight.candidateEdgesCount} nitek Grafu
+                                                    </span>
+                                                </div>
+                                                <p className="text-[11px] text-slate-700">
+                                                    {v2QueueInsight.classification.evidence_summary_pl}
+                                                </p>
+                                                {v2QueueInsight.classification.certainty === 'EITHER_OR_ASK_MONIKA' &&
+                                                    v2QueueInsight.classification.either_or_choices && (
+                                                        <div className="flex flex-wrap gap-2 pt-0.5">
+                                                            {v2QueueInsight.classification.either_or_choices.map(ch => (
+                                                                <button
+                                                                    key={ch.group}
+                                                                    type="button"
+                                                                    onClick={() => applyV2GroupChoiceToDraft(ch.group)}
+                                                                    className="px-3 py-1.5 rounded-lg bg-white border border-amber-400 hover:bg-amber-100 text-[11px] font-bold text-amber-950 cursor-pointer"
+                                                                >
+                                                                    {ch.button_label_pl}
+                                                                </button>
+                                                            ))}
+                                                        </div>
+                                                    )}
+                                            </div>
+                                        )}
                                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                                             <div>
                                                 <label className="block text-[11px] font-bold text-slate-600 mb-1">

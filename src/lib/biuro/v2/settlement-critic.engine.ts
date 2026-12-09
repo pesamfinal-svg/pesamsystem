@@ -1,0 +1,289 @@
+// src/lib/biuro/v2/settlement-critic.engine.ts
+//
+// Krytyk Rozliczenia 0 zł (100% deterministyczny matematyczny strażnik na końcu Cebuli A2A):
+// - Sprawdza salda każdego WZ/Rezerwacji (brak podwójnej alokacji tego samego towaru),
+// - Sprawdza limity kwotowe Umów/Zleceń (`agreed_total_net - used_net_amount`, np. Firma Ryszard),
+// - Twardo blokuje jakąkolwiek podwyżkę ceny ponad WZ lub przekroczenie limitu Umowy choćby o +0,01 zł,
+// - Pilnuje spójności rabatu całej faktury (wykrywa anomalie typu -75% przy reszcie -10%),
+// - Decyduje, czy propozycja wymaga 1-kliku Moniki w Messengerze (gdy powstaje nowy mostek między
+//   rozbieżnymi nazwami/embeddingami lub pierwsze spięcie pod nową Umowę).
+
+import { DeterministicMathEngine } from '@/lib/biuro/normalization/deterministic-math.engine';
+import type {
+  BiuroGraphNode,
+  ProposedBridgeRecord,
+  ProposedItemOrContractLink,
+} from '@/types/biuro/knowledgeGraph.types';
+import {
+  DEFAULT_BIURO_MATCHING_POLICY,
+  type BiuroMatchingPolicy,
+} from '@/types/biuro/matchingPolicy.types';
+import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
+
+export interface SettlementCriticVerdict {
+  approved: boolean;
+  hasPriceIncreaseBlock: boolean;
+  requiresMonikaOneClickBridge: boolean;
+  errors: string[];
+  unmatchedInvoiceLps: number[];
+  remainingInvoiceGapNet: number;
+  verifiedBridgesToLearn: ProposedBridgeRecord[];
+}
+
+export function validateSettlementProposalDeterministic(params: {
+  invoiceNode: BiuroGraphNode;
+  targetNodes: BiuroGraphNode[];
+  proposedLinks: ProposedItemOrContractLink[];
+  vendorRule?: VendorNaturalRule | null;
+  policy?: BiuroMatchingPolicy;
+}): SettlementCriticVerdict {
+  const {
+    invoiceNode,
+    targetNodes,
+    proposedLinks,
+    vendorRule,
+    policy = DEFAULT_BIURO_MATCHING_POLICY,
+  } = params;
+
+  const errors: string[] = [];
+  let hasPriceIncreaseBlock = false;
+  let requiresMonikaOneClickBridge = false;
+  const verifiedBridgesToLearn: ProposedBridgeRecord[] = [];
+
+  const targetById = new Map(targetNodes.map(t => [t.node_id, t]));
+  const invItems = invoiceNode.items || [];
+  const invItemByLp = new Map(invItems.map(it => [it.lp, it]));
+
+  // Śledzenie wolnych sald w tej symulacji (ochrona przed podwójną alokacją!)
+  const remainingItemQty = new Map<string, number>();
+  const remainingContractNet = new Map<string, number>();
+
+  for (const t of targetNodes) {
+    if (t.accounting_group === 'CONTRACT_AGREEMENT') {
+      const terms = t.spatial_and_situational_map?.contract_terms;
+      const limit = terms?.agreed_total_net ?? t.financial_and_threads_summary?.printed_total_net ?? 0;
+      const used = terms?.used_net_amount || 0;
+      remainingContractNet.set(t.node_id, Math.max(0, DeterministicMathEngine.roundCurrency(limit - used)));
+    } else {
+      for (const it of t.items || []) {
+        const rem = it.billing_allocation_state?.remaining_raw_qty ?? it.raw_from_paper.quantity;
+        remainingItemQty.set(`${t.node_id}#${it.lp}`, rem);
+      }
+    }
+  }
+
+  const allocatedQtyByInvLp = new Map<number, number>();
+  const observedDiscounts: Array<{ lp: number; pct: number }> = [];
+
+  for (const link of proposedLinks) {
+    const invItem = invItemByLp.get(link.invoice_item_lp);
+    if (!invItem) {
+      errors.push(`Propozycja odwołuje się do nieistniejącego wiersza faktury Lp ${link.invoice_item_lp}.`);
+      continue;
+    }
+
+    const tgtNode = targetById.get(link.target_node_id);
+    if (!tgtNode) {
+      errors.push(`Brak węzła docelowego ${link.target_node_id} w puli rozliczenia.`);
+      continue;
+    }
+
+    // Przypadek 1: Spięcie z Umową / Zleceniem (np. Firma Ryszard)
+    if (tgtNode.accounting_group === 'CONTRACT_AGREEMENT' || link.track === 'CONTRACT') {
+      const remNet = remainingContractNet.get(tgtNode.node_id) ?? 0;
+      const neededNet = DeterministicMathEngine.roundCurrency(
+        link.allocated_net > 0 ? link.allocated_net : invItem.raw_from_paper.total_net || 0
+      );
+      const excess = DeterministicMathEngine.roundCurrency(neededNet - remNet);
+
+      // Twarda blokada przekroczenia limitu Umowy nawet o +0.01 zł!
+      if (excess >= 0.01) {
+        hasPriceIncreaseBlock = true;
+        errors.push(
+          `BLOKADA UMOWY (+${excess.toFixed(2)} zł): kwota z faktury (${neededNet.toFixed(2)} zł) przekracza pozostały limit umowy „${tgtNode.parties_and_site_context?.document_number || tgtNode.node_id}” (${remNet.toFixed(2)} zł).`
+        );
+        continue;
+      }
+
+      remainingContractNet.set(
+        tgtNode.node_id,
+        Math.max(0, DeterministicMathEngine.roundCurrency(remNet - neededNet))
+      );
+      allocatedQtyByInvLp.set(
+        link.invoice_item_lp,
+        (allocatedQtyByInvLp.get(link.invoice_item_lp) || 0) + link.allocated_qty
+      );
+
+      if (link.match_reason !== 'LEARNED_BRIDGE') {
+        requiresMonikaOneClickBridge = true;
+        const terms = tgtNode.spatial_and_situational_map?.contract_terms;
+        verifiedBridgesToLearn.push({
+          vendorNip: invoiceNode.vendor_nip || '',
+          invoiceDocId: invoiceNode.origin_and_file.source_doc_id,
+          invoiceNodeId: invoiceNode.node_id,
+          invoiceItemLp: invItem.lp,
+          invoiceRawName: invItem.raw_from_paper.raw_name,
+          targetNodeId: tgtNode.node_id,
+          targetDocId: tgtNode.origin_and_file.source_doc_id,
+          targetItemLp: null,
+          targetRawName:
+            terms?.scope_description ||
+            tgtNode.accounting_classification.raw_document_title ||
+            'Umowa',
+          allocatedQty: link.allocated_qty,
+          allocatedNet: neededNet,
+          track: 'CONTRACT',
+          bridgeKind: 'SERVICE_TO_CONTRACT',
+          webSearchProof: link.web_search_proof || null,
+        });
+      }
+      continue;
+    }
+
+    // Przypadek 2: Spięcie z pozycją WZ / Rezerwacji
+    if (link.target_item_lp == null) {
+      errors.push(`Brak numeru pozycji target_item_lp dla dokumentu ${tgtNode.node_id}.`);
+      continue;
+    }
+
+    const tgtItem = tgtNode.items.find(it => it.lp === link.target_item_lp);
+    if (!tgtItem) {
+      errors.push(`Nie znaleziono pozycji Lp ${link.target_item_lp} w dokumencie ${tgtNode.node_id}.`);
+      continue;
+    }
+
+    // Reguła Moniki: jeśli kontrahent ma REQUIRE_WZ_REF (np. CMB), numer WZ musi być wymieniony na fakturze
+    // (chyba że to dokument rezerwacji PRE_INVOICE_RESERVATION_OR_ORDER)
+    if (
+      vendorRule?.wz_mode === 'REQUIRE_WZ_REF' &&
+      tgtNode.accounting_group === 'WZ_DELIVERY' &&
+      (invoiceNode.parties_and_site_context?.referenced_wz_numbers?.length || 0) > 0
+    ) {
+      const tgtNo = (tgtNode.parties_and_site_context?.document_number || '').toLowerCase();
+      const refs = (invoiceNode.parties_and_site_context?.referenced_wz_numbers || []).map(r => r.toLowerCase());
+      if (tgtNo && !refs.some(r => r.includes(tgtNo) || tgtNo.includes(r))) {
+        errors.push(
+          `Reguła Moniki dla dostawcy (${vendorRule.vendor_name_pattern}) wymaga numeru WZ z faktury — dokument ${tgtNo} nie widnieje na liście WZ tej faktury.`
+        );
+        continue;
+      }
+    }
+
+    // Kontrola wolnego salda ilości (brak podwójnej alokacji!)
+    const poolKey = `${tgtNode.node_id}#${tgtItem.lp}`;
+    const remQty = remainingItemQty.get(poolKey) ?? 0;
+    if (link.allocated_qty <= 0 || link.allocated_qty > remQty + 0.001) {
+      errors.push(
+        `Podwójna alokacja lub brak wolnego salda na ${tgtNode.parties_and_site_context?.document_number || tgtNode.node_id} poz. ${tgtItem.lp}: żądano ${link.allocated_qty}, dostępne ${remQty}.`
+      );
+      continue;
+    }
+
+    // Twarda blokada podwyżki ceny nawet o +0.01 zł!
+    const invPrice =
+      link.track === 'NORMALIZED'
+        ? invItem.normalized_pesam.unit_price_net
+        : invItem.raw_from_paper.unit_price_net;
+    const wzPrice =
+      link.track === 'NORMALIZED'
+        ? tgtItem.normalized_pesam.unit_price_net
+        : tgtItem.raw_from_paper.unit_price_net;
+
+    if (typeof invPrice === 'number' && typeof wzPrice === 'number' && wzPrice > 0) {
+      const priceDiff = DeterministicMathEngine.roundCurrency(invPrice - wzPrice);
+      const maxAllowedIncreasePct = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 0;
+      const variance = DeterministicMathEngine.calculatePriceVariance({
+        priceWz: wzPrice,
+        priceKsef: invPrice,
+      });
+
+      if (priceDiff >= 0.01 && variance.variancePct > maxAllowedIncreasePct) {
+        hasPriceIncreaseBlock = true;
+        errors.push(
+          `BLOKADA CENY (+${priceDiff.toFixed(2)} zł / +${variance.variancePct}%): na FV poz. ${invItem.lp} „${invItem.raw_from_paper.raw_name}” cena ${invPrice.toFixed(2)} zł > WZ ${wzPrice.toFixed(2)} zł.`
+        );
+        continue;
+      }
+
+      observedDiscounts.push({ lp: invItem.lp, pct: variance.variancePct });
+    }
+
+    // Odejmij saldo w symulacji
+    remainingItemQty.set(
+      poolKey,
+      Math.max(0, DeterministicMathEngine.roundUnits(remQty - link.allocated_qty))
+    );
+    allocatedQtyByInvLp.set(
+      link.invoice_item_lp,
+      DeterministicMathEngine.roundUnits((allocatedQtyByInvLp.get(link.invoice_item_lp) || 0) + link.allocated_qty)
+    );
+
+    // Czy to nowe połączenie semantyczne/eliminacyjne (wymaga 1-kliku Moniki i zapisu mostka)?
+    if (
+      link.match_reason === 'ELIMINATION_AND_MATH' ||
+      link.match_reason === 'WEB_VERIFIED_SEMANTIC'
+    ) {
+      requiresMonikaOneClickBridge = true;
+      verifiedBridgesToLearn.push({
+        vendorNip: invoiceNode.vendor_nip || '',
+        invoiceDocId: invoiceNode.origin_and_file.source_doc_id,
+        invoiceNodeId: invoiceNode.node_id,
+        invoiceItemLp: invItem.lp,
+        invoiceRawName: invItem.raw_from_paper.raw_name,
+        targetNodeId: tgtNode.node_id,
+        targetDocId: tgtNode.origin_and_file.source_doc_id,
+        targetItemLp: tgtItem.lp,
+        targetRawName: tgtItem.raw_from_paper.raw_name,
+        allocatedQty: link.allocated_qty,
+        allocatedNet:
+          link.allocated_net > 0 ? link.allocated_net : invItem.raw_from_paper.total_net || 0,
+        track: link.track === 'NORMALIZED' ? 'NORMALIZED' : 'RAW',
+        bridgeKind: 'MATERIAL_ITEM_ALIAS',
+        webSearchProof: link.web_search_proof || null,
+      });
+    }
+  }
+
+  // Kontrola anomalii pojedynczego rabatu (np. 9 pozycji -10%, a 1 pozycja nagle -75%)
+  if (observedDiscounts.length >= 3) {
+    const sortedPct = observedDiscounts.map(d => d.pct).sort((a, b) => a - b);
+    const medianPct = sortedPct[Math.floor(sortedPct.length / 2)];
+    const anomalyThreshold = policy.ksef_reconciliation_rules?.max_standalone_discount_pct ?? 25;
+    const outlierDeviationPp = policy.ksef_reconciliation_rules?.discount_outlier_deviation_pp ?? 18;
+    for (const d of observedDiscounts) {
+      if (d.pct < -anomalyThreshold && Math.abs(d.pct - medianPct) > outlierDeviationPp) {
+        errors.push(
+          `Podejrzana anomalia rabatu w poz. ${d.lp} (${d.pct}% przy medianie faktury ${medianPct}%) — możliwa pomyłka jednostki/opakowania.`
+        );
+      }
+    }
+  }
+
+  const unmatchedInvoiceLps: number[] = [];
+  let remainingInvoiceGapNet = 0;
+  for (const invItem of invItems) {
+    const allocQty = allocatedQtyByInvLp.get(invItem.lp) || 0;
+    if (allocQty + 0.001 < invItem.raw_from_paper.quantity) {
+      unmatchedInvoiceLps.push(invItem.lp);
+      const ratio =
+        invItem.raw_from_paper.quantity > 0
+          ? (invItem.raw_from_paper.quantity - allocQty) / invItem.raw_from_paper.quantity
+          : 1;
+      remainingInvoiceGapNet = DeterministicMathEngine.roundCurrency(
+        remainingInvoiceGapNet + (invItem.raw_from_paper.total_net || 0) * ratio
+      );
+    }
+  }
+
+  const approved = errors.length === 0 && !hasPriceIncreaseBlock && unmatchedInvoiceLps.length === 0;
+
+  return {
+    approved,
+    hasPriceIncreaseBlock,
+    requiresMonikaOneClickBridge,
+    errors,
+    unmatchedInvoiceLps,
+    remainingInvoiceGapNet,
+    verifiedBridgesToLearn,
+  };
+}

@@ -1,0 +1,969 @@
+// src/lib/biuro/graph/deep-metadata-enricher.service.ts
+//
+// Drugi Tok Metadanych (Gemini 3.5 Flash + Matematyk 0 zł + Ślepy Re-OCR uszkodzonych wierszy):
+// - Buduje pełne 6-gałęziowe drzewo `BiuroGraphNode` dla każdego dokumentu (WZ, Rezerwacja, Umowa, Faktura, Paragon).
+// - Krok 1+2 promptu (w jednym ustrukturyzowanym JSON-ie bez liczenia w głowie):
+//   Swobodna Mapa Przestrzenna -> Warunkowy Wiersz 0 -> Sygnały płatności ("Do zapłaty", przelew, IBAN, tabela VAT)
+//   -> Warunki Umów/Zleceń -> Pozycje z GTIN/PKWiU i kontekstowym znaczeniem -> Obserwacje spoza tabeli.
+// - Matematyk 0 zł sprawdza każdy wiersz (`ilość × cena = wartość`) oraz cyfrę kontrolną `NIP` i `GTIN`.
+//   Uszkodzony wiersz trafia w tle na Ślepy Re-OCR (tylko Wiersz 0 + sporny wiersz ±1 sąsiad, bez kotwiczenia).
+// - Generuje embeddingi 256d (`gemini-embedding-001`), uruchamia Autoklasyfikator Księgowy
+//   i buduje deterministyczne nitki `biuro_graph_edges`.
+
+import { Type } from '@google/genai';
+import { adminDb, adminStorage } from '@/lib/firebase/admin';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
+import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
+import { DeterministicMathEngine } from '@/lib/biuro/normalization/deterministic-math.engine';
+import { DualUnitEngine } from '@/lib/biuro/normalization/dual-unit.engine';
+import { extractDimensionsTokens, validateGtinChecksum } from '@/lib/biuro/normalization/gtin-validator';
+import { generateBatchEmbeddings } from '@/lib/biuro/normalization/item-embedding.service';
+import { cleanNip, validatePolishNip } from '@/lib/biuro/contractor-memory';
+import { tokenizeWzNumber } from '@/lib/biuro/wz-search';
+import { classifyAccountingGroupV2 } from '@/lib/biuro/v2/accounting-group-classifier';
+import { auditDocumentSumAndLocateSuspectLps } from '@/lib/biuro/v2/document-sum-auditor';
+import { rebuildGraphEdgesForNode } from '@/lib/biuro/graph/graph-thread-builder';
+import { loadVendorEmbeddingBridges } from '@/lib/biuro/v2/embedding-bridges.service';
+import type { DocumentPaymentSignals } from '@/types/biuro/canonicalDocument';
+import type {
+  BiuroGraphNode,
+  DeepContractTerms,
+  EnrichmentSourceCollection,
+  GraphNodeItem,
+  GraphOutsideObservation,
+} from '@/types/biuro/knowledgeGraph.types';
+import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
+import type { RecoveryQueueItem } from '@/types/biuro/recoveryQueue.types';
+import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
+
+const ai = getVertexAiClient();
+const NODES_COLLECTION = 'biuro_graph_nodes';
+
+export interface DeepExtractionResult {
+  spatial_map_summary: string;
+  raw_document_title: string | null;
+  detected_doc_type: 'WZ' | 'FAKTURA' | 'FAKTURA_KORYGUJACA' | 'UMOWA_ZLECENIE' | 'PARAGON' | 'NIEZNANY';
+  delivery_nature: 'STANDARD_RELEASE' | 'PRE_INVOICE_RESERVATION_OR_ORDER' | null;
+  document_number: string | null;
+  issue_date: string | null;
+  printed_site_hint: string | null;
+  handwritten_site_note: string | null;
+  referenced_wz_numbers: string[];
+  table_header_row0: string[] | null;
+  payment_signals: DocumentPaymentSignals;
+  contract_terms: Omit<DeepContractTerms, 'used_net_amount'> | null;
+  outside_table_observations: GraphOutsideObservation[];
+  items_two_column: Array<{
+    lp: number;
+    raw_name: string;
+    vendor_item_code?: string | null;
+    gtin?: string | null;
+    pkwiu?: string | null;
+    quantity: number;
+    unit: string;
+    unit_price_net: number | null;
+    total_net: number | null;
+    vat_rate?: number | null;
+    contextual_meaning_pl: string | null;
+    category: string | null;
+    brand_or_model: string | null;
+    dimensions_normalized: string | null;
+    pack_qty: number | null;
+    pack_unit: string | null;
+  }>;
+  printed_total_net: number | null;
+}
+
+const DEEP_EXTRACTION_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    spatial_map_summary: {
+      type: Type.STRING,
+      description: 'Krok 1: Swobodna Mapa Przestrzenna stron (co i gdzie leży, luźne wiersze vs tabela, pominięcie pustej strony QR).',
+    },
+    raw_document_title: { type: Type.STRING, nullable: true },
+    detected_doc_type: {
+      type: Type.STRING,
+      description: 'WZ, FAKTURA, FAKTURA_KORYGUJACA, UMOWA_ZLECENIE, PARAGON lub NIEZNANY',
+    },
+    delivery_nature: {
+      type: Type.STRING,
+      nullable: true,
+      description: 'STANDARD_RELEASE lub PRE_INVOICE_RESERVATION_OR_ORDER (tylko dla WZ/rezerwacji)',
+    },
+    document_number: { type: Type.STRING, nullable: true },
+    issue_date: { type: Type.STRING, nullable: true },
+    printed_site_hint: { type: Type.STRING, nullable: true },
+    handwritten_site_note: { type: Type.STRING, nullable: true },
+    referenced_wz_numbers: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
+    },
+    table_header_row0: {
+      type: Type.ARRAY,
+      nullable: true,
+      items: { type: Type.STRING },
+      description: 'Warunkowy Wiersz 0 (dokładna legenda kolumn z 1. strony przenoszona na strony kontynuacji) lub null dla luźnych wierszy.',
+    },
+    payment_signals: {
+      type: Type.OBJECT,
+      properties: {
+        has_amount_due_label: { type: Type.BOOLEAN },
+        amount_due_gross: { type: Type.NUMBER, nullable: true },
+        payment_method: { type: Type.STRING, description: 'TRANSFER, CASH, CARD, PAID lub UNKNOWN' },
+        payment_due_text: { type: Type.STRING, nullable: true },
+        has_bank_account_iban: { type: Type.BOOLEAN },
+        has_vat_rate_breakdown: { type: Type.BOOLEAN },
+        has_fiscal_receipt_header: { type: Type.BOOLEAN },
+        has_release_signatures: { type: Type.BOOLEAN },
+      },
+    },
+    contract_terms: {
+      type: Type.OBJECT,
+      nullable: true,
+      properties: {
+        scope_description: { type: Type.STRING },
+        agreed_total_net: { type: Type.NUMBER, nullable: true },
+        agreed_unit_price_net: { type: Type.NUMBER, nullable: true },
+        agreed_quantity: { type: Type.NUMBER, nullable: true },
+        agreed_unit: { type: Type.STRING, nullable: true },
+        period_or_deadline: { type: Type.STRING, nullable: true },
+      },
+    },
+    outside_table_observations: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          kind: {
+            type: Type.STRING,
+            description: 'TRANSPORT_OR_DELIVERY_FEE, RETURNABLE_PACKAGING_NOTE, CONTRACT_OR_ORDER_REFERENCE, HANDWRITTEN_NOTE, DISCOUNT_OR_REBATE_NOTE lub OTHER',
+          },
+          raw_text: { type: Type.STRING },
+          situational_meaning_pl: { type: Type.STRING },
+        },
+        required: ['kind', 'raw_text', 'situational_meaning_pl'],
+      },
+    },
+    items_two_column: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          lp: { type: Type.INTEGER },
+          raw_name: { type: Type.STRING },
+          vendor_item_code: { type: Type.STRING, nullable: true },
+          gtin: { type: Type.STRING, nullable: true },
+          pkwiu: { type: Type.STRING, nullable: true },
+          quantity: { type: Type.NUMBER },
+          unit: { type: Type.STRING },
+          unit_price_net: { type: Type.NUMBER, nullable: true },
+          total_net: { type: Type.NUMBER, nullable: true },
+          vat_rate: { type: Type.INTEGER, nullable: true },
+          contextual_meaning_pl: { type: Type.STRING, nullable: true },
+          category: { type: Type.STRING, nullable: true },
+          brand_or_model: { type: Type.STRING, nullable: true },
+          dimensions_normalized: { type: Type.STRING, nullable: true },
+          pack_qty: { type: Type.NUMBER, nullable: true },
+          pack_unit: { type: Type.STRING, nullable: true },
+        },
+        required: ['lp', 'raw_name', 'quantity', 'unit'],
+      },
+    },
+    printed_total_net: { type: Type.NUMBER, nullable: true },
+  },
+  required: ['spatial_map_summary', 'detected_doc_type', 'payment_signals', 'outside_table_observations', 'items_two_column'],
+};
+
+export function buildGraphNodeId(sourceCollection: EnrichmentSourceCollection, sourceDocId: string): string {
+  const prefix =
+    sourceCollection === 'reconciled_deliveries'
+      ? 'GN_DEL'
+      : sourceCollection === 'reconciled_invoices'
+      ? 'GN_INV'
+      : sourceCollection === 'biuro_recovery_queue'
+      ? 'GN_RQ'
+      : sourceCollection === 'biuro_contracts'
+      ? 'GN_CON'
+      : 'GN_DN';
+  const cleanId = sourceDocId.replace(/[^A-Za-z0-9_\-]/g, '_').slice(0, 90);
+  return `${prefix}_${cleanId}`;
+}
+
+export async function runDeepSpatialExtractionWithFlash(params: {
+  fileBuffer: Buffer;
+  mimeType: string;
+  fileName: string;
+}): Promise<DeepExtractionResult> {
+  const prompt = `Jesteś Agentem 2. Toku Metadanych w systemie budowlanym PESAM.
+Wykonaj dokładny rozbiór przestrzenno-kontekstowy załączonego dokumentu według żelaznej kolejności pól:
+
+1. SWOBODNA MAPA PRZESTRZENNA (spatial_map_summary):
+   - Własnymi słowami opisz co i gdzie leży na stronach (nie zakładaj z góry tabelki z ramkami — WZ często mają luźne wiersze zawinięte na 2-3 linijki). Odfiltruj puste strony z samym kodem QR KSeF.
+2. SYGNAŁY PŁATNOŚCI I KSIĘGOWOŚCI (payment_signals):
+   - Sprawdź, czy dokument zawiera sekcję "Do zapłaty", formę płatności (przelew / termin / gotówka / karta), nr konta bankowego IBAN, tabelę stawek VAT, nagłówek "PARAGON FISKALNY" lub podpisy "Wydał / Odebrał".
+   - Jeśli to Umowa lub Zlecenie wykonania robót (np. zbrojenie, montaż, obsługa prawna), wypełnij contract_terms.
+3. WARUNKOWY WIERSZ 0 (table_header_row0) I POZYCJE (items_two_column):
+   - Jeśli strona 1 ma wiersz nagłówków kolumn, zapisz go jako table_header_row0 i PRZENIEŚ ten układ kolumn na kolejne strony kontynuacji (nawet bez powtórzonego nagłówka). Jeśli to luźne wiersze bez nagłówka, zwróć null.
+   - Zapisz WSZYSTKIE obecne kolumny: gtin (kod kreskowy EAN/GTIN, dokładnie każda cyfra!), pkwiu, kod towaru, ilość, jednostkę, cenę netto i wartość netto.
+   - KATEGORYCZNY ZAKAZ LICZENIA W GŁOWIE ORAZ PRZELICZANIA OPAKOWAŃ NA SZTUKI! Przepisuj liczby dokładnie z kolumn dokumentu; pakowanie wpisz tylko do pack_qty/pack_unit.
+   - W contextual_meaning_pl wyjaśnij znaczenie pozycji na tle sąsiednich wierszy tej faktury (np. widząc zamocowania obok, oznacz nietypową nazwę typu "Diva 10x100" jako element złączny).
+4. OBSERWACJE SPOZA TABELI (outside_table_observations):
+   - Wyłap transport w stopce, kaucję za palety/szalunki, powołania na umowy/zamówienia oraz dopiski ręczne długopisem (np. skrót budowy "TC", "Stomil").`;
+
+  const response = await generateContentWithRetry(
+    ai,
+    {
+      model: AI_MODELS.VISION_PRIMARY,
+      contents: [
+        {
+          role: 'user',
+          parts: [
+            { text: prompt },
+            {
+              inlineData: {
+                mimeType: params.mimeType || 'image/jpeg',
+                data: params.fileBuffer.toString('base64'),
+              },
+            },
+          ],
+        },
+      ],
+      config: {
+        temperature: 0.05,
+        responseMimeType: 'application/json',
+        responseSchema: DEEP_EXTRACTION_SCHEMA,
+      },
+    },
+    {
+      label: `DeepEnricher:${params.fileName}`,
+      fallbackModels: [AI_MODELS.VISION_FALLBACK],
+    }
+  );
+
+  const parsed = JSON.parse(response.text || '{}') as Partial<DeepExtractionResult>;
+  return {
+    spatial_map_summary: parsed.spatial_map_summary || 'Brak opisu przestrzennego.',
+    raw_document_title: parsed.raw_document_title || null,
+    detected_doc_type: (parsed.detected_doc_type as DeepExtractionResult['detected_doc_type']) || 'NIEZNANY',
+    delivery_nature: parsed.delivery_nature || null,
+    document_number: parsed.document_number || null,
+    issue_date: parsed.issue_date || null,
+    printed_site_hint: parsed.printed_site_hint || null,
+    handwritten_site_note: parsed.handwritten_site_note || null,
+    referenced_wz_numbers: Array.isArray(parsed.referenced_wz_numbers)
+      ? parsed.referenced_wz_numbers.map(s => String(s).trim()).filter(Boolean)
+      : [],
+    table_header_row0: Array.isArray(parsed.table_header_row0) ? parsed.table_header_row0 : null,
+    payment_signals: parsed.payment_signals || {},
+    contract_terms: parsed.contract_terms || null,
+    outside_table_observations: Array.isArray(parsed.outside_table_observations)
+      ? parsed.outside_table_observations
+      : [],
+    items_two_column: Array.isArray(parsed.items_two_column) ? parsed.items_two_column : [],
+    printed_total_net: typeof parsed.printed_total_net === 'number' ? parsed.printed_total_net : null,
+  };
+}
+
+/**
+ * Deterministyczny Matematyk 0 zł sprawdzający każdy wiersz + sumę kontrolną GTIN/EAN.
+ * Dla wierszy z rozbieżnością uruchamia Ślepy Re-OCR (wyłącznie Wiersz 0 + uszkodzony wiersz ±1, bez kotwiczenia).
+ */
+export async function verifyAndRepairItemsWithZeroCostMath(params: {
+  extraction: DeepExtractionResult;
+  fileBuffer?: Buffer | null;
+  mimeType?: string | null;
+  allowBlindReocr?: boolean;
+}): Promise<{ items: GraphNodeItem[]; fixedLps: number[] }> {
+  const rawItems = params.extraction.items_two_column.map(it => ({ ...it }));
+  const badLps = new Set<number>();
+
+  const checkItem = (it: DeepExtractionResult['items_two_column'][number]) => {
+    let rowMathOk = true;
+    let formulaChecked: string | null = null;
+    if (
+      typeof it.quantity === 'number' &&
+      it.quantity !== 0 &&
+      typeof it.unit_price_net === 'number' &&
+      it.unit_price_net > 0 &&
+      typeof it.total_net === 'number' &&
+      it.total_net !== 0
+    ) {
+      const expected = DeterministicMathEngine.roundCurrency(it.quantity * it.unit_price_net);
+      const declared = DeterministicMathEngine.roundCurrency(it.total_net);
+      const diff = DeterministicMathEngine.roundCurrency(Math.abs(expected - declared));
+      const allowed = Math.max(0.05, Math.abs(declared) * 0.006);
+      formulaChecked = `${it.quantity} * ${it.unit_price_net.toFixed(2)} = ${expected.toFixed(2)} (na kartce: ${declared.toFixed(2)})`;
+      if (diff > allowed) rowMathOk = false;
+    }
+
+    let gtinValid: boolean | null = null;
+    if (it.gtin && String(it.gtin).trim()) {
+      const check = validateGtinChecksum(it.gtin);
+      gtinValid = check.valid;
+    }
+
+    return { rowMathOk, formulaChecked, gtinValid };
+  };
+
+  for (const it of rawItems) {
+    const chk = checkItem(it);
+    if (!chk.rowMathOk || chk.gtinValid === false) {
+      badLps.add(it.lp);
+    }
+  }
+
+  // Druga bariera Matematyka 0 zł: kontrola sumy całego dokumentu (wyłapuje wewnętrznie spójne
+  // przekłamania typu 2,00 × 11,98 = 23,96 zamiast 1,00 × 11,98 = 11,98 na stronie 2 bez nagłówka!)
+  const initialSumAudit = auditDocumentSumAndLocateSuspectLps({
+    items: rawItems,
+    printedTotalNet: params.extraction.printed_total_net,
+  });
+  if (initialSumAudit.hasDocumentSumMismatch) {
+    for (const lp of initialSumAudit.suspectLps) {
+      badLps.add(lp);
+    }
+  }
+
+  const fixedLps: number[] = [];
+
+  if (badLps.size > 0 && params.allowBlindReocr !== false && params.fileBuffer && params.fileBuffer.length > 0) {
+    try {
+      const targetList = Array.from(badLps).sort((a, b) => a - b);
+      const headerCtx = params.extraction.table_header_row0
+        ? `OBOWIĄZKOWY WIERSZ 0 (legenda kolumn ze strony 1 — przypnij ją nad każdym odczytywanym wierszem, szczególnie ze strony 2+):\n[ ${params.extraction.table_header_row0.join(' | ')} ]`
+        : 'Dokument bez formalnego nagłówka tabeli (luźne wiersze — objaśnij każdą liczbę w kolumnach).';
+
+      const reocrPrompt = `Jesteś niezależnym Krytykiem Odczytu (Ślepy Re-OCR z Wierszem 0).
+Celowo NIE otrzymujesz liczb z poprzedniego odczytu, aby uniknąć efektu kotwiczenia.
+${headerCtx}
+
+ZASADA ANTY-PRZESKOKOWA (KRYTYCZNA NA STRONIE 2 BEZ NAGŁÓWKA):
+- Dla każdego wskazanego wiersza NAJPIERW wypisz w polu "aligned_under_row0" surowe wartości kolumna po kolumnie dokładnie pod nagłówkami Wiersza 0 (np. "Cena jedn. netto: 11,98 | Ilość: 1,00 | Jedn.: szt. | Wartość netto: 11,98"), dzięki czemu wzrok nie przeskoczy do sąsiedniego wiersza.
+- Dopiero na tej podstawie wypełnij pola liczbowe. ZAKAZ liczenia w głowie i ZAKAZ przeliczania opakowań na sztuki.
+
+Odczytaj OD ZERA z obrazu wyłącznie pozycje o numerach Lp: ${targetList.join(', ')}.`;
+
+      const reocrRes = await generateContentWithRetry(
+        ai,
+        {
+          model: AI_MODELS.PRO_ARBITER,
+          contents: [
+            {
+              role: 'user',
+              parts: [
+                { text: reocrPrompt },
+                {
+                  inlineData: {
+                    mimeType: params.mimeType || 'image/jpeg',
+                    data: params.fileBuffer.toString('base64'),
+                  },
+                },
+              ],
+            },
+          ],
+          config: {
+            temperature: 0.05,
+            responseMimeType: 'application/json',
+            responseSchema: {
+              type: Type.OBJECT,
+              properties: {
+                repaired_items: {
+                  type: Type.ARRAY,
+                  items: {
+                    type: Type.OBJECT,
+                    properties: {
+                      lp: { type: Type.INTEGER },
+                      aligned_under_row0: {
+                        type: Type.STRING,
+                        description: 'Surowe wartości wiersza przypięte kolumna po kolumnie pod Wierszem 0.',
+                      },
+                      raw_name: { type: Type.STRING },
+                      gtin: { type: Type.STRING, nullable: true },
+                      quantity: { type: Type.NUMBER },
+                      unit: { type: Type.STRING },
+                      unit_price_net: { type: Type.NUMBER, nullable: true },
+                      total_net: { type: Type.NUMBER, nullable: true },
+                    },
+                    required: ['lp', 'aligned_under_row0', 'raw_name', 'quantity', 'unit'],
+                  },
+                },
+              },
+              required: ['repaired_items'],
+            },
+          },
+        },
+        {
+          label: `BlindReOcr:Lp_${targetList.join('_')}`,
+          fallbackModels: [AI_MODELS.VISION_PRIMARY],
+        }
+      );
+
+      const parsedFix = JSON.parse(reocrRes.text || '{}') as {
+        repaired_items?: Array<{
+          lp: number;
+          aligned_under_row0?: string;
+          raw_name: string;
+          gtin?: string | null;
+          quantity: number;
+          unit: string;
+          unit_price_net?: number | null;
+          total_net?: number | null;
+        }>;
+      };
+
+      for (const fix of parsedFix.repaired_items || []) {
+        const idx = rawItems.findIndex(r => r.lp === fix.lp);
+        if (idx === -1) continue;
+        const prevItem = rawItems[idx];
+        const prevCheck = checkItem(prevItem);
+        const candidate = {
+          ...prevItem,
+          raw_name: fix.raw_name || prevItem.raw_name,
+          gtin: fix.gtin !== undefined ? fix.gtin : prevItem.gtin,
+          quantity: typeof fix.quantity === 'number' ? fix.quantity : prevItem.quantity,
+          unit: fix.unit || prevItem.unit,
+          unit_price_net: fix.unit_price_net ?? prevItem.unit_price_net,
+          total_net: fix.total_net ?? prevItem.total_net,
+        };
+        const afterCheck = checkItem(candidate);
+        if (!afterCheck.rowMathOk || afterCheck.gtinValid === false) continue;
+
+        // Jeśli wiersz wcześniej miał błąd matematyki/GTIN -> przyjmujemy naprawę.
+        // Jeśli wiersz był spójny wewnętrznie, ale był podejrzany o błąd sumy dokumentu ->
+        // przyjmujemy naprawę TYLKO jeśli realnie zmniejsza |calculated_total_net - printed_total_net|!
+        if (!prevCheck.rowMathOk || prevCheck.gtinValid === false) {
+          rawItems[idx] = candidate;
+          fixedLps.push(fix.lp);
+        } else if (initialSumAudit.hasDocumentSumMismatch && params.extraction.printed_total_net) {
+          const beforeDelta = Math.abs(
+            DeterministicMathEngine.roundCurrency(
+              rawItems.reduce((s, x) => s + (x.total_net || 0), 0) - params.extraction.printed_total_net
+            )
+          );
+          const testItems = rawItems.map((x, i) => (i === idx ? candidate : x));
+          const afterDelta = Math.abs(
+            DeterministicMathEngine.roundCurrency(
+              testItems.reduce((s, x) => s + (x.total_net || 0), 0) - params.extraction.printed_total_net
+            )
+          );
+          if (afterDelta < beforeDelta - 0.01) {
+            rawItems[idx] = candidate;
+            fixedLps.push(fix.lp);
+          }
+        }
+      }
+    } catch (err) {
+      console.warn('[deep-metadata-enricher] Blind Re-OCR skipped:', err instanceof Error ? err.message : err);
+    }
+  }
+
+  const graphItems: GraphNodeItem[] = rawItems.map(it => {
+    const chk = checkItem(it);
+    const dual = DualUnitEngine.processItem({
+      raw: {
+        lp: it.lp,
+        raw_name: it.raw_name,
+        quantity: it.quantity,
+        raw_unit: it.unit,
+        unit_price_net: it.unit_price_net,
+        total_net: it.total_net,
+        vat_rate: it.vat_rate ?? 23,
+      },
+    });
+    const normDim = it.dimensions_normalized || extractDimensionsTokens(it.raw_name);
+    const wasRepaired = fixedLps.includes(it.lp);
+
+    return {
+      lp: it.lp,
+      raw_from_paper: {
+        raw_name: it.raw_name,
+        vendor_item_code: it.vendor_item_code || null,
+        gtin: it.gtin || null,
+        gtin_checksum_valid: chk.gtinValid,
+        pkwiu: it.pkwiu || null,
+        quantity: dual.raw.quantity,
+        unit: dual.raw.unit,
+        unit_price_net: dual.raw.unit_price_net,
+        total_net: dual.raw.total_net,
+        vat_rate: dual.raw.vat_rate ?? 23,
+      },
+      normalized_pesam: {
+        standard_name: dual.normalized.standard_name,
+        quantity: dual.normalized.quantity,
+        unit: dual.normalized.unit,
+        unit_price_net: dual.normalized.unit_price_net,
+        total_net: dual.normalized.total_net,
+        conversion_formula: dual.conversion.formula,
+      },
+      semantic_and_context: {
+        contextual_meaning_pl: it.contextual_meaning_pl || null,
+        category: it.category || null,
+        brand_or_model: it.brand_or_model || null,
+        dimensions_normalized: normDim,
+        pack_qty: it.pack_qty ?? null,
+        pack_unit: it.pack_unit ?? null,
+      },
+      zero_cost_math_audit: {
+        row_math_ok: chk.rowMathOk,
+        formula_checked: chk.formulaChecked,
+        blind_reocr_repaired: wasRepaired,
+        repair_note: wasRepaired
+          ? 'Ślepy Re-OCR z Wierszem 0 naprawił rozbieżność matematyczną/GTIN z 1. odczytu.'
+          : null,
+      },
+      billing_allocation_state: {
+        billed_raw_qty: 0,
+        remaining_raw_qty: dual.raw.quantity,
+        remaining_norm_qty: dual.normalized.quantity,
+        invoice_allocations: [],
+      },
+    };
+  });
+
+  return { items: graphItems, fixedLps };
+}
+
+async function downloadSourceBuffer(storagePath?: string | null): Promise<Buffer | null> {
+  if (!storagePath) return null;
+  try {
+    const bucketName = process.env.STORAGE_BUCKET || 'pesam-system-81165.firebasestorage.app';
+    const [buf] = await adminStorage.bucket(bucketName).file(storagePath).download();
+    return buf;
+  } catch {
+    return null;
+  }
+}
+
+async function loadVendorContextForClassifier(vendorNip: string | null): Promise<{
+  openDeliveriesCount: number;
+  openContractsCount: number;
+  rule: VendorNaturalRule | null;
+}> {
+  const nip = cleanNip(vendorNip);
+  if (nip.length !== 10) {
+    return { openDeliveriesCount: 0, openContractsCount: 0, rule: null };
+  }
+  try {
+    const [delSnap, conSnap, rulesSnap] = await Promise.all([
+      adminDb
+        .collection('reconciled_deliveries')
+        .where('parties.vendor.nip', '==', nip)
+        .limit(80)
+        .get(),
+      adminDb
+        .collection(NODES_COLLECTION)
+        .where('vendor_nip', '==', nip)
+        .where('accounting_group', '==', 'CONTRACT_AGREEMENT')
+        .limit(30)
+        .get(),
+      adminDb
+        .collection('biuro_vendor_rules')
+        .where('vendor_nip', '==', nip)
+        .limit(5)
+        .get(),
+    ]);
+
+    const openDeliveriesCount = delSnap.docs.filter(d => {
+      const data = d.data() as ReconciledDelivery;
+      return data.financial_summary?.billing_status !== 'FULLY_BILLED';
+    }).length;
+
+    const openContractsCount = conSnap.docs.filter(d => {
+      const data = d.data() as BiuroGraphNode;
+      return data.billing_status !== 'FULLY_BILLED';
+    }).length;
+
+    const activeRule = rulesSnap.docs
+      .map(d => ({ id: d.id, ...(d.data() as Omit<VendorNaturalRule, 'id'>) }))
+      .find(r => r.is_active) || null;
+
+    return { openDeliveriesCount, openContractsCount, rule: activeRule };
+  } catch {
+    return { openDeliveriesCount: 0, openContractsCount: 0, rule: null };
+  }
+}
+
+/**
+ * Główna funkcja 2. Toku: pobiera wskazany dokument z kolekcji źródłowej, wykonuje głęboki odczyt
+ * (lub deterministyczne wzbogacenie KSeF), klasyfikuje grupę księgową, generuje embeddingi 256d,
+ * zapisuje 6-gałęziowe drzewo `BiuroGraphNode` i przelicza deterministyczne nitki Grafu.
+ */
+export async function enrichSingleDocumentToGraphNode(params: {
+  sourceCollection: EnrichmentSourceCollection;
+  sourceDocId: string;
+}): Promise<BiuroGraphNode | null> {
+  const { sourceCollection, sourceDocId } = params;
+  const docSnap = await adminDb.collection(sourceCollection).doc(sourceDocId).get();
+  if (!docSnap.exists) return null;
+
+  const rawData = docSnap.data() as Record<string, any>;
+  const nodeId = buildGraphNodeId(sourceCollection, sourceDocId);
+  const now = new Date().toISOString();
+
+  let vendorNip: string | null = null;
+  let vendorName: string | null = null;
+  let buyerNip: string | null = null;
+  let buyerName: string | null = null;
+  let docNumber: string | null = null;
+  let issueDate: string | null = null;
+  let declaredSiteId: string | null = null;
+  let declaredSiteName: string | null = null;
+  let printedSiteHint: string | null = null;
+  let storagePath: string | null = null;
+  let driveFileId: string | null = null;
+  let mimeType: string | null = null;
+  let sourceOrigin: 'DRIVER_APP' | 'BIURO_UPLOAD' | 'KSEF_STREAM' = 'BIURO_UPLOAD';
+  let hasKsefId = false;
+  let referencedWzNumbers: string[] = [];
+  let rawDocType = 'NIEZNANY';
+  let rawDocTitle: string | null = null;
+  let fallbackItems: DeepExtractionResult['items_two_column'] = [];
+  let fallbackTotalNet: number | null = null;
+  let billingStatus: BiuroGraphNode['billing_status'] = 'OPEN';
+  let driverClickedTile: string | null = null;
+  let driverVoiceOrNote: string | null = null;
+  let submittedByUid: string | null = null;
+  let submittedByName: string | null = null;
+
+  if (sourceCollection === 'reconciled_deliveries') {
+    const del = rawData as ReconciledDelivery;
+    vendorNip = cleanNip(del.parties?.vendor?.nip) || null;
+    vendorName = del.parties?.vendor?.name || null;
+    buyerNip = cleanNip(del.parties?.buyer?.nip) || null;
+    buyerName = del.parties?.buyer?.name || null;
+    docNumber = del.metadata?.source_wz_id || del.reconciliation_id;
+    issueDate = del.metadata?.document_date || del.metadata?.created_at?.slice(0, 10) || null;
+    declaredSiteId = del.parties?.target_site_id || null;
+    declaredSiteName = del.parties?.target_site || null;
+    printedSiteHint = del.parties?.raw_site_hint || null;
+    storagePath = del.metadata?.source_file?.storage_path || null;
+    driveFileId = del.metadata?.source_file?.drive_file_id || null;
+    mimeType = del.metadata?.source_file?.mime_type || null;
+    sourceOrigin = del.driver_audit?.driver_name ? 'DRIVER_APP' : 'BIURO_UPLOAD';
+    rawDocType = 'WZ';
+    rawDocTitle = del.metadata?.raw_document_title || 'Wydanie zewnętrzne WZ';
+    billingStatus = del.financial_summary?.billing_status || 'OPEN';
+    fallbackTotalNet = del.financial_summary?.total_net_wz ?? null;
+    driverVoiceOrNote = del.driver_audit?.driver_note_comment || del.driver_audit?.driver_audio_text || null;
+    submittedByUid = del.metadata?.source_file?.submitted_by_uid || null;
+    submittedByName = del.driver_audit?.driver_name || null;
+    fallbackItems = (del.items || []).map(it => ({
+      lp: it.lp,
+      raw_name: it.raw.name,
+      quantity: it.raw.quantity,
+      unit: it.raw.unit,
+      unit_price_net: it.raw.unit_price_net,
+      total_net: it.raw.total_net,
+      vat_rate: it.raw.vat_rate ?? 23,
+      contextual_meaning_pl: null,
+      category: it.raw.semantic_profile?.category || null,
+      brand_or_model: it.raw.semantic_profile?.brand_or_model || null,
+      dimensions_normalized: it.raw.semantic_profile?.dimensions_normalized || null,
+      pack_qty: it.raw.semantic_profile?.pack_qty ?? null,
+      pack_unit: it.raw.semantic_profile?.pack_unit ?? null,
+    }));
+  } else if (sourceCollection === 'reconciled_invoices') {
+    const inv = rawData as KSeFMatchResult;
+    vendorNip = cleanNip(inv.vendor_nip) || null;
+    vendorName = inv.vendor_name || null;
+    buyerNip = cleanNip(inv.buyer_nip) || null;
+    docNumber = inv.invoice_number;
+    issueDate = inv.invoice_date || null;
+    declaredSiteId = inv.target_site_id || null;
+    declaredSiteName = inv.target_site || null;
+    printedSiteHint = inv.target_site_hint || null;
+    storagePath = inv.source_file?.storage_path || null;
+    mimeType = inv.source_file?.mime_type || null;
+    hasKsefId = Boolean(inv.ksef_id);
+    sourceOrigin = hasKsefId ? 'KSEF_STREAM' : 'BIURO_UPLOAD';
+    referencedWzNumbers = inv.referenced_wz_numbers || [];
+    rawDocType = 'FAKTURA';
+    rawDocTitle = 'Faktura VAT';
+    billingStatus = inv.overall_status === 'FULLY_MATCHED' || inv.overall_status === 'DIRECT_INVOICE_APPROVED' ? 'FULLY_BILLED' : 'OPEN';
+    fallbackTotalNet = inv.total_net_ksef ?? null;
+    fallbackItems = (inv.item_matches || []).map((m, idx) => ({
+      lp: idx + 1,
+      raw_name: m.ksef_item_name,
+      quantity: m.ksef_quantity,
+      unit: m.ksef_unit,
+      unit_price_net: m.ksef_price_net,
+      total_net: m.ksef_total_net,
+      vat_rate: 23,
+      contextual_meaning_pl: null,
+      category: null,
+      brand_or_model: null,
+      dimensions_normalized: extractDimensionsTokens(m.ksef_item_name),
+      pack_qty: null,
+      pack_unit: null,
+    }));
+  } else if (sourceCollection === 'biuro_recovery_queue') {
+    const rq = rawData as RecoveryQueueItem;
+    const draft = rq.draft_contract;
+    const ext = rq.extracted_payload;
+    vendorNip = cleanNip(draft?.vendor_nip || ext?.document?.seller?.nip) || null;
+    vendorName = draft?.vendor_name || ext?.document?.seller?.name || null;
+    buyerNip = cleanNip(draft?.buyer_nip || ext?.document?.buyer?.nip) || null;
+    buyerName = draft?.buyer_name || ext?.document?.buyer?.name || null;
+    docNumber = draft?.document_number || ext?.document?.number || null;
+    issueDate = draft?.issue_date || ext?.document?.issue_date || null;
+    declaredSiteId = draft?.target_site_id || ext?.document?.declared_site_id || null;
+    declaredSiteName = draft?.target_site_name || ext?.document?.declared_site_name || null;
+    printedSiteHint = ext?.document?.printed_site_hint || ext?.document?.target_site_hint || null;
+    storagePath = rq.source_file?.storage_path || null;
+    mimeType = rq.source_file?.mime_type || null;
+    sourceOrigin = rq.source_origin === 'DRIVER_APP' ? 'DRIVER_APP' : 'BIURO_UPLOAD';
+    hasKsefId = Boolean(ext?.document?.ksef_id);
+    referencedWzNumbers = ext?.document?.referenced_wz_numbers || [];
+    rawDocType = ext?.document?.type || (draft?.doc_kind === 'WZ' ? 'WZ' : 'FAKTURA');
+    rawDocTitle = ext?.document?.raw_document_title || null;
+    driverClickedTile = rq.driver_submission_mode || null;
+    driverVoiceOrNote = rq.driver_note_text || rq.driver_audio_transcript || draft?.driver_comment || null;
+    submittedByUid = rq.submitted_by_uid || null;
+    submittedByName = rq.submitted_by_name || null;
+    fallbackTotalNet = draft?.total_net ?? ext?.totals?.total_net ?? null;
+    fallbackItems = (ext?.items || draft?.items || []).map((it: any, idx: number) => ({
+      lp: it.lp || idx + 1,
+      raw_name: it.raw_name,
+      gtin: it.gtin || null,
+      pkwiu: it.pkwiu || null,
+      quantity: it.quantity,
+      unit: it.raw_unit || 'szt',
+      unit_price_net: it.unit_price_net ?? null,
+      total_net: it.total_net ?? null,
+      vat_rate: it.vat_rate ?? 23,
+      contextual_meaning_pl: null,
+      category: it.semantic_profile?.category || null,
+      brand_or_model: it.semantic_profile?.brand_or_model || null,
+      dimensions_normalized: it.semantic_profile?.dimensions_normalized || extractDimensionsTokens(it.raw_name),
+      pack_qty: it.semantic_profile?.pack_qty ?? null,
+      pack_unit: it.semantic_profile?.pack_unit ?? null,
+    }));
+  }
+
+  // 1. Pobierz plik źródłowy (jeśli PDF lub skan — uruchom głęboki rozbiór Flash; dla KSeF XML użyj 0 zł danych strukturalnych)
+  const fileBuffer = !hasKsefId ? await downloadSourceBuffer(storagePath) : null;
+  let extraction: DeepExtractionResult;
+
+  if (fileBuffer && mimeType && (mimeType === 'application/pdf' || mimeType.startsWith('image/'))) {
+    try {
+      extraction = await runDeepSpatialExtractionWithFlash({
+        fileBuffer,
+        mimeType,
+        fileName: docNumber || sourceDocId,
+      });
+    } catch (err) {
+      console.warn('[deep-metadata-enricher] Flash deep pass fallback to existing payload:', err);
+      extraction = {
+        spatial_map_summary: 'Fallback z szybkiego 1. strzału.',
+        raw_document_title: rawDocTitle,
+        detected_doc_type: (rawDocType as DeepExtractionResult['detected_doc_type']) || 'NIEZNANY',
+        delivery_nature: null,
+        document_number: docNumber,
+        issue_date: issueDate,
+        printed_site_hint: printedSiteHint,
+        handwritten_site_note: null,
+        referenced_wz_numbers: referencedWzNumbers,
+        table_header_row0: null,
+        payment_signals: {},
+        contract_terms: null,
+        outside_table_observations: [],
+        items_two_column: fallbackItems,
+        printed_total_net: fallbackTotalNet,
+      };
+    }
+  } else {
+    extraction = {
+      spatial_map_summary: hasKsefId
+        ? 'Strukturalny strumień cyfrowy KSeF (0 zł, bez potrzeby OCR).'
+        : 'Wzbogacenie na podstawie danych zapisanych z 1. strzału.',
+      raw_document_title: rawDocTitle,
+      detected_doc_type: (rawDocType as DeepExtractionResult['detected_doc_type']) || 'NIEZNANY',
+      delivery_nature: null,
+      document_number: docNumber,
+      issue_date: issueDate,
+      printed_site_hint: printedSiteHint,
+      handwritten_site_note: null,
+      referenced_wz_numbers: referencedWzNumbers,
+      table_header_row0: null,
+      payment_signals: hasKsefId
+        ? { has_amount_due_label: true, has_vat_rate_breakdown: true, payment_method: 'TRANSFER' }
+        : {},
+      contract_terms: null,
+      outside_table_observations: [],
+      items_two_column: fallbackItems,
+      printed_total_net: fallbackTotalNet,
+    };
+  }
+
+  // Jeśli ekstrakcja 2. toku zwróciła puste pozycje, zachowaj pozycje z 1. strzału
+  if (extraction.items_two_column.length === 0 && fallbackItems.length > 0) {
+    extraction.items_two_column = fallbackItems;
+  }
+
+  // 2. Matematyk 0 zł + Ślepy Re-OCR uszkodzonych wierszy / błędnych GTIN
+  const { items: verifiedItems } = await verifyAndRepairItemsWithZeroCostMath({
+    extraction,
+    fileBuffer,
+    mimeType,
+  });
+
+  // 3. Generowanie embeddingów 256d dla pozycji oraz podsumowania dokumentu/umowy
+  const summaryTextForEmbedding = extraction.contract_terms?.scope_description
+    ? `${vendorName || ''} ${extraction.contract_terms.scope_description} ${declaredSiteName || printedSiteHint || ''}`.trim()
+    : `${extraction.raw_document_title || rawDocType} ${vendorName || ''} ${verifiedItems.slice(0, 6).map(i => i.raw_from_paper.raw_name).join(', ')}`.trim();
+
+  const textsToEmbed = [
+    ...verifiedItems.map(it => it.raw_from_paper.raw_name),
+    summaryTextForEmbedding,
+  ].filter(Boolean);
+
+  const embeddingsMap = await generateBatchEmbeddings(textsToEmbed);
+  for (const it of verifiedItems) {
+    const emb = embeddingsMap.get(it.raw_from_paper.raw_name.trim());
+    if (emb) it.semantic_and_context.embedding_256d = emb;
+  }
+  const docSummaryEmbedding = embeddingsMap.get(summaryTextForEmbedding);
+
+  // 4. Autoklasyfikator Grupy Księgowej V2
+  const vendorCtx = await loadVendorContextForClassifier(vendorNip);
+  const mergedWzRefs = Array.from(
+    new Set([...referencedWzNumbers, ...(extraction.referenced_wz_numbers || [])])
+  );
+  const classification = classifyAccountingGroupV2({
+    rawDocType: extraction.detected_doc_type !== 'NIEZNANY' ? extraction.detected_doc_type : rawDocType,
+    rawDocTitle: extraction.raw_document_title || rawDocTitle,
+    sourceOrigin,
+    hasKsefId,
+    referencedWzNumbers: mergedWzRefs,
+    paymentSignals: extraction.payment_signals,
+    hasContractTerms: Boolean(extraction.contract_terms?.scope_description),
+    openVendorDeliveriesCount: vendorCtx.openDeliveriesCount,
+    openVendorContractsCount: vendorCtx.openContractsCount,
+    vendorRuleMode: vendorCtx.rule?.wz_mode || null,
+  });
+
+  const calculatedTotalNet = DeterministicMathEngine.roundCurrency(
+    verifiedItems.reduce((acc, it) => acc + (it.raw_from_paper.total_net || 0), 0)
+  );
+  const effectivePrintedNet = extraction.printed_total_net ?? fallbackTotalNet ?? (calculatedTotalNet > 0 ? calculatedTotalNet : null);
+
+  const detectedCategories = Array.from(
+    new Set(
+      verifiedItems
+        .map(it => it.semantic_and_context.category)
+        .filter((c): c is string => Boolean(c && c.trim()))
+    )
+  );
+
+  const knownBridges = await loadVendorEmbeddingBridges(vendorNip);
+  const applicableBridgeLabels = knownBridges
+    .filter(b =>
+      verifiedItems.some(it =>
+        it.raw_from_paper.raw_name.toLowerCase().includes(b.target_raw_name.toLowerCase().slice(0, 10)) ||
+        it.raw_from_paper.raw_name.toLowerCase().includes(b.invoice_raw_name.toLowerCase().slice(0, 10))
+      )
+    )
+    .slice(0, 5)
+    .map(b => `${b.target_raw_name} <-> ${b.invoice_raw_name}`);
+
+  const nipValidation = validatePolishNip(vendorNip || '');
+  const effectiveDocNo = docNumber || extraction.document_number || null;
+
+  const graphNode: BiuroGraphNode = {
+    node_id: nodeId,
+    schema_version: '2.0',
+    enrichment_status: 'ENRICHED_V2',
+    updated_at: now,
+
+    vendor_nip: vendorNip,
+    resolved_site_id: declaredSiteId,
+    accounting_group: classification.group,
+    billing_status: billingStatus,
+    detected_categories: detectedCategories,
+
+    origin_and_file: {
+      source_collection: sourceCollection,
+      source_doc_id: sourceDocId,
+      source_origin: sourceOrigin,
+      submitted_by_uid: submittedByUid,
+      submitted_by_name: submittedByName,
+      driver_clicked_tile: driverClickedTile,
+      driver_voice_or_note: driverVoiceOrNote,
+      files: {
+        preview_storage_path: storagePath,
+        hd_google_drive_file_id: driveFileId,
+        mime_type: mimeType,
+      },
+    },
+
+    accounting_classification: {
+      ...classification,
+      raw_document_title: extraction.raw_document_title || rawDocTitle,
+      delivery_nature: extraction.delivery_nature,
+      asked_monika: classification.certainty === 'EITHER_OR_ASK_MONIKA',
+      payment_signals: extraction.payment_signals,
+    },
+
+    parties_and_site_context: {
+      document_number: effectiveDocNo,
+      document_number_tokens: tokenizeWzNumber(effectiveDocNo),
+      issue_date: issueDate || extraction.issue_date || null,
+      referenced_wz_numbers: mergedWzRefs,
+      vendor: {
+        nip: vendorNip,
+        nip_checksum_valid: nipValidation.valid,
+        ocr_raw_name: vendorName,
+        canonical_name: vendorName,
+        monika_rule_mode: vendorCtx.rule?.wz_mode || null,
+        monika_rule_summary: vendorCtx.rule?.rule_text_pl || null,
+      },
+      buyer: {
+        nip: buyerNip,
+        name: buyerName,
+      },
+      site_resolution: {
+        declared_site_id: declaredSiteId,
+        declared_site_name: declaredSiteName,
+        declared_by_role:
+          declaredSiteId && sourceOrigin === 'DRIVER_APP'
+            ? 'MANAGER_APP_PICKER'
+            : declaredSiteId
+            ? 'MONIKA_BIURO'
+            : 'NONE',
+        printed_site_hint_on_paper: printedSiteHint || extraction.printed_site_hint || null,
+        handwritten_site_note: extraction.handwritten_site_note || null,
+        has_site_conflict: false,
+      },
+    },
+
+    spatial_and_situational_map: {
+      spatial_map_summary: extraction.spatial_map_summary,
+      table_header_row0: extraction.table_header_row0,
+      outside_table_observations: extraction.outside_table_observations,
+      contract_terms: extraction.contract_terms
+        ? { ...extraction.contract_terms, used_net_amount: 0 }
+        : null,
+      ...(docSummaryEmbedding ? { doc_summary_embedding_256d: docSummaryEmbedding } : {}),
+    },
+
+    items: verifiedItems,
+
+    financial_and_threads_summary: {
+      currency: 'PLN',
+      calculated_total_net: calculatedTotalNet > 0 ? calculatedTotalNet : effectivePrintedNet,
+      printed_total_net: effectivePrintedNet,
+      open_unbilled_net:
+        billingStatus === 'FULLY_BILLED' ? 0 : effectivePrintedNet ?? calculatedTotalNet,
+      billing_status: billingStatus,
+      linked_threads_preview: {
+        known_vendor_bridges_applicable: applicableBridgeLabels,
+      },
+    },
+  };
+
+  await adminDb.collection(NODES_COLLECTION).doc(nodeId).set(graphNode, { merge: true });
+  await rebuildGraphEdgesForNode(graphNode);
+
+  return graphNode;
+}

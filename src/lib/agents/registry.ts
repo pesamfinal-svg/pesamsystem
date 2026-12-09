@@ -132,6 +132,105 @@ export const PESAM_A2A_REGISTRY: A2AAgentCard[] = [
     }
 ];
 
+export const BIURO_V2_A2A_AGENTS: A2AAgentCard[] = [
+    {
+        id: "biuro-pre-reconciler",
+        name: "PESAM Biuro Pre-Reconciler (0 zł)",
+        description: "Pierwszy Matematyk orkiestratora (0 zł): spina deterministycznie pewne pozycje po nr WZ/rezerwacji, kodach GTIN, znanych mostkach embeddingów i regułach Moniki z twardą blokadą FV <= WZ/Umowa.",
+        version: "2.0.0",
+        endpoint: "/api/biuro/v2/agents/biuro-pre-reconciler/a2a",
+        cardUrl: "/api/biuro/v2/agents/biuro-pre-reconciler/a2a",
+        capabilities: { streaming: false, pushNotifications: false },
+        skills: [
+            {
+                id: "pre_reconcile_invoice_deterministic",
+                name: "Deterministyczne rozliczenie 0 zł i bilans salda",
+                description: "Spina pewne pary i wystawia twardy raport otwartych luk oraz dostępnych dokumentów u kontrahenta.",
+                parameters: {
+                    invoiceNodeId: { type: "string", required: true }
+                }
+            }
+        ],
+        intentKeywords: ["pre-reconciler", "gtin", "mostek", "reguła moniki", "saldo", "matematyk"],
+        examplePrompts: ["Sprawdź deterministyczne dopasowania 0 zł i otwarte saldo faktury"]
+    },
+    {
+        id: "biuro-data-scout",
+        name: "PESAM Biuro Data Scout (Firestore 2 Pierścienie)",
+        description: "Zwiadowca na Firestore (Flash): pobiera lekki wycinek otwartych WZ, Rezerwacji i Umów z Pierścienia Budowy oraz Pierścienia Kontrahenta (po kategorii, wymiarach i wektorach 256d), bez ładowania całej bazy do promptu Mózgu.",
+        version: "2.0.0",
+        endpoint: "/api/biuro/v2/agents/biuro-data-scout/a2a",
+        cardUrl: "/api/biuro/v2/agents/biuro-data-scout/a2a",
+        capabilities: { streaming: false, pushNotifications: false },
+        skills: [
+            {
+                id: "scout_two_rings_candidates",
+                name: "Pobierz podgraf z Pierścienia Budowy i Pierścienia Kontrahenta",
+                description: "Zwraca otwarte WZ, Rezerwacje i Umowy przypisane do budowy lub wystawione przez kontrahentów faktury (nawet bez wpisanego kodu budowy).",
+                parameters: {
+                    siteId: { type: "string", required: false },
+                    vendorNips: { type: "array", required: true },
+                    categoryFilter: { type: "string", required: false },
+                    textOrDimQuery: { type: "string", required: false }
+                }
+            }
+        ],
+        intentKeywords: ["zwiadowca", "scout", "wz", "rezerwacje", "umowy", "wektory", "kategorie"],
+        examplePrompts: ["Pobierz otwarte WZ i Umowy firmy Ogrodnik oraz firmy Ryszard dla budowy Dębica"]
+    },
+    {
+        id: "biuro-graph-inspector",
+        name: "PESAM Biuro Graph Inspector",
+        description: "Inspektor Grafu (Flash): bada nietypowe węzły — Rezerwacje (RO-WZ), Umowy/Zlecenia (limity i zakres prac), meldunki kierowców, zapisy spoza tabeli (transport w stopce, kaucje za palety) oraz konflikty budów.",
+        version: "2.0.0",
+        endpoint: "/api/biuro/v2/agents/biuro-graph-inspector/a2a",
+        cardUrl: "/api/biuro/v2/agents/biuro-graph-inspector/a2a",
+        capabilities: { streaming: false, pushNotifications: false },
+        skills: [
+            {
+                id: "inspect_contracts_reservations_and_notes",
+                name: "Inspekcja Umów, Rezerwacji i obserwacji spoza tabeli",
+                description: "Sprawdza warunki umów, dopiski o transporcie/paletach i meldunki kierowców powiązane z dostawcą lub budową.",
+                parameters: {
+                    invoiceNodeId: { type: "string", required: true },
+                    vendorNip: { type: "string", required: false },
+                    siteId: { type: "string", required: false }
+                }
+            }
+        ],
+        intentKeywords: ["umowa", "zlecenie", "rezerwacja", "transport", "paleta", "konflikt budowy", "meldunek"],
+        examplePrompts: ["Sprawdź otwarte umowy i dopiski spoza tabeli dla kontrahenta Ryszard"]
+    },
+    {
+        id: "biuro-web-verifier",
+        name: "PESAM Biuro Web Verifier (Google Search)",
+        description: "Weryfikator WWW (Flash + Google Search): rozszyfrowuje nieznane nazwy handlowe (np. 'Diva 10x100') zawsze z pełnym kontekstem Wiersza 0 i sąsiednich pozycji z tej samej faktury.",
+        version: "2.0.0",
+        endpoint: "/api/biuro/v2/agents/biuro-web-verifier/a2a",
+        cardUrl: "/api/biuro/v2/agents/biuro-web-verifier/a2a",
+        capabilities: { streaming: false, pushNotifications: false },
+        skills: [
+            {
+                id: "verify_unknown_product_name_web",
+                name: "Rozszyfruj nazwę handlową w Google Search",
+                description: "Ustala rzeczywisty typ produktu budowlanego i wymiary dla nieznanej nazwy handlowej z faktury.",
+                parameters: {
+                    productName: { type: "string", required: true },
+                    row0Headers: { type: "array", required: false },
+                    neighborItems: { type: "array", required: false }
+                }
+            }
+        ],
+        intentKeywords: ["google", "search", "nazwa handlowa", "diva", "rozszyfruj", "marka"],
+        examplePrompts: ["Sprawdź w Google czym jest 'Diva 10x100' w kontekście zamocowań na fakturze"]
+    }
+];
+
+export const ALL_PESAM_A2A_AGENTS: A2AAgentCard[] = [
+    ...PESAM_A2A_REGISTRY,
+    ...BIURO_V2_A2A_AGENTS,
+];
+
 // Pomocnik do formatowania listy współpracowników dla Mózgu (System Prompt)
 export function getAgentsDescriptionForOrchestrator(): string {
     return PESAM_A2A_REGISTRY.map(agent => `
@@ -142,5 +241,15 @@ export function getAgentsDescriptionForOrchestrator(): string {
 ${agent.skills.map(s => `    * ${s.id}: ${s.description}`).join("\n")}
   SŁOWA KLUCZOWE: ${agent.intentKeywords.join(", ")}
   PRZYKŁADY: ${agent.examplePrompts.map(p => `"${p}"`).join(", ")}
+`).join("\n");
+}
+
+export function getBiuroAgentsDescriptionForBrain(): string {
+    return BIURO_V2_A2A_AGENTS.map(agent => `
+- AGENT ID: "${agent.id}" (${agent.name})
+  OPIS: ${agent.description}
+  ENDPOINT A2A: ${agent.endpoint}
+  UMIEJĘTNOŚCI:
+${agent.skills.map(s => `    * ${s.id}: ${s.description}`).join("\n")}
 `).join("\n");
 }
