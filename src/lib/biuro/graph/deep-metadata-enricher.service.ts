@@ -29,6 +29,7 @@ import type {
   BiuroGraphNode,
   DeepContractTerms,
   EnrichmentSourceCollection,
+  GraphDiscoveredSection,
   GraphNodeItem,
   GraphOutsideObservation,
 } from '@/types/biuro/knowledgeGraph.types';
@@ -41,6 +42,7 @@ const NODES_COLLECTION = 'biuro_graph_nodes';
 
 export interface DeepExtractionResult {
   spatial_map_summary: string;
+  discovered_sections: GraphDiscoveredSection[];
   raw_document_title: string | null;
   detected_doc_type: 'WZ' | 'FAKTURA' | 'FAKTURA_KORYGUJACA' | 'UMOWA_ZLECENIE' | 'PARAGON' | 'NIEZNANY';
   delivery_nature: 'STANDARD_RELEASE' | 'PRE_INVOICE_RESERVATION_OR_ORDER' | null;
@@ -77,33 +79,103 @@ export interface DeepExtractionResult {
 const DEEP_EXTRACTION_SCHEMA = {
   type: Type.OBJECT,
   properties: {
+    // ETAP 1: Całościowy ogląd wszystkich stron bez zakładania miejsc/szablonów
     spatial_map_summary: {
       type: Type.STRING,
-      description: 'Krok 1: Swobodna Mapa Przestrzenna stron (co i gdzie leży, luźne wiersze vs tabela, pominięcie pustej strony QR).',
+      description:
+        'Etap 1A: Całościowy ogląd dokumentu od pierwszej do ostatniej strony — z jakich realnych bloków składa się dokument, gdzie zaczynają i kończą się informacje merytoryczne i które strony są wyłącznie techniczne (np. sam kod QR bez danych księgowych).',
     },
-    raw_document_title: { type: Type.STRING, nullable: true },
-    detected_doc_type: {
-      type: Type.STRING,
-      description: 'WZ, FAKTURA, FAKTURA_KORYGUJACA, UMOWA_ZLECENIE, PARAGON lub NIEZNANY',
-    },
-    delivery_nature: {
-      type: Type.STRING,
-      nullable: true,
-      description: 'STANDARD_RELEASE lub PRE_INVOICE_RESERVATION_OR_ORDER (tylko dla WZ/rezerwacji)',
-    },
-    document_number: { type: Type.STRING, nullable: true },
-    issue_date: { type: Type.STRING, nullable: true },
-    printed_site_hint: { type: Type.STRING, nullable: true },
-    handwritten_site_note: { type: Type.STRING, nullable: true },
-    referenced_wz_numbers: {
+    // ETAP 2: Dwukolumnowe zmetadanowanie każdego faktycznie istniejącego bloku dokumentu
+    discovered_sections: {
       type: Type.ARRAY,
-      items: { type: Type.STRING },
+      description:
+        'Etap 1B/2A: Inwentaryzacja każdego realnie widocznego bloku/obszaru treści w 2 kolumnach (Surowy zapis z dokumentu -> Znaczenie i rola zakupowo-finansowo-księgowa w kontekście całości), niezależnie od tego w jakiej części strony leży.',
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          section_index: { type: Type.INTEGER },
+          visual_region_on_document: {
+            type: Type.STRING,
+            description: 'Gdzie faktycznie widnieje ten blok (np. strona 1 góra, strona 2 środek, margines boczny pismem odręcznym).',
+          },
+          raw_verbatim_content: {
+            type: Type.STRING,
+            description: 'Wierny surowy zapis lub dokładny skrót danych występujących w tym bloku (bez interpretacji i bez liczenia).',
+          },
+          contextual_meaning_and_accounting_role: {
+            type: Type.STRING,
+            description: 'Co ten blok oznacza biznesowo i księgowo w ujęciu całego dokumentu (np. identyfikacja stron, żądanie zapłaty, warunki umowy, specyfikacja towaru/usługi, pokwitowanie odbioru, koszt dodatkowy, oznaczenie inwestycji).',
+          },
+        },
+        required: [
+          'section_index',
+          'visual_region_on_document',
+          'raw_verbatim_content',
+          'contextual_meaning_and_accounting_role',
+        ],
+      },
     },
+    // ETAP 2B: Warunkowy Wiersz 0 i dwukolumnowy rozbiór wykazu pozycji
     table_header_row0: {
       type: Type.ARRAY,
       nullable: true,
       items: { type: Type.STRING },
-      description: 'Warunkowy Wiersz 0 (dokładna legenda kolumn z 1. strony przenoszona na strony kontynuacji) lub null dla luźnych wierszy.',
+      description:
+        'Jeśli w bloku wykazowym (na którejkolwiek stronie otwierającej wykaz) istnieje wiersz nazw kolumn, przepisz go wiernie w kolejności kolumn. Jeśli dokument zawiera luźne wiersze lub tekst ciągły bez nagłówka kolumn — zwróć null.',
+    },
+    items_two_column: {
+      type: Type.ARRAY,
+      description:
+        'Etap 2B: Rozbiór pozycji zakupowych, wydaniowych lub usługowych: dokładne surowe liczby z dokumentu (bez wykonywania jakichkolwiek mnożeń i bez przeliczania opakowań) + kontekstowe znaczenie pozycji na tle całego dokumentu.',
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          lp: { type: Type.INTEGER },
+          raw_name: { type: Type.STRING },
+          vendor_item_code: { type: Type.STRING, nullable: true },
+          gtin: { type: Type.STRING, nullable: true },
+          pkwiu: { type: Type.STRING, nullable: true },
+          quantity: { type: Type.NUMBER },
+          unit: { type: Type.STRING },
+          unit_price_net: { type: Type.NUMBER, nullable: true },
+          total_net: { type: Type.NUMBER, nullable: true },
+          vat_rate: { type: Type.INTEGER, nullable: true },
+          contextual_meaning_pl: { type: Type.STRING, nullable: true },
+          category: { type: Type.STRING, nullable: true },
+          brand_or_model: { type: Type.STRING, nullable: true },
+          dimensions_normalized: { type: Type.STRING, nullable: true },
+          pack_qty: { type: Type.NUMBER, nullable: true },
+          pack_unit: { type: Type.STRING, nullable: true },
+        },
+        required: ['lp', 'raw_name', 'quantity', 'unit'],
+      },
+    },
+    // ETAP 3: Wyciągnięcie czystych faktów finansowych, księgowych i zakupowych ze zmetadanowanych wyżej bloków
+    raw_document_title: { type: Type.STRING, nullable: true },
+    detected_doc_type: {
+      type: Type.STRING,
+      description: 'WZ, FAKTURA, FAKTURA_KORYGUJACA, UMOWA_ZLECENIE, PARAGON lub NIEZNANY — ocenione wyłącznie po znaczeniu wszystkich bloków z Etapu 1-2.',
+    },
+    delivery_nature: {
+      type: Type.STRING,
+      nullable: true,
+      description: 'STANDARD_RELEASE (faktyczne wydanie/odbiór towaru) lub PRE_INVOICE_RESERVATION_OR_ORDER (rezerwacja, zamówienie, specyfikacja przedwydaniowa).',
+    },
+    document_number: { type: Type.STRING, nullable: true },
+    issue_date: { type: Type.STRING, nullable: true },
+    printed_site_hint: {
+      type: Type.STRING,
+      nullable: true,
+      description: 'Każde wydrukowane w treści wskazanie miejsca dostawy, obiektu, inwestycji lub projektu (niezależnie w którym bloku dokumentu się pojawiło).',
+    },
+    handwritten_site_note: {
+      type: Type.STRING,
+      nullable: true,
+      description: 'Odręczne adnotacje (długopisem/markerem/pieczątką) w dowolnym miejscu kartki wskazujące budowę, skrót obiektu lub osobę odbierającą.',
+    },
+    referenced_wz_numbers: {
+      type: Type.ARRAY,
+      items: { type: Type.STRING },
     },
     payment_signals: {
       type: Type.OBJECT,
@@ -132,6 +204,8 @@ const DEEP_EXTRACTION_SCHEMA = {
     },
     outside_table_observations: {
       type: Type.ARRAY,
+      description:
+        'Wszystkie istotne fakty finansowe, logistyczne, kaucyjne, rabatowe, referencyjne lub odbiorowe wynikające z bloków poza głównym wykazem pozycji — niezależnie od ich położenia na stronach.',
       items: {
         type: Type.OBJECT,
         properties: {
@@ -145,34 +219,16 @@ const DEEP_EXTRACTION_SCHEMA = {
         required: ['kind', 'raw_text', 'situational_meaning_pl'],
       },
     },
-    items_two_column: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          lp: { type: Type.INTEGER },
-          raw_name: { type: Type.STRING },
-          vendor_item_code: { type: Type.STRING, nullable: true },
-          gtin: { type: Type.STRING, nullable: true },
-          pkwiu: { type: Type.STRING, nullable: true },
-          quantity: { type: Type.NUMBER },
-          unit: { type: Type.STRING },
-          unit_price_net: { type: Type.NUMBER, nullable: true },
-          total_net: { type: Type.NUMBER, nullable: true },
-          vat_rate: { type: Type.INTEGER, nullable: true },
-          contextual_meaning_pl: { type: Type.STRING, nullable: true },
-          category: { type: Type.STRING, nullable: true },
-          brand_or_model: { type: Type.STRING, nullable: true },
-          dimensions_normalized: { type: Type.STRING, nullable: true },
-          pack_qty: { type: Type.NUMBER, nullable: true },
-          pack_unit: { type: Type.STRING, nullable: true },
-        },
-        required: ['lp', 'raw_name', 'quantity', 'unit'],
-      },
-    },
     printed_total_net: { type: Type.NUMBER, nullable: true },
   },
-  required: ['spatial_map_summary', 'detected_doc_type', 'payment_signals', 'outside_table_observations', 'items_two_column'],
+  required: [
+    'spatial_map_summary',
+    'discovered_sections',
+    'items_two_column',
+    'detected_doc_type',
+    'payment_signals',
+    'outside_table_observations',
+  ],
 };
 
 export function buildGraphNodeId(sourceCollection: EnrichmentSourceCollection, sourceDocId: string): string {
@@ -195,21 +251,31 @@ export async function runDeepSpatialExtractionWithFlash(params: {
   mimeType: string;
   fileName: string;
 }): Promise<DeepExtractionResult> {
-  const prompt = `Jesteś Agentem 2. Toku Metadanych w systemie budowlanym PESAM.
-Wykonaj dokładny rozbiór przestrzenno-kontekstowy załączonego dokumentu według żelaznej kolejności pól:
+  const prompt = `Analizujesz dokument gospodarczy / budowlany w systemie rozliczeń PESAM.
+Dokument może mieć DOWOLNĄ formę i układ graficzny: faktura wielostronicowa, wydanie magazynowe bez ramek, rezerwacja towaru, list przewozowy CMR, odręczne pokwitowanie odbioru, umowa/zlecenie wykonania robót albo paragon.
 
-1. SWOBODNA MAPA PRZESTRZENNA (spatial_map_summary):
-   - Własnymi słowami opisz co i gdzie leży na stronach (nie zakładaj z góry tabelki z ramkami — WZ często mają luźne wiersze zawinięte na 2-3 linijki). Odfiltruj puste strony z samym kodem QR KSeF.
-2. SYGNAŁY PŁATNOŚCI I KSIĘGOWOŚCI (payment_signals):
-   - Sprawdź, czy dokument zawiera sekcję "Do zapłaty", formę płatności (przelew / termin / gotówka / karta), nr konta bankowego IBAN, tabelę stawek VAT, nagłówek "PARAGON FISKALNY" lub podpisy "Wydał / Odebrał".
-   - Jeśli to Umowa lub Zlecenie wykonania robót (np. zbrojenie, montaż, obsługa prawna), wypełnij contract_terms.
-3. WARUNKOWY WIERSZ 0 (table_header_row0) I POZYCJE (items_two_column):
-   - Jeśli strona 1 ma wiersz nagłówków kolumn, zapisz go jako table_header_row0 i PRZENIEŚ ten układ kolumn na kolejne strony kontynuacji (nawet bez powtórzonego nagłówka). Jeśli to luźne wiersze bez nagłówka, zwróć null.
-   - Zapisz WSZYSTKIE obecne kolumny: gtin (kod kreskowy EAN/GTIN, dokładnie każda cyfra!), pkwiu, kod towaru, ilość, jednostkę, cenę netto i wartość netto.
-   - KATEGORYCZNY ZAKAZ LICZENIA W GŁOWIE ORAZ PRZELICZANIA OPAKOWAŃ NA SZTUKI! Przepisuj liczby dokładnie z kolumn dokumentu; pakowanie wpisz tylko do pack_qty/pack_unit.
-   - W contextual_meaning_pl wyjaśnij znaczenie pozycji na tle sąsiednich wierszy tej faktury (np. widząc zamocowania obok, oznacz nietypową nazwę typu "Diva 10x100" jako element złączny).
-4. OBSERWACJE SPOZA TABELI (outside_table_observations):
-   - Wyłap transport w stopce, kaucję za palety/szalunki, powołania na umowy/zamówienia oraz dopiski ręczne długopisem (np. skrót budowy "TC", "Stomil").`;
+ZASADA NADRZĘDNA — SZUKAJ INFORMACJI I ICH ROLI, NIGDY STAŁYCH MIEJSC NA KARTCE:
+- NIE zakładaj z góry istnienia „nagłówka”, „tabeli” ani „stopki”. Każda informacja (podpisy odbioru, koszt transportu, rabat, miejsce inwestycji, powołanie na inne dokumenty, podsumowanie finansowe) może znajdować się u góry, z boku, w środku dokumentu, w zdaniu ciągłym lub na marginesie.
+- Czego na dokumencie fizycznie nie ma, zwracaj jako null / pustą tablicę — NIGDY nie dopowiadaj brakujących pól.
+
+Wykonaj analizę ściśle w 3 etapach (zgodnie z kolejnością pól wyjściowych):
+
+ETAP 1 — CAŁOŚCIOWY OGLĄD I INWENTARYZACJA BLOKÓW (spatial_map_summary + discovered_sections):
+- Przejrzyj wszystkie strony dokumentu od początku do końca, aby najpierw zrozumieć jego pełny obraz i granice rozliczenia.
+- W discovered_sections wypisz wszystkie realnie istniejące bloki treści na stronach i zmetadanuj każdy w dwóch kolumnach:
+  1) raw_verbatim_content: co dosłownie jest tam zapisane,
+  2) contextual_meaning_and_accounting_role: jaką funkcję zakupową, finansową, prawną lub odbiorową pełni ten blok w kontekście CAŁEGO dokumentu.
+- Strony czysto techniczne (np. zawierające wyłącznie weryfikacyjny kod QR bez treści księgowej) oznacz wprost i nie wyciągaj z nich fikcyjnych pozycji.
+
+ETAP 2 — ROZBIÓR WYKAZU PRZEDMIOTU TRANSAKCJI Z WIERSZEM 0 (table_header_row0 + items_two_column):
+- Jeśli wykaz towarów/robót (na którejkolwiek stronie, na której się zaczyna) posiada wiersz opisujący kolumny, zapisz go dokładnie w table_header_row0 i przypnij ten układ kolumn do każdego wiersza wykazu — również na kolejnych stronach kontynuacji, gdzie opis kolumn nie został powtórzony.
+- Jeśli wykaz składa się z luźnych linii bez opisu kolumn albo z opisu tekstowego (np. na liście przewozowym, umowie lub pokwitowaniu), ustaw table_header_row0: null i odczytaj ilości, jednostki oraz ewentualne kwoty z kontekstu zapisu.
+- Przepisuj wszystkie obecne w wierszu oznaczenia i liczby (w tym pełny ciąg cyfr GTIN/EAN, PKWiU, indeks dostawcy, ilość, jednostkę, cenę jednostkową, wartość, stawkę VAT).
+- KATEGORYCZNY ZAKAZ WYKONYWANIA DZIAŁAŃ ARYTMETYCZNYCH W GŁOWIE ORAZ ZAKAZ PRZELICZANIA OPAKOWAŃ NA SZTUKI: przepisuj wyłącznie surowe liczby widoczne na dokumencie (informację o zawartości opakowania umieszczaj wyłącznie w pack_qty / pack_unit).
+- W contextual_meaning_pl określ znaczenie każdej pozycji na tle pozostałych pozycji i charakteru całego dokumentu.
+
+ETAP 3 — WYCIĄGNIĘCIE FAKTÓW KSIĘGOWYCH, ZAKUPOWYCH I FINANSOWYCH ZE ZMETADANOWANYCH BLOKÓW:
+- Na podstawie wszystkich zmetadanowanych bloków z Etapu 1 i 2 wypełnij sygnały płatniczo-rozliczeniowe (payment_signals: czy w dowolnym miejscu dokumentu występuje żądanie/kwota do zapłaty, forma i termin płatności, numer rachunku bankowego, rozliczenie stawek VAT, potwierdzenia wydania/odbioru), ewentualne warunki umowy/zlecenia (contract_terms), wskazania miejsca inwestycji (printed_site_hint oraz odręczne handwritten_site_note), powołane numery dokumentów wydania (referenced_wz_numbers), wydrukowaną sumę netto dokumentu (printed_total_net) oraz wszystkie dodatkowe fakty finansowo-operacyjne spoza głównego wykazu pozycji (outside_table_observations).`;
 
   const response = await generateContentWithRetry(
     ai,
@@ -244,6 +310,7 @@ Wykonaj dokładny rozbiór przestrzenno-kontekstowy załączonego dokumentu wed�
   const parsed = JSON.parse(response.text || '{}') as Partial<DeepExtractionResult>;
   return {
     spatial_map_summary: parsed.spatial_map_summary || 'Brak opisu przestrzennego.',
+    discovered_sections: Array.isArray(parsed.discovered_sections) ? parsed.discovered_sections : [],
     raw_document_title: parsed.raw_document_title || null,
     detected_doc_type: (parsed.detected_doc_type as DeepExtractionResult['detected_doc_type']) || 'NIEZNANY',
     delivery_nature: parsed.delivery_nature || null,
@@ -756,6 +823,7 @@ export async function enrichSingleDocumentToGraphNode(params: {
       console.warn('[deep-metadata-enricher] Flash deep pass fallback to existing payload:', err);
       extraction = {
         spatial_map_summary: 'Fallback z szybkiego 1. strzału.',
+        discovered_sections: [],
         raw_document_title: rawDocTitle,
         detected_doc_type: (rawDocType as DeepExtractionResult['detected_doc_type']) || 'NIEZNANY',
         delivery_nature: null,
@@ -791,6 +859,7 @@ export async function enrichSingleDocumentToGraphNode(params: {
       spatial_map_summary: hasKsefId
         ? 'Strukturalny strumień cyfrowy KSeF (0 zł, bez potrzeby OCR).'
         : 'Wzbogacenie na podstawie danych zapisanych z 1. strzału.',
+      discovered_sections: [],
       raw_document_title: rawDocTitle,
       detected_doc_type: (rawDocType as DeepExtractionResult['detected_doc_type']) || 'NIEZNANY',
       delivery_nature: null,
@@ -967,6 +1036,7 @@ export async function enrichSingleDocumentToGraphNode(params: {
 
     spatial_and_situational_map: {
       spatial_map_summary: extraction.spatial_map_summary,
+      discovered_sections: extraction.discovered_sections,
       table_header_row0: extraction.table_header_row0,
       outside_table_observations: extraction.outside_table_observations,
       contract_terms: extraction.contract_terms

@@ -13,6 +13,7 @@ import { DeterministicMathEngine } from '@/lib/biuro/normalization/deterministic
 import { cosineSimilarity } from '@/lib/biuro/normalization/item-embedding.service';
 import { normalizeSearchText, scoreTextMatchForLookup } from '@/lib/biuro/wz-search';
 import { computeDeterministicEdgesBetweenInvoiceAndTargets } from '@/lib/biuro/graph/graph-thread-builder';
+import { BIURO_KNOWLEDGE_GRAPH_SKILL_PROMPT } from '@/lib/biuro/v2/knowledge-graph-skill.prompt';
 import type {
   BiuroGraphEdge,
   BiuroGraphNode,
@@ -315,13 +316,16 @@ export function runBiuroPreReconcilerWorker(params: {
  */
 export async function runBiuroDataScoutWorker(params: {
   siteId?: string | null;
-  vendorNips: string[];
+  vendorNips?: string[];
+  includeAllSitesAndVendors?: boolean;
   categoryFilter?: string | null;
   textOrDimQuery?: string | null;
+  amountApproxNet?: number | null;
   queryEmbedding?: number[] | null;
 }): Promise<{
   siteRingNodes: BiuroGraphNode[];
   vendorRingNodes: BiuroGraphNode[];
+  globalSearchNodes: BiuroGraphNode[];
   combinedNodes: BiuroGraphNode[];
 }> {
   const cleanNips = Array.from(
@@ -330,6 +334,7 @@ export async function runBiuroDataScoutWorker(params: {
 
   const siteRingNodes: BiuroGraphNode[] = [];
   const vendorRingNodes: BiuroGraphNode[] = [];
+  const globalSearchNodes: BiuroGraphNode[] = [];
   const seen = new Map<string, BiuroGraphNode>();
 
   const isTargetNode = (n: BiuroGraphNode) =>
@@ -369,11 +374,36 @@ export async function runBiuroDataScoutWorker(params: {
         }
       }
     }
+
+    // Jeśli Mózg (lub instrukcja Moniki) zleci szerokie przeszukanie poza pierścieniem budowy/NIP
+    if (params.includeAllSitesAndVendors) {
+      const globalSnap = await adminDb
+        .collection(NODES_COLLECTION)
+        .where('billing_status', 'in', ['OPEN', 'PARTIALLY_BILLED'])
+        .limit(150)
+        .get();
+      for (const doc of globalSnap.docs) {
+        const node = doc.data() as BiuroGraphNode;
+        if (isTargetNode(node)) {
+          globalSearchNodes.push(node);
+          seen.set(node.node_id, node);
+        }
+      }
+    }
   } catch (err) {
     console.warn('[biuro-data-scout] Błąd odczytu podgrafu z Firestore:', err);
   }
 
   let combinedNodes = Array.from(seen.values());
+
+  if (typeof params.amountApproxNet === 'number' && params.amountApproxNet > 0) {
+    const targetAmt = params.amountApproxNet;
+    combinedNodes.sort((a, b) => {
+      const aNet = a.financial_and_threads_summary?.open_unbilled_net ?? a.financial_and_threads_summary?.calculated_total_net ?? 0;
+      const bNet = b.financial_and_threads_summary?.open_unbilled_net ?? b.financial_and_threads_summary?.calculated_total_net ?? 0;
+      return Math.abs(aNet - targetAmt) - Math.abs(bNet - targetAmt);
+    });
+  }
 
   // Opcjonalne zawężenie przez Zwiadowcę (kategoria, tekst/wymiar lub wektor 256d)
   if (params.categoryFilter) {
@@ -417,7 +447,7 @@ export async function runBiuroDataScoutWorker(params: {
     });
   }
 
-  return { siteRingNodes, vendorRingNodes, combinedNodes };
+  return { siteRingNodes, vendorRingNodes, globalSearchNodes, combinedNodes };
 }
 
 export interface GraphInspectorFindings {
@@ -551,9 +581,17 @@ export async function runBiuroWebVerifierWorker(params: {
       : '';
   const dimText = params.expectedDimensions ? `Oczekiwany wymiar: ${params.expectedDimensions}.` : '';
 
-  const prompt = `Sprawdź w Google Search polską branżową nazwę produktu budowlanego: "${params.productName}".
-Kontekst z dokumentu: ${row0Text} ${neighborsText} ${dimText}
-Odpowiedz krótko po polsku (2-3 zdania): jaki to dokładnie wyrób budowlany (np. kołek rozporowy, wkręt, zaprawa, paca), jakie ma wymiary i pakowanie, aby zweryfikować czy odpowiada pozycji z WZ.`;
+  const prompt = `Zidentyfikuj za pomocą Google Search rzeczywisty wyrób lub materiał oznaczony na dokumencie handlowym nazwą/kodem: "${params.productName}".
+Kontekst z badanego dokumentu (pomagający ustalić branżę, dział asortymentowy i sposób sprzedaży):
+${row0Text}
+${neighborsText}
+${dimText}
+
+Ustal na podstawie wyników wyszukiwania oraz kontekstu sąsiednich pozycji:
+1. Czym dokładnie jest ten produkt (funkcja techniczna, kategoria asortymentowa, producent/linia jeśli dotyczy),
+2. Jakie ma rzeczywiste wymiary lub parametry jednostkowe/opakowaniowe,
+3. Zwróć na końcu w osobnej linii znacznik kategorii technicznej w formacie: KATEGORIA_TECHNICZNA: <krótka_znormalizowana_nazwa_kategorii_lub_BRAK>.
+Odpowiedz rzeczowo po polsku (2-3 zdania dowodu).`;
 
   try {
     const ai = getVertexAiClient();
@@ -572,24 +610,205 @@ Odpowiedz krótko po polsku (2-3 zdania): jaki to dokładnie wyrób budowlany (n
         fallbackModels: [AI_MODELS.VISION_FALLBACK],
       }
     );
-    const text = (res.text || '').trim();
-    const lower = text.toLowerCase();
-    let cat: string | null = null;
-    if (/ko[łl]ek|dybel|kotw/i.test(lower)) cat = 'kolek_rozporowy';
-    else if (/wkr[ęe]t|[śs]rub/i.test(lower)) cat = 'wkret';
-    else if (/pac[ay]/i.test(lower)) cat = 'paca';
-    else if (/zapraw|klej/i.test(lower)) cat = 'zaprawa';
+    const rawText = (res.text || '').trim();
+    const catMatch = rawText.match(/KATEGORIA_TECHNICZNA:\s*([^\n\r]+)/i);
+    const extractedCat = catMatch?.[1]?.trim();
+    const cat =
+      extractedCat && extractedCat.toUpperCase() !== 'BRAK'
+        ? extractedCat.toLowerCase().replace(/\s+/g, '_')
+        : null;
+    const cleanProof = rawText.replace(/KATEGORIA_TECHNICZNA:\s*[^\n\r]+/i, '').trim();
 
     return {
-      decodedProductType: text || `Nie udało się jednoznacznie rozszyfrować "${params.productName}".`,
+      decodedProductType: cleanProof || `Nie udało się jednoznacznie rozszyfrować "${params.productName}".`,
       matchesCategory: cat,
-      proofSummaryPl: text || `Brak wyników Google Search dla "${params.productName}".`,
+      proofSummaryPl: cleanProof || `Brak wyników Google Search dla "${params.productName}".`,
     };
   } catch (err) {
     return {
       decodedProductType: `Błąd zapytania Google Search dla "${params.productName}".`,
       matchesCategory: null,
       proofSummaryPl: err instanceof Error ? err.message : 'Błąd połączenia z Google Search.',
+    };
+  }
+}
+
+/**
+ * 5. Subagent Śledczy Dokumentu (`biuro-doc-investigator`):
+ * Przyjmuje otwarte zadanie w języku naturalnym zlecone przez Mózg (np. "Sprawdź na oryginale tego CMR-a,
+ * kto podpisał odbiór, jakie są dokładne dopiski i czy jest mowa o paletach zwrotnych").
+ * Bada pełne drzewo `discovered_sections` oraz — jeśli w Storage jest oryginalny PDF/zdjęcie — zagląda wprost do pliku!
+ */
+export async function runBiuroDocInvestigatorWorker(params: {
+  targetNodeId: string;
+  taskInstructionFromBrain: string;
+}): Promise<{
+  targetNodeId: string;
+  inspectedOriginalFile: boolean;
+  answerPl: string;
+}> {
+  try {
+    const { adminDb, adminStorage } = await import('@/lib/firebase/admin');
+    const snap = await adminDb.collection(NODES_COLLECTION).doc(params.targetNodeId).get();
+    if (!snap.exists) {
+      return {
+        targetNodeId: params.targetNodeId,
+        inspectedOriginalFile: false,
+        answerPl: `Nie znaleziono dokumentu o node_id="${params.targetNodeId}".`,
+      };
+    }
+
+    const node = snap.data() as BiuroGraphNode;
+    const storagePath = node.origin_and_file?.files?.preview_storage_path || null;
+    const mimeType = node.origin_and_file?.files?.mime_type || 'image/jpeg';
+
+    let fileBuf: Buffer | null = null;
+    if (storagePath && (mimeType === 'application/pdf' || mimeType.startsWith('image/'))) {
+      try {
+        const bucketName = process.env.STORAGE_BUCKET || 'pesam-system-81165.firebasestorage.app';
+        const [downloaded] = await adminStorage.bucket(bucketName).file(storagePath).download();
+        fileBuf = downloaded;
+      } catch {
+        fileBuf = null;
+      }
+    }
+
+    const ai = getVertexAiClient();
+    const parts: Array<Record<string, any>> = [
+      {
+        text: `Jesteś Subagentem Śledczym Dokumentu (biuro-doc-investigator). Wykonujesz konkretne zadanie zlecone przez Mózg Koordynator.
+${BIURO_KNOWLEDGE_GRAPH_SKILL_PROMPT}
+
+ZADANIE OD MÓZGU: "${params.taskInstructionFromBrain}"
+
+PEŁNE 6-GAŁĘZIOWE DRZEWO BADANEGO DOKUMENTU (${node.node_id}):
+${JSON.stringify(
+  {
+    origin_and_file: node.origin_and_file,
+    accounting_classification: node.accounting_classification,
+    parties_and_site_context: node.parties_and_site_context,
+    spatial_and_situational_map: node.spatial_and_situational_map,
+    items: node.items.map(i => ({
+      lp: i.lp,
+      raw_from_paper: i.raw_from_paper,
+      normalized_pesam: i.normalized_pesam,
+      semantic_and_context: {
+        contextual_meaning_pl: i.semantic_and_context.contextual_meaning_pl,
+        category: i.semantic_and_context.category,
+        brand_or_model: i.semantic_and_context.brand_or_model,
+        dimensions_normalized: i.semantic_and_context.dimensions_normalized,
+        pack_qty: i.semantic_and_context.pack_qty,
+        pack_unit: i.semantic_and_context.pack_unit,
+      },
+      zero_cost_math_audit: i.zero_cost_math_audit,
+      billing_allocation_state: i.billing_allocation_state,
+    })),
+    financial_and_threads_summary: node.financial_and_threads_summary,
+  },
+  null,
+  2
+)}
+
+Odpowiedz precyzyjnie na zadanie Mózgu na podstawie pełnego kontraktu 6 gałęzi${fileBuf ? ' oraz załączonego oryginalnego obrazu/PDF dokumentu' : ''}. Podaj wyłącznie konkretne fakty, nazwy pól i liczby z dokumentu.`,
+      },
+    ];
+
+    if (fileBuf) {
+      parts.push({
+        inlineData: {
+          mimeType,
+          data: fileBuf.toString('base64'),
+        },
+      });
+    }
+
+    const res = await generateContentWithRetry(
+      ai,
+      {
+        model: AI_MODELS.VISION_PRIMARY,
+        contents: [{ role: 'user', parts: parts as any }],
+        config: { temperature: 0.05 },
+      },
+      {
+        label: `BiuroDocInvestigator:${node.node_id}`,
+        fallbackModels: [AI_MODELS.VISION_FALLBACK],
+      }
+    );
+
+    return {
+      targetNodeId: params.targetNodeId,
+      inspectedOriginalFile: Boolean(fileBuf),
+      answerPl: (res.text || '').trim() || 'Brak dodatkowych ustaleń na dokumencie.',
+    };
+  } catch (err) {
+    return {
+      targetNodeId: params.targetNodeId,
+      inspectedOriginalFile: false,
+      answerPl: err instanceof Error ? err.message : 'Błąd subagenta śledczego dokumentu.',
+    };
+  }
+}
+
+/**
+ * 6. Subagent Analityczno-Kombinatoryczny Python Sandbox (`runBiuroPythonSandboxWorker`):
+ * Pozwala Mózgowi zlecić napisanie i uruchomienie w locie dowolnego skryptu w Pythonie
+ * (np. dopasowanie sum częściowych z wielu WZ, proporcjonalny podział kosztów, weryfikacja rabatów).
+ */
+export async function runBiuroPythonSandboxWorker(params: {
+  taskObjectiveFromBrain: string;
+  inputDataJson: Record<string, any>;
+}): Promise<{
+  summaryPl: string;
+  executedCodeAndOutput: string;
+}> {
+  try {
+    const ai = getVertexAiClient();
+    const res = await generateContentWithRetry(
+      ai,
+      {
+        model: AI_MODELS.VISION_PRIMARY,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Napisz i uruchom w Pythonie skrypt rozwiązujący zadanie zlecone przez Mózg Koordynator:
+ZADANIE: ${params.taskObjectiveFromBrain}
+
+DANE WEJŚCIOWE JSON:
+${JSON.stringify(params.inputDataJson, null, 2)}
+
+Wypisz wynik obliczeń przez print() w czytelnej formie JSON/tabeli oraz podsumuj krótko wniosek po polsku.`,
+              },
+            ],
+          },
+        ],
+        config: {
+          temperature: 0.05,
+          tools: [{ codeExecution: {} }],
+        },
+      },
+      {
+        label: 'BiuroPythonSandboxV2',
+        fallbackModels: [AI_MODELS.VISION_FALLBACK],
+      }
+    );
+
+    const parts = res.candidates?.[0]?.content?.parts || [];
+    const logs: string[] = [];
+    for (const p of parts as Array<Record<string, any>>) {
+      if (p.executableCode?.code) logs.push(`# Python:\n${p.executableCode.code}`);
+      if (p.codeExecutionResult?.output) logs.push(`# Wynik:\n${p.codeExecutionResult.output}`);
+    }
+
+    return {
+      summaryPl: (res.text || '').trim() || 'Skrypt Python wykonany.',
+      executedCodeAndOutput: logs.join('\n\n') || (res.text || '').trim(),
+    };
+  } catch (err) {
+    return {
+      summaryPl: err instanceof Error ? err.message : 'Błąd wykonania Python Sandbox.',
+      executedCodeAndOutput: '',
     };
   }
 }

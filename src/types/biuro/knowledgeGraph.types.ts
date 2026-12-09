@@ -69,6 +69,13 @@ export interface DeepContractTerms {
   used_net_amount: number;
 }
 
+export interface GraphDiscoveredSection {
+  section_index: number;
+  visual_region_on_document: string;
+  raw_verbatim_content: string;
+  contextual_meaning_and_accounting_role: string;
+}
+
 export interface GraphOutsideObservation {
   kind:
     | 'TRANSPORT_OR_DELIVERY_FEE'
@@ -209,9 +216,10 @@ export interface BiuroGraphNode {
     };
   };
 
-  /** Gałąź 4: Swobodna Mapa Przestrzenna, Wiersz 0, obserwacje spoza tabeli i warunki Umów */
+  /** Gałąź 4: Swobodna Mapa Przestrzenna, zmetadanowane sekcje 2-kolumnowe, Wiersz 0, fakty spoza wykazu i warunki Umów */
   spatial_and_situational_map: {
     spatial_map_summary: string;
+    discovered_sections?: GraphDiscoveredSection[];
     table_header_row0: string[] | null;
     outside_table_observations: GraphOutsideObservation[];
     contract_terms: DeepContractTerms | null;

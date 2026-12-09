@@ -222,7 +222,29 @@ export const BIURO_V2_A2A_AGENTS: A2AAgentCard[] = [
             }
         ],
         intentKeywords: ["google", "search", "nazwa handlowa", "diva", "rozszyfruj", "marka"],
-        examplePrompts: ["Sprawdź w Google czym jest 'Diva 10x100' w kontekście zamocowań na fakturze"]
+        examplePrompts: ["Sprawdź w Google czym jest nieznana pozycja z faktury w kontekście sąsiednich wierszy"]
+    },
+    {
+        id: "biuro-doc-investigator",
+        name: "PESAM Biuro Document Investigator (Subagent Śledczy)",
+        description: "Subagent Śledczy Dokumentu (Flash Vision + Pełne Drzewo): przyjmuje otwarte zlecenie w języku naturalnym od Mózgu, otwiera zmetadanowane sekcje oraz oryginalny plik PDF/zdjęcie wskazanego dokumentu i odpowiada na konkretne pytanie śledcze.",
+        version: "2.0.0",
+        endpoint: "/api/biuro/v2/agents/biuro-doc-investigator/a2a",
+        cardUrl: "/api/biuro/v2/agents/biuro-doc-investigator/a2a",
+        capabilities: { streaming: false, pushNotifications: false },
+        skills: [
+            {
+                id: "investigate_document_with_custom_question",
+                name: "Zbadaj dokument pod kątem otwartego pytania Mózgu",
+                description: "Analizuje wszystkie zmetadanowane sekcje oraz oryginalny skan/PDF dokumentu, aby odpowiedzieć na szczegółowe zadanie zlecone przez Mózg.",
+                parameters: {
+                    targetNodeId: { type: "string", required: true },
+                    taskInstructionFromBrain: { type: "string", required: true }
+                }
+            }
+        ],
+        intentKeywords: ["zbadaj dokument", "otwórz skan", "sprawdź na oryginale", "śledczy", "szczegóły dokumentu"],
+        examplePrompts: ["Otwórz dokument CMR i sprawdź dokładnie treść adnotacji o odbiorze oraz liczbę jednostek"]
     }
 ];
 

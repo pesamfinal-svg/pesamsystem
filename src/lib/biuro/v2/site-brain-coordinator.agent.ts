@@ -1,33 +1,40 @@
 // src/lib/biuro/v2/site-brain-coordinator.agent.ts
 //
-// Główny Orkiestrator "Rozlicz budowę (V2)" — Cebula A2A:
-// 0. Dociąga ewentualną resztkę z kolejki paczkowej 2. Toku (<10 plików).
-// 1. Krok 0 (Bramka Aliasów WYŁĄCZNIE dla Faktur Końcowych):
-//    jeśli Faktura Końcowa ma niepotwierdzony przez Biuro opis budowy od dostawcy,
-//    zwraca listę szybkich potwierdzeń z gotową podpowiedzią z WZ kierowców.
-// 2. Pobiera 2 Pierścienie (Pierścień Budowy + Pierścień Kontrahenta) przez `biuro-data-scout`.
-// 3. Warstwa 0 zł: `biuro-pre-reconciler` (Reguły Moniki + GTIN + znane mostki).
-// 4. Warstwa Pro (Mózg `gemini-3.1-pro-preview`): łączy pozostałe luki metodą eliminacji
-//    z pomocą pracowników A2A (`biuro-graph-inspector`, `biuro-web-verifier`).
-// 5. Automatyczna asekuracja (`gemini-4-carbon`): uruchamia się automatycznie, jeśli `3.1 Pro`
-//    zostawi otwarte luki mimo wolnego salda dostawcy albo nie przejdzie Krytyka 0 zł!
-// 6. Krytyk Rozliczenia 0 zł (`validateSettlementProposalDeterministic`): twardy strażnik na końcu.
+// Autonomiczny Mózg Koordynator V2 (z pełnym zlecaniem zadań subagentom A2A + trybem bezpośredniej rozmowy z Moniką):
+// - NIE realizuje sztywnego workflow i NIE wymaga żadnych reguł dostawcy wpisanych z góry!
+// - Sam decyduje, komu i jakie zadanie zlecić (do 8 kroków rozumowania):
+//   1. `delegate_to_data_scout`        -> przeszukuje bazę (również poza bieżącą budową/NIP-em, po frazie, kwocie, kategorii)
+//   2. `delegate_to_doc_investigator`  -> wysyła subagenta śledczego z otwartym pytaniem do pełnego drzewa i skanu/PDF dokumentu
+//   3. `delegate_to_graph_inspector`   -> bada umowy, rezerwacje, adnotacje poza wykazem i konflikty budów
+//   4. `delegate_to_web_verifier`      -> sprawdza nazwy/kody w Google Search w kontekście sąsiednich pozycji
+//   5. `run_python_sandbox_task`       -> zleca napisanie i wykonanie w locie dowolnego skryptu w Pythonie
+//   6. `record_learned_context_from_monika` -> zapamiętuje alias budowy lub luźną notatkę o kontrahencie z podpowiedzi Moniki
+//   7. `submit_settlement_proposal_to_critic` -> weryfikuje hipotezę na twardym Krytyku 0 zł (salda + blokada +0,01 zł).
+// - Jeśli Monika otworzy fakturę w Messengerze i sama napisze po ludzku, co z czym połączyć
+//   (`runInteractiveBrainWithMonikaInstruction`), Mózg traktuje jej wiadomość jako zlecenie nadrzędne,
+//   odnajduje wskazane dokumenty przez subagentów, sprawdza matematykę w Krytyku 0 zł i oddaje gotowy 1-klik.
 
 import { Type, type FunctionDeclaration } from '@google/genai';
 import { adminDb } from '@/lib/firebase/admin';
 import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 import { getBiuroAgentsDescriptionForBrain } from '@/lib/agents/registry';
+import { BIURO_KNOWLEDGE_GRAPH_SKILL_PROMPT } from '@/lib/biuro/v2/knowledge-graph-skill.prompt';
 import {
   confirmVendorInvoiceSiteAlias,
   resolveFinalInvoiceSiteAlias,
 } from '@/lib/biuro/vendor-site-aliases.service';
-import { processPendingEnrichmentBatch } from '@/lib/biuro/v2/enrichment-queue.service';
+import {
+  ensureSingleDocumentEnrichedNow,
+  processPendingEnrichmentBatch,
+} from '@/lib/biuro/v2/enrichment-queue.service';
 import { loadVendorEmbeddingBridges } from '@/lib/biuro/v2/embedding-bridges.service';
 import {
   runBiuroDataScoutWorker,
+  runBiuroDocInvestigatorWorker,
   runBiuroGraphInspectorWorker,
   runBiuroPreReconcilerWorker,
+  runBiuroPythonSandboxWorker,
   runBiuroWebVerifierWorker,
 } from '@/lib/biuro/v2/biuro-a2a-workers';
 import { validateSettlementProposalDeterministic } from '@/lib/biuro/v2/settlement-critic.engine';
@@ -45,38 +52,102 @@ const NODES_COLLECTION = 'biuro_graph_nodes';
 
 const BRAIN_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
-    name: 'call_biuro_graph_inspector',
+    name: 'delegate_to_data_scout',
     description:
-      'Wywołuje pracownika A2A `biuro-graph-inspector` — sprawdza otwarte Umowy/Zlecenia kontrahenta (np. Firma Ryszard), Rezerwacje (RO-WZ), obserwacje spoza tabeli (transport w stopce, palety) i konflikty budowy.',
+      'Zleca subagentowi `biuro-data-scout` przeszukanie bazy dokumentów (WZ, Rezerwacji, CMR, Umów). Możesz rozszerzyć poszukiwania na wszystkie budowy i kontrahentów (`include_all_sites_and_vendors: true`), szukać po frazie tekstu/wymiarze, kategorii lub przybliżonej kwocie.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        site_id: { type: Type.STRING, nullable: true },
+        vendor_nip: { type: Type.STRING, nullable: true },
+        include_all_sites_and_vendors: {
+          type: Type.BOOLEAN,
+          description: 'Ustaw true, jeśli dokument może leżeć bez przypisanej budowy, na innej budowie albo pod nieco innym NIP-em.',
+        },
+        text_or_dimension_query: { type: Type.STRING, nullable: true },
+        category_filter: { type: Type.STRING, nullable: true },
+        amount_approx_net: { type: Type.NUMBER, nullable: true },
+      },
+    },
+  },
+  {
+    name: 'delegate_to_doc_investigator',
+    description:
+      'Zleca subagentowi śledczemu `biuro-doc-investigator` otwarcie pełnego drzewa sekcji ORAZ oryginalnego skanu/PDF wskazanego dokumentu (`target_node_id`) z dowolnym zadaniem w języku naturalnym.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        target_node_id: { type: Type.STRING },
+        task_instruction: {
+          type: Type.STRING,
+          description: 'Konkretne otwarte zadanie śledcze dla subagenta (np. co dokładnie jest napisane w adnotacjach, jaki zakres obejmuje dokument, czy widnieje potwierdzenie odbioru).',
+        },
+      },
+      required: ['target_node_id', 'task_instruction'],
+    },
+  },
+  {
+    name: 'delegate_to_graph_inspector',
+    description:
+      'Zleca subagentowi `biuro-graph-inspector` przegląd wszystkich otwartych umów/zleceń, rezerwacji, obserwacji spoza wykazu pozycji oraz ewentualnych konfliktów przypisania budów wśród zebranych kandydatów.',
     parameters: {
       type: Type.OBJECT,
       properties: {},
     },
   },
   {
-    name: 'call_biuro_web_verifier',
+    name: 'delegate_to_web_verifier',
     description:
-      'Wywołuje pracownika A2A `biuro-web-verifier` (Google Search) — rozszyfrowuje nieznaną nazwę handlową (np. "Diva 10x100") z pełnym kontekstem Wiersza 0 i sąsiednich pozycji faktury.',
+      'Zleca subagentowi `biuro-web-verifier` identyfikację nieznanej nazwy handlowej, modelu lub symbolu w Google Search w kontekście sąsiednich pozycji dokumentu.',
     parameters: {
       type: Type.OBJECT,
       properties: {
         product_name: { type: Type.STRING },
-        expected_dimensions: { type: Type.STRING },
+        expected_dimensions: { type: Type.STRING, nullable: true },
       },
       required: ['product_name'],
     },
   },
   {
+    name: 'run_python_sandbox_task',
+    description:
+      'Zleca subagentowi analitycznemu napisanie i wykonanie skryptu w Pythonie (np. kombinatoryczne dopasowanie wielu częściowych dostaw do faktury zbiorczej, wyliczenie proporcji, rozbicie kosztów).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        task_objective: {
+          type: Type.STRING,
+          description: 'Dokładny opis problemu obliczeniowego do rozwiązania w Pythonie.',
+        },
+      },
+      required: ['task_objective'],
+    },
+  },
+  {
+    name: 'record_learned_context_from_monika',
+    description:
+      'Zapisuje wiedzę przekazaną wprost przez człowieka (np. że dane określenie na fakturze dostawcy oznacza konkretną budowę z bazy lub miękką notatkę kontekstową o sposobie fakturowania tego kontrahenta).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        raw_vendor_site_phrase: { type: Type.STRING, nullable: true },
+        target_site_id: { type: Type.STRING, nullable: true },
+        target_site_name: { type: Type.STRING, nullable: true },
+        soft_vendor_hint_note: { type: Type.STRING, nullable: true },
+      },
+    },
+  },
+  {
     name: 'submit_settlement_proposal_to_critic',
     description:
-      'Przekazuje kompletną propozycję spięcia brakujących pozycji faktury do Krytyka Rozliczenia 0 zł. Krytyk sprawdzi salda WZ i Umów, brak podwójnej alokacji i blokadę podwyżki +0,01 zł.',
+      'Przekazuje wypracowaną propozycję połączeń do matematycznego Krytyka Rozliczenia 0 zł (kontrola wolnych sald, brak podwójnej alokacji, blokada podwyżki ceny/limitu od +0,01 PLN).',
     parameters: {
       type: Type.OBJECT,
       properties: {
         human_explanation_pl: {
           type: Type.STRING,
           description:
-            'Krótkie, ludzkie 2-3 zdaniowe wyjaśnienie dla Moniki oparte na wszystkich nitkach Grafu (np. ile pozycji się zgadza, jaki rabat, jaka para została i co się domknie po 1 kliku).',
+            'Krótkie, naturalne wyjaśnienie po polsku dla Moniki: co i na jakiej podstawie połączono, które nitki się zgadzają i co domknie się po 1 kliku.',
         },
         additional_links: {
           type: Type.ARRAY,
@@ -95,7 +166,14 @@ const BRAIN_TOOL_DECLARATIONS: FunctionDeclaration[] = [
               },
               web_search_proof: { type: Type.STRING, nullable: true },
             },
-            required: ['invoice_item_lp', 'target_node_id', 'allocated_qty', 'allocated_net', 'track', 'match_reason'],
+            required: [
+              'invoice_item_lp',
+              'target_node_id',
+              'allocated_qty',
+              'allocated_net',
+              'track',
+              'match_reason',
+            ],
           },
         },
       },
@@ -107,74 +185,139 @@ const BRAIN_TOOL_DECLARATIONS: FunctionDeclaration[] = [
 async function runBrainLoopWithModel(params: {
   model: string;
   invoiceNode: BiuroGraphNode;
-  twoRingTargets: BiuroGraphNode[];
+  initialTargets: BiuroGraphNode[];
   preReport: ReturnType<typeof runBiuroPreReconcilerWorker>;
-  vendorRule: VendorNaturalRule | null;
+  optionalVendorHint?: VendorNaturalRule | null;
+  monikaDirectInstruction?: string | null;
+  activeSites?: Array<{ id: string; name: string }>;
 }): Promise<{
   links: ProposedItemOrContractLink[];
   humanExplanationPl: string;
+  delegatedToolsLog: string[];
   critic: ReturnType<typeof validateSettlementProposalDeterministic>;
 }> {
-  const { model, invoiceNode, twoRingTargets, preReport, vendorRule } = params;
+  const {
+    model,
+    invoiceNode,
+    preReport,
+    optionalVendorHint = null,
+    monikaDirectInstruction = null,
+    activeSites = [],
+  } = params;
 
-  const baseLinks = [...preReport.deterministicLinks];
+  // Dynamiczna pula węzłowa — Mózg może ją sam poszerzać w trakcie pracy przez `delegate_to_data_scout`!
+  const targetPoolById = new Map<string, BiuroGraphNode>(
+    params.initialTargets.map(n => [n.node_id, n])
+  );
+
+  const baseLinks = monikaDirectInstruction ? [] : [...preReport.deterministicLinks];
   let bestLinks = [...baseLinks];
   let bestExplanation = '';
+  const delegatedToolsLog: string[] = [];
+
   let bestCritic = validateSettlementProposalDeterministic({
     invoiceNode,
-    targetNodes: twoRingTargets,
+    targetNodes: Array.from(targetPoolById.values()),
     proposedLinks: bestLinks,
-    vendorRule,
+    vendorRule: null, // Żadna stara reguła nigdy nie blokuje pracy Mózgu!
   });
 
   const compactInvoiceSummary = {
     node_id: invoiceNode.node_id,
     document_number: invoiceNode.parties_and_site_context.document_number,
-    vendor: invoiceNode.parties_and_site_context.vendor,
-    site: invoiceNode.parties_and_site_context.site_resolution.declared_site_name,
+    vendor: {
+      nip: invoiceNode.parties_and_site_context.vendor.nip,
+      name: invoiceNode.parties_and_site_context.vendor.canonical_name,
+    },
+    current_site: invoiceNode.parties_and_site_context.site_resolution,
+    spatial_summary: invoiceNode.spatial_and_situational_map.spatial_map_summary,
     table_header_row0: invoiceNode.spatial_and_situational_map.table_header_row0,
     outside_table_observations: invoiceNode.spatial_and_situational_map.outside_table_observations,
-    unmatched_items: invoiceNode.items
-      .filter(it => preReport.unmatchedInvoiceLps.includes(it.lp))
-      .map(it => ({
-        lp: it.lp,
-        raw_name: it.raw_from_paper.raw_name,
-        qty: it.raw_from_paper.quantity,
-        unit: it.raw_from_paper.unit,
-        unit_price_net: it.raw_from_paper.unit_price_net,
-        total_net: it.raw_from_paper.total_net,
-        dimensions: it.semantic_and_context.dimensions_normalized,
-        category: it.semantic_and_context.category,
-      })),
+    all_items: invoiceNode.items.map(it => ({
+      lp: it.lp,
+      already_matched_in_pre_pass: !preReport.unmatchedInvoiceLps.includes(it.lp) && !monikaDirectInstruction,
+      raw_name: it.raw_from_paper.raw_name,
+      qty: it.raw_from_paper.quantity,
+      unit: it.raw_from_paper.unit,
+      unit_price_net: it.raw_from_paper.unit_price_net,
+      total_net: it.raw_from_paper.total_net,
+      dimensions: it.semantic_and_context.dimensions_normalized,
+      category: it.semantic_and_context.category,
+      contextual_meaning: it.semantic_and_context.contextual_meaning_pl,
+    })),
   };
 
-  const systemInstruction = `Jesteś Mózgiem Koordynatorem rozliczeń w systemie PESAM (Tryb V2).
-Dostępni pracownicy A2A:
-${getBiuroAgentsDescriptionForBrain()}
+  const optionalHistoryContext = optionalVendorHint?.rule_text_pl
+    ? `\nOPCJONALNA LUŹNA NOTATKA Z HISTORII KONTRAHENTA (traktuj wyłącznie jako miękką podpowiedź, nigdy jako ograniczenie): "${optionalVendorHint.rule_text_pl}"`
+    : '';
 
-ZASADY:
-1. Warstwa 0 zł spięła już ${preReport.matchedRatio} pozycji (mediana rabatu: ${preReport.medianMatchedDiscountPct ?? 'brak'}%).
-2. Twoim zadaniem jest domknąć TYLKO pozostałe luki metodą eliminacji na Grafie (zgodność ilości, wymiaru, budowy, rabatu lub Umowy kontrahenta z Pierścienia Kontrahenta).
-3. Jeśli nazwa handlowa jest nieznana (np. "Diva 10x100"), a matematyka/wymiary wskazują silnego kandydata na WZ, użyj call_biuro_web_verifier (Google Search).
-4. Jeśli w grę wchodzi usługa lub brak WZ, użyj call_biuro_graph_inspector aby sprawdzić otwarte Umowy (np. Firma Ryszard) lub Rezerwacje.
-5. ZAWSZE zatwierdź wynik przez submit_settlement_proposal_to_critic. NIGDY nie proponuj podwyżki ceny FV > WZ ani przekroczenia limitu Umowy.`;
+  const monikaPriorityBlock = monikaDirectInstruction
+    ? `\nBEZPOŚREDNIE POLECENIE OD MONIKI (KSIĘGOWOŚĆ) — MA NAJWYŻSZY PRIORYTET:
+"${monikaDirectInstruction}"
+Wykonaj dokładnie intencję Moniki: jeśli wskazuje dokument z innej budowy, innego typu (np. CMR, umowę, pokwitowanie) lub tłumaczy nazwę budowy/towaru — wyślij swoich subagentów (delegate_to_data_scout z include_all_sites_and_vendors: true, delegate_to_doc_investigator, record_learned_context_from_monika), znajdź właściwe węzły i złóż kompletne spięcie dla całej faktury.`
+    : '';
+
+  const systemInstruction = `Jesteś autonomicznym Mózgiem Koordynatorem rozliczeń w systemie PESAM.
+NIE realizujesz sztywnego scenariusza — sam planujesz śledztwo i zlecasz otwarte zadania swoim subagentom A2A.
+
+${BIURO_KNOWLEDGE_GRAPH_SKILL_PROMPT}
+
+ZAREJESTROWANE KARTY AGENTÓW A2A:
+${getBiuroAgentsDescriptionForBrain()}
+${optionalHistoryContext}
+${monikaPriorityBlock}
+
+ZASADY WYKONAWCZE:
+1. Znasz pełny 6-gałęziowy schemat każdego dokumentu w Grafie (nawet gdy w początkowym skrócie widzisz tylko \`items_preview\`). Gdy potrzebujesz głębszych gałęzi (\`discovered_sections\`, \`driver_voice_or_note\`, przelicznika \`normalized_pesam\` lub podglądu oryginalnego pliku PDF/JPG), wyślij \`delegate_to_doc_investigator\`.
+2. Gdy początkowa pula kandydatów nie pokrywa faktury, wyślij \`delegate_to_data_scout\` (np. z \`include_all_sites_and_vendors: true\`, frazą lub przybliżoną kwotą).
+3. Zwracaj uwagę na dwa tory jednostek w Gałęzi 5: jeśli dokument wydania ma opakowania, a faktura sztuki/m2/mb (lub odwrotnie), sprawdź Tor \`normalized_pesam\` i ustaw w propozycji \`track: "NORMALIZED"\`. Jeśli łączysz z umową/zleceniem (\`CONTRACT_AGREEMENT\`), ustaw \`track: "CONTRACT"\` i \`target_item_lp: null\`.
+4. Zawsze zweryfikuj kompletną propozycję przez \`submit_settlement_proposal_to_critic\`. Jeśli Krytyk zgłosi błędy w \`errors\`, popraw hipotezę i wyślij ponownie.`;
+
+  const summarizePoolForPrompt = () =>
+    Array.from(targetPoolById.values()).map(t => ({
+      node_id: t.node_id,
+      group: t.accounting_group,
+      doc_number: t.parties_and_site_context?.document_number,
+      raw_title: t.accounting_classification?.raw_document_title,
+      vendor_name: t.parties_and_site_context?.vendor?.canonical_name,
+      site_name: t.parties_and_site_context?.site_resolution?.declared_site_name,
+      printed_site_hint: t.parties_and_site_context?.site_resolution?.printed_site_hint_on_paper,
+      open_unbilled_net: t.financial_and_threads_summary?.open_unbilled_net,
+      contract_terms: t.spatial_and_situational_map?.contract_terms,
+      items_preview: (t.items || []).slice(0, 15).map(i => ({
+        lp: i.lp,
+        raw_name: i.raw_from_paper.raw_name,
+        rem_raw_qty: i.billing_allocation_state.remaining_raw_qty,
+        raw_unit: i.raw_from_paper.unit,
+        raw_price_net: i.raw_from_paper.unit_price_net,
+        norm_qty_rem: i.billing_allocation_state.remaining_norm_qty,
+        norm_unit: i.normalized_pesam.unit,
+        norm_price_net: i.normalized_pesam.unit_price_net,
+        conversion_formula: i.normalized_pesam.conversion_formula,
+      })),
+    }));
 
   const contents: Array<{ role: string; parts: Array<Record<string, any>> }> = [
     {
       role: 'user',
       parts: [
         {
-          text: `Rozwiąż pozostałe luki faktury:\n${JSON.stringify(
+          text: JSON.stringify(
             {
               invoice: compactInvoiceSummary,
-              pre_reconciler_matched_ratio: preReport.matchedRatio,
-              median_matched_discount_pct: preReport.medianMatchedDiscountPct,
-              elimination_candidates: preReport.eliminationCandidates,
-              available_targets_two_rings: preReport.availableTargetSummary,
+              monika_direct_instruction: monikaDirectInstruction,
+              active_sites_dictionary: activeSites,
+              pre_reconciler_0zl_snapshot: {
+                matched_ratio: preReport.matchedRatio,
+                median_matched_discount_pct: preReport.medianMatchedDiscountPct,
+                deterministic_links: baseLinks,
+                elimination_candidates: preReport.eliminationCandidates,
+              },
+              currently_loaded_candidate_nodes: summarizePoolForPrompt(),
             },
             null,
             2
-          )}`,
+          ),
         },
       ],
     },
@@ -182,7 +325,7 @@ ZASADY:
 
   const neighborNames = invoiceNode.items.map(it => it.raw_from_paper.raw_name);
 
-  for (let turn = 0; turn < 5; turn++) {
+  for (let turn = 0; turn < 8; turn++) {
     const response = await generateContentWithRetry(
       ai,
       {
@@ -196,12 +339,18 @@ ZASADY:
       },
       {
         label: `SiteBrainV2(${model}):${invoiceNode.parties_and_site_context.document_number || invoiceNode.node_id}:t${turn}`,
-        fallbackModels: model === AI_MODELS.PRO_ARBITER ? [AI_MODELS.PRO_FALLBACK] : [AI_MODELS.PRO_ARBITER],
+        fallbackModels:
+          model === AI_MODELS.PRO_ARBITER ? [AI_MODELS.PRO_FALLBACK] : [AI_MODELS.PRO_ARBITER],
       }
     );
 
     const calls = response.functionCalls || [];
-    if (calls.length === 0) break;
+    if (calls.length === 0) {
+      if (!bestExplanation && response.text?.trim()) {
+        bestExplanation = response.text.trim();
+      }
+      break;
+    }
 
     const modelParts = response.candidates?.[0]?.content?.parts || [];
     contents.push({ role: 'model', parts: modelParts as any });
@@ -210,40 +359,122 @@ ZASADY:
 
     for (const fc of calls) {
       const args = (fc.args || {}) as Record<string, any>;
+      delegatedToolsLog.push(fc.name || 'unknown_tool');
       let toolResult: Record<string, any> = {};
 
-      if (fc.name === 'call_biuro_graph_inspector') {
+      if (fc.name === 'delegate_to_data_scout') {
+        const scoutOut = await runBiuroDataScoutWorker({
+          siteId: args.site_id ? String(args.site_id) : null,
+          vendorNips: args.vendor_nip
+            ? [String(args.vendor_nip)]
+            : invoiceNode.vendor_nip
+              ? [invoiceNode.vendor_nip]
+              : [],
+          includeAllSitesAndVendors: Boolean(args.include_all_sites_and_vendors),
+          textOrDimQuery: args.text_or_dimension_query ? String(args.text_or_dimension_query) : null,
+          categoryFilter: args.category_filter ? String(args.category_filter) : null,
+          amountApproxNet:
+            typeof args.amount_approx_net === 'number' ? args.amount_approx_net : null,
+        });
+        for (const n of scoutOut.combinedNodes) {
+          targetPoolById.set(n.node_id, n);
+        }
+        toolResult = {
+          newly_loaded_count: scoutOut.combinedNodes.length,
+          candidates: summarizePoolForPrompt(),
+        };
+      } else if (fc.name === 'delegate_to_doc_investigator') {
+        toolResult = await runBiuroDocInvestigatorWorker({
+          targetNodeId: String(args.target_node_id || ''),
+          taskInstructionFromBrain: String(args.task_instruction || ''),
+        });
+      } else if (fc.name === 'delegate_to_graph_inspector') {
         toolResult = await runBiuroGraphInspectorWorker({
           invoiceNode,
-          candidateNodes: twoRingTargets,
+          candidateNodes: Array.from(targetPoolById.values()),
         });
-      } else if (fc.name === 'call_biuro_web_verifier') {
+      } else if (fc.name === 'delegate_to_web_verifier') {
         toolResult = await runBiuroWebVerifierWorker({
           productName: String(args.product_name || ''),
           row0Headers: invoiceNode.spatial_and_situational_map.table_header_row0,
           neighborItems: neighborNames,
           expectedDimensions: args.expected_dimensions ? String(args.expected_dimensions) : null,
         });
+      } else if (fc.name === 'run_python_sandbox_task') {
+        toolResult = await runBiuroPythonSandboxWorker({
+          taskObjectiveFromBrain: String(args.task_objective || ''),
+          inputDataJson: {
+            invoice: compactInvoiceSummary,
+            candidates: summarizePoolForPrompt(),
+          },
+        });
+      } else if (fc.name === 'record_learned_context_from_monika') {
+        const savedNotes: string[] = [];
+        if (
+          args.raw_vendor_site_phrase &&
+          args.target_site_id &&
+          args.target_site_name &&
+          invoiceNode.vendor_nip
+        ) {
+          await confirmVendorInvoiceSiteAlias({
+            vendorNip: invoiceNode.vendor_nip,
+            vendorName: invoiceNode.parties_and_site_context.vendor.canonical_name,
+            rawVendorPhrase: String(args.raw_vendor_site_phrase),
+            targetSiteId: String(args.target_site_id),
+            targetSiteName: String(args.target_site_name),
+          });
+          savedNotes.push(
+            `Zapisano alias budowy dla dostawcy: "${args.raw_vendor_site_phrase}" -> "${args.target_site_name}".`
+          );
+        }
+        if (args.soft_vendor_hint_note && invoiceNode.vendor_nip) {
+          await adminDb
+            .collection('biuro_verified_vendors')
+            .doc(invoiceNode.vendor_nip)
+            .set(
+              {
+                v2_monika_conversational_hint: String(args.soft_vendor_hint_note),
+                updated_at: new Date().toISOString(),
+              },
+              { merge: true }
+            )
+            .catch(() => { });
+          savedNotes.push(`Zapamiętano miękką wskazówkę kontekstową dla NIP ${invoiceNode.vendor_nip}.`);
+        }
+        toolResult = { ok: true, saved: savedNotes };
       } else if (fc.name === 'submit_settlement_proposal_to_critic') {
         const additional: ProposedItemOrContractLink[] = Array.isArray(args.additional_links)
           ? args.additional_links.map((l: any) => ({
-              invoice_item_lp: Number(l.invoice_item_lp),
-              target_node_id: String(l.target_node_id),
-              target_item_lp: l.target_item_lp === null || l.target_item_lp === undefined ? null : Number(l.target_item_lp),
-              allocated_qty: Number(l.allocated_qty),
-              allocated_net: Number(l.allocated_net),
-              track: (l.track === 'NORMALIZED' || l.track === 'CONTRACT' ? l.track : 'RAW') as ProposedItemOrContractLink['track'],
-              match_reason: (l.match_reason || 'ELIMINATION_AND_MATH') as ProposedItemOrContractLink['match_reason'],
-              web_search_proof: l.web_search_proof || null,
-            }))
+            invoice_item_lp: Number(l.invoice_item_lp),
+            target_node_id: String(l.target_node_id),
+            target_item_lp:
+              l.target_item_lp === null || l.target_item_lp === undefined
+                ? null
+                : Number(l.target_item_lp),
+            allocated_qty: Number(l.allocated_qty),
+            allocated_net: Number(l.allocated_net),
+            track: (
+              l.track === 'NORMALIZED' || l.track === 'CONTRACT' ? l.track : 'RAW'
+            ) as ProposedItemOrContractLink['track'],
+            match_reason: (
+              l.match_reason || 'ELIMINATION_AND_MATH'
+            ) as ProposedItemOrContractLink['match_reason'],
+            web_search_proof: l.web_search_proof || null,
+          }))
           : [];
 
-        const mergedLinks = [...baseLinks, ...additional];
+        // Jeśli w additional_links podano nowe spięcie dla lp, zastępuje ono ew. link z baseLinks
+        const overriddenLps = new Set(additional.map(a => a.invoice_item_lp));
+        const mergedLinks = [
+          ...baseLinks.filter(b => !overriddenLps.has(b.invoice_item_lp)),
+          ...additional,
+        ];
+
         const criticRes = validateSettlementProposalDeterministic({
           invoiceNode,
-          targetNodes: twoRingTargets,
+          targetNodes: Array.from(targetPoolById.values()),
           proposedLinks: mergedLinks,
-          vendorRule,
+          vendorRule: null,
         });
 
         toolResult = criticRes;
@@ -273,14 +504,11 @@ ZASADY:
   return {
     links: bestLinks,
     humanExplanationPl: bestExplanation,
+    delegatedToolsLog,
     critic: bestCritic,
   };
 }
 
-/**
- * Buduje deterministyczne, ludzkie wyjaśnienie 2-3 zdaniowe dla Moniki, jeśli model nie zwrócił własnego
- * lub gdy parę wykryto czystą eliminacją.
- */
 export function buildDefaultHumanExplanationPl(params: {
   invoiceNode: BiuroGraphNode;
   preReport: ReturnType<typeof runBiuroPreReconcilerWorker>;
@@ -296,26 +524,157 @@ export function buildDefaultHumanExplanationPl(params: {
   }
 
   if (bridge && bridge.bridgeKind === 'SERVICE_TO_CONTRACT') {
-    return `Faktura ${invoiceNode.parties_and_site_context.document_number || ''} (${bridge.allocatedNet.toFixed(2)} zł netto) pasuje do wgranej umowy/zlecenia „${bridge.targetRawName}” tego kontrahenta i mieści się w limicie umowy. Jedno kliknięcie „Tak” domknie rozliczenie na zielono i zapamięta powiązanie.`;
+    return `Faktura ${invoiceNode.parties_and_site_context.document_number || ''} (${bridge.allocatedNet.toFixed(2)} zł netto) pasuje do dokumentu bazowego „${bridge.targetRawName}” tego kontrahenta i mieści się w jego limicie. Jedno kliknięcie „Tak” domknie rozliczenie na zielono i zapamięta powiązanie.`;
   }
 
   if (bridge) {
     const discTxt =
       preReport.medianMatchedDiscountPct !== null
-        ? ` (rabat ok. ${preReport.medianMatchedDiscountPct}%)`
+        ? ` (odchylenie cenowe spiętych par: ${preReport.medianMatchedDiscountPct}%)`
         : '';
-    return `Na tej fakturze na budowę ${siteName} zgadza się już ${preReport.matchedRatio} pozycji${discTxt}. Została para: na FV jest „${bridge.invoiceRawName}” (${bridge.allocatedQty}), a na WZ „${bridge.targetRawName}”${bridge.webSearchProof ? ` (${bridge.webSearchProof})` : ''}. Jeśli potwierdzisz to powiązanie 1 klikiem, cała faktura i WZ domkną się na zielono (0,00 zł różnicy) i Graf zapamięta ten mostek na przyszłość.`;
+    const softNote =
+      critic.softWarningsForMonika.length > 0 ? ` Uwaga: ${critic.softWarningsForMonika[0]}` : '';
+    return `Na tej fakturze na budowę ${siteName} spięto już ${preReport.matchedRatio} pozycji${discTxt}. Pozostałą pozycję „${bridge.invoiceRawName}” (${bridge.allocatedQty}) dopasowano do „${bridge.targetRawName}”${bridge.webSearchProof ? ` (${bridge.webSearchProof})` : ''}.${softNote} Kliknij „Tak”, aby zamknąć na zielono i zapisać mostek na przyszłość.`;
   }
 
   if (critic.approved) {
-    return `Faktura ${invoiceNode.parties_and_site_context.document_number || ''} została w 100% deterministycznie rozliczona z dokumentami na budowie ${siteName} (0,00 zł różnicy).`;
+    return `Faktura ${invoiceNode.parties_and_site_context.document_number || ''} została w 100% rozliczona z dokumentami na budowie ${siteName} (0,00 zł różnicy).`;
   }
 
-  return `Pozostało ${critic.unmatchedInvoiceLps.length} niesparowanych pozycji na łączną kwotę ${critic.remainingInvoiceGapNet.toFixed(2)} zł netto.`;
+  return `Pozostało ${critic.unmatchedInvoiceLps.length} niesparowanych pozycji na łączną kwotę ${critic.remainingInvoiceGapNet.toFixed(2)} zł netto. Możesz napisać poniżej własną wskazówkę dla Mózgu.`;
 }
 
 /**
- * Główny punkt wejścia endpointu `POST /api/biuro/v2/settle-site`.
+ * Tryb bezpośredniej rozmowy Moniki z Mózgiem na otwartej fakturze w Messengerze:
+ * Monika pisze własnymi słowami co z czym połączyć lub gdzie szukać -> Mózg sam wysyła subagentów,
+ * weryfikuje wynik przez Krytyka 0 zł i oddaje gotowe spięcie 1-kliku.
+ */
+export async function runInteractiveBrainWithMonikaInstruction(params: {
+  sourceCollection: 'reconciled_invoices' | 'biuro_recovery_queue';
+  sourceDocId: string;
+  monikaInstruction: string;
+}): Promise<{
+  success: boolean;
+  settlementResult: V2InvoiceSettlementResult | null;
+  delegatedToolsLog: string[];
+  error?: string;
+}> {
+  const { node: inv } = await ensureSingleDocumentEnrichedNow({
+    sourceCollection: params.sourceCollection,
+    sourceDocId: params.sourceDocId,
+  });
+
+  if (!inv) {
+    return {
+      success: false,
+      settlementResult: null,
+      delegatedToolsLog: [],
+      error: 'Nie znaleziono dokumentu faktury do analizy przez Mózg.',
+    };
+  }
+
+  const nip = inv.vendor_nip || '';
+  const [scoutRes, bridges, sitesSnap] = await Promise.all([
+    runBiuroDataScoutWorker({
+      siteId: inv.resolved_site_id,
+      vendorNips: nip ? [nip] : [],
+      includeAllSitesAndVendors: true, // Przy ręcznej wskazówce Moniki Zwiadowca od razu otwiera szeroki horyzont!
+    }),
+    loadVendorEmbeddingBridges(nip),
+    adminDb.collection('sites').limit(100).get().catch(() => null),
+  ]);
+
+  const activeSites =
+    sitesSnap?.docs.map(d => ({
+      id: d.id,
+      name: String(d.data()?.name || d.id),
+    })) || [];
+
+  const preReport = runBiuroPreReconcilerWorker({
+    invoiceNode: inv,
+    twoRingTargets: scoutRes.combinedNodes,
+    bridges,
+  });
+
+  let activeModel: string = AI_MODELS.PRO_ARBITER;
+  let escalatedToCarbon = false;
+
+  let brainOut = await runBrainLoopWithModel({
+    model: activeModel,
+    invoiceNode: inv,
+    initialTargets: scoutRes.combinedNodes,
+    preReport,
+    monikaDirectInstruction: params.monikaInstruction,
+    activeSites,
+  });
+
+  if (!brainOut.critic.approved && !brainOut.critic.hasPriceIncreaseBlock) {
+    escalatedToCarbon = true;
+    activeModel = 'gemini-4-carbon';
+    const carbonOut = await runBrainLoopWithModel({
+      model: activeModel,
+      invoiceNode: inv,
+      initialTargets: scoutRes.combinedNodes,
+      preReport,
+      monikaDirectInstruction: params.monikaInstruction,
+      activeSites,
+    });
+    if (
+      carbonOut.critic.approved ||
+      carbonOut.critic.unmatchedInvoiceLps.length <= brainOut.critic.unmatchedInvoiceLps.length
+    ) {
+      brainOut = carbonOut;
+    }
+  }
+
+  const explanation =
+    brainOut.humanExplanationPl ||
+    buildDefaultHumanExplanationPl({
+      invoiceNode: inv,
+      preReport,
+      critic: brainOut.critic,
+    });
+
+  const resultRecord: V2InvoiceSettlementResult = {
+    invoiceId: inv.origin_and_file.source_doc_id,
+    invoiceNumber: inv.parties_and_site_context.document_number || inv.node_id,
+    invoiceNodeId: inv.node_id,
+    status: brainOut.critic.hasPriceIncreaseBlock
+      ? 'BLOCKED_PRICE_INCREASE'
+      : brainOut.critic.approved
+        ? 'NEEDS_ONE_CLICK_MESSENGER'
+        : 'OPEN_UNMATCHED',
+    brainModelUsed: activeModel,
+    escalatedToCarbon,
+    criticApproved: brainOut.critic.approved,
+    criticErrors: brainOut.critic.errors,
+    humanExplanationPl: explanation,
+    proposedLinks: brainOut.links,
+    proposedBridges: brainOut.critic.verifiedBridgesToLearn,
+  };
+
+  await adminDb
+    .collection(NODES_COLLECTION)
+    .doc(inv.node_id)
+    .set(
+      {
+        v2_last_settlement_proposal: resultRecord,
+        v2_last_monika_instruction: params.monikaInstruction,
+        updated_at: new Date().toISOString(),
+      },
+      { merge: true }
+    )
+    .catch(() => { });
+
+  return {
+    success: true,
+    settlementResult: resultRecord,
+    delegatedToolsLog: brainOut.delegatedToolsLog,
+  };
+}
+
+/**
+ * Hurtowe rozliczanie wybranej budowy (`POST /api/biuro/v2/settle-site`).
  */
 export async function runSiteBrainSettlementV2(params: {
   siteId: string;
@@ -328,7 +687,6 @@ export async function runSiteBrainSettlementV2(params: {
     targetSiteName: string;
   }>;
 }): Promise<SettleSiteV2Response> {
-  // 1. Zapisz aliasy Faktur Końcowych zatwierdzone właśnie przez Monikę w Kroku 0
   if (params.confirmedInvoiceAliases && params.confirmedInvoiceAliases.length > 0) {
     for (const al of params.confirmedInvoiceAliases) {
       await confirmVendorInvoiceSiteAlias({
@@ -341,13 +699,11 @@ export async function runSiteBrainSettlementV2(params: {
     }
   }
 
-  // 2. Dociągnij zaległą resztkę (<10 szt.) z kolejki paczkowej 2. Toku dla tej budowy
   const batchRes = await processPendingEnrichmentBatch({
     limit: 15,
     siteIdFilter: params.siteId,
   });
 
-  // 3. Pobierz otwarte węzły Faktur (przypisane do tej budowy lub wskazane w invoiceIds, lub nieprzypisane z opisem budowy)
   const nodesSnap = await adminDb
     .collection(NODES_COLLECTION)
     .where('billing_status', 'in', ['OPEN', 'PARTIALLY_BILLED'])
@@ -373,17 +729,22 @@ export async function runSiteBrainSettlementV2(params: {
           : false)
       );
     }
-    return n.resolved_site_id === params.siteId || (!n.resolved_site_id && Boolean(n.parties_and_site_context.site_resolution.printed_site_hint_on_paper));
+    return (
+      n.resolved_site_id === params.siteId ||
+      (!n.resolved_site_id &&
+        Boolean(n.parties_and_site_context.site_resolution.printed_site_hint_on_paper))
+    );
   });
 
-  // 4. KROK 0 — Bramka Aliasów WYŁĄCZNIE dla Faktur Końcowych!
   const unconfirmedAliases: UnconfirmedInvoiceSiteAliasItem[] = [];
   for (const inv of targetInvoices) {
     if (inv.accounting_group !== 'FINAL_INVOICE_FOR_WZ') continue;
     const printedPhrase = inv.parties_and_site_context.site_resolution.printed_site_hint_on_paper;
     if (!printedPhrase || !inv.vendor_nip) continue;
-    // Jeśli Monika już jawnie przypisała budowę na tej fakturze, nie pytamy ponownie
-    if (inv.parties_and_site_context.site_resolution.declared_by_role === 'MONIKA_BIURO' && inv.resolved_site_id) {
+    if (
+      inv.parties_and_site_context.site_resolution.declared_by_role === 'MONIKA_BIURO' &&
+      inv.resolved_site_id
+    ) {
       continue;
     }
 
@@ -393,10 +754,11 @@ export async function runSiteBrainSettlementV2(params: {
     });
 
     if (aliasCheck.status === 'CONFIRMED' && aliasCheck.record) {
-      // Alias był już zatwierdzony przez Biuro -> przypisz automatycznie!
       inv.resolved_site_id = aliasCheck.record.target_site_id;
-      inv.parties_and_site_context.site_resolution.declared_site_id = aliasCheck.record.target_site_id;
-      inv.parties_and_site_context.site_resolution.declared_site_name = aliasCheck.record.target_site_name;
+      inv.parties_and_site_context.site_resolution.declared_site_id =
+        aliasCheck.record.target_site_id;
+      inv.parties_and_site_context.site_resolution.declared_site_name =
+        aliasCheck.record.target_site_name;
       inv.parties_and_site_context.site_resolution.declared_by_role = 'ALIAS_AUTO';
       await adminDb.collection(NODES_COLLECTION).doc(inv.node_id).set(
         {
@@ -415,7 +777,10 @@ export async function runSiteBrainSettlementV2(params: {
         vendorName: inv.parties_and_site_context.vendor.canonical_name || inv.vendor_nip,
         printedInvoiceSitePhrase: printedPhrase,
         suggestedSiteId: sug?.target_site_id || inv.resolved_site_id || params.siteId,
-        suggestedSiteName: sug?.target_site_name || inv.parties_and_site_context.site_resolution.declared_site_name || null,
+        suggestedSiteName:
+          sug?.target_site_name ||
+          inv.parties_and_site_context.site_resolution.declared_site_name ||
+          null,
         suggestionEvidence: sug
           ? `Kierowcy przypisali ${sug.usage_count} WZ z napisem „${sug.raw_vendor_phrase}” od tego dostawcy do budowy ${sug.target_site_name}.`
           : `Nowy opis budowy „${printedPhrase}” na fakturze końcowej tego dostawcy — potwierdź raz dla zapamiętania.`,
@@ -432,7 +797,6 @@ export async function runSiteBrainSettlementV2(params: {
     };
   }
 
-  // 5. Rozlicz faktury należące do tej budowy przez Cebulę A2A (2 Pierścienie!)
   const siteInvoices = targetInvoices.filter(
     inv => invoiceIdFilter !== null || inv.resolved_site_id === params.siteId
   );
@@ -455,16 +819,15 @@ export async function runSiteBrainSettlementV2(params: {
         : Promise.resolve(null),
     ]);
 
-    const vendorRule =
+    const optionalVendorHint =
       rulesSnap?.docs
         .map(d => ({ id: d.id, ...(d.data() as Omit<VendorNaturalRule, 'id'>) }))
         .find(r => r.is_active) || null;
 
-    // Warstwa 0 zł: Pre-Reconciler
     const preReport = runBiuroPreReconcilerWorker({
       invoiceNode: inv,
       twoRingTargets: scoutRes.combinedNodes,
-      vendorRule,
+      vendorRule: null, // brak blokowania na starcie — pełna elastyczność Grafu
       bridges,
     });
 
@@ -472,10 +835,9 @@ export async function runSiteBrainSettlementV2(params: {
       invoiceNode: inv,
       targetNodes: scoutRes.combinedNodes,
       proposedLinks: preReport.deterministicLinks,
-      vendorRule,
+      vendorRule: null,
     });
 
-    // Jeśli Warstwa 0 zł domknęła 100% na czysto -> 0 zł LLM, zielony automat!
     if (preCritic.approved && !preCritic.requiresMonikaOneClickBridge) {
       autoClosedGreenInvoices.push({
         invoiceId: inv.origin_and_file.source_doc_id,
@@ -497,45 +859,26 @@ export async function runSiteBrainSettlementV2(params: {
       continue;
     }
 
-    // Jeśli brak jakichkolwiek otwartych WZ/Rezerwacji/Umów w obu pierścieniach -> nie marnuj tokenów Pro
-    if (scoutRes.combinedNodes.length === 0) {
-      openUnmatchedInvoices.push({
-        invoiceId: inv.origin_and_file.source_doc_id,
-        invoiceNumber: inv.parties_and_site_context.document_number || inv.node_id,
-        invoiceNodeId: inv.node_id,
-        status: 'OPEN_UNMATCHED',
-        brainModelUsed: null,
-        escalatedToCarbon: false,
-        criticApproved: false,
-        criticErrors: ['Brak otwartych dokumentów WZ, Rezerwacji lub Umów tego dostawcy w obu pierścieniach Grafu.'],
-        humanExplanationPl: 'Brak otwartych WZ, Rezerwacji ani Umów tego kontrahenta — czekamy na dokument źródłowy z budowy.',
-        proposedLinks: preReport.deterministicLinks,
-        proposedBridges: [],
-      });
-      continue;
-    }
-
-    // Warstwa Pro: Mózg Koordynator (Gemini 3.1 Pro)
+    // Nawet jeśli w wąskim pierścieniu było 0 dokumentów, Mózg sam może wywołać `delegate_to_data_scout` szerzej!
     let activeModel: string = AI_MODELS.PRO_ARBITER;
     let escalatedToCarbon = false;
     let brainOut = await runBrainLoopWithModel({
       model: activeModel,
       invoiceNode: inv,
-      twoRingTargets: scoutRes.combinedNodes,
+      initialTargets: scoutRes.combinedNodes,
       preReport,
-      vendorRule,
+      optionalVendorHint,
     });
 
-    // Automatyczna asekuracja przed błędem 3.1 Pro -> eskalacja do Gemini 4 Carbon!
     if (!brainOut.critic.approved && !brainOut.critic.hasPriceIncreaseBlock) {
       escalatedToCarbon = true;
       activeModel = 'gemini-4-carbon';
       const carbonOut = await runBrainLoopWithModel({
         model: activeModel,
         invoiceNode: inv,
-        twoRingTargets: scoutRes.combinedNodes,
+        initialTargets: scoutRes.combinedNodes,
         preReport,
-        vendorRule,
+        optionalVendorHint,
       });
       if (
         carbonOut.critic.approved ||
@@ -560,10 +903,10 @@ export async function runSiteBrainSettlementV2(params: {
       status: brainOut.critic.hasPriceIncreaseBlock
         ? 'BLOCKED_PRICE_INCREASE'
         : brainOut.critic.approved && !brainOut.critic.requiresMonikaOneClickBridge
-        ? 'AUTO_CLOSED_GREEN'
-        : brainOut.critic.approved
-        ? 'NEEDS_ONE_CLICK_MESSENGER'
-        : 'OPEN_UNMATCHED',
+          ? 'AUTO_CLOSED_GREEN'
+          : brainOut.critic.approved
+            ? 'NEEDS_ONE_CLICK_MESSENGER'
+            : 'OPEN_UNMATCHED',
       brainModelUsed: activeModel,
       escalatedToCarbon,
       criticApproved: brainOut.critic.approved,
@@ -573,7 +916,6 @@ export async function runSiteBrainSettlementV2(params: {
       proposedBridges: brainOut.critic.verifiedBridgesToLearn,
     };
 
-    // Zapisz propozycję na węźle faktury, żeby Messenger Decyzji od razu ją wyświetlił
     await adminDb
       .collection(NODES_COLLECTION)
       .doc(inv.node_id)
@@ -584,7 +926,7 @@ export async function runSiteBrainSettlementV2(params: {
         },
         { merge: true }
       )
-      .catch(() => {});
+      .catch(() => { });
 
     if (resultRecord.status === 'BLOCKED_PRICE_INCREASE') {
       blockedPriceIncreaseInvoices.push(resultRecord);

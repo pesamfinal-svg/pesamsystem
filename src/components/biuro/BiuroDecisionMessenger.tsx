@@ -72,6 +72,8 @@ export default function BiuroDecisionMessenger({
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [v2Context, setV2Context] = useState<OnOpenMessageV2Response | null>(null);
   const [v2Loading, setV2Loading] = useState(false);
+  const [monikaBrainInput, setMonikaBrainInput] = useState('');
+  const [delegatedToolsUsed, setDelegatedToolsUsed] = useState<string[]>([]);
 
   const activeInvoice = useMemo(() => {
     if (threads.length === 0) return null;
@@ -93,6 +95,8 @@ export default function BiuroDecisionMessenger({
     let cancelled = false;
     setV2Loading(true);
     setV2Context(null);
+    setMonikaBrainInput('');
+    setDelegatedToolsUsed([]);
 
     fetch('/api/biuro/v2/on-open-message', {
       method: 'POST',
@@ -141,6 +145,48 @@ export default function BiuroDecisionMessenger({
       onRefresh();
     } catch (err: unknown) {
       setFeedbackMsg(`❌ ${err instanceof Error ? err.message : 'Błąd zatwierdzania mostka V2.'}`);
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleSendInstructionToBrain = async () => {
+    const docId = activeInvoice?.id || activeInvoice?.invoice_number;
+    const msg = monikaBrainInput.trim();
+    if (!docId || !msg) return;
+
+    setBusyAction('V2_INSTRUCT_BRAIN');
+    setFeedbackMsg(null);
+    try {
+      const res = await fetch('/api/biuro/v2/instruct-brain', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          sourceCollection: 'reconciled_invoices',
+          sourceDocId: docId,
+          monikaInstruction: msg,
+        }),
+      });
+      const json = await res.json();
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Mózg nie zdołał przetworzyć wskazówki.');
+      }
+      setDelegatedToolsUsed(Array.isArray(json.delegatedToolsLog) ? json.delegatedToolsLog : []);
+      if (json.settlementResult) {
+        setV2Context(prev =>
+          prev
+            ? {
+                ...prev,
+                nodeId: json.settlementResult.invoiceNodeId || prev.nodeId,
+                pendingMonikaBridgeExplanationPl: json.settlementResult.humanExplanationPl,
+                pendingBridgeProposals: json.settlementResult.proposedBridges || [],
+              }
+            : prev
+        );
+      }
+      setMonikaBrainInput('');
+    } catch (err: unknown) {
+      setFeedbackMsg(`❌ ${err instanceof Error ? err.message : 'Błąd komunikacji z Mózgiem.'}`);
     } finally {
       setBusyAction(null);
     }
@@ -433,6 +479,43 @@ export default function BiuroDecisionMessenger({
                   )}
                 </div>
               )}
+
+              {/* Bezpośrednie pole rozmowy Moniki z Mózgiem na otwartej fakturze */}
+              <div className="rounded-lg border border-indigo-200 bg-white p-3 space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="text-[11px] font-black text-indigo-950">
+                    💬 Coś nadal nie gra? Napisz własnymi słowami do Mózgu (sam wyśle subagentów i przeliczy):
+                  </label>
+                  {delegatedToolsUsed.length > 0 && (
+                    <span className="text-[10px] font-mono text-indigo-700">
+                      Użyci agenci: {Array.from(new Set(delegatedToolsUsed)).join(', ')}
+                    </span>
+                  )}
+                </div>
+                <div className="flex flex-col sm:flex-row gap-2">
+                  <input
+                    type="text"
+                    value={monikaBrainInput}
+                    onChange={e => setMonikaBrainInput(e.target.value)}
+                    onKeyDown={e => {
+                      if (e.key === 'Enter' && monikaBrainInput.trim()) {
+                        e.preventDefault();
+                        void handleSendInstructionToBrain();
+                      }
+                    }}
+                    placeholder="Np. 'To jest do tamtego CMR-a na 30 palet pustaków', 'Rozlicz z umową na zbrojenie'..."
+                    className="flex-1 rounded-lg border border-slate-300 bg-slate-50 px-3 py-1.5 text-xs text-slate-900 outline-none focus:border-indigo-500 focus:bg-white"
+                  />
+                  <button
+                    type="button"
+                    disabled={!monikaBrainInput.trim() || busyAction === 'V2_INSTRUCT_BRAIN'}
+                    onClick={handleSendInstructionToBrain}
+                    className="px-3.5 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-black shrink-0 cursor-pointer"
+                  >
+                    {busyAction === 'V2_INSTRUCT_BRAIN' ? 'Mózg pracuje...' : 'Zleć Mózgowi →'}
+                  </button>
+                </div>
+              </div>
             </div>
           )}
 

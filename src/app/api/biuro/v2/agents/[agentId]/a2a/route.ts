@@ -14,6 +14,7 @@ import { buildA2ATaskResponse } from '@/lib/agents/a2aHelper';
 import { BIURO_V2_A2A_AGENTS } from '@/lib/agents/registry';
 import {
   runBiuroDataScoutWorker,
+  runBiuroDocInvestigatorWorker,
   runBiuroGraphInspectorWorker,
   runBiuroPreReconcilerWorker,
   runBiuroWebVerifierWorker,
@@ -164,6 +165,35 @@ export async function POST(
           taskId,
           state: TaskState.TASK_STATE_COMPLETED,
           messageText: res.proofSummaryPl,
+          data: res,
+        })
+      );
+    }
+
+    if (agentId === 'biuro-doc-investigator') {
+      const targetNodeId = String(session.targetNodeId || '').trim();
+      const taskInstructionFromBrain = String(
+        session.taskInstructionFromBrain || body.message?.parts?.[0]?.text || ''
+      ).trim();
+      if (!targetNodeId || !taskInstructionFromBrain) {
+        return NextResponse.json(
+          buildA2ATaskResponse({
+            taskId,
+            state: TaskState.TASK_STATE_INPUT_REQUIRED,
+            messageText: 'Wymagane parametry targetNodeId oraz taskInstructionFromBrain.',
+          }),
+          { status: 400 }
+        );
+      }
+      const res = await runBiuroDocInvestigatorWorker({
+        targetNodeId,
+        taskInstructionFromBrain,
+      });
+      return NextResponse.json(
+        buildA2ATaskResponse({
+          taskId,
+          state: TaskState.TASK_STATE_COMPLETED,
+          messageText: res.answerPl,
           data: res,
         })
       );
