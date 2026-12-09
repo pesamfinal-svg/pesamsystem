@@ -8,7 +8,7 @@
 
 import { adminDb } from '@/lib/firebase/admin';
 import { cosineSimilarity, generateBatchEmbeddings } from '@/lib/biuro/normalization/item-embedding.service';
-import type { RecoveryVendorCheck, VerifiedVendorProfile } from '@/types/biuro/recoveryQueue.types';
+import type { RecoveryVendorCheck, VendorBillingHints, VerifiedVendorProfile } from '@/types/biuro/recoveryQueue.types';
 
 const VERIFIED_VENDORS_COLLECTION = 'biuro_verified_vendors';
 
@@ -330,6 +330,7 @@ export async function registerOrUpdateVerifiedVendor(params: {
     wzNumber?: string | null;
     docType?: string | null;
     defaultCategory?: 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE';
+    billingHints?: VendorBillingHints | null;
     approvedByName?: string | null;
 }): Promise<void> {
     const nipCheck = validatePolishNip(params.nip);
@@ -362,6 +363,7 @@ export async function registerOrUpdateVerifiedVendor(params: {
             ...(embedding ? { name_embedding: embedding } : {}),
             wz_skeletons: observedSkeleton ? [observedSkeleton] : [],
             ...(params.defaultCategory ? { default_invoice_category: params.defaultCategory } : {}),
+            ...(params.billingHints ? { billing_hints: params.billingHints } : {}),
             first_approved_at: nowIso,
             first_approved_by: params.approvedByName || 'Biuro',
             last_seen_at: nowIso,
@@ -391,6 +393,8 @@ export async function registerOrUpdateVerifiedVendor(params: {
     const updates: Partial<VerifiedVendorProfile> = {
         aliases: Array.from(aliases).slice(0, 20),
         wz_skeletons: cappedSkeletons,
+        ...(params.billingHints ? { billing_hints: params.billingHints } : {}),
+        ...(params.defaultCategory ? { default_invoice_category: params.defaultCategory } : {}),
         last_seen_at: nowIso,
         usage_count: (prev.usage_count || 0) + 1,
     };

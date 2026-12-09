@@ -27,6 +27,8 @@ export interface BiuroMatchingPolicy {
     auto_approve_discounts: boolean;
     /** Maksymalny rabat na pojedynczej linii bez pokrycia w medianie rabatu faktury (domyślnie 25%) */
     max_standalone_discount_pct?: number;
+    /** Próg rabatu (%), powyżej którego gotowe parowanie trafia do alertów Sprawdź Moniki na kliknięcie OK (domyślnie 20%) */
+    confirm_discount_above_pct?: number;
     /** Maksymalne odchylenie rabatu linii od mediany rabatu faktury (w punktach procentowych, domyślnie 18 p.p.) */
     discount_outlier_deviation_pp?: number;
     /** Okno dat (dni) między WZ a fakturą zbiorczą */
@@ -61,6 +63,7 @@ export const DEFAULT_BIURO_MATCHING_POLICY: BiuroMatchingPolicy = {
     max_price_variance_pct: 0.0,
     auto_approve_discounts: true,
     max_standalone_discount_pct: 25.0,
+    confirm_discount_above_pct: 20.0,
     discount_outlier_deviation_pp: 18.0,
     date_window_tolerance_days: 45,
   },

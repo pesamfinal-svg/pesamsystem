@@ -1028,7 +1028,10 @@ export default function BiuroPage() {
             const openKsefNotesCount = driverNotes.filter(
               n => !n.matched_document_no && n.purchase_mode === 'DIRECT_KSEF'
             ).length;
-            const totalCheckCount = recoveryPendingCount + openKsefNotesCount;
+            const pendingPairingAlertsCount = savedInvoices.filter(
+              inv => Boolean(inv.pending_monika_alert) && !inv.biuro_verified?.is_verified
+            ).length;
+            const totalCheckCount = recoveryPendingCount + openKsefNotesCount + pendingPairingAlertsCount;
             return (
               <button
                 type="button"
@@ -2963,6 +2966,8 @@ export default function BiuroPage() {
           void loadAppData();
         }}
         sites={sites}
+        invoices={savedInvoices}
+        deliveries={savedDeliveries}
         actorUid={user?.uid || null}
         actorName={
           [user?.firstName, user?.lastName].filter(Boolean).join(' ') || user?.email || 'Biuro'

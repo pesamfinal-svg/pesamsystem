@@ -81,6 +81,21 @@ export interface RecoveryDraftContractItem {
     vat_rate: number | null;
 }
 
+export type VendorExpectedPattern =
+    | 'WZ_THEN_INVOICE'
+    | 'PRE_INVOICE_DOC_WITH_DISCOUNT'
+    | 'CONSOLIDATED_MULTI_SITE'
+    | 'SEPARATE_OR_ADDED_TRANSPORT'
+    | 'DIRECT_PURCHASE_NO_WZ'
+    | 'SUBCONTRACTOR_OR_SERVICE'
+    | 'FLEXIBLE_UNKNOWN';
+
+export interface VendorBillingHints {
+    expected_patterns: VendorExpectedPattern[];
+    free_note?: string | null;
+    updated_at: string;
+}
+
 export interface RecoveryDraftContract {
     doc_kind: 'WZ' | 'FAKTURA_BEZ_WZ' | 'FAKTURA_KONCOWA' | 'PARAGON';
     document_number: string;
@@ -101,6 +116,7 @@ export interface RecoveryDraftContract {
     driver_comment?: string | null;
     is_repair_expense: boolean;
     purpose_note?: string | null;
+    vendor_billing_hints?: VendorBillingHints | null;
 }
 
 export interface RecoveryQueueItem {
@@ -143,6 +159,7 @@ export interface VerifiedVendorProfile {
     name_embedding?: number[];
     wz_skeletons: string[];
     default_invoice_category?: 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE';
+    billing_hints?: VendorBillingHints | null;
     first_approved_at: string;
     first_approved_by?: string | null;
     last_seen_at: string;

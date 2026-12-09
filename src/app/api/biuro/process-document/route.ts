@@ -24,7 +24,8 @@ import { AudioWorkerAgent } from '@/lib/biuro/ingestion/workers/audio.agent';
 import { GatekeeperAgent } from '@/lib/biuro/ingestion/gatekeeper.agent';
 import { Module2Orchestrator } from '@/lib/biuro/normalization/module2-orchestrator';
 import { KSeFReconciler, DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
-import { runAutonomousInvoiceArbiter } from '@/lib/biuro/normalization/invoice-arbiter.agent';
+import { runAutonomousReconciliationOrchestrator } from '@/lib/biuro/normalization/reconciliation-orchestrator.agent';
+import type { VendorBillingHints } from '@/types/biuro/recoveryQueue.types';
 import { resolveInvoiceDocRef } from '@/lib/biuro/normalization/invoice-id';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { findBestDriverNoteForWz } from '@/lib/biuro/normalization/driver-note-matcher';
@@ -464,29 +465,31 @@ async function processCanonicalDocument(
         }
       }
 
+      const ksefInvoiceInput = {
+        invoice_number: invoiceNumber,
+        invoice_date: payload.document.issue_date || getTodayWarsaw(),
+        delivery_date: payload.document.delivery_date || null,
+        vendor_nip: sanitizedNip,
+        vendor_name: payload.document.seller?.name || undefined,
+        buyer_nip: payload.document.buyer?.nip || null,
+        ksef_id: payload.document.ksef_id || null,
+        target_site_hint: payload.document.target_site_hint || null,
+        site_match_status: siteMatch.status,
+        site_candidate_ids: siteMatch.candidates.map(c => c.id),
+        referenced_wz_numbers: payload.document.referenced_wz_numbers || [],
+        items: payload.items.map(it => ({
+          name: it.raw_name,
+          quantity: it.quantity,
+          unit: it.raw_unit,
+          unit_price_net: it.unit_price_net ?? 0,
+          total_net: it.total_net ?? 0,
+          vat_rate: it.vat_rate ?? undefined,
+        })),
+        total_net: resolveEffectiveTotalNet(payload),
+      };
+
       invoiceReconciliation = KSeFReconciler.reconcileWithTier2Fallback({
-        ksefInvoice: {
-          invoice_number: invoiceNumber,
-          invoice_date: payload.document.issue_date || getTodayWarsaw(),
-          delivery_date: payload.document.delivery_date || null,
-          vendor_nip: sanitizedNip,
-          vendor_name: payload.document.seller?.name || undefined,
-          buyer_nip: payload.document.buyer?.nip || null,
-          ksef_id: payload.document.ksef_id || null,
-          target_site_hint: payload.document.target_site_hint || null,
-          site_match_status: siteMatch.status,
-          site_candidate_ids: siteMatch.candidates.map(c => c.id),
-          referenced_wz_numbers: payload.document.referenced_wz_numbers || [],
-          items: payload.items.map(it => ({
-            name: it.raw_name,
-            quantity: it.quantity,
-            unit: it.raw_unit,
-            unit_price_net: it.unit_price_net ?? 0,
-            total_net: it.total_net ?? 0,
-            vat_rate: it.vat_rate ?? undefined,
-          })),
-          total_net: resolveEffectiveTotalNet(payload),
-        },
+        ksefInvoice: ksefInvoiceInput,
         deliveries: forcedDirectNoWz ? [] : openDeliveries,
         driverNotes,
         policy,
@@ -495,25 +498,36 @@ async function processCanonicalDocument(
         hasVendorWzHistory: forcedDirectNoWz ? false : openDeliveries.length > 0,
       });
 
-      // Autonomiczny Arbiter AI przed zawołaniem człowieka (gdy zostały pozycje sporne / UNMATCHED)
-      if (
-        !forcedDirectNoWz &&
-        openDeliveries.length > 0 &&
-        (invoiceReconciliation.overall_status === 'PARTIAL_MATCH' ||
-          invoiceReconciliation.overall_status === 'PRICE_DISCREPANCY' ||
-          invoiceReconciliation.overall_status === 'MISSING_WZ_ITEMS')
-      ) {
-        const arbiterOut = await runAutonomousInvoiceArbiter({
-          result: {
+      // Pobierz miękkie wskazówki Moniki o tym kontrahencie z biuro_verified_vendors (jeśli istnieją)
+      let vendorBillingHints: VendorBillingHints | null = null;
+      if (sanitizedNip) {
+        try {
+          const vpSnap = await adminDb.collection('biuro_verified_vendors').doc(sanitizedNip).get();
+          if (vpSnap.exists) {
+            vendorBillingHints = (vpSnap.data() as { billing_hints?: VendorBillingHints | null })?.billing_hints ?? null;
+          }
+        } catch {
+          vendorBillingHints = null;
+        }
+      }
+
+      // Autonomiczny Orkiestrator Rozliczeń (0 ms dla 100% czystych faktur; narzędzia + Google + Python dla resztówki / zbiorczych / rezerwacji)
+      if (!forcedDirectNoWz) {
+        const orchOut = await runAutonomousReconciliationOrchestrator({
+          initialResult: {
             ...invoiceReconciliation,
             target_site_id: explicitSiteId || invoiceReconciliation.target_site_id || siteMatch.matchedSiteId || null,
             target_site: explicitSiteName || invoiceReconciliation.target_site || siteMatch.matchedSiteName || null,
           },
+          ksefInvoiceInput,
           deliveries: openDeliveries,
+          driverNotes,
+          vendorAliases,
+          vendorBillingHints,
           policy,
           persistAliases: true,
         });
-        invoiceReconciliation = arbiterOut.updatedResult;
+        invoiceReconciliation = orchOut.updatedResult;
       }
 
       // Wyznacz czytelne źródło przypisania budowy (oznaczenia dla Moniki)

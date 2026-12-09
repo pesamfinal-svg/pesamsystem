@@ -80,7 +80,7 @@ export interface ResolvedInvoiceSite {
 export function resolveInvoiceSiteForAllocation(
   invoice: KSeFMatchResult | null | undefined
 ): ResolvedInvoiceSite | null {
-  if (!invoice) return null;
+  if (!invoice || invoice.is_multi_site) return null;
   const siteCandidateIds = (invoice.site_candidates || []).map(c => c.id).filter(Boolean);
   if (invoice.target_site_id && invoice.target_site && invoice.target_site !== 'Nie przypisano') {
     return {

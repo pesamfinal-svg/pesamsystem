@@ -3,13 +3,27 @@
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import type { DriverNoteRecord } from '@/components/biuro/BiuroDriverNotesPanel';
+import BiuroSmartPairingView from '@/components/biuro/BiuroSmartPairingView';
+import type { SavedInvoiceRecord } from '@/components/biuro/BiuroInvoicesPanel';
+import type { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import type {
     RecoveryDraftContract,
     RecoveryDraftContractItem,
     RecoveryQueueItem,
     RecoveryQueueReason,
     RecoveryQueueStatus,
+    VendorExpectedPattern,
 } from '@/types/biuro/recoveryQueue.types';
+
+const VENDOR_PATTERN_OPTIONS: Array<{ id: VendorExpectedPattern; label: string }> = [
+    { id: 'WZ_THEN_INVOICE', label: '📦 Wydaje WZ → potem faktura' },
+    { id: 'PRE_INVOICE_DOC_WITH_DISCOUNT', label: '📋 Inne kwity (rezerwacje/zamówienia) → na FV inny nr i rabat' },
+    { id: 'CONSOLIDATED_MULTI_SITE', label: '🧮 Faktury zbiorcze z kilku budów naraz' },
+    { id: 'SEPARATE_OR_ADDED_TRANSPORT', label: '🚚 Transport osobno lub dopisywany na fakturze' },
+    { id: 'DIRECT_PURCHASE_NO_WZ', label: '🛒 Zakup bezpośredni bez WZ' },
+    { id: 'SUBCONTRACTOR_OR_SERVICE', label: '👷 Podwykonawca / usługa' },
+    { id: 'FLEXIBLE_UNKNOWN', label: '❔ Różnie bywa / jeszcze nie wiem (AI samo sprawdzi)' },
+];
 
 interface SiteOption {
     id: string;
@@ -21,6 +35,8 @@ interface Props {
     isOpen: boolean;
     onClose: () => void;
     sites: SiteOption[];
+    invoices?: SavedInvoiceRecord[];
+    deliveries?: ReconciledDelivery[];
     actorUid?: string | null;
     actorName?: string | null;
     onResolved: (pendingCount: number) => void | Promise<void>;
@@ -89,12 +105,17 @@ export default function BiuroRecoveryModal({
     isOpen,
     onClose,
     sites,
+    invoices = [],
+    deliveries = [],
     actorUid,
     actorName,
     onResolved,
     onOpenDriverNotesTab,
 }: Props) {
-    const [activeSection, setActiveSection] = useState<'RECOVERY_QUEUE' | 'DRIVER_KSEF'>('RECOVERY_QUEUE');
+    const [activeSection, setActiveSection] = useState<'RECOVERY_QUEUE' | 'PAIRING_ALERTS' | 'DRIVER_KSEF'>('RECOVERY_QUEUE');
+    const pendingPairingInvoices = invoices.filter(
+        inv => Boolean(inv.pending_monika_alert) && !inv.biuro_verified?.is_verified
+    );
     const [statusFilter, setStatusFilter] = useState<RecoveryQueueStatus | 'ALL'>('PENDING');
     const [items, setItems] = useState<RecoveryQueueItem[]>([]);
     const [loading, setLoading] = useState(false);
@@ -178,9 +199,13 @@ export default function BiuroRecoveryModal({
             setNoteStatusMsg(null);
             setEditingNoteId(null);
             void Promise.all([loadQueue(), loadDriverNotes()]).then(([qItems, dNotes]) => {
-                if (qItems.length === 0 && dNotes.length > 0) {
+                if (qItems.length > 0) {
+                    setActiveSection('RECOVERY_QUEUE');
+                } else if (pendingPairingInvoices.length > 0) {
+                    setActiveSection('PAIRING_ALERTS');
+                } else if (dNotes.length > 0) {
                     setActiveSection('DRIVER_KSEF');
-                } else if (qItems.length > 0) {
+                } else {
                     setActiveSection('RECOVERY_QUEUE');
                 }
             });
@@ -392,8 +417,8 @@ export default function BiuroRecoveryModal({
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2">
-                        {/* Przełącznik 2 sekcji */}
-                        <div className="inline-flex rounded-xl border border-slate-200 bg-white p-1 mr-1">
+                        {/* Przełącznik 3 sekcji alertów Moniki */}
+                        <div className="inline-flex flex-wrap rounded-xl border border-slate-200 bg-white p-1 mr-1">
                             <button
                                 type="button"
                                 onClick={() => setActiveSection('RECOVERY_QUEUE')}
@@ -404,6 +429,17 @@ export default function BiuroRecoveryModal({
                                 }`}
                             >
                                 Kolejka wyjątków ({items.length})
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setActiveSection('PAIRING_ALERTS')}
+                                className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
+                                    activeSection === 'PAIRING_ALERTS'
+                                        ? 'bg-indigo-700 text-white'
+                                        : 'text-slate-600 hover:text-slate-900'
+                                }`}
+                            >
+                                🔀 Parowanie i podział ({pendingPairingInvoices.length})
                             </button>
                             <button
                                 type="button"
@@ -466,7 +502,18 @@ export default function BiuroRecoveryModal({
                 </div>
 
                 {/* Treść główna */}
-                {activeSection === 'DRIVER_KSEF' ? (
+                {activeSection === 'PAIRING_ALERTS' ? (
+                    <BiuroSmartPairingView
+                        invoices={pendingPairingInvoices}
+                        deliveries={deliveries}
+                        sites={sites}
+                        actorUid={actorUid}
+                        actorName={actorName}
+                        onApproved={async () => {
+                            await Promise.resolve(onResolvedRef.current(items.length));
+                        }}
+                    />
+                ) : activeSection === 'DRIVER_KSEF' ? (
                     <div className="flex-1 min-h-0 overflow-y-auto p-5 bg-slate-50 space-y-3">
                         <div className="flex flex-wrap items-center justify-between gap-2">
                             <div>
@@ -890,6 +937,63 @@ export default function BiuroRecoveryModal({
                                         </div>
                                     </div>
                                 )}
+
+                                {/* Pytanie profilujące dla Nowego Kontrahenta (miękkie wskazówki dla Agenta-Orkiestratora) */}
+                                {selectedItem.reasons.includes('NEW_VENDOR_CONFIRMATION') &&
+                                    selectedItem.status === 'PENDING' && (
+                                        <div className="rounded-xl border-2 border-indigo-200 bg-indigo-50/50 p-4 space-y-2.5">
+                                            <div>
+                                                <div className="text-xs font-black text-indigo-950">
+                                                    💡 Nowy kontrahent — jak mogą wyglądać rozliczenia z tą firmą? (opcjonalna podpowiedź dla AI)
+                                                </div>
+                                                <p className="text-[11px] text-indigo-800/80">
+                                                    Zaznacz jedno lub kilka (nic nie blokuje się na sztywno — pomoże to Orkiestratorowi szybciej parować faktury).
+                                                </p>
+                                            </div>
+                                            <div className="flex flex-wrap gap-1.5">
+                                                {VENDOR_PATTERN_OPTIONS.map(opt => {
+                                                    const selectedList = draft.vendor_billing_hints?.expected_patterns || [];
+                                                    const isActive = selectedList.includes(opt.id);
+                                                    return (
+                                                        <button
+                                                            key={opt.id}
+                                                            type="button"
+                                                            onClick={() => {
+                                                                const nextPatterns = isActive
+                                                                    ? selectedList.filter(p => p !== opt.id)
+                                                                    : [...selectedList, opt.id];
+                                                                updateDraftField('vendor_billing_hints', {
+                                                                    expected_patterns: nextPatterns,
+                                                                    free_note: draft.vendor_billing_hints?.free_note ?? null,
+                                                                    updated_at: new Date().toISOString(),
+                                                                });
+                                                            }}
+                                                            className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold transition cursor-pointer ${
+                                                                isActive
+                                                                    ? 'bg-indigo-700 text-white border-indigo-700 shadow-xs'
+                                                                    : 'bg-white text-slate-700 border-indigo-200 hover:bg-indigo-100/60'
+                                                            }`}
+                                                        >
+                                                            {opt.label}
+                                                        </button>
+                                                    );
+                                                })}
+                                            </div>
+                                            <input
+                                                type="text"
+                                                value={draft.vendor_billing_hints?.free_note || ''}
+                                                onChange={e =>
+                                                    updateDraftField('vendor_billing_hints', {
+                                                        expected_patterns: draft.vendor_billing_hints?.expected_patterns || [],
+                                                        free_note: e.target.value,
+                                                        updated_at: new Date().toISOString(),
+                                                    })
+                                                }
+                                                placeholder="Opcjonalna notatka dla AI (np. duże rabaty na fakturze końcowej, transport fakturowany osobno)..."
+                                                className="w-full rounded-lg border border-indigo-200 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400"
+                                            />
+                                        </div>
+                                    )}
 
                                 {/* Podgląd oryginalnego pliku + Formularz edycji kontraktu */}
                                 <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">

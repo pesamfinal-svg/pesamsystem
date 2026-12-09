@@ -4,6 +4,7 @@
 
 import { NextResponse } from 'next/server';
 import { KSeFReconciler, KSeFInvoiceInput, DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
+import { runAutonomousReconciliationOrchestrator } from '@/lib/biuro/normalization/reconciliation-orchestrator.agent';
 import {
   applyInvoiceAllocationsToDeliveries,
   resolveInvoiceSiteForAllocation,
@@ -66,13 +67,23 @@ export async function POST(req: Request) {
       // ignore
     }
 
-    const matchResult = KSeFReconciler.reconcileWithTier2Fallback({
+    const rawMatchResult = KSeFReconciler.reconcileWithTier2Fallback({
       ksefInvoice,
       deliveries: deliveriesToMatch,
       driverNotes,
       policy,
       hasVendorWzHistory: deliveriesToMatch.length > 0,
     });
+
+    const orchOut = await runAutonomousReconciliationOrchestrator({
+      initialResult: rawMatchResult,
+      ksefInvoiceInput: ksefInvoice,
+      deliveries: deliveriesToMatch,
+      driverNotes,
+      policy,
+      persistAliases: true,
+    });
+    const matchResult = orchOut.updatedResult;
 
     // Zapisz wynik rozliczenia faktury w kolekcji `reconciled_invoices`
     const cleanInvId = (ksefInvoice.invoice_number || `INV-${Date.now()}`).replace(/[^A-Za-z0-9]/g, '_');

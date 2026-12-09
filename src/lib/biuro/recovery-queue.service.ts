@@ -18,6 +18,7 @@ import {
 import { createPendingSiteExpense, syncLinkedSiteExpensesAmount } from '@/lib/biuro/site-expense-sync';
 import { Module2Orchestrator } from '@/lib/biuro/normalization/module2-orchestrator';
 import { KSeFReconciler, type DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
+import { runAutonomousReconciliationOrchestrator } from '@/lib/biuro/normalization/reconciliation-orchestrator.agent';
 import {
     applyInvoiceAllocationsToDeliveries,
     resolveInvoiceSiteForAllocation,
@@ -559,6 +560,7 @@ export async function approveRecoveryItem(params: {
             normalizedDraft.invoice_category === 'SUBCONTRACTOR_SERVICE'
                 ? 'SUBCONTRACTOR_SERVICE'
                 : 'MATERIAL_PURCHASE',
+        billingHints: normalizedDraft.vendor_billing_hints ?? null,
         approvedByName: params.approvedByName || 'Biuro',
     });
 
@@ -825,26 +827,29 @@ export async function approveRecoveryItem(params: {
                 }))
                 : [];
 
-            const reconciled = KSeFReconciler.reconcileWithTier2Fallback({
-                ksefInvoice: {
-                    invoice_number: normalizedDraft.document_number,
-                    invoice_date: normalizedDraft.issue_date,
-                    delivery_date: normalizedDraft.delivery_date || null,
-                    vendor_nip: normalizedDraft.vendor_nip,
-                    vendor_name: normalizedDraft.vendor_name,
-                    buyer_nip: normalizedDraft.buyer_nip || null,
-                    target_site_hint: normalizedDraft.target_site_name,
-                    referenced_wz_numbers: canonical.document.referenced_wz_numbers || [],
-                    items: normalizedDraft.items.map(it => ({
-                        name: it.raw_name,
-                        quantity: it.quantity,
-                        unit: it.raw_unit,
-                        unit_price_net: it.unit_price_net ?? 0,
-                        total_net: it.total_net ?? 0,
-                        vat_rate: it.vat_rate ?? undefined,
-                    })),
-                    total_net: Math.round(netTotal * 100) / 100,
-                },
+            const ksefInput = {
+                invoice_number: normalizedDraft.document_number,
+                invoice_date: normalizedDraft.issue_date,
+                delivery_date: normalizedDraft.delivery_date || null,
+                vendor_nip: normalizedDraft.vendor_nip,
+                vendor_name: normalizedDraft.vendor_name,
+                buyer_nip: normalizedDraft.buyer_nip || null,
+                target_site_hint: normalizedDraft.target_site_name,
+                site_candidate_ids: normalizedDraft.target_site_id ? [normalizedDraft.target_site_id] : [],
+                referenced_wz_numbers: canonical.document.referenced_wz_numbers || [],
+                items: normalizedDraft.items.map(it => ({
+                    name: it.raw_name,
+                    quantity: it.quantity,
+                    unit: it.raw_unit,
+                    unit_price_net: it.unit_price_net ?? 0,
+                    total_net: it.total_net ?? 0,
+                    vat_rate: it.vat_rate ?? undefined,
+                })),
+                total_net: Math.round(netTotal * 100) / 100,
+            };
+
+            const rawReconciled = KSeFReconciler.reconcileWithTier2Fallback({
+                ksefInvoice: ksefInput,
                 deliveries: openDeliveries,
                 driverNotes,
                 policy,
@@ -852,7 +857,19 @@ export async function approveRecoveryItem(params: {
                 hasVendorWzHistory: openDeliveries.length > 0,
             });
 
-            if (normalizedDraft.target_site_id && normalizedDraft.target_site_name) {
+            const orchOut = await runAutonomousReconciliationOrchestrator({
+                initialResult: rawReconciled,
+                ksefInvoiceInput: ksefInput,
+                deliveries: openDeliveries,
+                driverNotes,
+                vendorAliases,
+                vendorBillingHints: normalizedDraft.vendor_billing_hints ?? null,
+                policy,
+                persistAliases: true,
+            });
+            const reconciled = orchOut.updatedResult;
+
+            if (!reconciled.is_multi_site && normalizedDraft.target_site_id && normalizedDraft.target_site_name) {
                 reconciled.target_site_id = normalizedDraft.target_site_id;
                 reconciled.target_site = normalizedDraft.target_site_name;
                 reconciled.site_match_status = 'MATCHED';

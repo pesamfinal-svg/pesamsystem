@@ -16,6 +16,7 @@ import {
 import {
   calculateSiteBiuroCostLedger,
   getDeliveryRemainingNet,
+  getInvoiceNetForSite,
   isDeliveryOpenOrPartial,
 } from '@/lib/biuro/site-cost-ledger';
 
@@ -119,6 +120,28 @@ export default function BiuroSitesTreePanel({
     }
 
     for (const inv of invoices) {
+      // Jeśli faktura zbiorcza ma wielobudowowe rozbicie (`site_allocations`), dopisz ją do każdej z powiązanych budów w jej dokładnym udziale!
+      if (inv.is_multi_site && Array.isArray(inv.site_allocations) && inv.site_allocations.length > 0) {
+        for (const alloc of inv.site_allocations) {
+          const key = alloc.site_id && byKey.has(alloc.site_id) ? alloc.site_id : 'UNASSIGNED';
+          const bucket = byKey.get(key)!;
+          if (isSubcontractorInvoice(inv)) {
+            bucket.invSub.push(inv);
+            if (inv.overall_status === 'SUBCONTRACTOR_SERVICE_PENDING') bucket.needsDecisionCount++;
+          } else if (isWithWzInvoice(inv)) {
+            bucket.invWithWz.push(inv);
+            if (inv.overall_status !== 'FULLY_MATCHED' || inv.pending_monika_alert) bucket.needsDecisionCount++;
+          } else if (isDirectNoWzInvoice(inv)) {
+            bucket.invDirect.push(inv);
+          } else {
+            bucket.invNeedsClass.push(inv);
+            bucket.needsDecisionCount++;
+          }
+          bucket.totalNet += alloc.allocated_net || 0;
+        }
+        continue;
+      }
+
       const rawSiteId = inv.target_site_id || (inv as any).suggested_site_id || null;
       const key = rawSiteId && byKey.has(rawSiteId) ? rawSiteId : 'UNASSIGNED';
       const bucket = byKey.get(key)!;
@@ -127,7 +150,7 @@ export default function BiuroSitesTreePanel({
         if (inv.overall_status === 'SUBCONTRACTOR_SERVICE_PENDING') bucket.needsDecisionCount++;
       } else if (isWithWzInvoice(inv)) {
         bucket.invWithWz.push(inv);
-        if (inv.overall_status !== 'FULLY_MATCHED') bucket.needsDecisionCount++;
+        if (inv.overall_status !== 'FULLY_MATCHED' || inv.pending_monika_alert) bucket.needsDecisionCount++;
       } else if (isDirectNoWzInvoice(inv)) {
         bucket.invDirect.push(inv);
       } else {

@@ -671,6 +671,13 @@ function calendarDateDiffDays(dateA: string | null | undefined, dateB: string | 
   return Math.abs(tA - tB) / (1000 * 60 * 60 * 24);
 }
 
+export interface KSeFReconcileOptions {
+  /** Zezwala na parowanie faktury zbiorczej bez wpisanej budowy z WZ przypisanymi do różnych budów */
+  allowCrossSiteWhenNoInvoiceSite?: boolean;
+  /** Jawna lista ID dokumentów wydań/rezerwacji wskazanych przez Agenta-Orkiestratora (omija blokadę referenced_wz_numbers) */
+  candidateDeliveryIdsOverride?: string[];
+}
+
 export class KSeFReconciler {
   /**
    * Uzgadnia wiersze faktury zbiorczej (PDF / KSeF) ze zbuforowanymi dostawami w `reconciled_deliveries` (N-do-1)
@@ -683,6 +690,7 @@ export class KSeFReconciler {
     vendorRuleMode?: VendorBillingMode;
     vendorAliases?: VendorCatalogItem[];
     hasVendorWzHistory?: boolean;
+    reconcileOptions?: KSeFReconcileOptions;
   }): KSeFMatchResult {
     const {
       ksefInvoice,
@@ -692,6 +700,7 @@ export class KSeFReconciler {
       vendorRuleMode,
       vendorAliases = [],
       hasVendorWzHistory,
+      reconcileOptions,
     } = params;
     const maxVariance = policy.ksef_reconciliation_rules?.max_price_variance_pct ?? 0.0;
     const autoDiscounts = policy.ksef_reconciliation_rules?.auto_approve_discounts ?? true;
@@ -741,6 +750,11 @@ export class KSeFReconciler {
     );
 
     // 1. Wybierz otwarte WZ tego dostawcy (A6: twarda walidacja NIP bez wildcarda przy pustym NIP)
+    const overrideIdSet =
+      reconcileOptions?.candidateDeliveryIdsOverride && reconcileOptions.candidateDeliveryIdsOverride.length > 0
+        ? new Set(reconcileOptions.candidateDeliveryIdsOverride)
+        : null;
+    const allowCrossSite = Boolean(reconcileOptions?.allowCrossSiteWhenNoInvoiceSite);
     const outOfMonthDeliveries: ReconciledDelivery[] = [];
     const openVendorDeliveries = deliveries
       .filter(d => {
@@ -755,13 +769,19 @@ export class KSeFReconciler {
         const isNotMatchedYet = !isFullyBilled;
         if (!isSameVendor || !isNotMatchedYet) return false;
 
+        if (overrideIdSet) {
+          return overrideIdSet.has(d.reconciliation_id);
+        }
+
         if (referencedWzNumbers.length > 0) return true;
 
-        const siteCompat = isDeliveryCompatibleWithInvoiceSite(
-          d,
-          ksefInvoice.target_site_hint,
-          ksefInvoice.site_candidate_ids
-        ).compatible;
+        const siteCompat = allowCrossSite
+          ? true
+          : isDeliveryCompatibleWithInvoiceSite(
+              d,
+              ksefInvoice.target_site_hint,
+              ksefInvoice.site_candidate_ids
+            ).compatible;
         if (!siteCompat) return false;
 
         const dDate = d.metadata?.document_date || d.metadata?.created_at;
@@ -793,7 +813,7 @@ export class KSeFReconciler {
     const missingWzNumbers: string[] = [];
 
     let candidateDeliveries = openVendorDeliveries;
-    if (referencedWzNumbers.length > 0) {
+    if (referencedWzNumbers.length > 0 && !overrideIdSet) {
       const matchedSet = new Set<ReconciledDelivery>();
       for (const wzNo of referencedWzNumbers) {
         const found = openVendorDeliveries.find(d => doesDeliveryMatchWzNumber(d, wzNo));
@@ -1400,6 +1420,7 @@ export class KSeFReconciler {
     vendorRuleMode?: VendorBillingMode;
     vendorAliases?: VendorCatalogItem[];
     hasVendorWzHistory?: boolean;
+    reconcileOptions?: KSeFReconcileOptions;
   }): KSeFMatchResult {
     const tier1 = this.reconcileInvoice(params);
 
@@ -1410,7 +1431,12 @@ export class KSeFReconciler {
       return tier1;
     }
 
-    const { ksefInvoice, deliveries, policy = DEFAULT_BIURO_MATCHING_POLICY, vendorAliases = [] } = params;
+    const { ksefInvoice, deliveries, policy = DEFAULT_BIURO_MATCHING_POLICY, vendorAliases = [], reconcileOptions } = params;
+    const overrideIdSet =
+      reconcileOptions?.candidateDeliveryIdsOverride && reconcileOptions.candidateDeliveryIdsOverride.length > 0
+        ? new Set(reconcileOptions.candidateDeliveryIdsOverride)
+        : null;
+    const allowCrossSite = Boolean(reconcileOptions?.allowCrossSiteWhenNoInvoiceSite);
     const referencedWzNumbers = (ksefInvoice.referenced_wz_numbers || []).filter(Boolean);
 
     // A12: Gdy budowa na fakturze jest niejednoznaczna i brak listy WZ, nie uruchamiaj automatycznego Trybu 2
@@ -1446,6 +1472,10 @@ export class KSeFReconciler {
         const isSameVendor = Boolean(sanitizedVendorNip && dNip && dNip === sanitizedVendorNip);
         if (!isSameVendor) return false;
 
+        if (overrideIdSet) {
+          return overrideIdSet.has(d.reconciliation_id);
+        }
+
         // KRYTYCZNY BUG FIX: Gdy faktura posiada referenced_wz_numbers, Tryb 2 NIE MOŻE dobierać obcych WZ spoza tej listy!
         if (referencedWzNumbers.length > 0) {
           return referencedWzNumbers.some(wzNo => doesDeliveryMatchWzNumber(d, wzNo));
@@ -1462,11 +1492,13 @@ export class KSeFReconciler {
         });
         if (!monthCheck.eligible) return false;
 
-        const siteCompat = isDeliveryCompatibleWithInvoiceSite(
-          d,
-          ksefInvoice.target_site_hint,
-          ksefInvoice.site_candidate_ids
-        ).compatible;
+        const siteCompat = allowCrossSite
+          ? true
+          : isDeliveryCompatibleWithInvoiceSite(
+              d,
+              ksefInvoice.target_site_hint,
+              ksefInvoice.site_candidate_ids
+            ).compatible;
         return siteCompat;
       })
       .sort((a, b) => {

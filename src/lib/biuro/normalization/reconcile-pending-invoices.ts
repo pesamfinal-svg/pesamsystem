@@ -5,7 +5,8 @@
 
 import { adminDb } from '@/lib/firebase/admin';
 import { KSeFReconciler, DriverNoteCandidate } from './ksef-reconciler';
-import { runAutonomousInvoiceArbiter } from './invoice-arbiter.agent';
+import { runAutonomousReconciliationOrchestrator } from './reconciliation-orchestrator.agent';
+import type { VendorBillingHints } from '@/types/biuro/recoveryQueue.types';
 import {
   applyInvoiceAllocationsToDeliveries,
   resolveInvoiceSiteForAllocation,
@@ -385,28 +386,30 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
       ? [prev.target_site_id]
       : freshSiteMatch.candidates.map(c => c.id);
 
+    const ksefInvoiceInput = {
+      invoice_number: prev.invoice_number,
+      invoice_date: prev.invoice_date,
+      delivery_date: prev.delivery_date ?? null,
+      vendor_nip: nip,
+      vendor_name: prev.vendor_name,
+      buyer_nip: prev.buyer_nip ?? null,
+      ksef_id: prev.ksef_id || null,
+      target_site_hint: prev.target_site || rawInvHint,
+      site_candidate_ids: effectiveSiteCandidateIds,
+      referenced_wz_numbers: prev.referenced_wz_numbers || [],
+      items: (prev.item_matches || []).map(it => ({
+        name: it.ksef_item_name,
+        name_embedding: itemEmbMap.get(it.ksef_item_name.trim()),
+        quantity: it.ksef_quantity,
+        unit: it.ksef_unit,
+        unit_price_net: it.ksef_price_net,
+        total_net: it.ksef_total_net,
+      })),
+      total_net: prev.total_net_ksef || 0,
+    };
+
     let newResult = KSeFReconciler.reconcileWithTier2Fallback({
-      ksefInvoice: {
-        invoice_number: prev.invoice_number,
-        invoice_date: prev.invoice_date,
-        delivery_date: prev.delivery_date ?? null,
-        vendor_nip: nip,
-        vendor_name: prev.vendor_name,
-        buyer_nip: prev.buyer_nip ?? null,
-        ksef_id: prev.ksef_id || null,
-        target_site_hint: prev.target_site || rawInvHint,
-        site_candidate_ids: effectiveSiteCandidateIds,
-        referenced_wz_numbers: prev.referenced_wz_numbers || [],
-        items: (prev.item_matches || []).map(it => ({
-          name: it.ksef_item_name,
-          name_embedding: itemEmbMap.get(it.ksef_item_name.trim()),
-          quantity: it.ksef_quantity,
-          unit: it.ksef_unit,
-          unit_price_net: it.ksef_price_net,
-          total_net: it.ksef_total_net,
-        })),
-        total_net: prev.total_net_ksef || 0,
-      },
+      ksefInvoice: ksefInvoiceInput,
       deliveries: openDeliveries,
       driverNotes,
       policy,
@@ -415,24 +418,32 @@ export async function reconcilePendingInvoicesForVendor(vendorNip?: string): Pro
       hasVendorWzHistory: openDeliveries.length > 0,
     });
 
-    if (
-      openDeliveries.length > 0 &&
-      (newResult.overall_status === 'PARTIAL_MATCH' ||
-        newResult.overall_status === 'PRICE_DISCREPANCY' ||
-        newResult.overall_status === 'MISSING_WZ_ITEMS')
-    ) {
-      const arbiterOut = await runAutonomousInvoiceArbiter({
-        result: {
-          ...newResult,
-          target_site_id: prev.target_site_id || newResult.target_site_id || null,
-          target_site: prev.target_site || newResult.target_site || null,
-        },
-        deliveries: openDeliveries,
-        policy,
-        persistAliases: true,
-      });
-      newResult = arbiterOut.updatedResult;
+    let vendorBillingHints: VendorBillingHints | null = null;
+    try {
+      const vpSnap = await adminDb.collection('biuro_verified_vendors').doc(nip).get();
+      if (vpSnap.exists) {
+        vendorBillingHints = (vpSnap.data() as { billing_hints?: VendorBillingHints | null })?.billing_hints ?? null;
+      }
+    } catch {
+      vendorBillingHints = null;
     }
+
+    const orchOut = await runAutonomousReconciliationOrchestrator({
+      initialResult: {
+        ...newResult,
+        target_site_id: prev.target_site_id || newResult.target_site_id || null,
+        target_site: prev.target_site || newResult.target_site || null,
+        biuro_verified: prev.biuro_verified,
+      },
+      ksefInvoiceInput,
+      deliveries: openDeliveries,
+      driverNotes,
+      vendorAliases,
+      vendorBillingHints,
+      policy,
+      persistAliases: true,
+    });
+    newResult = orchOut.updatedResult;
 
     if (prev.site_assignment_origin) {
       newResult.site_assignment_origin = prev.site_assignment_origin;

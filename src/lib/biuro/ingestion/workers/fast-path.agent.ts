@@ -27,8 +27,9 @@ export class FastPathWorkerAgent {
     const { fullText } = await extractFullTextFromPdf(buffer);
 
     // 2. Strukturyzacja tabeli za pomocą modelu text-only (Gemini Flash)
-    const prompt = `Jesteś Agentem Fast-Path w systemie budowlanym PESAM. Poniżej znajduje się tekst wyekstrahowany z cyfrowego dokumentu budowlanego WZ o nazwie "${fileName}".
-Twoim zadaniem jest zamienić ten tekst w zunifikowaną strukturę JSON.
+    const prompt = `Jesteś Agentem Fast-Path w systemie budowlanym PESAM. Poniżej znajduje się tekst wyekstrahowany z cyfrowego dokumentu handlowego/magazynowego.
+Twoim zadaniem jest zamienić ten tekst w zunifikowaną strukturę JSON wyłącznie na podstawie treści w środku dokumentu (ignoruj dziwne tytuły czy nazwy plików).
+Jeśli dokument NIE jest fakturą VAT, ale dokumentuje wydanie, rezerwację, zamówienie lub specyfikację towarów (np. "Rezerwacja Odbiorcy", "Zamówienie", "Specyfikacja wydania", "Wydanie zewnętrzne"), ustaw document_type: "WZ", zapisz dokładny tytuł w raw_document_title oraz delivery_nature: "PRE_INVOICE_RESERVATION_OR_ORDER" (dla rezerwacji/zamówień/specyfikacji) lub "STANDARD_RELEASE" (dla klasycznej WZ).
 
 KRYTYCZNA ZASADA KOREKTY POLSKICH ZNAKÓW I SŁOWNIKA:
 - W tekście wyciągniętym z PDF niektóre polskie znaki mogły zostać uszkodzone przez błędy kodowania czcionek ERP (np. '!' zamiast 'Ł/ł', '$' zamiast 'Ś/ś', '#' zamiast 'Ą/ą', '1' zamiast 'Ł', 'D BICA' zamiast 'DĘBICA', 'PE ! KA' zamiast 'SPÓŁKA', 'P!YTA' zamiast 'PŁYTA', 'BORAMAX $ MA' zamiast 'BORAMAX TAŚMA', 'KLIMAS ! KI' zamiast 'KLIMAS KOŁKI', 'WIE 1 O' zamiast 'WIERTŁO').
@@ -67,7 +68,9 @@ ${fullText.slice(0, 15000)}
           responseSchema: {
             type: Type.OBJECT,
             properties: {
-              document_type: { type: Type.STRING, description: 'WZ, FAKTURA, FAKTURA_KORYGUJACA, NOTATKA_KIEROWCY lub NIEZNANY' },
+              document_type: { type: Type.STRING, description: 'WZ (również rezerwacja/zamówienie/specyfikacja wydania), FAKTURA, FAKTURA_KORYGUJACA, NOTATKA_KIEROWCY lub NIEZNANY' },
+              raw_document_title: { type: Type.STRING, description: 'Dokładny tytuł odczytany z wnętrza dokumentu' },
+              delivery_nature: { type: Type.STRING, description: 'STANDARD_RELEASE lub PRE_INVOICE_RESERVATION_OR_ORDER' },
               document_number: { type: Type.STRING, description: 'Numer dokumentu np. WZT/963/11/2026/DE (pusty jeśli strona kontynuacji bez numeru)' },
               issue_date: { type: Type.STRING, description: 'YYYY-MM-DD (data wystawienia)' },
               delivery_date: { type: Type.STRING, description: 'YYYY-MM-DD (data dostawy/sprzedaży P_6 jeśli widnieje na dokumencie, inaczej pusty/null)' },
@@ -139,6 +142,8 @@ ${fullText.slice(0, 15000)}
 
     interface RawFastPathDoc {
       document_type?: CanonicalIngestPayload['document']['type'];
+      raw_document_title?: string;
+      delivery_nature?: CanonicalIngestPayload['document']['delivery_nature'];
       document_number?: string;
       issue_date?: string;
       delivery_date?: string;
@@ -194,6 +199,16 @@ ${fullText.slice(0, 15000)}
         },
         target_site_hint: rawJson.target_site_hint ? String(rawJson.target_site_hint).trim() || null : null,
         invoice_category: rawJson.invoice_category || 'MATERIAL_PURCHASE',
+        raw_document_title: rawJson.raw_document_title ? String(rawJson.raw_document_title).trim() || null : null,
+        delivery_nature: rawJson.delivery_nature === 'PRE_INVOICE_RESERVATION_OR_ORDER'
+          ? 'PRE_INVOICE_RESERVATION_OR_ORDER'
+          : rawJson.delivery_nature === 'STANDARD_RELEASE'
+          ? 'STANDARD_RELEASE'
+          : /rezerwacj|zam[oó]wien|specyfikacj|proform|ro[\s/\-]?wz/i.test(
+              `${rawJson.raw_document_title || ''} ${rawJson.document_number || ''}`
+            )
+          ? 'PRE_INVOICE_RESERVATION_OR_ORDER'
+          : 'STANDARD_RELEASE',
         ksef_id: rawJson.ksef_id || null,
         referenced_wz_numbers: Array.isArray(rawJson.referenced_wz_numbers)
           ? rawJson.referenced_wz_numbers.map((s) => String(s).trim()).filter(Boolean)

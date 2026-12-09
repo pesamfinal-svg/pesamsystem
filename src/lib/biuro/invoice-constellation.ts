@@ -18,6 +18,7 @@ import {
 import {
   calculateSiteBiuroCostLedger,
   getDeliveryRemainingNet,
+  getInvoiceNetForSite,
   isDeliveryOpenOrPartial,
 } from '@/lib/biuro/site-cost-ledger';
 import { getTodayWarsaw, getYearMonth } from '@/lib/biuro/date-utils';
@@ -496,11 +497,12 @@ function prepareSiteConstellationData(opts: {
     : siteExpenses;
 
   // Jedno źródło prawdy dla sumy budowy: calculateSiteBiuroCostLedger.
-  // Normalizujemy siteId na płytkich kopiach, aby obsłużyć zarówno konkretne budowy jak i UNASSIGNED.
-  const normalizedInvoices = periodInvoices.map(inv => ({
-    ...inv,
-    target_site_id: siteId,
-  }));
+  // Dla faktur wielobudowowych zachowujemy oryginalne `site_allocations`, aby liczyć wyłącznie udział bieżącej budowy!
+  const normalizedInvoices = periodInvoices.map(inv =>
+    inv.is_multi_site && Array.isArray(inv.site_allocations) && inv.site_allocations.length > 0
+      ? inv
+      : { ...inv, target_site_id: siteId }
+  );
   const normalizedDeliveries = periodDeliveries.map(d => ({
     ...d,
     parties: { ...d.parties, target_site_id: siteId },
@@ -619,6 +621,15 @@ function prepareSiteConstellationData(opts: {
       ? 'DIRECT_KSEF'
       : 'INVOICES_WITH_WZ';
 
+    const shareForSite = getInvoiceNetForSite(inv, siteId);
+    const effectiveInvNet =
+      inv.is_multi_site && shareForSite.included
+        ? shareForSite.netAmount
+        : round2(inv.total_net_ksef || 0);
+    if (inv.is_multi_site && shareForSite.included) {
+      hintParts.push(`🔀 udział ${shareForSite.sharePct ?? ''}% z ${round2(inv.total_net_ksef || 0).toFixed(2)} zł`);
+    }
+
     const node: ConstellationNodeData = {
       id: nodeId,
       kind: 'INVOICE',
@@ -627,7 +638,7 @@ function prepareSiteConstellationData(opts: {
       metaHint: hintParts.length > 0 ? hintParts.join(' · ') : undefined,
       badgeText: `${itemCount} poz.`,
       itemsCount: itemCount,
-      amountNet: round2(inv.total_net_ksef || 0),
+      amountNet: effectiveInvNet,
       statusTone: tone,
       blinking,
       priorityScore: computePriorityScore(tone, blinking),
@@ -651,12 +662,14 @@ function prepareSiteConstellationData(opts: {
         : hasProblem
         ? 'Wymaga uwagi'
         : isWithWzInvoice(inv)
-        ? 'FV z WZ'
+        ? inv.is_multi_site
+          ? 'FV zbiorcza'
+          : 'FV z WZ'
         : isSubcontractorInvoice(inv)
         ? 'Podwykonawca'
         : 'Bez WZ',
       rightTone: tone,
-      totalNet: round2(inv.total_net_ksef || 0),
+      totalNet: effectiveInvNet,
       isProblem: hasProblem || Boolean(inv.post_close_adjustment),
       hasDriverNote: hasMatchedDriverNote,
       date: inv.delivery_date || inv.invoice_date,

@@ -54,6 +54,10 @@ export interface CanonicalIngestPayload {
     ksef_id?: string | null;         // Numer KSeF faktury (jeśli widnieje)
     referenced_wz_numbers?: string[]; // Numery WZ wskazane na fakturze (np. Fa.WZ lub Lista dokumentów WZ)
     invoice_category?: 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE' | 'UNKNOWN';
+    /** Dokładny tytuł odczytany z wnętrza dokumentu (np. "Rezerwacja Odbiorcy", "Specyfikacja wydania", "WZ") */
+    raw_document_title?: string | null;
+    /** Semantyczna natura dokumentu wydania oceniona wyłącznie z jego treści (bez patrzenia na nazwę pliku) */
+    delivery_nature?: 'STANDARD_RELEASE' | 'PRE_INVOICE_RESERVATION_OR_ORDER';
   };
 
   // Surowe pozycje (przed normalizacją w Module 2 — Tor RAW odpowiada 1:1 kolumnom na dokumencie)

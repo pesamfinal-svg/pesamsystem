@@ -241,8 +241,68 @@ function classifyInvoiceBucketForLedger(inv: KSeFMatchResult): 'WITH_WZ' | 'DIRE
 }
 
 /**
+ * Zwraca dokładną kwotę netto z faktury przypadającą na konkretną budowę (`siteId`)
+ * lub na koszyk `UNASSIGNED`. Dla faktury wielobudowowej (`site_allocations`) pobiera wyłącznie jej udział.
+ */
+export function getInvoiceNetForSite(
+  inv: KSeFMatchResult,
+  siteId: string
+): { included: boolean; netAmount: number; sharePct: number | null; wzNumbersForSite: string[] } {
+  const allocations = inv.site_allocations;
+  if (Array.isArray(allocations) && allocations.length > 0 && (inv.is_multi_site || allocations.length > 1)) {
+    if (siteId === 'UNASSIGNED') {
+      const unassignedAlloc = allocations.find(a => !a.site_id);
+      if (unassignedAlloc && Math.abs(unassignedAlloc.allocated_net) > 0.004) {
+        return {
+          included: true,
+          netAmount: round2(unassignedAlloc.allocated_net),
+          sharePct: unassignedAlloc.share_pct,
+          wzNumbersForSite: unassignedAlloc.wz_numbers || [],
+        };
+      }
+      return { included: false, netAmount: 0, sharePct: null, wzNumbersForSite: [] };
+    }
+    const alloc = allocations.find(a => a.site_id === siteId);
+    if (alloc) {
+      return {
+        included: true,
+        netAmount: round2(alloc.allocated_net),
+        sharePct: alloc.share_pct,
+        wzNumbersForSite: alloc.wz_numbers || [],
+      };
+    }
+    return { included: false, netAmount: 0, sharePct: null, wzNumbersForSite: [] };
+  }
+
+  const singleSiteId = inv.target_site_id || inv.suggested_site_id || null;
+  if (siteId === 'UNASSIGNED') {
+    if (!singleSiteId) {
+      return {
+        included: true,
+        netAmount: round2(Number(inv.total_net_ksef || 0)),
+        sharePct: 100,
+        wzNumbersForSite: inv.found_wz_numbers || [],
+      };
+    }
+    return { included: false, netAmount: 0, sharePct: null, wzNumbersForSite: [] };
+  }
+
+  if (singleSiteId === siteId) {
+    return {
+      included: true,
+      netAmount: round2(Number(inv.total_net_ksef || 0)),
+      sharePct: 100,
+      wzNumbersForSite: inv.found_wz_numbers || [],
+    };
+  }
+
+  return { included: false, netAmount: 0, sharePct: null, wzNumbersForSite: [] };
+}
+
+/**
  * Oblicza kompletny rejestr kosztów budowy dla Biura / Zamknięcia Budowy.
- * Zapewnia brak podwójnego liczenia (naprawy powiązane z dokumentami nie powiększają grandTotalCost)
+ * Zapewnia brak podwójnego liczenia (naprawy powiązane z dokumentami nie powiększają grandTotalCost),
+ * obsługuje wielobudowowe rozbicie faktur zbiorczych (`site_allocations`)
  * oraz uwzględnia pozostałą nierozliczoną wartość WZ o statusie PARTIALLY_BILLED.
  */
 export function calculateSiteBiuroCostLedger(input: SiteBiuroCostLedgerInput): SiteBiuroCostLedgerResult {
@@ -250,9 +310,6 @@ export function calculateSiteBiuroCostLedger(input: SiteBiuroCostLedgerInput): S
   const closedSet = new Set(closedMonths);
 
   const siteDeliveries = (deliveries || []).filter(d => d.parties?.target_site_id === siteId);
-  const siteInvoices = (invoices || []).filter(
-    inv => (inv.target_site_id || inv.suggested_site_id || null) === siteId
-  );
   const filteredExpenses = (siteExpenses || []).filter(exp => exp.siteId === siteId);
 
   let invoicedWithWzNet = 0;
@@ -260,8 +317,10 @@ export function calculateSiteBiuroCostLedger(input: SiteBiuroCostLedgerInput): S
   let needsClassificationNet = 0;
   let closedMonthAdjustmentsCount = 0;
 
-  for (const inv of siteInvoices) {
-    const net = Number(inv.total_net_ksef || 0);
+  for (const inv of invoices || []) {
+    const share = getInvoiceNetForSite(inv, siteId);
+    if (!share.included) continue;
+    const net = share.netAmount;
     const bucket = classifyInvoiceBucketForLedger(inv);
     if (bucket === 'WITH_WZ') {
       invoicedWithWzNet += net;
@@ -328,17 +387,24 @@ export function buildSiteCostExportRows(input: SiteBiuroCostLedgerInput): SiteCo
   const rows: SiteCostExportRow[] = [];
 
   for (const inv of invoices || []) {
-    if ((inv.target_site_id || inv.suggested_site_id || null) !== siteId) continue;
+    const share = getInvoiceNetForSite(inv, siteId);
+    if (!share.included) continue;
+    const isMulti = Boolean(inv.is_multi_site && (inv.site_allocations?.length || 0) > 1);
+    const multiNote = isMulti
+      ? `Udział ${share.sharePct ?? ''}% z faktury zbiorczej ${round2(inv.total_net_ksef || 0).toFixed(2)} zł${
+          share.wzNumbersForSite.length > 0 ? ` (WZ: ${share.wzNumbersForSite.join(', ')})` : ''
+        }`
+      : inv.target_site_hint || '';
     rows.push({
       sourceKind: 'INVOICE',
       documentNumber: inv.invoice_number,
       date: inv.invoice_date || '',
       vendorName: inv.vendor_name || inv.vendor_nip || '',
       category: classifyInvoiceBucketForLedger(inv),
-      netAmount: round2(Number(inv.total_net_ksef || 0)),
+      netAmount: share.netAmount,
       status: inv.overall_status,
       includedInGrandTotal: true,
-      notes: inv.target_site_hint || '',
+      notes: multiNote,
     });
   }
 

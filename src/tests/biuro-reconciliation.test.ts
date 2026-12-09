@@ -30,6 +30,9 @@ import { KsefWorkerAgent } from '@/lib/biuro/ingestion/workers/ksef.agent';
 import { IngestionRouterAgent } from '@/lib/biuro/ingestion/router.agent';
 import { buildBossPriceRadarAlerts } from '@/lib/biuro/price-radar.service';
 import { buildInvoiceDocId } from '@/lib/biuro/normalization/invoice-id';
+import { runAutonomousReconciliationOrchestrator } from '@/lib/biuro/normalization/reconciliation-orchestrator.agent';
+import { simulateGlobalPairingSeriesDeterministic } from '@/lib/biuro/normalization/reconciliation-tools';
+import { calculateSiteBiuroCostLedger } from '@/lib/biuro/site-cost-ledger';
 import { DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 import type { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import type { VendorCatalogItem } from '@/types/biuro/vendorCatalog.types';
@@ -746,4 +749,253 @@ test('Paczka plików test-paczki-monika (01..07): wszystkie JSON i XML KSeF prze
   });
   assert.equal(res07.overall_status, 'DIRECT_INVOICE_VOICE_CONFIRMED');
   assert.equal(res07.target_site_id, 'e2e_site_alfa_debica');
+});
+
+test('14. Scenariusz 3: Faktura zbiorcza wielobudowowa + doliczony transport -> rozbicie na budowy co do grosza i alert Sprawdź dla Moniki', async () => {
+  const wzSiteA = makeWz({
+    id: 'REC_MULTI_A',
+    wzNo: 'WZ/MULTI/01',
+    nip: '8722410651',
+    siteId: 'site_ryglice',
+    siteName: 'SIM Ryglice',
+    date: '2026-12-02',
+    items: [{ lp: 1, name: 'Płyta OSB-3 12mm', qty: 10, unit: 'szt', price: 40.0 }], // 400 zł
+  });
+  const wzSiteB = makeWz({
+    id: 'REC_MULTI_B',
+    wzNo: 'WZ/MULTI/02',
+    nip: '8722410651',
+    siteId: 'site_tuchow',
+    siteName: 'CZP Tuchów',
+    date: '2026-12-03',
+    items: [{ lp: 1, name: 'Profil CD60 3m', qty: 30, unit: 'szt', price: 20.0 }], // 600 zł
+  });
+
+  const ksefInput: KSeFInvoiceInput = {
+    invoice_number: 'FV/MULTI/2026/99',
+    invoice_date: '2026-12-08',
+    vendor_nip: '8722410651',
+    vendor_name: 'CMB Dębica',
+    target_site_hint: null,
+    site_candidate_ids: [],
+    referenced_wz_numbers: [],
+    items: [
+      { name: 'Płyta OSB-3 12mm', quantity: 10, unit: 'szt', unit_price_net: 36.0, total_net: 360.0 }, // -10%
+      { name: 'Profil CD60 3m', quantity: 30, unit: 'szt', unit_price_net: 18.0, total_net: 540.0 },   // -10%
+      { name: 'Transport HDS dostawa', quantity: 1, unit: 'usł', unit_price_net: 100.0, total_net: 100.0 },
+    ],
+    total_net: 1000.0,
+  };
+
+  // Krok 1 (z ochroną A11) nie paruje bez budowy, a Orkiestrator odblokowuje pulę cross-site
+  const rawStep1 = KSeFReconciler.reconcileWithTier2Fallback({
+    ksefInvoice: ksefInput,
+    deliveries: [wzSiteA, wzSiteB],
+    policy: DEFAULT_BIURO_MATCHING_POLICY,
+    hasVendorWzHistory: true,
+  });
+  assert.equal(rawStep1.overall_status, 'MISSING_WZ_ITEMS');
+
+  const orch = await runAutonomousReconciliationOrchestrator({
+    initialResult: rawStep1,
+    ksefInvoiceInput: ksefInput,
+    deliveries: [wzSiteA, wzSiteB],
+    policy: DEFAULT_BIURO_MATCHING_POLICY,
+    allowLlmCall: false,
+    persistAliases: false,
+  });
+
+  const res = orch.updatedResult;
+  assert.equal(res.is_multi_site, true);
+  assert.deepEqual(new Set(res.allocated_site_ids), new Set(['site_ryglice', 'site_tuchow']));
+  assert.equal(res.pending_monika_alert, true);
+  assert.ok(res.monika_alert_reasons?.includes('MULTI_SITE_SPLIT'));
+  assert.ok(res.monika_alert_reasons?.includes('TRANSPORT_DECISION'));
+
+  // Suma podziału na budowy === 1000.00 zł (360 + 40 transport = 400 zł Ryglice; 540 + 60 transport = 600 zł Tuchów)
+  const allocRyglice = res.site_allocations?.find(a => a.site_id === 'site_ryglice');
+  const allocTuchow = res.site_allocations?.find(a => a.site_id === 'site_tuchow');
+  assert.equal(allocRyglice?.allocated_net, 400.0);
+  assert.equal(allocTuchow?.allocated_net, 600.0);
+
+  // Księga kosztów dla każdej budowy liczy dokładnie jej udział, a UNASSIGNED ma 0 zł!
+  const ledgerRyglice = calculateSiteBiuroCostLedger({
+    siteId: 'site_ryglice',
+    deliveries: [],
+    invoices: [res],
+    siteExpenses: [],
+  });
+  const ledgerTuchow = calculateSiteBiuroCostLedger({
+    siteId: 'site_tuchow',
+    deliveries: [],
+    invoices: [res],
+    siteExpenses: [],
+  });
+  const ledgerUnassigned = calculateSiteBiuroCostLedger({
+    siteId: 'UNASSIGNED',
+    deliveries: [],
+    invoices: [res],
+    siteExpenses: [],
+  });
+  assert.equal(ledgerRyglice.invoicedWithWzNet, 400.0);
+  assert.equal(ledgerTuchow.invoicedWithWzNet, 600.0);
+  assert.equal(ledgerUnassigned.grandTotalCost, 0);
+});
+
+test('15. Scenariusz 4: Rezerwacja Odbiorcy (RO-WZ) + brakujący numer WZT na fakturze + rabat -30% (>20%) -> spięcie i alert Sprawdź', async () => {
+  const reservationDoc = makeWz({
+    id: 'REC_CMB_RO_4154',
+    wzNo: 'RO-WZ/4154/2026/DE',
+    nip: '8722410651',
+    siteId: 'site_ryglice',
+    siteName: 'SIM Ryglice',
+    date: '2026-09-08',
+    items: [
+      {
+        lp: 1,
+        name: 'KLIMAS METALOWY KOŁEK ROZP. WKRĘT MET 6 X 50 OP. 100 SZT',
+        qty: 4,
+        unit: 'opak',
+        price: 75.28,
+      },
+    ],
+  });
+  reservationDoc.metadata.raw_document_title = 'Rezerwacja Odbiorcy';
+  reservationDoc.metadata.delivery_nature = 'PRE_INVOICE_RESERVATION_OR_ORDER';
+
+  const ksefInput: KSeFInvoiceInput = {
+    invoice_number: 'FV/CMB/2026/771',
+    invoice_date: '2026-09-15',
+    vendor_nip: '8722410651',
+    vendor_name: 'CMB Dębica',
+    target_site_hint: 'SIM Ryglice',
+    site_candidate_ids: ['site_ryglice'],
+    // ERP wygenerował wewnętrzny numer WZT, którego PESAM nigdy nie dostał na papierze!
+    referenced_wz_numbers: ['WZT/981/09/2026/DE'],
+    items: [
+      {
+        name: 'KLIMAS METALOWY KOŁEK ROZP. WKRĘT MET 6 X 50 OP. 100 SZT',
+        quantity: 4,
+        unit: 'opak',
+        unit_price_net: 52.7, // rabat ~30% (> 20%)
+        total_net: 210.8,
+      },
+    ],
+    total_net: 210.8,
+  };
+
+  const step1 = KSeFReconciler.reconcileWithTier2Fallback({
+    ksefInvoice: ksefInput,
+    deliveries: [reservationDoc],
+    policy: DEFAULT_BIURO_MATCHING_POLICY,
+    hasVendorWzHistory: true,
+  });
+  // Krok 1 (sztywny po numerze WZ) zgłasza brak WZT/981
+  assert.equal(step1.overall_status, 'MISSING_WZ_ITEMS');
+
+  const orch = await runAutonomousReconciliationOrchestrator({
+    initialResult: step1,
+    ksefInvoiceInput: ksefInput,
+    deliveries: [reservationDoc],
+    policy: DEFAULT_BIURO_MATCHING_POLICY,
+    allowLlmCall: false,
+    persistAliases: false,
+  });
+
+  const res = orch.updatedResult;
+  assert.equal(res.overall_status, 'FULLY_MATCHED');
+  assert.equal(res.total_net_wz_matched, 210.8);
+  assert.equal(res.resolved_pre_invoice_links?.[0]?.matched_doc_number, 'RO-WZ/4154/2026/DE');
+  // Ponieważ rabat przekracza 20% i spięto rezerwację, faktura idzie do alertów Sprawdź Moniki na kliknięcie OK!
+  assert.equal(res.pending_monika_alert, true);
+  assert.ok(res.monika_alert_reasons?.includes('DISCOUNT_OVER_20_PCT'));
+  assert.ok(res.monika_alert_reasons?.includes('PRE_INVOICE_DOC_MATCHED'));
+});
+
+test('16. Globalny symulator Serii Dopasowań blokuje podwójne zużycie tej samej pozycji WZ i podwyżkę +0.01 zł', () => {
+  const wz = makeWz({
+    id: 'REC_SIM_1',
+    wzNo: 'WZ/SIM/1',
+    nip: '8722410651',
+    siteId: 'site_ryglice',
+    siteName: 'SIM Ryglice',
+    date: '2026-12-01',
+    items: [{ lp: 1, name: 'Kołek rozporowy 10x100', qty: 5, unit: 'opak', price: 40.0 }],
+  });
+
+  const baseInv = KSeFReconciler.reconcileWithTier2Fallback({
+    ksefInvoice: {
+      invoice_number: 'FV/SIM/1',
+      invoice_date: '2026-12-05',
+      vendor_nip: '8722410651',
+      target_site_hint: 'SIM Ryglice',
+      site_candidate_ids: ['site_ryglice'],
+      items: [
+        { name: 'DIVA 10x100', quantity: 5, unit: 'opak', unit_price_net: 40.01, total_net: 200.05 }, // +0.01 zł podwyżka!
+      ],
+      total_net: 200.05,
+    },
+    deliveries: [wz],
+    policy: DEFAULT_BIURO_MATCHING_POLICY,
+    hasVendorWzHistory: true,
+  });
+
+  // Próba pobrania 6 opak z WZ (gdzie wolne jest tylko 5) musi zostać odrzucona (zero ujemnych sald!)
+  const badOverdraw = simulateGlobalPairingSeriesDeterministic(
+    {
+      invoiceResult: baseInv,
+      deliveries: [wz],
+      driverNotes: [],
+      vendorAliases: [],
+      policy: DEFAULT_BIURO_MATCHING_POLICY,
+      usedWebSearch: false,
+      usedPythonSandbox: false,
+      lastPythonStdout: null,
+      webSearchNotes: new Map(),
+      validatedProposals: [],
+    },
+    {
+      label: 'Test Overdraw',
+      rationale_pl: 'Test',
+      assignments: [
+        {
+          invoice_item_index: 0,
+          semantic_explanation_pl: 'Diva 10x100 = kołek 10x100',
+          allocations: [{ reconciliation_id: 'REC_SIM_1', lp: 1, quantity: 6, match_track: 'RAW' }],
+        },
+      ],
+    }
+  );
+  assert.equal(badOverdraw.ok, false);
+
+  // Próba sparowania 5 opak przy cenie +0.01 zł powyżej WZ przechodzi symulację, ale MUSI dać PRICE_DISCREPANCY i PRICE_INCREASE!
+  const priceAlertSim = simulateGlobalPairingSeriesDeterministic(
+    {
+      invoiceResult: baseInv,
+      deliveries: [wz],
+      driverNotes: [],
+      vendorAliases: [],
+      policy: DEFAULT_BIURO_MATCHING_POLICY,
+      usedWebSearch: true,
+      usedPythonSandbox: false,
+      lastPythonStdout: null,
+      webSearchNotes: new Map([['DIVA 10x100', 'Kołek rozporowy 10x100 mm']]),
+      validatedProposals: [],
+    },
+    {
+      label: 'Wariant A',
+      rationale_pl: 'Rozpoznano DIVA 10x100 jako kołek rozporowy 10x100',
+      assignments: [
+        {
+          invoice_item_index: 0,
+          semantic_explanation_pl: 'Diva 10x100 = kołek 10x100 (podwyżka +0.01 zł)',
+          allocations: [{ reconciliation_id: 'REC_SIM_1', lp: 1, quantity: 5, match_track: 'RAW' }],
+        },
+      ],
+    }
+  );
+  assert.equal(priceAlertSim.ok, true);
+  assert.equal(priceAlertSim.simulatedResult?.overall_status, 'PRICE_DISCREPANCY');
+  assert.equal(priceAlertSim.simulatedResult?.pending_monika_alert, true);
+  assert.ok(priceAlertSim.simulatedResult?.monika_alert_reasons?.includes('PRICE_INCREASE'));
 });

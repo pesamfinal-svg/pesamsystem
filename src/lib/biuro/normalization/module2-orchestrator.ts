@@ -526,6 +526,12 @@ export class Module2Orchestrator {
         ingest_id: canonicalPayload.meta?.ingest_id,
         source_type: canonicalPayload.meta.source_type,
         document_category: canonicalPayload.document?.invoice_category || 'MATERIAL_PURCHASE',
+        ...(canonicalPayload.document?.raw_document_title
+          ? { raw_document_title: canonicalPayload.document.raw_document_title }
+          : {}),
+        ...(canonicalPayload.document?.delivery_nature
+          ? { delivery_nature: canonicalPayload.document.delivery_nature }
+          : {}),
         document_date: canonicalPayload.document?.issue_date || null,
         processing_time_ms: executionTimeMs,
         ...(mergedSourceFile ? { source_file: mergedSourceFile } : {}),

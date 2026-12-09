@@ -142,6 +142,9 @@ export interface ReconciledDelivery {
     ingest_id?: string;
     source_type?: string;
     document_category?: 'MATERIAL_PURCHASE' | 'SUBCONTRACTOR_SERVICE' | 'MIXED' | 'UNKNOWN';
+    raw_document_title?: string | null;
+    delivery_nature?: 'STANDARD_RELEASE' | 'PRE_INVOICE_RESERVATION_OR_ORDER';
+    settled_as_invoice_wz_ref?: string | null;
     document_date?: string | null;
     processing_time_ms?: number;
     source_file?: {
@@ -198,7 +201,63 @@ export interface KSeFMatchedDeliveryRef {
   quantity: number;
   unit_price_net: number;
   match_track: 'RAW' | 'NORMALIZED';
+  site_id?: string | null;
+  site_name?: string | null;
+  allocated_invoice_net?: number;
 }
+
+export interface InvoiceSiteAllocation {
+  site_id: string | null;
+  site_name: string;
+  allocated_net: number;
+  allocated_wz_net: number;
+  share_pct: number;
+  wz_numbers: string[];
+  reconciliation_ids: string[];
+  items_count: number;
+}
+
+export interface TransportResolutionInfo {
+  mode: 'MATCHED_ON_DELIVERY' | 'PROPORTIONAL_SPLIT' | 'ASSIGNED_TO_SITE' | 'STANDALONE_TRANSPORT_INVOICE';
+  amount_net: number;
+  target_site_id?: string | null;
+  target_site_name?: string | null;
+  needs_monika_choice?: boolean;
+  explanation_pl: string;
+}
+
+export interface PairingSeriesStep {
+  invoice_item_index: number;
+  invoice_item_name: string;
+  matched_deliveries: KSeFMatchedDeliveryRef[];
+  semantic_explanation_pl: string;
+  web_search_proof?: string | null;
+  discount_pct?: number | null;
+  is_reshuffled_from_step1?: boolean;
+  is_price_increase?: boolean;
+}
+
+export interface PairingSeriesOption {
+  id: string;
+  label: string;
+  rationale_pl: string;
+  coverage_pct: number;
+  financial_deviation_net: number;
+  steps: PairingSeriesStep[];
+  site_allocations: InvoiceSiteAllocation[];
+  transport_resolution?: TransportResolutionInfo | null;
+  learned_aliases?: Array<{ wz_name: string; invoice_name: string }>;
+  python_proof_stdout?: string | null;
+}
+
+export type MonikaAlertReason =
+  | 'MULTI_SITE_SPLIT'
+  | 'TRANSPORT_DECISION'
+  | 'DISCOUNT_OVER_20_PCT'
+  | 'PRE_INVOICE_DOC_MATCHED'
+  | 'PRICE_INCREASE'
+  | 'PARTIAL_OR_AMBIGUOUS'
+  | 'RESHUFFLED_GLOBAL_SERIES';
 
 export interface KSeFMatchResult {
   invoice_number: string;
@@ -236,7 +295,29 @@ export interface KSeFMatchResult {
     has_consistent_discount: boolean;
   };
   /** Źródło przypisania budowy na fakturze końcowej (oznaczenia dla Moniki) */
-  site_assignment_origin?: 'KSEF_DESCRIPTION' | 'WZ_INHERITED' | 'MONIKA_MANUAL' | 'DRIVER_APP' | 'UNASSIGNED';
+  site_assignment_origin?: 'KSEF_DESCRIPTION' | 'WZ_INHERITED' | 'MULTI_SITE_WZ_SPLIT' | 'MONIKA_MANUAL' | 'DRIVER_APP' | 'UNASSIGNED';
+  /** Podział faktury zbiorczej na wiele budów (co do grosza równy total_net_ksef) */
+  is_multi_site?: boolean;
+  allocated_site_ids?: string[];
+  site_allocations?: InvoiceSiteAllocation[];
+  transport_resolution?: TransportResolutionInfo | null;
+  resolved_pre_invoice_links?: Array<{
+    invoice_wz_ref?: string | null;
+    matched_doc_number: string;
+    matched_doc_title?: string | null;
+    reconciliation_id: string;
+    discount_pct: number;
+  }>;
+  pairing_proposals?: PairingSeriesOption[];
+  pending_monika_alert?: boolean;
+  monika_alert_reasons?: MonikaAlertReason[];
+  orchestrator_trace?: {
+    ran_at: string;
+    tools_used: string[];
+    summary_pl: string;
+    used_web_search?: boolean;
+    used_python_sandbox?: boolean;
+  };
   /** Wynik Autonomicznego Arbitra AI dla pozycji spornych/UNMATCHED */
   arbiter_diagnosis?: {
     ran_at: string;

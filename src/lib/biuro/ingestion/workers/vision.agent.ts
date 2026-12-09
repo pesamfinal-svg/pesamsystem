@@ -25,7 +25,9 @@ export interface VisionOptions {
 const SINGLE_DOC_SCHEMA = {
   type: Type.OBJECT,
   properties: {
-    document_type: { type: Type.STRING, description: 'WZ, FAKTURA, FAKTURA_KORYGUJACA, NOTATKA_KIEROWCY lub NIEZNANY' },
+    document_type: { type: Type.STRING, description: 'WZ (każdy kwit wydania, rezerwacji, zamówienia lub specyfikacji towaru), FAKTURA, FAKTURA_KORYGUJACA, NOTATKA_KIEROWCY lub NIEZNANY' },
+    raw_document_title: { type: Type.STRING, description: 'Dokładny tytuł widniejący wewnątrz dokumentu, np. "Rezerwacja Odbiorcy", "Wydanie zewnętrzne", "Specyfikacja wydania", "Faktura VAT"' },
+    delivery_nature: { type: Type.STRING, description: 'Dla document_type=WZ: STANDARD_RELEASE (zwykła WZ) lub PRE_INVOICE_RESERVATION_OR_ORDER (gdy treść wskazuje na rezerwację, zamówienie, specyfikację lub wstępny kwit wydania przed właściwą fakturą)' },
     document_number: { type: Type.STRING, description: 'Numer dokumentu (pusty string jeśli to strona kontynuacji bez numeru lub sama strona z kodem QR)' },
     issue_date: { type: Type.STRING, description: 'YYYY-MM-DD (data wystawienia)' },
     delivery_date: { type: Type.STRING, description: 'YYYY-MM-DD (data dostawy/sprzedaży P_6 jeśli widnieje)' },
@@ -102,6 +104,8 @@ const SINGLE_DOC_SCHEMA = {
 
 interface RawVisionDoc {
   document_type?: CanonicalIngestPayload['document']['type'];
+  raw_document_title?: string;
+  delivery_nature?: CanonicalIngestPayload['document']['delivery_nature'];
   document_number?: string;
   issue_date?: string;
   delivery_date?: string;
@@ -179,6 +183,16 @@ function mapRawToCanonical(
       target_site_hint: rawJson.target_site_hint ? String(rawJson.target_site_hint).trim() || null : null,
       site_hint_source: rawJson.target_site_hint ? 'DOCUMENT_TEXT' : null,
       invoice_category: rawJson.invoice_category || 'MATERIAL_PURCHASE',
+      raw_document_title: rawJson.raw_document_title ? String(rawJson.raw_document_title).trim() || null : null,
+      delivery_nature: rawJson.delivery_nature === 'PRE_INVOICE_RESERVATION_OR_ORDER'
+        ? 'PRE_INVOICE_RESERVATION_OR_ORDER'
+        : rawJson.delivery_nature === 'STANDARD_RELEASE'
+        ? 'STANDARD_RELEASE'
+        : /rezerwacj|zam[oó]wien|specyfikacj|proform|ro[\s/\-]?wz/i.test(
+            `${rawJson.raw_document_title || ''} ${rawJson.document_number || ''}`
+          )
+        ? 'PRE_INVOICE_RESERVATION_OR_ORDER'
+        : 'STANDARD_RELEASE',
       ksef_id: rawJson.ksef_id ? String(rawJson.ksef_id).trim() || null : null,
       referenced_wz_numbers: Array.isArray(rawJson.referenced_wz_numbers)
         ? rawJson.referenced_wz_numbers.map((s) => String(s).trim()).filter(Boolean)
@@ -222,7 +236,11 @@ export class VisionWorkerAgent {
     ) ? mimeType : (fileName.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/jpeg');
 
     const prompt = `Jesteś wyspecjalizowanym Agentem Wizyjnym OCR w systemie budowlanym PESAM.
-Odczytaj dokument(y) z pliku "${fileName}" (może to być zdjęcie z telefonu, skan lub wielostronicowy PDF).
+Odczytaj dokument(y) z przekazanego obrazu/PDF.
+
+KLASYFIKACJA WYŁĄCZNIE PO TREŚCI WEWNĄTRZ DOKUMENTU (ZERO SUGEROWANIA SIĘ NAZWĄ PLIKU):
+- NIGDY nie zgaduj typu dokumentu z nazwy pliku — liczy się wyłącznie to, co jest wydrukowane w środku.
+- Jeśli dokument NIE jest oficjalną Fakturą VAT ani paragonem fiskalnym, lecz zawiera Sprzedawcę, Nabywcę/Odbiorcę oraz listę wydanych, zarezerwowanych lub zamówionych pozycji materiałowych (niezależnie od nietypowego tytułu w nagłówku: np. "Rezerwacja Odbiorcy", "Zamówienie klienta", "Specyfikacja wydania", "Kwit magazynowy", "Dokument dostawy", "Wydanie zewnętrzne"), zawsze ustaw document_type: "WZ", wpisz dokładny odczytany tytuł do raw_document_title, a jeśli z treści wynika że to rezerwacja/zamówienie/specyfikacja przed ostateczną fakturą — ustaw delivery_nature: "PRE_INVOICE_RESERVATION_OR_ORDER" (w przeciwnym razie "STANDARD_RELEASE").
 
 WAŻNA ZASADA DLA WIELOSTRONICOWYCH PDF:
 - Jeśli na kolejnych stronach znajdują się ODDZIELNE dokumenty o różnych numerach (np. strona 1 to WZP/1674/2026/D, strona 2 to WZP/1662/2026/D), zwróć KAŻDY oddzielny dokument jako osobny obiekt w tablicy "documents".

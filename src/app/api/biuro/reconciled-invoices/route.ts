@@ -7,7 +7,15 @@ import { adminDb } from '@/lib/firebase/admin';
 import { BiuroLogger } from '@/lib/biuro/biuro-logger';
 import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
 import { cleanupExpiredBiuroOriginals } from '@/lib/biuro/storage-cleanup';
-import { rollbackInvoiceAllocationsFromDeliveries } from '@/lib/biuro/normalization/delivery-allocations';
+import {
+  applyInvoiceAllocationsToDeliveries,
+  resolveInvoiceSiteForAllocation,
+  rollbackInvoiceAllocationsFromDeliveries,
+} from '@/lib/biuro/normalization/delivery-allocations';
+import { enrichAndComputeSiteAllocations } from '@/lib/biuro/normalization/site-allocation-calculator';
+import { simulateGlobalPairingSeriesDeterministic } from '@/lib/biuro/normalization/reconciliation-tools';
+import { DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
+import type { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import { KSeFReconciler, type DriverNoteCandidate } from '@/lib/biuro/normalization/ksef-reconciler';
 import { resolveInvoiceDocRef } from '@/lib/biuro/normalization/invoice-id';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
@@ -88,6 +96,7 @@ export async function PATCH(req: Request) {
       link_alias,
       target_site_id,
       target_site,
+      approve_pairing_series,
     } = body as {
       invoice_number: string;
       approve_direct_invoice?: boolean;
@@ -107,10 +116,202 @@ export async function PATCH(req: Request) {
       };
       target_site_id?: string | null;
       target_site?: string | null;
+      approve_pairing_series?: {
+        proposal_id?: string | null;
+        selected_delivery_ids?: string[];
+        transport_mode?: 'PROPORTIONAL_SPLIT' | 'ASSIGNED_TO_SITE';
+        transport_site_id?: string | null;
+        transport_site_name?: string | null;
+        approved_by_name?: string | null;
+        approved_by_uid?: string | null;
+      };
     };
 
     if (!invoice_number) {
       return NextResponse.json({ error: 'Wymagane pole: invoice_number' }, { status: 400 });
+    }
+
+    if (approve_pairing_series) {
+      const resolvedInv = await resolveInvoiceDocRef(vendor_nip, invoice_number);
+      if (!resolvedInv.snap.exists) {
+        return NextResponse.json({ error: 'Nie znaleziono faktury do zatwierdzenia parowania.' }, { status: 404 });
+      }
+      const existingInv = resolvedInv.snap.data() as KSeFMatchResult;
+      const nip = (existingInv.vendor_nip || vendor_nip || '').replace(/\D/g, '');
+      const nowIso = new Date().toISOString();
+
+      let vendorDeliveries: ReconciledDelivery[] = [];
+      if (nip) {
+        const delSnap = await adminDb
+          .collection('reconciled_deliveries')
+          .where('parties.vendor.nip', '==', nip)
+          .limit(300)
+          .get();
+        vendorDeliveries = delSnap.docs.map(d => d.data() as ReconciledDelivery);
+      }
+
+      let nextResult: KSeFMatchResult = existingInv;
+
+      // Jeśli wybrano konkretny wariant Serii Dopasowań (np. Wariant B), zastosuj jego kroki deterministycznie
+      const chosenProposal = approve_pairing_series.proposal_id
+        ? (existingInv.pairing_proposals || []).find(p => p.id === approve_pairing_series.proposal_id)
+        : (existingInv.pairing_proposals || [])[0];
+
+      if (chosenProposal && chosenProposal.steps.length > 0) {
+        const sim = simulateGlobalPairingSeriesDeterministic(
+          {
+            invoiceResult: existingInv,
+            deliveries: vendorDeliveries,
+            driverNotes: [],
+            vendorAliases: [],
+            policy: DEFAULT_BIURO_MATCHING_POLICY,
+            usedWebSearch: false,
+            usedPythonSandbox: false,
+            lastPythonStdout: null,
+            webSearchNotes: new Map(),
+            validatedProposals: [],
+          },
+          {
+            label: chosenProposal.label,
+            rationale_pl: chosenProposal.rationale_pl,
+            assignments: chosenProposal.steps.map(s => ({
+              invoice_item_index: s.invoice_item_index,
+              semantic_explanation_pl: s.semantic_explanation_pl,
+              web_search_proof: s.web_search_proof,
+              allocations: s.matched_deliveries.map(md => ({
+                reconciliation_id: md.reconciliation_id,
+                lp: md.lp,
+                quantity: md.quantity,
+                match_track: md.match_track,
+              })),
+            })),
+            transport_mode: approve_pairing_series.transport_mode,
+            transport_site_id: approve_pairing_series.transport_site_id || null,
+            save_as_proposal: false,
+          }
+        );
+        if (sim.ok && sim.simulatedResult) {
+          nextResult = sim.simulatedResult;
+        }
+      } else if (approve_pairing_series.selected_delivery_ids && approve_pairing_series.selected_delivery_ids.length > 0) {
+        // Monika ręcznie zaznaczyła konkretne WZ/rezerwacje w modalu -> przelicz istniejącym KSeFReconciler na tej puli
+        const recalculated = KSeFReconciler.reconcileWithTier2Fallback({
+          ksefInvoice: {
+            invoice_number: existingInv.invoice_number,
+            invoice_date: existingInv.invoice_date,
+            delivery_date: existingInv.delivery_date || null,
+            vendor_nip: nip,
+            vendor_name: existingInv.vendor_name,
+            buyer_nip: existingInv.buyer_nip || null,
+            target_site_hint: existingInv.target_site_hint || null,
+            items: (existingInv.item_matches || []).map(m => ({
+              name: m.ksef_item_name,
+              quantity: m.ksef_quantity,
+              unit: m.ksef_unit,
+              unit_price_net: m.ksef_price_net,
+              total_net: m.ksef_total_net,
+            })),
+            total_net: existingInv.total_net_ksef,
+          },
+          deliveries: vendorDeliveries,
+          hasVendorWzHistory: true,
+          reconcileOptions: {
+            candidateDeliveryIdsOverride: approve_pairing_series.selected_delivery_ids,
+          },
+        });
+        nextResult = {
+          ...existingInv,
+          ...recalculated,
+        };
+      }
+
+      const verifiedResult = enrichAndComputeSiteAllocations({
+        result: {
+          ...nextResult,
+          biuro_verified: {
+            is_verified: true,
+            verified_at: nowIso,
+            verified_by: approve_pairing_series.approved_by_name || 'Biuro',
+            verified_by_uid: approve_pairing_series.approved_by_uid || null,
+          },
+          overall_status:
+            nextResult.overall_status === 'PRICE_DISCREPANCY' ||
+            nextResult.overall_status === 'PARTIAL_MATCH' ||
+            nextResult.overall_status === 'MISSING_WZ_ITEMS'
+              ? 'FULLY_MATCHED'
+              : nextResult.overall_status,
+          requires_hitl_review: false,
+          pending_monika_alert: false,
+          monika_alert_reasons: [],
+        },
+        deliveries: vendorDeliveries,
+        policy: DEFAULT_BIURO_MATCHING_POLICY,
+        transportOverrideMode: approve_pairing_series.transport_mode,
+        transportOverrideSiteId: approve_pairing_series.transport_site_id || null,
+        transportOverrideSiteName: approve_pairing_series.transport_site_name || null,
+      });
+
+      verifiedResult.pending_monika_alert = false;
+      verifiedResult.monika_alert_reasons = [];
+
+      await rollbackInvoiceAllocationsFromDeliveries(existingInv.invoice_number);
+      const allocSite = resolveInvoiceSiteForAllocation(verifiedResult);
+      await applyInvoiceAllocationsToDeliveries(
+        verifiedResult.invoice_number,
+        verifiedResult.item_matches,
+        allocSite
+      );
+
+      // Zapisz wyuczone aliasy z zatwierdzonej serii do VendorMemoryAgent
+      if (nip && chosenProposal?.learned_aliases?.length) {
+        for (const pair of chosenProposal.learned_aliases) {
+          const wzKey = VendorMemoryAgent.cleanKey(pair.wz_name);
+          const invKey = VendorMemoryAgent.cleanKey(pair.invoice_name);
+          if (!wzKey || !invKey || wzKey === invKey) continue;
+          await VendorMemoryAgent.saveLearnedRule(
+            {
+              vendor_nip: nip,
+              vendor_raw_name: pair.wz_name,
+              clean_lookup_key: wzKey,
+              aliases: [pair.invoice_name],
+              alias_keys: [invKey],
+              vendor_invoiced_unit: 'szt',
+              canonical_product_id: `MAT-HITL-${wzKey.slice(0, 20)}`,
+              canonical_name: pair.wz_name,
+              pesam_accounting_unit: 'szt',
+              conversion_rule: {
+                multiplier: 1,
+                formula: '1:1 (Alias zatwierdzony przez Monikę w Serii Dopasowań)',
+                operation: 'STATIC',
+              },
+              confidence_score: 1.0,
+              learned_source: 'HUMAN_VERIFIED',
+              usage_count: 1,
+              last_used_at: nowIso,
+            },
+            verifiedResult.vendor_name
+          ).catch(() => {});
+        }
+      }
+
+      await resolvedInv.ref.set({ ...verifiedResult, updated_at: nowIso }, { merge: true });
+
+      await BiuroLogger.log({
+        run_id: `PAIRING-OK-${resolvedInv.docId}`,
+        file_name: invoice_number,
+        step: 'PAIRING_SERIES_APPROVED',
+        level: 'SUCCESS',
+        message: `Zatwierdzono serię dopasowań dla ${invoice_number}${
+          verifiedResult.is_multi_site
+            ? ` (podział na ${verifiedResult.allocated_site_ids?.length || 0} budowy)`
+            : ''
+        }.`,
+      });
+
+      return NextResponse.json({
+        success: true,
+        updated_invoice: { id: resolvedInv.docId, ...verifiedResult },
+      });
     }
 
     if (link_alias) {
