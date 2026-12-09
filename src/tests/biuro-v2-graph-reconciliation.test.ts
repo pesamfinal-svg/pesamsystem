@@ -585,4 +585,16 @@ test('V2.7: Krytyk sumy dokumentu wyłapuje spójny wewnętrznie błąd poz. 15 
   assert.equal(auditAfter.hasDocumentSumMismatch, false);
   assert.equal(auditAfter.calculatedTotalNet, 1283.91);
   assert.equal(auditAfter.deltaPln, 0);
+
+  // Również drobna 3-groszowa literówka OCR (10,71 zamiast 10,74 -> delta -0,03 zł) MUSI zostać wykryta (>= 0,01 zł)!
+  const minorTypoAudit = auditDocumentSumAndLocateSuspectLps({
+    items: [
+      { lp: 1, quantity: 1, unit_price_net: 100.0, total_net: 100.0 },
+      { lp: 2, quantity: 1, unit_price_net: 10.71, total_net: 10.71 },
+    ],
+    printedTotalNet: 110.74,
+  });
+  assert.equal(minorTypoAudit.hasDocumentSumMismatch, true);
+  assert.equal(minorTypoAudit.deltaPln, -0.03);
+  assert.equal(minorTypoAudit.suspectLps.length > 0, true);
 });

@@ -29,9 +29,10 @@ export interface DocumentSumAuditResult {
 export function auditDocumentSumAndLocateSuspectLps(params: {
   items: SumAuditItemInput[];
   printedTotalNet: number | null | undefined;
+  /** Domyślnie 0.005 zł — łapie każdą różnicę >= 0.01 zł (w tym 3-groszowe literówki OCR np. 10,71 vs 10,74). */
   tolerancePln?: number;
 }): DocumentSumAuditResult {
-  const tol = params.tolerancePln ?? 0.05;
+  const tol = params.tolerancePln ?? 0.005;
   const items = params.items || [];
   const calculatedTotalNet = DeterministicMathEngine.roundCurrency(
     items.reduce((acc, it) => acc + (it.total_net || 0), 0)
@@ -72,19 +73,20 @@ export function auditDocumentSumAndLocateSuspectLps(params: {
 
   // Priorytet 1: Wiersze, których cena jednostkowa, wartość wiersza lub mała wielokrotność (1..5×)
   // pasuje do |delta| (np. 2×11,98 zamiast 1×11,98 -> delta = 11,98 zł === unit_price_net poz. 15!)
+  const priceMatchTol = Math.max(tol, 0.02);
   const matchedByDeltaPriceLps: number[] = [];
   for (const it of items) {
     const price = typeof it.unit_price_net === 'number' && it.unit_price_net > 0 ? it.unit_price_net : null;
     const lineNet = typeof it.total_net === 'number' && it.total_net > 0 ? it.total_net : null;
 
     let hit = false;
-    if (lineNet !== null && Math.abs(lineNet - absDeltaPln) <= tol) {
+    if (lineNet !== null && Math.abs(lineNet - absDeltaPln) <= priceMatchTol) {
       hit = true;
     }
     if (!hit && price !== null) {
       for (let k = 1; k <= 5; k++) {
         const mult = DeterministicMathEngine.roundCurrency(price * k);
-        if (Math.abs(mult - absDeltaPln) <= tol) {
+        if (Math.abs(mult - absDeltaPln) <= priceMatchTol) {
           hit = true;
           break;
         }

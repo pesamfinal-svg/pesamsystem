@@ -339,7 +339,7 @@ Celowo NIE otrzymujesz liczb z poprzedniego odczytu, aby uniknąć efektu kotwic
 ${headerCtx}
 
 ZASADA ANTY-PRZESKOKOWA (KRYTYCZNA NA STRONIE 2 BEZ NAGŁÓWKA):
-- Dla każdego wskazanego wiersza NAJPIERW wypisz w polu "aligned_under_row0" surowe wartości kolumna po kolumnie dokładnie pod nagłówkami Wiersza 0 (np. "Cena jedn. netto: 11,98 | Ilość: 1,00 | Jedn.: szt. | Wartość netto: 11,98"), dzięki czemu wzrok nie przeskoczy do sąsiedniego wiersza.
+- Dla każdego wskazanego wiersza NAJPIERW wypisz w polu "aligned_under_row0" surowe wartości kolumna po kolumnie dokładnie pod nagłówkami Wiersza 0 (np. "Kolumna 1: <zapis z obrazu> | Kolumna 2: <zapis z obrazu> | ..."), dzięki czemu wzrok nie przeskoczy do sąsiedniego wiersza.
 - Dopiero na tej podstawie wypełnij pola liczbowe. ZAKAZ liczenia w głowie i ZAKAZ przeliczania opakowań na sztuki.
 
 Odczytaj OD ZERA z obrazu wyłącznie pozycje o numerach Lp: ${targetList.join(', ')}.`;
@@ -447,7 +447,7 @@ Odczytaj OD ZERA z obrazu wyłącznie pozycje o numerach Lp: ${targetList.join('
               testItems.reduce((s, x) => s + (x.total_net || 0), 0) - params.extraction.printed_total_net
             )
           );
-          if (afterDelta < beforeDelta - 0.01) {
+          if (afterDelta < beforeDelta - 0.005) {
             rawItems[idx] = candidate;
             fixedLps.push(fix.lp);
           }
