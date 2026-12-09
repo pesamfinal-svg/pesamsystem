@@ -1,0 +1,45 @@
+{
+  "document": {
+    "type": "WZ",
+    "raw_document_title": "Wydanie zewnętrzne WZ",
+    "delivery_nature": "STANDARD_RELEASE",
+    "number": "WZ/V2/44/2026",
+    "issue_date": "2026-12-09",
+    "delivery_date": "2026-12-09",
+    "seller": {
+      "name": "PHU Ogrodnik V2 Test Sp. z o.o.",
+      "nip": "8729901116"
+    },
+    "buyer": {
+      "name": "PESAM Sp. z o.o.",
+      "nip": "8730000011"
+    },
+    "target_site_hint": "ściana na Stomilu",
+    "printed_site_hint": "ściana na Stomilu",
+    "payment_signals": {
+      "has_amount_due_label": false,
+      "payment_method": "UNKNOWN",
+      "has_bank_account_iban": false,
+      "has_vat_rate_breakdown": false,
+      "has_release_signatures": true
+    }
+  },
+  "items": [
+    { "lp": 1, "raw_name": "Wkręt montażowy 6x60 op. 100 szt.", "quantity": 10, "raw_unit": "op.", "unit_price_net": 20.0, "total_net": 200.0, "vat_rate": 23 },
+    { "lp": 2, "raw_name": "Wkręt montażowy 6x70 op. 100 szt.", "quantity": 10, "raw_unit": "op.", "unit_price_net": 22.0, "total_net": 220.0, "vat_rate": 23 },
+    { "lp": 3, "raw_name": "Wkręt montażowy 6x80 op. 100 szt.", "quantity": 10, "raw_unit": "op.", "unit_price_net": 24.0, "total_net": 240.0, "vat_rate": 23 },
+    { "lp": 4, "raw_name": "Klej do płytek Atlas Geoflex 25kg", "quantity": 5, "raw_unit": "szt", "unit_price_net": 50.0, "total_net": 250.0, "vat_rate": 23 },
+    { "lp": 5, "raw_name": "Taśma malarska żółta 48mm", "quantity": 10, "raw_unit": "szt", "unit_price_net": 12.0, "total_net": 120.0, "vat_rate": 23 },
+    { "lp": 6, "raw_name": "Pianka montażowa niskoprężna 750ml", "quantity": 6, "raw_unit": "szt", "unit_price_net": 30.0, "total_net": 180.0, "vat_rate": 23 },
+    { "lp": 7, "raw_name": "Silikon sanitarny bezbarwny 300ml", "quantity": 4, "raw_unit": "szt", "unit_price_net": 25.0, "total_net": 100.0, "vat_rate": 23 },
+    { "lp": 8, "raw_name": "Wiertło SDS+ 10x160mm", "quantity": 2, "raw_unit": "szt", "unit_price_net": 35.0, "total_net": 70.0, "vat_rate": 23 },
+    { "lp": 9, "raw_name": "Worki na śmieci styropian 240L grube", "quantity": 2, "raw_unit": "szt", "unit_price_net": 20.0, "total_net": 40.0, "vat_rate": 23 },
+    { "lp": 10, "raw_name": "Kołek rozp. Fischer SX 10x100 (op. 50 szt.)", "quantity": 5, "raw_unit": "op.", "unit_price_net": 45.0, "total_net": 225.0, "vat_rate": 23 }
+  ],
+  "totals": {
+    "total_net": 1645.0,
+    "total_vat": 378.35,
+    "total_gross": 2023.35,
+    "currency": "PLN"
+  }
+}

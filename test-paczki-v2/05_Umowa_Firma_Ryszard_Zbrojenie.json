@@ -1,0 +1,43 @@
+{
+  "document": {
+    "type": "UMOWA_ZLECENIE",
+    "raw_document_title": "Umowa o wykonanie robót zbrojarskich",
+    "number": "UMOWA/ZBR/V2/2026",
+    "issue_date": "2026-12-01",
+    "seller": {
+      "name": "Firma Budowlana Ryszard Kowalski V2 Test",
+      "nip": "6851234563"
+    },
+    "buyer": {
+      "name": "PESAM Sp. z o.o.",
+      "nip": "8730000011"
+    },
+    "target_site_hint": null,
+    "printed_site_hint": null,
+    "invoice_category": "SUBCONTRACTOR_SERVICE",
+    "payment_signals": {
+      "has_amount_due_label": false,
+      "payment_method": "TRANSFER",
+      "has_bank_account_iban": true,
+      "has_vat_rate_breakdown": false,
+      "has_release_signatures": false
+    }
+  },
+  "items": [
+    {
+      "lp": 1,
+      "raw_name": "Wykonanie zbrojenia stropu wraz z montażem — ryczałt wg umowy",
+      "quantity": 1,
+      "raw_unit": "kpl",
+      "unit_price_net": 15000.0,
+      "total_net": 15000.0,
+      "vat_rate": 23
+    }
+  ],
+  "totals": {
+    "total_net": 15000.0,
+    "total_vat": 3450.0,
+    "total_gross": 18450.0,
+    "currency": "PLN"
+  }
+}

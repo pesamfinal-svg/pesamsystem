@@ -1,0 +1,44 @@
+{
+  "document": {
+    "type": "WZ",
+    "raw_document_title": "List przewozowy CMR / Potwierdzenie odbioru",
+    "delivery_nature": "PRE_INVOICE_RESERVATION_OR_ORDER",
+    "number": "CMR/V2/88/2026",
+    "issue_date": "2026-12-09",
+    "delivery_date": "2026-12-09",
+    "seller": {
+      "name": "CMB Materiały Budowlane V2 Test S.A.",
+      "nip": "8721112236"
+    },
+    "buyer": {
+      "name": "PESAM Sp. z o.o.",
+      "nip": "8730000011"
+    },
+    "target_site_hint": "TC",
+    "printed_site_hint": "TC",
+    "payment_signals": {
+      "has_amount_due_label": false,
+      "payment_method": "UNKNOWN",
+      "has_bank_account_iban": false,
+      "has_vat_rate_breakdown": false,
+      "has_release_signatures": true
+    }
+  },
+  "items": [
+    {
+      "lp": 1,
+      "raw_name": "Potwierdzenie odbioru: 30 palet pustaków ceramicznych Porotherm",
+      "quantity": 30,
+      "raw_unit": "pal",
+      "unit_price_net": 500.0,
+      "total_net": 15000.0,
+      "vat_rate": 23
+    }
+  ],
+  "totals": {
+    "total_net": 15000.0,
+    "total_vat": 3450.0,
+    "total_gross": 18450.0,
+    "currency": "PLN"
+  }
+}

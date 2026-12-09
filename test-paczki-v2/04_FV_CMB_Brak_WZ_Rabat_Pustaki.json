@@ -1,0 +1,46 @@
+{
+  "document": {
+    "type": "FAKTURA",
+    "raw_document_title": "Faktura VAT",
+    "number": "FV/CMB/V2/999/2026",
+    "issue_date": "2026-12-09",
+    "delivery_date": "2026-12-09",
+    "seller": {
+      "name": "CMB Materiały Budowlane V2 Test S.A.",
+      "nip": "8721112236"
+    },
+    "buyer": {
+      "name": "PESAM Sp. z o.o.",
+      "nip": "8730000011"
+    },
+    "target_site_hint": "TC",
+    "printed_site_hint": "TC",
+    "referenced_wz_numbers": ["WZT/999/12/2026"],
+    "payment_signals": {
+      "has_amount_due_label": true,
+      "amount_due_gross": 16605.0,
+      "payment_method": "TRANSFER",
+      "payment_due_text": "przelew 30 dni",
+      "has_bank_account_iban": true,
+      "has_vat_rate_breakdown": true,
+      "has_release_signatures": false
+    }
+  },
+  "items": [
+    {
+      "lp": 1,
+      "raw_name": "Pustak ceramiczny Porotherm 25 P+W (paleta)",
+      "quantity": 30,
+      "raw_unit": "pal",
+      "unit_price_net": 450.0,
+      "total_net": 13500.0,
+      "vat_rate": 23
+    }
+  ],
+  "totals": {
+    "total_net": 13500.0,
+    "total_vat": 3105.0,
+    "total_gross": 16605.0,
+    "currency": "PLN"
+  }
+}

@@ -1,0 +1,47 @@
+{
+  "document": {
+    "type": "FAKTURA",
+    "raw_document_title": "Faktura VAT",
+    "number": "FV/RYSZARD/V2/01/2026",
+    "issue_date": "2026-12-09",
+    "delivery_date": "2026-12-09",
+    "seller": {
+      "name": "Firma Budowlana Ryszard Kowalski V2 Test",
+      "nip": "6851234563"
+    },
+    "buyer": {
+      "name": "PESAM Sp. z o.o.",
+      "nip": "8730000011"
+    },
+    "target_site_hint": null,
+    "printed_site_hint": null,
+    "invoice_category": "SUBCONTRACTOR_SERVICE",
+    "referenced_wz_numbers": [],
+    "payment_signals": {
+      "has_amount_due_label": true,
+      "amount_due_gross": 18450.0,
+      "payment_method": "TRANSFER",
+      "payment_due_text": "przelew 14 dni",
+      "has_bank_account_iban": true,
+      "has_vat_rate_breakdown": true,
+      "has_release_signatures": false
+    }
+  },
+  "items": [
+    {
+      "lp": 1,
+      "raw_name": "Roboty zbrojarskie stropu zgodnie z umową",
+      "quantity": 1,
+      "raw_unit": "usł",
+      "unit_price_net": 15000.0,
+      "total_net": 15000.0,
+      "vat_rate": 23
+    }
+  ],
+  "totals": {
+    "total_net": 15000.0,
+    "total_vat": 3450.0,
+    "total_gross": 18450.0,
+    "currency": "PLN"
+  }
+}

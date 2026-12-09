@@ -1,0 +1,47 @@
+{
+  "document": {
+    "type": "FAKTURA",
+    "raw_document_title": "Faktura VAT",
+    "number": "FA/V2/3061/2026/D",
+    "issue_date": "2026-12-09",
+    "delivery_date": "2026-12-09",
+    "seller": {
+      "name": "PHU Ogrodnik V2 Test Sp. z o.o.",
+      "nip": "8729901116"
+    },
+    "buyer": {
+      "name": "PESAM Sp. z o.o.",
+      "nip": "8730000011"
+    },
+    "target_site_hint": "STOMIL",
+    "printed_site_hint": "STOMIL",
+    "referenced_wz_numbers": [],
+    "payment_signals": {
+      "has_amount_due_label": true,
+      "amount_due_gross": 1821.02,
+      "payment_method": "TRANSFER",
+      "payment_due_text": "przelew 14 dni",
+      "has_bank_account_iban": true,
+      "has_vat_rate_breakdown": true,
+      "has_release_signatures": false
+    }
+  },
+  "items": [
+    { "lp": 1, "raw_name": "Wkręt montażowy 6x60 op. 100 szt.", "quantity": 10, "raw_unit": "op.", "unit_price_net": 18.0, "total_net": 180.0, "vat_rate": 23 },
+    { "lp": 2, "raw_name": "Wkręt montażowy 6x70 op. 100 szt.", "quantity": 10, "raw_unit": "op.", "unit_price_net": 19.8, "total_net": 198.0, "vat_rate": 23 },
+    { "lp": 3, "raw_name": "Wkręt montażowy 6x80 op. 100 szt.", "quantity": 10, "raw_unit": "op.", "unit_price_net": 21.6, "total_net": 216.0, "vat_rate": 23 },
+    { "lp": 4, "raw_name": "Klej do płytek Atlas Geoflex 25kg", "quantity": 5, "raw_unit": "szt", "unit_price_net": 45.0, "total_net": 225.0, "vat_rate": 23 },
+    { "lp": 5, "raw_name": "Taśma malarska żółta 48mm", "quantity": 10, "raw_unit": "szt", "unit_price_net": 10.8, "total_net": 108.0, "vat_rate": 23 },
+    { "lp": 6, "raw_name": "Pianka montażowa niskoprężna 750ml", "quantity": 6, "raw_unit": "szt", "unit_price_net": 27.0, "total_net": 162.0, "vat_rate": 23 },
+    { "lp": 7, "raw_name": "Silikon sanitarny bezbarwny 300ml", "quantity": 4, "raw_unit": "szt", "unit_price_net": 22.5, "total_net": 90.0, "vat_rate": 23 },
+    { "lp": 8, "raw_name": "Wiertło SDS+ 10x160mm", "quantity": 2, "raw_unit": "szt", "unit_price_net": 31.5, "total_net": 63.0, "vat_rate": 23 },
+    { "lp": 9, "raw_name": "Worki na śmieci styropian 240L grube", "quantity": 2, "raw_unit": "szt", "unit_price_net": 18.0, "total_net": 36.0, "vat_rate": 23 },
+    { "lp": 10, "raw_name": "Diva 10x100", "quantity": 5, "raw_unit": "op.", "unit_price_net": 40.5, "total_net": 202.5, "vat_rate": 23 }
+  ],
+  "totals": {
+    "total_net": 1480.5,
+    "total_vat": 340.52,
+    "total_gross": 1821.02,
+    "currency": "PLN"
+  }
+}

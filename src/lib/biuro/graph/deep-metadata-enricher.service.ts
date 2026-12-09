@@ -766,7 +766,21 @@ export async function enrichSingleDocumentToGraphNode(params: {
         referenced_wz_numbers: referencedWzNumbers,
         table_header_row0: null,
         payment_signals: {},
-        contract_terms: null,
+        contract_terms:
+        rawDocType === 'UMOWA_ZLECENIE' ||
+        (/(?:^|\b)(?:umowa|zlecenie)/i.test(rawDocTitle || '') && !/faktur/i.test(rawDocTitle || ''))
+          ? {
+              scope_description:
+                fallbackItems.map(i => i.raw_name).filter(Boolean).join('; ') ||
+                rawDocTitle ||
+                'Umowa / Zlecenie',
+              agreed_total_net: fallbackTotalNet,
+              agreed_quantity: fallbackItems[0]?.quantity ?? null,
+              agreed_unit: fallbackItems[0]?.unit ?? null,
+              agreed_unit_price_net: fallbackItems[0]?.unit_price_net ?? null,
+              period_or_deadline: null,
+            }
+          : null,
         outside_table_observations: [],
         items_two_column: fallbackItems,
         printed_total_net: fallbackTotalNet,
@@ -789,7 +803,21 @@ export async function enrichSingleDocumentToGraphNode(params: {
       payment_signals: hasKsefId
         ? { has_amount_due_label: true, has_vat_rate_breakdown: true, payment_method: 'TRANSFER' }
         : {},
-      contract_terms: null,
+      contract_terms:
+        rawDocType === 'UMOWA_ZLECENIE' ||
+        (/(?:^|\b)(?:umowa|zlecenie)/i.test(rawDocTitle || '') && !/faktur/i.test(rawDocTitle || ''))
+          ? {
+              scope_description:
+                fallbackItems.map(i => i.raw_name).filter(Boolean).join('; ') ||
+                rawDocTitle ||
+                'Umowa / Zlecenie',
+              agreed_total_net: fallbackTotalNet,
+              agreed_quantity: fallbackItems[0]?.quantity ?? null,
+              agreed_unit: fallbackItems[0]?.unit ?? null,
+              agreed_unit_price_net: fallbackItems[0]?.unit_price_net ?? null,
+              period_or_deadline: null,
+            }
+          : null,
       outside_table_observations: [],
       items_two_column: fallbackItems,
       printed_total_net: fallbackTotalNet,
@@ -802,7 +830,7 @@ export async function enrichSingleDocumentToGraphNode(params: {
   }
 
   // 2. Matematyk 0 zł + Ślepy Re-OCR uszkodzonych wierszy / błędnych GTIN
-  const { items: verifiedItems } = await verifyAndRepairItemsWithZeroCostMath({
+  const { items: verifiedItems, fixedLps } = await verifyAndRepairItemsWithZeroCostMath({
     extraction,
     fileBuffer,
     mimeType,
@@ -964,6 +992,119 @@ export async function enrichSingleDocumentToGraphNode(params: {
 
   await adminDb.collection(NODES_COLLECTION).doc(nodeId).set(graphNode, { merge: true });
   await rebuildGraphEdgesForNode(graphNode);
+
+  // Synchronizacja ze zwykłą tabelą źródłową:
+  // - Jeśli 2. Tok naprawił błędny wiersz i dopiął sumę idealnie na 0,00 zł -> bezpiecznie podmienia ten wiersz w tabeli źródłowej.
+  // - Jeśli po Re-OCR nadal zostaje delta >= 0,01 zł -> NIC nie podmienia po cichu, tylko wystawia ostrzeżenie dla Moniki w Messengerze.
+  const finalSumAudit = auditDocumentSumAndLocateSuspectLps({
+    items: verifiedItems.map(it => ({
+      lp: it.lp,
+      quantity: it.raw_from_paper.quantity,
+      unit_price_net: it.raw_from_paper.unit_price_net,
+      total_net: it.raw_from_paper.total_net,
+    })),
+    printedTotalNet: effectivePrintedNet,
+  });
+
+  try {
+    const sourceRef = adminDb.collection(sourceCollection).doc(sourceDocId);
+    if (!finalSumAudit.hasDocumentSumMismatch && fixedLps.length > 0) {
+      const fixedSet = new Set(fixedLps);
+      const verifiedByLp = new Map(verifiedItems.map(it => [it.lp, it]));
+
+      if (sourceCollection === 'reconciled_deliveries' && Array.isArray(rawData.items)) {
+        const nextItems = (rawData.items as ReconciledDelivery['items']).map(it => {
+          const rep = fixedSet.has(it.lp) ? verifiedByLp.get(it.lp) : null;
+          if (!rep) return it;
+          return {
+            ...it,
+            raw: {
+              ...it.raw,
+              name: rep.raw_from_paper.raw_name,
+              quantity: rep.raw_from_paper.quantity,
+              unit: rep.raw_from_paper.unit,
+              unit_price_net: rep.raw_from_paper.unit_price_net ?? it.raw.unit_price_net,
+              total_net: rep.raw_from_paper.total_net ?? it.raw.total_net,
+            },
+            normalized: {
+              ...it.normalized,
+              quantity: rep.normalized_pesam.quantity,
+              unit_price_net: rep.normalized_pesam.unit_price_net ?? it.normalized.unit_price_net,
+              total_net: rep.normalized_pesam.total_net ?? it.normalized.total_net,
+            },
+          };
+        });
+        await sourceRef.set(
+          {
+            items: nextItems,
+            'financial_summary.total_net_wz': calculatedTotalNet,
+            v2_repaired_lps: fixedLps,
+            v2_repaired_at: now,
+            v2_sum_mismatch_warning: null,
+          },
+          { merge: true }
+        );
+      } else if (sourceCollection === 'reconciled_invoices' && Array.isArray(rawData.item_matches)) {
+        const nextMatches = (rawData.item_matches as KSeFMatchResult['item_matches']).map((m, idx) => {
+          const lp = idx + 1;
+          const rep = fixedSet.has(lp) ? verifiedByLp.get(lp) : null;
+          if (!rep) return m;
+          return {
+            ...m,
+            ksef_item_name: rep.raw_from_paper.raw_name,
+            ksef_quantity: rep.raw_from_paper.quantity,
+            ksef_unit: rep.raw_from_paper.unit,
+            ksef_price_net: rep.raw_from_paper.unit_price_net ?? m.ksef_price_net,
+            ksef_total_net: rep.raw_from_paper.total_net ?? m.ksef_total_net,
+          };
+        });
+        await sourceRef.set(
+          {
+            item_matches: nextMatches,
+            total_net_ksef: calculatedTotalNet,
+            v2_repaired_lps: fixedLps,
+            v2_repaired_at: now,
+            v2_sum_mismatch_warning: null,
+          },
+          { merge: true }
+        );
+      } else if (sourceCollection === 'biuro_recovery_queue' && rawData.draft_contract?.items) {
+        const nextDraftItems = (rawData.draft_contract.items as Array<Record<string, any>>).map(it => {
+          const rep = fixedSet.has(it.lp) ? verifiedByLp.get(it.lp) : null;
+          if (!rep) return it;
+          return {
+            ...it,
+            raw_name: rep.raw_from_paper.raw_name,
+            quantity: rep.raw_from_paper.quantity,
+            raw_unit: rep.raw_from_paper.unit,
+            unit_price_net: rep.raw_from_paper.unit_price_net,
+            total_net: rep.raw_from_paper.total_net,
+          };
+        });
+        await sourceRef.set(
+          {
+            'draft_contract.items': nextDraftItems,
+            'draft_contract.total_net': calculatedTotalNet,
+            v2_repaired_lps: fixedLps,
+            v2_repaired_at: now,
+            v2_sum_mismatch_warning: null,
+          },
+          { merge: true }
+        );
+      }
+    } else if (finalSumAudit.hasDocumentSumMismatch) {
+      // Nie dopięto na 0,00 zł -> NIE nadpisujemy pozycji po cichu, tylko oznaczamy dla Moniki
+      await sourceRef.set(
+        {
+          v2_sum_mismatch_warning: finalSumAudit.reasonPl,
+          ...(sourceCollection === 'reconciled_invoices' ? { requires_hitl_review: true } : {}),
+        },
+        { merge: true }
+      );
+    }
+  } catch (syncErr) {
+    console.warn('[deep-metadata-enricher] Non-fatal source sync warning:', syncErr);
+  }
 
   return graphNode;
 }
