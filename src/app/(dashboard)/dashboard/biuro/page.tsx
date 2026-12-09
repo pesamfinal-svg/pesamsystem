@@ -132,6 +132,26 @@ export default function BiuroPage() {
   const [editingWzSiteId, setEditingWzSiteId] = useState<string | null>(null);
   const [isAdvMenuOpen, setIsAdvMenuOpen] = useState(false);
   const [isAiTestsConfirmOpen, setIsAiTestsConfirmOpen] = useState(false);
+  const [isCleanupModalOpen, setIsCleanupModalOpen] = useState(false);
+  const [isCleaningUp, setIsCleaningUp] = useState(false);
+  const [cleanupNotice, setCleanupNotice] = useState<string | null>(null);
+  const [cleanupScopes, setCleanupScopes] = useState<{
+    deliveries: boolean;
+    invoices: boolean;
+    driver_notes: boolean;
+    ingest_history: boolean;
+    recovery_queue: boolean;
+    site_expenses: boolean;
+    e2e_sites: boolean;
+  }>({
+    deliveries: true,
+    invoices: true,
+    driver_notes: true,
+    ingest_history: true,
+    recovery_queue: true,
+    site_expenses: false,
+    e2e_sites: true,
+  });
   const [modalWzId, setModalWzId] = useState<string | null>(null);
   const [modalInvoiceKey, setModalInvoiceKey] = useState<string | null>(null);
   const [modalReturnWzId, setModalReturnWzId] = useState<string | null>(null);
@@ -1028,6 +1048,20 @@ export default function BiuroPage() {
               </button>
             );
           })()}
+
+          <button
+            type="button"
+            onClick={() => {
+              setIsAdvMenuOpen(false);
+              setCleanupNotice(null);
+              setIsCleanupModalOpen(true);
+            }}
+            className="ml-1 mb-1.5 px-3 py-1.5 rounded-lg text-xs font-bold border border-slate-300 bg-white text-slate-700 hover:bg-rose-50 hover:text-rose-700 hover:border-rose-300 transition cursor-pointer flex items-center gap-1.5"
+            title="Wyczyść wybrane dane robocze Biura (WZ, faktury, meldunki, historię plików, kolejkę Sprawdź)"
+          >
+            <span>🧹</span>
+            <span>Wyczyść</span>
+          </button>
         </div>
 
         {/* Menu rozwijane Zaawansowane */}
@@ -2175,6 +2209,228 @@ export default function BiuroPage() {
           onJumpToDecisionMessenger={() => setActiveTab('decision_messenger')}
           onJumpToDriverNotes={() => setActiveTab('driver_notes')}
         />
+      )}
+
+      {/* ── MODAL POTWIERDZENIA WEJŚCIA DO KOSZTOWNYCH TESTÓW AI ── */}
+      {isCleanupModalOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 backdrop-blur-xs p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-white border border-slate-200 shadow-2xl p-6 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="flex items-start gap-3">
+                <div className="w-10 h-10 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center text-lg shrink-0">
+                  🧹
+                </div>
+                <div>
+                  <h3 className="text-base font-extrabold text-slate-900">
+                    Wyczyść dane robocze Biura
+                  </h3>
+                  <p className="text-xs text-slate-600 mt-0.5 leading-relaxed">
+                    Zaznacz, co chcesz usunąć przed kolejnymi testami. Prawdziwe budowy, zamówienia produkcyjne, ustawienia i pamięć hurtowni pozostają nietknięte.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isCleaningUp}
+                onClick={() => setIsCleanupModalOpen(false)}
+                className="text-slate-400 hover:text-slate-600 text-lg font-bold cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="space-y-2 text-xs">
+              {[
+                {
+                  key: 'deliveries' as const,
+                  label: 'Dokumenty WZ',
+                  count: savedDeliveries.length,
+                  desc: 'Wszystkie zapisane dokumenty WZ w tabeli Dokumenty WZ',
+                },
+                {
+                  key: 'invoices' as const,
+                  label: 'Wgrane Faktury',
+                  count: savedInvoices.length,
+                  desc: 'Wszystkie rozliczone i oczekujące faktury (Faktury + Messenger Decyzji)',
+                },
+                {
+                  key: 'driver_notes' as const,
+                  label: 'Meldunki kierowców',
+                  count: driverNotes.length,
+                  desc: 'Wszystkie zgłoszenia kierowców (WZ i DIRECT_KSEF)',
+                },
+                {
+                  key: 'ingest_history' as const,
+                  label: 'Historia wgranych plików',
+                  count: ingestHistory.length,
+                  desc: 'Lista przetworzonych plików (resetuje wykrywanie duplikatów przy ponownym wgrywaniu)',
+                },
+                {
+                  key: 'recovery_queue' as const,
+                  label: 'Kolejka „Sprawdź” (wyjątki i odrzucone skany)',
+                  count: recoveryPendingCount,
+                  desc: 'Wszystkie wpisy w kolejce weryfikacji (oczekujące, zatwierdzone i odrzucone)',
+                },
+                {
+                  key: 'e2e_sites' as const,
+                  label: 'Testowe budowy i zamówienia E2E ([TEST] Alfa / Beta)',
+                  count: null,
+                  desc: 'Usuwa wyłącznie rekordy z flagą testową E2E (nie rusza prawdziwych budów)',
+                },
+                {
+                  key: 'site_expenses' as const,
+                  label: 'Paragony i Naprawy (opcjonalnie)',
+                  count: siteExpenses.length,
+                  desc: 'Wpisy z zakładki Paragony i Naprawy — domyślnie odznaczone',
+                },
+              ].map(item => (
+                <label
+                  key={item.key}
+                  className={`flex items-start gap-3 p-2.5 rounded-xl border cursor-pointer transition ${
+                    cleanupScopes[item.key]
+                      ? 'bg-rose-50/60 border-rose-200'
+                      : 'bg-slate-50/60 border-slate-200 hover:bg-slate-50'
+                  }`}
+                >
+                  <input
+                    type="checkbox"
+                    checked={cleanupScopes[item.key]}
+                    disabled={isCleaningUp}
+                    onChange={e =>
+                      setCleanupScopes(prev => ({
+                        ...prev,
+                        [item.key]: e.target.checked,
+                      }))
+                    }
+                    className="mt-0.5 rounded border-slate-300 text-rose-600 focus:ring-rose-500"
+                  />
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900">{item.label}</span>
+                      {item.count !== null && (
+                        <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 font-mono text-[10px] font-bold text-slate-600">
+                          {item.count}
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] text-slate-500 mt-0.5">{item.desc}</p>
+                  </div>
+                </label>
+              ))}
+            </div>
+
+            {cleanupNotice && (
+              <div className="rounded-xl bg-emerald-50 border border-emerald-200 px-3.5 py-2.5 text-xs font-semibold text-emerald-800">
+                ✓ {cleanupNotice}
+              </div>
+            )}
+
+            <div className="flex items-center justify-between gap-2 pt-2 border-t border-slate-100">
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isCleaningUp}
+                  onClick={() =>
+                    setCleanupScopes({
+                      deliveries: true,
+                      invoices: true,
+                      driver_notes: true,
+                      ingest_history: true,
+                      recovery_queue: true,
+                      site_expenses: true,
+                      e2e_sites: true,
+                    })
+                  }
+                  className="text-[11px] font-bold text-slate-600 hover:text-slate-900 underline cursor-pointer"
+                >
+                  Zaznacz wszystko
+                </button>
+                <span className="text-slate-300">·</span>
+                <button
+                  type="button"
+                  disabled={isCleaningUp}
+                  onClick={() =>
+                    setCleanupScopes({
+                      deliveries: false,
+                      invoices: false,
+                      driver_notes: false,
+                      ingest_history: false,
+                      recovery_queue: false,
+                      site_expenses: false,
+                      e2e_sites: false,
+                    })
+                  }
+                  className="text-[11px] font-bold text-slate-500 hover:text-slate-800 underline cursor-pointer"
+                >
+                  Odznacz
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isCleaningUp}
+                  onClick={() => setIsCleanupModalOpen(false)}
+                  className="px-4 py-2 rounded-xl text-xs font-bold border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 cursor-pointer transition"
+                >
+                  Zamknij
+                </button>
+                <button
+                  type="button"
+                  disabled={
+                    isCleaningUp ||
+                    !Object.values(cleanupScopes).some(Boolean)
+                  }
+                  onClick={async () => {
+                    const selected = (
+                      Object.entries(cleanupScopes) as Array<[keyof typeof cleanupScopes, boolean]>
+                    )
+                      .filter(([, checked]) => checked)
+                      .map(([key]) => key);
+                    if (selected.length === 0) return;
+
+                    setIsCleaningUp(true);
+                    setCleanupNotice(null);
+                    try {
+                      const res = await fetch('/api/biuro/cleanup', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({ scopes: selected }),
+                      });
+                      const json = (await res.json()) as {
+                        success?: boolean;
+                        totalDeleted?: number;
+                        error?: string;
+                      };
+                      if (!res.ok || !json.success) {
+                        throw new Error(json.error || 'Nie udało się wyczyścić danych.');
+                      }
+                      setBatchQueue([]);
+                      setCurrentPayload(null);
+                      setCurrentReconciled(null);
+                      setCurrentInvoiceReconciliation(null);
+                      setCleanupNotice(
+                        `Wyczyszczono ${json.totalDeleted ?? 0} rekordów. Panel został odświeżony.`
+                      );
+                      await loadAppData();
+                    } catch (err: unknown) {
+                      alert(
+                        err instanceof Error
+                          ? err.message
+                          : 'Błąd podczas czyszczenia danych Biura.'
+                      );
+                    } finally {
+                      setIsCleaningUp(false);
+                    }
+                  }}
+                  className="px-4 py-2 rounded-xl text-xs font-black bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white shadow-sm cursor-pointer transition"
+                >
+                  {isCleaningUp ? '⏳ Czyszczenie...' : '🧹 Wyczyść zaznaczone'}
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
       )}
 
       {/* ── MODAL POTWIERDZENIA WEJŚCIA DO KOSZTOWNYCH TESTÓW AI ── */}
