@@ -2,6 +2,7 @@
 
 import React, { useState, useEffect } from "react";
 import { useAuth } from "@/lib/auth/AuthContext";
+import { hasPermission, PermissionKey } from "@/lib/auth/permissions";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import PlacVoiceHub from "@/components/plac/PlacVoiceHub";
@@ -57,7 +58,26 @@ export default function PlacPage() {
   };
 
   const userName = user?.firstName || "Pracowniku";
-  const userRole = (user as { role?: string } | null)?.role ?? "Pracownik placu";
+  const userRole = (user as { role?: string } | null)?.role ?? user?.roleName ?? "Pracownik placu";
+
+  const canAccess = (perm: PermissionKey) =>
+    hasPermission(perm, user?.rolePermissions, user?.permissionOverrides);
+
+  const showMeldunek = canAccess("placMeldunek");
+  const showResztki = canAccess("placResztki");
+  const showZamowienia = canAccess("placZamowienia");
+  const showProtokol = canAccess("placProtokol");
+  const showZwrotBezProtokolu = canAccess("placZwrotBezProtokolu");
+  const showInwentaryzacja = canAccess("placInwentaryzacja");
+  const showTarnow = canAccess("placTarnow");
+  const hasAnyTile =
+    showMeldunek ||
+    showResztki ||
+    showZamowienia ||
+    showProtokol ||
+    showZwrotBezProtokolu ||
+    showInwentaryzacja ||
+    showTarnow;
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 flex flex-col font-sans select-none pb-12">
@@ -118,9 +138,20 @@ export default function PlacPage() {
           userEmail={user?.email || ""}
         />
 
-        {/* 4 Duże Kafelki Menu */}
+        {/* Kafelki Menu — filtrowane według szczegółowych uprawnień /plac */}
         <div className="grid grid-cols-1 gap-3.5 sm:grid-cols-2">
+          {!hasAnyTile && (
+            <div className="sm:col-span-2 rounded-3xl border border-slate-800 bg-slate-900/80 p-6 text-center space-y-2">
+              <div className="text-3xl" aria-hidden="true">🔒</div>
+              <h3 className="text-sm font-bold text-slate-200">Brak aktywnych modułów Placu</h3>
+              <p className="text-xs text-slate-400">
+                Poproś administratora o włączenie odpowiednich modułów (/plac) w panelu Pracownicy i Uprawnienia.
+              </p>
+            </div>
+          )}
+
           {/* Kafelek 0: Meldunek Zakupu Kierowcy */}
+          {showMeldunek && (
           <Link
             href="/plac/meldunek"
             className="sm:col-span-2 group relative block rounded-3xl border border-emerald-500/50 bg-gradient-to-br from-emerald-500/20 via-slate-900 to-slate-950 p-5 shadow-lg hover:border-emerald-400 active:scale-[0.98] transition flex flex-col justify-between"
@@ -138,8 +169,10 @@ export default function PlacPage() {
               <span>Zgłoś zakup →</span>
             </div>
           </Link>
+          )}
 
           {/* Kafelek 1: Resztki i Odpady */}
+          {showResztki && (
           <Link
             href="/plac/resztki"
             className="group relative block rounded-3xl border border-amber-500/40 bg-gradient-to-br from-amber-500/15 via-slate-900 to-slate-950 p-5 min-h-[170px] shadow-lg hover:border-amber-400 active:scale-[0.98] transition flex flex-col justify-between"
@@ -158,8 +191,10 @@ export default function PlacPage() {
               <span>→</span>
             </div>
           </Link>
+          )}
 
           {/* Kafelek 2: Zamówienia Dzisiejsze */}
+          {showZamowienia && (
           <Link
             href="/plac/zamowienia"
             className="group relative block rounded-3xl border border-blue-500/40 bg-gradient-to-br from-blue-500/15 via-slate-900 to-slate-950 p-5 min-h-[170px] shadow-lg hover:border-blue-400 active:scale-[0.98] transition flex flex-col justify-between"
@@ -178,8 +213,10 @@ export default function PlacPage() {
               <span>→</span>
             </div>
           </Link>
+          )}
 
           {/* Kafelek 3: Wypisz Protokół */}
+          {showProtokol && (
           <Link
             href="/plac/protokol"
             className="group relative block rounded-3xl border border-purple-500/40 bg-gradient-to-br from-purple-500/15 via-slate-900 to-slate-950 p-5 min-h-[170px] shadow-lg hover:border-purple-400 active:scale-[0.98] transition flex flex-col justify-between"
@@ -198,8 +235,10 @@ export default function PlacPage() {
               <span>→</span>
             </div>
           </Link>
+          )}
 
           {/* Kafelek: Zgłoś Zwrot Bez Protokołu (Głosowy Asystent AI) */}
+          {showZwrotBezProtokolu && (
           <Link
             href="/plac/zwrot-bez-protokolu"
             className="group relative block rounded-3xl border border-indigo-500/40 bg-gradient-to-br from-indigo-500/20 via-slate-900 to-slate-950 p-5 min-h-[170px] shadow-lg hover:border-indigo-400 active:scale-[0.98] transition flex flex-col justify-between"
@@ -223,8 +262,10 @@ export default function PlacPage() {
               <span>→</span>
             </div>
           </Link>
+          )}
 
           {/* Kafelek 4: Inwentaryzacja */}
+          {showInwentaryzacja && (
           <Link
             href="/plac/inwentaryzacja"
             className="group relative block rounded-3xl border border-emerald-500/40 bg-gradient-to-br from-emerald-500/15 via-slate-900 to-slate-950 p-5 min-h-[170px] shadow-lg hover:border-emerald-400 active:scale-[0.98] transition flex flex-col justify-between"
@@ -243,8 +284,10 @@ export default function PlacPage() {
               <span>→</span>
             </div>
           </Link>
+          )}
 
           {/* Kafelek 5: Archiwum Tarnów */}
+          {showTarnow && (
           <Link
             href="/plac/tarnow"
             className="group relative block rounded-3xl border border-rose-500/40 bg-gradient-to-br from-rose-500/15 via-slate-900 to-slate-950 p-5 min-h-[170px] shadow-lg hover:border-rose-400 active:scale-[0.98] transition flex flex-col justify-between"
@@ -263,6 +306,7 @@ export default function PlacPage() {
               <span>→</span>
             </div>
           </Link>
+          )}
         </div>
       </main>
 

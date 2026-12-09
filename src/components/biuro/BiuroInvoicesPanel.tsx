@@ -544,7 +544,16 @@ export default function BiuroInvoicesPanel({
 
                     <td className="p-3.5 text-[11px]">
                       {sub ? (
-                        <span className="text-indigo-700 font-semibold">Usługa podwykonawcy (bez WZ)</span>
+                        <div className="space-y-0.5">
+                          <span className="text-indigo-700 font-semibold">Usługa podwykonawcy (bez WZ)</span>
+                          {inv.manager_signature?.is_signed ? (
+                            <div className="text-emerald-700 font-semibold">
+                              ✓ Potwierdził kierownik{inv.manager_signature.signed_by ? ` (${inv.manager_signature.signed_by})` : ''}
+                            </div>
+                          ) : (
+                            <div className="text-rose-600 font-bold">❌ Czeka na podpis kierownika</div>
+                          )}
+                        </div>
                       ) : direct ? (
                         <div className="space-y-0.5">
                           {inv.matched_driver_note ? (
@@ -559,20 +568,47 @@ export default function BiuroInvoicesPanel({
                               ✓ Potwierdził kierownik{inv.manager_signature.signed_by ? ` (${inv.manager_signature.signed_by})` : ''}
                             </div>
                           ) : (
-                            <div className="text-amber-700">Czeka na kierownika budowy</div>
+                            <div className="text-rose-600 font-bold">❌ Czeka na podpis kierownika</div>
                           )}
                         </div>
                       ) : needsClass ? (
-                        <div className="text-rose-700 font-semibold">
-                          Do wyjaśnienia trybu (brak WZ i nagrania)
+                        <div className="space-y-0.5">
+                          <div className="text-rose-700 font-semibold">
+                            Do wyjaśnienia trybu (brak WZ i nagrania)
+                          </div>
+                          {inv.manager_signature?.is_signed ? (
+                            <div className="text-emerald-700 font-semibold">
+                              ✓ Potwierdził kierownik{inv.manager_signature.signed_by ? ` (${inv.manager_signature.signed_by})` : ''}
+                            </div>
+                          ) : (
+                            <div className="text-rose-600 font-bold">❌ Czeka na podpis kierownika</div>
+                          )}
                         </div>
                       ) : linkedWzs.length > 0 ? (
-                        <div className="font-mono text-slate-700">
-                          {linkedWzs.slice(0, 3).join(', ')}
-                          {linkedWzs.length > 3 ? ` (+${linkedWzs.length - 3})` : ''}
+                        <div className="space-y-0.5">
+                          <div className="font-mono text-slate-700">
+                            {linkedWzs.slice(0, 3).join(', ')}
+                            {linkedWzs.length > 3 ? ` (+${linkedWzs.length - 3})` : ''}
+                          </div>
+                          {inv.manager_signature?.is_signed ? (
+                            <div className="text-emerald-700 font-semibold">
+                              ✓ Potwierdził kierownik{inv.manager_signature.signed_by ? ` (${inv.manager_signature.signed_by})` : ''}
+                            </div>
+                          ) : (
+                            <div className="text-rose-600 font-bold">❌ Czeka na podpis kierownika</div>
+                          )}
                         </div>
                       ) : (
-                        <span className="text-amber-700 font-semibold">0 WZ w systemie · oczekuje na WZ</span>
+                        <div className="space-y-0.5">
+                          <span className="text-amber-700 font-semibold">0 WZ w systemie · oczekuje na WZ</span>
+                          {inv.manager_signature?.is_signed ? (
+                            <div className="text-emerald-700 font-semibold">
+                              ✓ Potwierdził kierownik{inv.manager_signature.signed_by ? ` (${inv.manager_signature.signed_by})` : ''}
+                            </div>
+                          ) : (
+                            <div className="text-rose-600 font-bold">❌ Czeka na podpis kierownika</div>
+                          )}
+                        </div>
                       )}
                     </td>
 

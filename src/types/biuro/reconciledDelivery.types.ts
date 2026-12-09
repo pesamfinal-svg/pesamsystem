@@ -98,6 +98,40 @@ export interface FinancialSummary {
   ksef_match_track?: 'TOR_RAW' | 'TOR_NORMALIZED' | 'NONE';
 }
 
+export interface BiuroVerificationInfo {
+  is_verified: boolean;
+  verified_at?: string;
+  verified_by?: string;
+  verified_by_uid?: string | null;
+}
+
+export interface ManagerSignatureInfo {
+  is_signed: boolean;
+  signed_at?: string;
+  signed_by?: string;
+  signed_by_uid?: string | null;
+}
+
+export interface ManagerDisputeMessage {
+  id: string;
+  author_uid?: string | null;
+  author_name: string;
+  author_role: 'MANAGER' | 'BIURO';
+  text: string;
+  created_at: string;
+}
+
+export interface ManagerDisputeInfo {
+  status: 'OPEN' | 'RESOLVED';
+  opened_at: string;
+  opened_by: string;
+  opened_by_uid?: string | null;
+  reason: string;
+  resolved_at?: string | null;
+  resolved_by?: string | null;
+  messages: ManagerDisputeMessage[];
+}
+
 export interface ReconciledDelivery {
   reconciliation_id: string; // np. "REC-20261124-WZT963-001"
   metadata: {
@@ -149,11 +183,9 @@ export interface ReconciledDelivery {
       doc_raw_hint?: string | null;
     } | null;
   };
-  manager_signature?: {
-    is_signed: boolean;
-    signed_at?: string;
-    signed_by?: string;
-  };
+  biuro_verified?: BiuroVerificationInfo;
+  manager_signature?: ManagerSignatureInfo;
+  manager_dispute?: ManagerDisputeInfo | null;
   driver_audit: DriverAuditInfo;
   items: ReconciledItem[];
   financial_summary: FinancialSummary;
@@ -312,9 +344,7 @@ export interface KSeFMatchResult {
   };
   billing_bucket?: 'WITH_WZ' | 'DIRECT_NO_WZ' | 'SUBCONTRACTOR' | 'NEEDS_CLASSIFICATION';
   has_vendor_wz_history?: boolean;
-  manager_signature?: {
-    is_signed: boolean;
-    signed_at?: string;
-    signed_by?: string;
-  };
+  biuro_verified?: BiuroVerificationInfo;
+  manager_signature?: ManagerSignatureInfo;
+  manager_dispute?: ManagerDisputeInfo | null;
 }

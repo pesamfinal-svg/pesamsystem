@@ -67,19 +67,17 @@ export default function BiuroInvoiceModal({
                   KSeF: {invoice.ksef_id}
                 </span>
               )}
-              {isDirectNoWzInvoice(invoice) && (
-                <span
-                  className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
-                    invoice.manager_signature?.is_signed
-                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                      : 'bg-amber-50 text-amber-800 border-amber-200'
-                  }`}
-                >
-                  {invoice.manager_signature?.is_signed
-                    ? `✓ Potwierdził kierownik${invoice.manager_signature.signed_by ? ` (${invoice.manager_signature.signed_by})` : ''}`
-                    : 'Czeka na kierownika budowy'}
-                </span>
-              )}
+              <span
+                className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold border ${
+                  invoice.manager_signature?.is_signed
+                    ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                    : 'bg-rose-50 text-rose-700 border-rose-200'
+                }`}
+              >
+                {invoice.manager_signature?.is_signed
+                  ? `✓ Potwierdził kierownik${invoice.manager_signature.signed_by ? ` (${invoice.manager_signature.signed_by})` : ''}`
+                  : '❌ Czeka na podpis kierownika'}
+              </span>
             </div>
             <div className="text-xs text-slate-600 flex flex-wrap items-center gap-3">
               <span className="font-semibold text-slate-900">

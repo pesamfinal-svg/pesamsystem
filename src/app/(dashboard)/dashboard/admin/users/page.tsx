@@ -29,6 +29,7 @@ interface UserDoc {
     email: string;
     roleId: string;
     assignedSites: string[];
+    managedSiteIds?: string[];
     permissionOverrides: Record<string, boolean>;
 }
 
@@ -48,6 +49,7 @@ export default function UsersManagementPage() {
 
     // Wyszukiwarka budów do przypisania
     const [siteSearch, setSiteSearch] = useState("");
+    const [managedSiteSearch, setManagedSiteSearch] = useState("");
 
     const [formData, setFormData] = useState({
         firstName: "",
@@ -56,6 +58,7 @@ export default function UsersManagementPage() {
         password: "",
         roleId: "",
         assignedSites: [] as string[],
+        managedSiteIds: [] as string[],
         permissionOverrides: {} as Record<string, boolean>
     });
 
@@ -99,6 +102,7 @@ export default function UsersManagementPage() {
     // Otwieranie formularza
     const openModal = (u?: UserDoc) => {
         setSiteSearch("");
+        setManagedSiteSearch("");
         if (u) {
             setEditingUser(u);
             setFormData({
@@ -108,12 +112,13 @@ export default function UsersManagementPage() {
                 password: "",
                 roleId: u.roleId || "",
                 assignedSites: u.assignedSites || [],
+                managedSiteIds: Array.isArray(u.managedSiteIds) ? u.managedSiteIds : [],
                 permissionOverrides: u.permissionOverrides || {}
             });
         } else {
             setEditingUser(null);
             setFormData({
-                firstName: "", lastName: "", email: "", password: "", roleId: "", assignedSites: [], permissionOverrides: {}
+                firstName: "", lastName: "", email: "", password: "", roleId: "", assignedSites: [], managedSiteIds: [], permissionOverrides: {}
             });
         }
         setIsModalOpen(true);
@@ -177,6 +182,16 @@ export default function UsersManagementPage() {
         });
     };
 
+    const handleManagedSiteToggle = (siteId: string) => {
+        setFormData(prev => {
+            const exists = prev.managedSiteIds.includes(siteId);
+            const next = exists
+                ? prev.managedSiteIds.filter(id => id !== siteId)
+                : [...prev.managedSiteIds, siteId];
+            return { ...prev, managedSiteIds: next };
+        });
+    };
+
     // Usunięcie użytkownika z bazy danych
     const handleDeleteUser = async (uid: string, fullName: string) => {
         const confirmDelete = window.confirm(
@@ -209,6 +224,7 @@ export default function UsersManagementPage() {
                     lastName: formData.lastName,
                     roleId: formData.roleId,
                     assignedSites: formData.assignedSites,
+                    managedSiteIds: formData.managedSiteIds,
                     permissionOverrides: formData.permissionOverrides
                 });
                 alert("Zaktualizowano profil!");
@@ -233,6 +249,7 @@ export default function UsersManagementPage() {
                     email: formData.email,
                     roleId: formData.roleId,
                     assignedSites: formData.assignedSites,
+                    managedSiteIds: formData.managedSiteIds,
                     permissionOverrides: formData.permissionOverrides,
                     isActive: true,
                     requiresPasswordChange: true, // <-- DODANA FLAGA
@@ -255,6 +272,10 @@ export default function UsersManagementPage() {
     const availableSitesToSelect = sites.filter(s =>
         !formData.assignedSites.includes(s.id) &&
         (s.name.toLowerCase().includes(siteSearch.toLowerCase()) || s.id.toLowerCase().includes(siteSearch.toLowerCase()))
+    );
+    const availableManagedSitesToSelect = sites.filter(s =>
+        !formData.managedSiteIds.includes(s.id) &&
+        (s.name.toLowerCase().includes(managedSiteSearch.toLowerCase()) || s.id.toLowerCase().includes(managedSiteSearch.toLowerCase()))
     );
 
     return (
@@ -303,8 +324,15 @@ export default function UsersManagementPage() {
                                         <td className="p-4 font-medium text-slate-800">{u.firstName} {u.lastName}</td>
                                         <td className="p-4 text-slate-500">{u.email}</td>
                                         <td className="p-4 text-blue-700 font-medium">{roleName}</td>
-                                        <td className="p-4 text-slate-700 text-sm max-w-xs truncate" title={typeof sitesListText === 'string' ? sitesListText : ""}>
-                                            {sitesListText}
+                                        <td className="p-4 text-slate-700 text-sm max-w-xs">
+                                            <div className="truncate" title={typeof sitesListText === 'string' ? sitesListText : ""}>
+                                                {sitesListText}
+                                            </div>
+                                            {u.managedSiteIds && u.managedSiteIds.length > 0 && (
+                                                <div className="text-[11px] text-emerald-700 font-semibold mt-0.5 truncate" title={u.managedSiteIds.map(id => sites.find(s => s.id === id)?.name || id).join(", ")}>
+                                                    ✍️ Zarządza: {u.managedSiteIds.map(id => sites.find(s => s.id === id)?.name || id).join(", ")}
+                                                </div>
+                                            )}
                                         </td>
                                         <td className="p-4 text-center">
                                             {exceptionsCount > 0 ? (
@@ -441,6 +469,66 @@ export default function UsersManagementPage() {
                                                 </div>
                                             </div>
                                         )}
+                                    </div>
+
+                                    {/* SEKCJA: Faktycznie zarządza budowami (podpisy i dokumenty) */}
+                                    <div className="mt-6">
+                                        <label className="block text-sm font-semibold text-emerald-900 mb-1 border-b border-emerald-200 pb-1">
+                                            ✍️ Faktycznie zarządza budowami (podpisy i dokumenty)
+                                        </label>
+                                        <p className="text-[11px] text-slate-500 mb-3">
+                                            Ścisła lista budów do Centrum Akceptacji. Jedna budowa może mieć 1–3 przypisanych kierowników — po podpisaniu przez jednego dokument znika z kolejki pozostałych.
+                                        </p>
+
+                                        <div className="bg-emerald-50/50 border border-emerald-200 p-4 rounded-lg space-y-3">
+                                            <div className="flex flex-wrap gap-2">
+                                                {formData.managedSiteIds.length === 0 ? (
+                                                    <span className="text-sm text-slate-500 italic">Brak przypisanych budów do podpisywania dokumentów.</span>
+                                                ) : (
+                                                    formData.managedSiteIds.map(siteId => {
+                                                        const s = sites.find(x => x.id === siteId);
+                                                        return (
+                                                            <span key={siteId} className="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-semibold bg-emerald-100 text-emerald-900 border border-emerald-300">
+                                                                {s ? s.name : siteId}
+                                                                <button
+                                                                    type="button"
+                                                                    onClick={() => handleManagedSiteToggle(siteId)}
+                                                                    className="text-emerald-600 hover:text-red-600 focus:outline-none"
+                                                                >
+                                                                    <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M6 18L18 6M6 6l12 12"></path></svg>
+                                                                </button>
+                                                            </span>
+                                                        );
+                                                    })
+                                                )}
+                                            </div>
+
+                                            <div className="pt-2">
+                                                <input
+                                                    type="text"
+                                                    placeholder="Wyszukaj i dodaj budowę do podpisywania..."
+                                                    value={managedSiteSearch}
+                                                    onChange={(e) => setManagedSiteSearch(e.target.value)}
+                                                    className="w-full text-sm p-2.5 border border-emerald-300 rounded-md focus:ring-2 focus:ring-emerald-500 outline-none mb-2 bg-white"
+                                                />
+                                                <div className="max-h-[140px] overflow-y-auto border border-emerald-200 rounded-md bg-white shadow-inner">
+                                                    {availableManagedSitesToSelect.length === 0 ? (
+                                                        <div className="p-3 text-xs text-slate-500 text-center">Brak wyników.</div>
+                                                    ) : (
+                                                        availableManagedSitesToSelect.map(site => (
+                                                            <div
+                                                                key={site.id}
+                                                                onClick={() => { handleManagedSiteToggle(site.id); setManagedSiteSearch(""); }}
+                                                                className="p-2.5 text-sm text-slate-700 hover:bg-emerald-50 cursor-pointer border-b border-slate-50 last:border-0 flex justify-between items-center transition"
+                                                            >
+                                                                <span className="font-medium">{site.name}</span>
+                                                                <span className="text-emerald-700 font-bold bg-emerald-100 px-2 rounded hover:bg-emerald-200">+ Dodaj</span>
+                                                            </div>
+                                                        ))
+                                                    )}
+                                                </div>
+                                            </div>
+                                        </div>
                                     </div>
                                 </div>
 

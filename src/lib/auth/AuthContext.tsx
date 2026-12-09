@@ -28,6 +28,7 @@ export interface PesamUser {
     rolePermissions: Record<string, boolean>; // Dane z kolekcji 'roles'
     permissionOverrides: Record<string, boolean>; // Dane z dokumentu użytkownika
     assignedSites?: string[];
+    managedSiteIds?: string[];
 }
 
 interface AuthContextType {
@@ -75,6 +76,20 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                                 if ((rawPerms.manageRoles || fetchedRoleName.toLowerCase().includes('admin') || userData.roleId === 'admin') && rawPerms.useChatAI === undefined) {
                                     rawPerms.useChatAI = true;
                                 }
+                                if (rawPerms.manageRoles || fetchedRoleName.toLowerCase().includes('admin') || userData.roleId === 'admin') {
+                                    const placKeys = [
+                                        'placMeldunek',
+                                        'placZamowienia',
+                                        'placProtokol',
+                                        'placZwrotBezProtokolu',
+                                        'placResztki',
+                                        'placInwentaryzacja',
+                                        'placTarnow',
+                                    ];
+                                    for (const k of placKeys) {
+                                        if (rawPerms[k] === undefined) rawPerms[k] = true;
+                                    }
+                                }
                                 fetchedRolePermissions = rawPerms;
                             }
                         }
@@ -86,6 +101,7 @@ export function AuthProvider({ children }: { children: ReactNode }) {
                             roleName: fetchedRoleName,
                             rolePermissions: fetchedRolePermissions,
                             permissionOverrides: userData.permissionOverrides || {},
+                            managedSiteIds: Array.isArray(userData.managedSiteIds) ? userData.managedSiteIds : [],
                             ...userData
                         } as PesamUser);
                     } else {

@@ -17,14 +17,47 @@ type MenuItem = {
 };
 
 export default function DashboardLayout({ children }: { children: React.ReactNode }) {
-    const { user, loading, signOut } = useAuth();
+    const { user, firebaseUser, loading, signOut } = useAuth();
     const router = useRouter();
     const pathname = usePathname();
     const [isChatOpen, setIsChatOpen] = useState(false);
+    const [acceptanceBadgeCount, setAcceptanceBadgeCount] = useState<number>(0);
 
     useEffect(() => {
         if (!loading && !user) router.push("/login");
     }, [user, loading, router]);
+
+    useEffect(() => {
+        if (!firebaseUser) return;
+        let cancelled = false;
+
+        const loadCount = async () => {
+            try {
+                const token = await firebaseUser.getIdToken();
+                const res = await fetch("/api/biuro/acceptances?countOnly=1", {
+                    headers: { Authorization: `Bearer ${token}` },
+                    cache: "no-store",
+                });
+                if (!res.ok) return;
+                const json = (await res.json()) as { success?: boolean; badgeCount?: number };
+                if (!cancelled && json.success && typeof json.badgeCount === "number") {
+                    setAcceptanceBadgeCount(json.badgeCount);
+                }
+            } catch {
+                // cichy fallback licznika
+            }
+        };
+
+        void loadCount();
+        const handleRefresh = () => {
+            void loadCount();
+        };
+        window.addEventListener("pesam-acceptances-updated", handleRefresh);
+        return () => {
+            cancelled = true;
+            window.removeEventListener("pesam-acceptances-updated", handleRefresh);
+        };
+    }, [firebaseUser, pathname]);
 
     if (loading || !user) return <div className="p-10 text-center">Ładowanie systemu...</div>;
 
@@ -160,9 +193,26 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
             </aside>
 
             <div className="flex-1 flex flex-col overflow-hidden">
-                <header className="h-16 bg-white border-b border-slate-200 flex items-center justify-between px-6">
-                    <h2 className="font-semibold text-slate-700">System Magazynowy</h2>
+                <header className="h-16 bg-white border-b border-slate-200 flex items-center justify-between px-6 gap-4">
                     <div className="flex items-center gap-4">
+                        <h2 className="font-semibold text-slate-700">System Magazynowy</h2>
+                    </div>
+                    <div className="flex items-center gap-3">
+                        <Link
+                            href="/dashboard/akceptacje"
+                            className={`flex items-center gap-2 px-3.5 py-1.5 rounded-lg text-xs font-bold transition shadow-sm border ${
+                                pathname === "/dashboard/akceptacje"
+                                    ? "bg-blue-600 text-white border-blue-600"
+                                    : "bg-white hover:bg-slate-50 text-slate-800 border-slate-200"
+                            }`}
+                        >
+                            <span>📬 Centrum Akceptacji</span>
+                            {acceptanceBadgeCount > 0 && (
+                                <span className="inline-flex items-center justify-center min-w-[20px] h-5 px-1.5 rounded-full bg-rose-600 text-white text-[11px] font-black leading-none">
+                                    ({acceptanceBadgeCount})
+                                </span>
+                            )}
+                        </Link>
                         {hasPermission('useChatAI' as PermissionKey, user.rolePermissions, user.permissionOverrides) && (
                             <button
                                 onClick={() => setIsChatOpen(true)}

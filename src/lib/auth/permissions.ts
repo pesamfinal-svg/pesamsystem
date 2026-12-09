@@ -61,6 +61,15 @@ export const ALL_PERMISSIONS = {
     // --- ARCHIWUM TARNÓW ---
     tarnowArchive: "Tarnów: Archiwum dokumentów (Nagrywanie + generowanie DOCX)",
     tarnowDokumenty: "Tarnów: Dokumenty archiwalne (przeglądanie i zarządzanie)",
+
+    // --- APKA KIEROWCY / PLAC (/plac) ---
+    placMeldunek: "Plac: Meldunki WZ / zakupy KSeF / paragony (/plac/meldunek)",
+    placZamowienia: "Plac: Zamówienia do realizacji (/plac/zamowienia)",
+    placProtokol: "Plac: Protokoły wydania/zwrotu (/plac/protokol)",
+    placZwrotBezProtokolu: "Plac: Zwroty bez protokołu (/plac/zwrot-bez-protokolu)",
+    placResztki: "Plac: Resztki i odpady (/plac/resztki)",
+    placInwentaryzacja: "Plac: Inwentaryzacja (/plac/inwentaryzacja)",
+    placTarnow: "Plac: Archiwum Tarnów (/plac/tarnow)",
 };
 
 export type PermissionKey = keyof typeof ALL_PERMISSIONS;

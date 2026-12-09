@@ -1791,9 +1791,11 @@ export default function BiuroPage() {
                             </div>
                             <div className="text-[11px]">
                               {isSigned ? (
-                                <span className="text-emerald-700 font-semibold">✓ Potwierdził kierownik</span>
+                                <span className="text-emerald-700 font-semibold">
+                                  ✓ Potwierdził kierownik{del.manager_signature?.signed_by ? ` (${del.manager_signature.signed_by})` : ''}
+                                </span>
                               ) : (
-                                <span className="text-slate-400">Czeka na kierownika budowy</span>
+                                <span className="text-rose-600 font-bold">❌ Czeka na podpis kierownika</span>
                               )}
                             </div>
                             {(() => {

@@ -242,7 +242,7 @@ export default function BiuroWzModal({
                 </div>
               ) : (
                 <div className="space-y-2">
-                  <div className="text-xs font-semibold text-amber-700">Czeka na kierownika budowy</div>
+                  <div className="text-xs font-bold text-rose-600">❌ Czeka na podpis kierownika</div>
                   <button
                     type="button"
                     onClick={() => onApproveQuick(delivery.reconciliation_id)}

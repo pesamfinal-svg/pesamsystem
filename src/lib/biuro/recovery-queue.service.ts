@@ -600,6 +600,12 @@ export async function approveRecoveryItem(params: {
                     linked_doc_no: normalizedDraft.document_number,
                     vendor_name: normalizedDraft.vendor_name,
                     vendor_nip: normalizedDraft.vendor_nip,
+                    biuro_verified: {
+                        is_verified: true,
+                        verified_at: new Date().toISOString(),
+                        verified_by: params.approvedByName || 'Biuro',
+                        verified_by_uid: params.approvedByUid || null,
+                    },
                     ...(item.source_file
                     ? {
                         source_file: {
@@ -639,6 +645,20 @@ export async function approveRecoveryItem(params: {
                 reportedByUid: item.submitted_by_uid || 'DRIVER_APP',
                 reportedByName: item.submitted_by_name || 'Kierowca',
             });
+            await adminDb.collection('site_expenses').doc(targetId).set(
+                {
+                    biuro_verified: {
+                        is_verified: true,
+                        verified_at: new Date().toISOString(),
+                        verified_by: params.approvedByName || 'Biuro',
+                        verified_by_uid: params.approvedByUid || null,
+                    },
+                    manager_signature: {
+                        is_signed: false,
+                    },
+                },
+                { merge: true }
+            );
         }
     } else if (normalizedDraft.doc_kind === 'WZ') {
         targetCollection = 'reconciled_deliveries';
@@ -690,10 +710,11 @@ export async function approveRecoveryItem(params: {
                 metadata: {
                     status: 'MANUALLY_APPROVED',
                 },
-                manager_signature: {
-                    is_signed: true,
-                    signed_at: new Date().toISOString(),
-                    signed_by: params.approvedByName || 'Biuro',
+                biuro_verified: {
+                    is_verified: true,
+                    verified_at: new Date().toISOString(),
+                    verified_by: params.approvedByName || 'Biuro',
+                    verified_by_uid: params.approvedByUid || null,
                 },
             },
             { merge: true }
@@ -754,10 +775,14 @@ export async function approveRecoveryItem(params: {
                         },
                     }
                     : {}),
+                biuro_verified: {
+                    is_verified: true,
+                    verified_at: new Date().toISOString(),
+                    verified_by: params.approvedByName || 'Biuro',
+                    verified_by_uid: params.approvedByUid || null,
+                },
                 manager_signature: {
-                    is_signed: true,
-                    signed_at: new Date().toISOString(),
-                    signed_by: params.approvedByName || 'Biuro',
+                    is_signed: false,
                 },
             };
 
@@ -835,10 +860,14 @@ export async function approveRecoveryItem(params: {
                         new Date(Date.now() + 90 * 24 * 60 * 60 * 1000).toISOString(),
                 };
             }
+            reconciled.biuro_verified = {
+                is_verified: true,
+                verified_at: new Date().toISOString(),
+                verified_by: params.approvedByName || 'Biuro',
+                verified_by_uid: params.approvedByUid || null,
+            };
             reconciled.manager_signature = {
-                is_signed: true,
-                signed_at: new Date().toISOString(),
-                signed_by: params.approvedByName || 'Biuro',
+                is_signed: false,
             };
 
             await invRef.set({ ...reconciled, updated_at: new Date().toISOString() });

@@ -395,17 +395,24 @@ export default function BiuroSitesTreePanel({
                               </span>
                             </div>
                             <div
-                              className={`text-[11px] font-semibold mt-0.5 ${
+                              className={`text-[11px] font-semibold mt-0.5 flex flex-wrap items-center gap-2 ${
                                 inv.overall_status === 'MISSING_WZ_ITEMS' ? 'text-amber-700' : 'text-emerald-700'
                               }`}
                             >
-                              {inv.overall_status === 'MISSING_WZ_ITEMS'
-                                ? '0 WZ w systemie · oczekuje na WZ'
-                                : `Pokryto z ${linkedWzs.length} dokumentów WZ · ${
-                                    inv.overall_status === 'FULLY_MATCHED'
-                                      ? '100% zgodności ilościowej i cenowej'
-                                      : inv.overall_status
-                                  }`}
+                              <span>
+                                {inv.overall_status === 'MISSING_WZ_ITEMS'
+                                  ? '0 WZ w systemie · oczekuje na WZ'
+                                  : `Pokryto z ${linkedWzs.length} dokumentów WZ · ${
+                                      inv.overall_status === 'FULLY_MATCHED'
+                                        ? '100% zgodności ilościowej i cenowej'
+                                        : inv.overall_status
+                                    }`}
+                              </span>
+                              <span className={inv.manager_signature?.is_signed ? 'text-emerald-700 font-semibold' : 'text-rose-600 font-bold'}>
+                                · {inv.manager_signature?.is_signed
+                                  ? `✓ Potwierdził kierownik${inv.manager_signature.signed_by ? ` (${inv.manager_signature.signed_by})` : ''}`
+                                  : '❌ Czeka na podpis kierownika'}
+                              </span>
                             </div>
                           </div>
                         </div>
@@ -444,9 +451,13 @@ export default function BiuroSitesTreePanel({
                                   <span className="font-mono text-[11px] text-slate-500">
                                     {del.metadata.document_date || (del.metadata.created_at || '').slice(0, 10)} · {del.items?.length || 0} poz.
                                   </span>
-                                  {del.manager_signature?.is_signed && (
+                                  {del.manager_signature?.is_signed ? (
                                     <span className="text-[11px] font-semibold text-emerald-700">
-                                      ✓ Potwierdził kierownik
+                                      ✓ Potwierdził kierownik{del.manager_signature.signed_by ? ` (${del.manager_signature.signed_by})` : ''}
+                                    </span>
+                                  ) : (
+                                    <span className="text-[11px] font-bold text-rose-600">
+                                      ❌ Czeka na podpis kierownika
                                     </span>
                                   )}
                                   {(del.parties?.site_resolution_source === 'DRIVER_VOICE_ANCHOR' ||
@@ -524,11 +535,11 @@ export default function BiuroSitesTreePanel({
                             ? 'Usługa podwykonawcy — oczekuje na zatwierdzenie'
                             : 'Zatwierdzona do kosztów budowy'}
                         </span>
-                        {!isSubcontractorInvoice(inv) && (
-                          <span className={inv.manager_signature?.is_signed ? 'text-emerald-700' : 'text-amber-700'}>
-                            · {inv.manager_signature?.is_signed ? '✓ Potwierdził kierownik' : 'Czeka na kierownika budowy'}
-                          </span>
-                        )}
+                        <span className={inv.manager_signature?.is_signed ? 'text-emerald-700 font-semibold' : 'text-rose-600 font-bold'}>
+                          · {inv.manager_signature?.is_signed
+                            ? `✓ Potwierdził kierownik${inv.manager_signature.signed_by ? ` (${inv.manager_signature.signed_by})` : ''}`
+                            : '❌ Czeka na podpis kierownika'}
+                        </span>
                       </div>
                     </div>
                     <div className="flex items-center gap-3">
@@ -624,6 +635,15 @@ export default function BiuroSitesTreePanel({
                         <span className="font-mono text-[11px] text-slate-400">
                           {del.metadata.document_date || (del.metadata.created_at || '').slice(0, 10)} · {del.items?.length || 0} poz.
                         </span>
+                        {del.manager_signature?.is_signed ? (
+                          <span className="text-[11px] font-semibold text-emerald-700">
+                            ✓ Potwierdził kierownik{del.manager_signature.signed_by ? ` (${del.manager_signature.signed_by})` : ''}
+                          </span>
+                        ) : (
+                          <span className="text-[11px] font-bold text-rose-600">
+                            ❌ Czeka na podpis kierownika
+                          </span>
+                        )}
                       </div>
                       <div className="text-[11px] text-slate-500 truncate mt-0.5">
                         {(del.items || []).map((i) => i.raw.name).join(', ')}

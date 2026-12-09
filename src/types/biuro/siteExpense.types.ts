@@ -56,6 +56,35 @@ export interface SiteExpenseRecord {
   rejectedAt?: string;
   rejectedReason?: string | null;
   isManual?: boolean;
+  biuro_verified?: {
+    is_verified: boolean;
+    verified_at?: string;
+    verified_by?: string;
+    verified_by_uid?: string | null;
+  };
+  manager_signature?: {
+    is_signed: boolean;
+    signed_at?: string;
+    signed_by?: string;
+    signed_by_uid?: string | null;
+  };
+  manager_dispute?: {
+    status: 'OPEN' | 'RESOLVED';
+    opened_at: string;
+    opened_by: string;
+    opened_by_uid?: string | null;
+    reason: string;
+    resolved_at?: string | null;
+    resolved_by?: string | null;
+    messages: Array<{
+      id: string;
+      author_uid?: string | null;
+      author_name: string;
+      author_role: 'MANAGER' | 'BIURO';
+      text: string;
+      created_at: string;
+    }>;
+  } | null;
 }
 
 export function isSiteExpenseApprovedForCost(exp: Pick<SiteExpenseRecord, 'approval_status'>): boolean {
