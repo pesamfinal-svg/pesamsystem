@@ -598,3 +598,74 @@ test('V2.7: Krytyk sumy dokumentu wyłapuje spójny wewnętrznie błąd poz. 15 
   assert.equal(minorTypoAudit.deltaPln, -0.03);
   assert.equal(minorTypoAudit.suspectLps.length > 0, true);
 });
+
+test('V2.8: CMB (REQUIRE_WZ_REF) + brak WZ w bazie, ale jest CMR/potwierdzenie 30 palet pustaków z rabatem -> nie blokuje, kieruje na 1-klik Moniki', () => {
+  const cmbNip = '8721112233';
+  const cmrNode = makeGraphNode({
+    nodeId: 'GN_DEL_CMR_PUSTAKI',
+    group: 'WZ_DELIVERY',
+    docNo: 'CMR/88/2026',
+    nip: cmbNip,
+    siteId: 'site_tuchow',
+    siteName: 'Tuchów',
+    items: [
+      makeGraphItem({
+        lp: 1,
+        name: 'Potwierdzenie odbioru: 30 palet pustaków ceramicznych Porotherm',
+        qty: 30,
+        unit: 'pal',
+        price: 500.0,
+      }),
+    ],
+  });
+  cmrNode.accounting_classification.raw_document_title = 'List przewozowy CMR / Potwierdzenie odbioru';
+
+  const cmbInvoice = makeGraphNode({
+    nodeId: 'GN_INV_CMB_999',
+    group: 'FINAL_INVOICE_FOR_WZ',
+    docNo: 'FV/CMB/999/2026',
+    nip: cmbNip,
+    siteId: 'site_tuchow',
+    siteName: 'Tuchów',
+    items: [
+      makeGraphItem({
+        lp: 1,
+        name: 'Pustak ceramiczny Porotherm 25 P+W (paleta)',
+        qty: 30,
+        unit: 'pal',
+        price: 450.0, // -10% rabat na FV względem CMR
+      }),
+    ],
+  });
+  cmbInvoice.parties_and_site_context.referenced_wz_numbers = ['WZT/999/12/2026'];
+
+  const verdict = validateSettlementProposalDeterministic({
+    invoiceNode: cmbInvoice,
+    targetNodes: [cmrNode],
+    vendorRule: {
+      vendor_name_pattern: 'CMB',
+      vendor_nip: cmbNip,
+      rule_text_pl: 'Rozliczenie po numerach WZ z faktury',
+      wz_mode: 'REQUIRE_WZ_REF',
+      split_by_site: true,
+      is_active: true,
+    },
+    proposedLinks: [
+      {
+        invoice_item_lp: 1,
+        target_node_id: cmrNode.node_id,
+        target_item_lp: 1,
+        allocated_qty: 30,
+        allocated_net: 13500.0,
+        track: 'RAW',
+        match_reason: 'WEB_VERIFIED_SEMANTIC',
+      },
+    ],
+  });
+
+  // Krytyk NIE blokuje tego dopasowania (approved: true), ale wymaga 1-kliku Moniki z jasną notatką o CMR!
+  assert.equal(verdict.approved, true);
+  assert.equal(verdict.hasPriceIncreaseBlock, false);
+  assert.equal(verdict.requiresMonikaOneClickBridge, true);
+  assert.equal(verdict.softWarningsForMonika.length > 0, true);
+});

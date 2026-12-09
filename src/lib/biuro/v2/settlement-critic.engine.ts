@@ -24,6 +24,8 @@ export interface SettlementCriticVerdict {
   approved: boolean;
   hasPriceIncreaseBlock: boolean;
   requiresMonikaOneClickBridge: boolean;
+  /** Miękkie uwagi dla Moniki (nie blokują propozycji Mózgu, tylko kierują ją na 1-klik potwierdzenia) */
+  softWarningsForMonika: string[];
   errors: string[];
   unmatchedInvoiceLps: number[];
   remainingInvoiceGapNet: number;
@@ -46,6 +48,7 @@ export function validateSettlementProposalDeterministic(params: {
   } = params;
 
   const errors: string[] = [];
+  const softWarningsForMonika: string[] = [];
   let hasPriceIncreaseBlock = false;
   let requiresMonikaOneClickBridge = false;
   const verifiedBridgesToLearn: ProposedBridgeRecord[] = [];
@@ -73,7 +76,7 @@ export function validateSettlementProposalDeterministic(params: {
   }
 
   const allocatedQtyByInvLp = new Map<number, number>();
-  const observedDiscounts: Array<{ lp: number; pct: number }> = [];
+  const observedDiscounts: Array<{ lp: number; pct: number; isHardCodeOrExactRef: boolean }> = [];
 
   for (const link of proposedLinks) {
     const invItem = invItemByLp.get(link.invoice_item_lp);
@@ -152,20 +155,23 @@ export function validateSettlementProposalDeterministic(params: {
       continue;
     }
 
-    // Reguła Moniki: jeśli kontrahent ma REQUIRE_WZ_REF (np. CMB), numer WZ musi być wymieniony na fakturze
-    // (chyba że to dokument rezerwacji PRE_INVOICE_RESERVATION_OR_ORDER)
+    // Reguła Moniki (np. CMB = REQUIRE_WZ_REF) to priorytet dla zielonego automatu, a NIE ślepa blokada!
+    // Jeśli brakuje WZ o tym numerze, ale w Grafie jest dokument zastępczy (np. CMR albo potwierdzenie
+    // odbioru 30 palet pustaków przez kierownika) o zgodnej ilości i cenie FV <= CMR -> przepuszczamy
+    // propozycję Mózgu na 1-klik do Moniki z wyraźną notatką zamiast ją odrzucać.
+    let matchedByExplicitWzRef = false;
     if (
       vendorRule?.wz_mode === 'REQUIRE_WZ_REF' &&
-      tgtNode.accounting_group === 'WZ_DELIVERY' &&
       (invoiceNode.parties_and_site_context?.referenced_wz_numbers?.length || 0) > 0
     ) {
       const tgtNo = (tgtNode.parties_and_site_context?.document_number || '').toLowerCase();
       const refs = (invoiceNode.parties_and_site_context?.referenced_wz_numbers || []).map(r => r.toLowerCase());
-      if (tgtNo && !refs.some(r => r.includes(tgtNo) || tgtNo.includes(r))) {
-        errors.push(
-          `Reguła Moniki dla dostawcy (${vendorRule.vendor_name_pattern}) wymaga numeru WZ z faktury — dokument ${tgtNo} nie widnieje na liście WZ tej faktury.`
+      matchedByExplicitWzRef = Boolean(tgtNo && refs.some(r => r.includes(tgtNo) || tgtNo.includes(r)));
+      if (!matchedByExplicitWzRef) {
+        requiresMonikaOneClickBridge = true;
+        softWarningsForMonika.push(
+          `Brak WZ o numerze z faktury (${invoiceNode.parties_and_site_context?.referenced_wz_numbers?.join(', ')}), ale dopasowano dokument zastępczy „${tgtNode.accounting_classification.raw_document_title || tgtNo || tgtNode.node_id}” (zgodna ilość, towar i cena FV <= dokument) — wymaga potwierdzenia 1 klikiem.`
         );
-        continue;
       }
     }
 
@@ -205,7 +211,13 @@ export function validateSettlementProposalDeterministic(params: {
         continue;
       }
 
-      observedDiscounts.push({ lp: invItem.lp, pct: variance.variancePct });
+      observedDiscounts.push({
+        lp: invItem.lp,
+        pct: variance.variancePct,
+        isHardCodeOrExactRef:
+          link.match_reason === 'GTIN_EXACT' ||
+          (matchedByExplicitWzRef && link.match_reason === 'EXACT_WZ_REF_AND_NAME'),
+      });
     }
 
     // Odejmij saldo w symulacji
@@ -218,10 +230,11 @@ export function validateSettlementProposalDeterministic(params: {
       DeterministicMathEngine.roundUnits((allocatedQtyByInvLp.get(link.invoice_item_lp) || 0) + link.allocated_qty)
     );
 
-    // Czy to nowe połączenie semantyczne/eliminacyjne (wymaga 1-kliku Moniki i zapisu mostka)?
+    // Czy to nowe połączenie semantyczne/eliminacyjne albo dokument zastępczy (np. CMR zamiast WZ w CMB)?
     if (
       link.match_reason === 'ELIMINATION_AND_MATH' ||
-      link.match_reason === 'WEB_VERIFIED_SEMANTIC'
+      link.match_reason === 'WEB_VERIFIED_SEMANTIC' ||
+      (vendorRule?.wz_mode === 'REQUIRE_WZ_REF' && !matchedByExplicitWzRef)
     ) {
       requiresMonikaOneClickBridge = true;
       verifiedBridgesToLearn.push({
@@ -244,16 +257,20 @@ export function validateSettlementProposalDeterministic(params: {
     }
   }
 
-  // Kontrola anomalii pojedynczego rabatu (np. 9 pozycji -10%, a 1 pozycja nagle -75%)
+  // Kontrola wybiórczego rabatu na pojedynczej pozycji:
+  // - Dla twardych spięć (GTIN lub nr WZ + dokładna nazwa w CMB): przepuszczamy bez blokady (FV <= WZ).
+  // - Dla pozostałych dopasowań: NIE odrzucamy propozycji Mózgu jako błędu (żeby nie zniknęła!),
+  //   tylko kierujemy na 1-klik potwierdzenia Moniki z wyraźnym ostrzeżeniem.
   if (observedDiscounts.length >= 3) {
     const sortedPct = observedDiscounts.map(d => d.pct).sort((a, b) => a - b);
     const medianPct = sortedPct[Math.floor(sortedPct.length / 2)];
     const anomalyThreshold = policy.ksef_reconciliation_rules?.max_standalone_discount_pct ?? 25;
     const outlierDeviationPp = policy.ksef_reconciliation_rules?.discount_outlier_deviation_pp ?? 18;
     for (const d of observedDiscounts) {
-      if (d.pct < -anomalyThreshold && Math.abs(d.pct - medianPct) > outlierDeviationPp) {
-        errors.push(
-          `Podejrzana anomalia rabatu w poz. ${d.lp} (${d.pct}% przy medianie faktury ${medianPct}%) — możliwa pomyłka jednostki/opakowania.`
+      if (!d.isHardCodeOrExactRef && d.pct < -anomalyThreshold && Math.abs(d.pct - medianPct) > outlierDeviationPp) {
+        requiresMonikaOneClickBridge = true;
+        softWarningsForMonika.push(
+          `Wybiórczy większy rabat w poz. ${d.lp} (${d.pct}% przy medianie faktury ${medianPct}%) — sprawdź 1 klikiem, czy jednostka/opakowanie się zgadza.`
         );
       }
     }
@@ -281,6 +298,7 @@ export function validateSettlementProposalDeterministic(params: {
     approved,
     hasPriceIncreaseBlock,
     requiresMonikaOneClickBridge,
+    softWarningsForMonika,
     errors,
     unmatchedInvoiceLps,
     remainingInvoiceGapNet,
