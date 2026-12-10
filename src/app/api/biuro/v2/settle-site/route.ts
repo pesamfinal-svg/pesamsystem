@@ -19,6 +19,8 @@ export async function POST(req: Request) {
     const body = (await req.json()) as {
       siteId?: string;
       invoiceIds?: string[];
+      skipBootstrap?: boolean;
+      stream?: boolean;
       confirmedInvoiceAliases?: Array<{
         vendorNip: string;
         vendorName?: string | null;
@@ -36,13 +38,75 @@ export async function POST(req: Request) {
       );
     }
 
-    const res = await runSiteBrainSettlementV2({
+    const commonParams = {
       siteId,
       invoiceIds: Array.isArray(body.invoiceIds) ? body.invoiceIds : undefined,
+      skipBootstrap: typeof body.skipBootstrap === 'boolean' ? body.skipBootstrap : undefined,
       confirmedInvoiceAliases: Array.isArray(body.confirmedInvoiceAliases)
         ? body.confirmedInvoiceAliases
         : undefined,
-    });
+    };
+
+    if (body.stream) {
+      const encoder = new TextEncoder();
+      const readable = new ReadableStream({
+        async start(controller) {
+          let closed = false;
+          const sendLine = (payload: Record<string, unknown>) => {
+            if (closed) return;
+            try {
+              controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
+            } catch {
+              closed = true;
+            }
+          };
+
+          sendLine({
+            type: 'progress',
+            phase: 'bootstrap',
+            message: 'Połączono z serwerem. Uruchamiam analizę Grafu Wiedzy V2...',
+          });
+
+          const heartbeat = setInterval(() => {
+            sendLine({ type: 'heartbeat', ts: Date.now() });
+          }, 8000);
+
+          try {
+            const res = await runSiteBrainSettlementV2({
+              ...commonParams,
+              onProgress: ev => {
+                sendLine({ type: 'progress', ...ev });
+              },
+            });
+            sendLine({ type: 'result', data: res });
+          } catch (err) {
+            sendLine({
+              type: 'error',
+              error: err instanceof Error ? err.message : 'Błąd rozliczania budowy w Trybie V2.',
+            });
+          } finally {
+            clearInterval(heartbeat);
+            if (!closed) {
+              closed = true;
+              try {
+                controller.close();
+              } catch {
+                // ignore already closed
+              }
+            }
+          }
+        },
+      });
+
+      return new Response(readable, {
+        headers: {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+        },
+      });
+    }
+
+    const res = await runSiteBrainSettlementV2(commonParams);
 
     return NextResponse.json(res);
   } catch (err) {

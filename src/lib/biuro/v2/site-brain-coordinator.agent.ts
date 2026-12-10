@@ -55,6 +55,14 @@ import type { VendorNaturalRule } from '@/types/biuro/vendorRule.types';
 const ai = getVertexAiClient();
 const NODES_COLLECTION = 'biuro_graph_nodes';
 
+export interface SettleSiteProgressEvent {
+  phase: 'bootstrap' | 'aliases' | 'invoices' | 'brain' | 'critic' | 'saving' | 'done';
+  message: string;
+  current?: number;
+  total?: number;
+  invoiceNumber?: string;
+}
+
 const BRAIN_TOOL_DECLARATIONS: FunctionDeclaration[] = [
   {
     name: 'delegate_to_data_scout',
@@ -198,6 +206,8 @@ async function runBrainLoopWithModel(params: {
   activeSites?: Array<{ id: string; name: string }>;
   maxTurns?: number;
   wallClockBudgetMs?: number;
+  onProgress?: (ev: SettleSiteProgressEvent) => void;
+  invoiceProgressContext?: { current: number; total: number; invoiceNumber: string };
 }): Promise<{
   links: ProposedItemOrContractLink[];
   humanExplanationPl: string;
@@ -361,6 +371,14 @@ ZASADY WYKONAWCZE:
     if (Date.now() - loopStartedAt > wallClockBudgetMs) {
       break;
     }
+    const ctxPrefix = params.invoiceProgressContext
+      ? `Faktura ${params.invoiceProgressContext.current}/${params.invoiceProgressContext.total} (${params.invoiceProgressContext.invoiceNumber}): `
+      : '';
+    params.onProgress?.({
+      phase: 'brain',
+      message: `${ctxPrefix}tura Mózgu ${turn + 1}/${maxTurns} (${model})...`,
+      ...params.invoiceProgressContext,
+    });
     const response = await generateContentWithRetry(
       ai,
       {
@@ -395,6 +413,14 @@ ZASADY WYKONAWCZE:
     for (const fc of calls) {
       const args = (fc.args || {}) as Record<string, any>;
       delegatedToolsLog.push(fc.name || 'unknown_tool');
+      const ctxPrefix = params.invoiceProgressContext
+        ? `Faktura ${params.invoiceProgressContext.current}/${params.invoiceProgressContext.total} (${params.invoiceProgressContext.invoiceNumber}): `
+        : '';
+      params.onProgress?.({
+        phase: 'brain',
+        message: `${ctxPrefix}agent ${fc.name || 'unknown_tool'}...`,
+        ...params.invoiceProgressContext,
+      });
       let toolResult: Record<string, any> = {};
 
       if (fc.name === 'delegate_to_data_scout') {
@@ -747,6 +773,7 @@ export async function runSiteBrainSettlementV2(params: {
     targetSiteId: string;
     targetSiteName: string;
   }>;
+  onProgress?: (ev: SettleSiteProgressEvent) => void;
 }): Promise<SettleSiteV2Response> {
   if (params.confirmedInvoiceAliases && params.confirmedInvoiceAliases.length > 0) {
     for (const al of params.confirmedInvoiceAliases) {
@@ -762,6 +789,10 @@ export async function runSiteBrainSettlementV2(params: {
 
   let totalEnrichedBeforeRun = 0;
   if (!params.skipBootstrap) {
+    params.onProgress?.({
+      phase: 'bootstrap',
+      message: 'Dociągam oczekujące dokumenty i zdjęcia ze Storage do Grafu V2...',
+    });
     const [batchRes, bootstrapRes] = await Promise.all([
       processPendingEnrichmentBatch({
         limit: 15,
@@ -773,7 +804,16 @@ export async function runSiteBrainSettlementV2(params: {
       }),
     ]);
     totalEnrichedBeforeRun = batchRes.processedCount + bootstrapRes.enrichedCount;
+    params.onProgress?.({
+      phase: 'bootstrap',
+      message: `Zakończono indeksowanie dokumentów (wzbogacono: ${totalEnrichedBeforeRun}).`,
+    });
   }
+
+  params.onProgress?.({
+    phase: 'aliases',
+    message: 'Pobieram otwarte dokumenty i sprawdzam aliasy budów na Fakturach Końcowych...',
+  });
 
   const nodesSnap = await adminDb
     .collection(NODES_COLLECTION)
@@ -872,12 +912,27 @@ export async function runSiteBrainSettlementV2(params: {
     inv => invoiceIdFilter !== null || inv.resolved_site_id === params.siteId
   );
 
+  params.onProgress?.({
+    phase: 'invoices',
+    message: `Znaleziono ${siteInvoices.length} otwartych faktur do rozliczenia.`,
+    current: 0,
+    total: siteInvoices.length,
+  });
+
   const autoClosedGreenInvoices: V2InvoiceSettlementResult[] = [];
   const needsOneClickMessengerInvoices: V2InvoiceSettlementResult[] = [];
   const blockedPriceIncreaseInvoices: V2InvoiceSettlementResult[] = [];
   const openUnmatchedInvoices: V2InvoiceSettlementResult[] = [];
 
-  for (const inv of siteInvoices) {
+  for (let invIdx = 0; invIdx < siteInvoices.length; invIdx++) {
+    const inv = siteInvoices[invIdx];
+    const invNum = inv.parties_and_site_context.document_number || inv.node_id;
+    const invCtx = { current: invIdx + 1, total: siteInvoices.length, invoiceNumber: invNum };
+    params.onProgress?.({
+      phase: 'invoices',
+      message: `Faktura ${invCtx.current}/${invCtx.total} (${invNum}): pobieram WZ, umowy i mosty...`,
+      ...invCtx,
+    });
     const nip = inv.vendor_nip || '';
     const [scoutRes, bridges, rulesSnap] = await Promise.all([
       runBiuroDataScoutWorker({
@@ -950,6 +1005,11 @@ export async function runSiteBrainSettlementV2(params: {
         .catch(() => {});
 
       autoClosedGreenInvoices.push(greenRecord);
+      params.onProgress?.({
+        phase: 'saving',
+        message: `Faktura ${invCtx.current}/${invCtx.total} (${invNum}): zamknięta automatycznie (Warstwa 0 zł).`,
+        ...invCtx,
+      });
       continue;
     }
 
@@ -971,11 +1031,18 @@ export async function runSiteBrainSettlementV2(params: {
       optionalVendorHint,
       maxTurns: 4,
       wallClockBudgetMs: 40000,
+      onProgress: params.onProgress,
+      invoiceProgressContext: invCtx,
     });
 
     if (params.escalateToCarbon && !brainOut.critic.approved && !brainOut.critic.hasPriceIncreaseBlock) {
       escalatedToCarbon = true;
       activeModel = AI_MODELS.DEEP_SOLVER_ULTIMATE;
+      params.onProgress?.({
+        phase: 'brain',
+        message: `Faktura ${invCtx.current}/${invCtx.total} (${invNum}): eskalacja do ${activeModel}...`,
+        ...invCtx,
+      });
       const carbonOut = await runBrainLoopWithModel({
         model: activeModel,
         invoiceNode: inv,
@@ -985,6 +1052,8 @@ export async function runSiteBrainSettlementV2(params: {
         optionalVendorHint,
         maxTurns: 2,
         wallClockBudgetMs: 30000,
+        onProgress: params.onProgress,
+        invoiceProgressContext: invCtx,
       });
       if (
         carbonOut.critic.approved ||
@@ -1053,6 +1122,11 @@ export async function runSiteBrainSettlementV2(params: {
     } else {
       openUnmatchedInvoices.push(resultRecord);
     }
+    params.onProgress?.({
+      phase: 'saving',
+      message: `Faktura ${invCtx.current}/${invCtx.total} (${invNum}): wynik ${resultRecord.status}.`,
+      ...invCtx,
+    });
   }
 
   return {
