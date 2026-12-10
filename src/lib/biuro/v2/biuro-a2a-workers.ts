@@ -337,7 +337,8 @@ export async function runBiuroDataScoutWorker(params: {
   const seen = new Map<string, BiuroGraphNode>();
 
   const isTargetNode = (n: BiuroGraphNode) =>
-    (n.accounting_group === 'WZ_DELIVERY' ||
+    (n.origin_and_file?.source_collection === 'reconciled_deliveries' ||
+      n.accounting_group === 'WZ_DELIVERY' ||
       n.accounting_group === 'RESERVATION_PRE_DOC' ||
       n.accounting_group === 'CONTRACT_AGREEMENT') &&
     n.billing_status !== 'FULLY_BILLED';
