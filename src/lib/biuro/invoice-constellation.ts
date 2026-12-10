@@ -82,6 +82,7 @@ export interface ConstellationLinePreview {
   name: string;
   quantity: number | string;
   unit: string;
+  unitPriceNet?: number | null;
   totalNet: number;
   tag?: string;
   alertReason?: string;
@@ -768,6 +769,7 @@ function prepareSiteConstellationData(opts: {
         name: it.raw.name,
         quantity: it.remaining_quantity ?? it.raw.quantity,
         unit: it.raw.unit,
+        unitPriceNet: it.raw.unit_price_net ?? null,
         totalNet: round2((it.remaining_quantity ?? it.raw.quantity) * (it.raw.unit_price_net || 0)),
       })),
     };
@@ -2004,6 +2006,7 @@ export function buildWzConstellationModel(
               name: it.raw.name,
               quantity: it.raw.quantity,
               unit: it.raw.unit,
+              unitPriceNet: it.raw.unit_price_net ?? null,
               totalNet: round2(it.raw.total_net),
             })),
     });

@@ -1091,51 +1091,71 @@ export default function InvoiceConstellationGraph({
                 </button>
               )}
 
-              {activeNode.amountNet != null && (
-                <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 flex items-center justify-between">
-                  <span className="text-xs font-semibold text-slate-600">Wartość w tej gałęzi</span>
-                  <span className="font-mono text-sm font-black text-slate-900">
-                    {formatPln(activeNode.amountNet)}
-                  </span>
-                </div>
-              )}
-
               {activeNode.items.length === 0 ? (
                 <div className="rounded-xl border border-dashed border-slate-300 p-4 text-xs text-slate-500 text-center">
                   Brak przypisanych pozycji w tym węźle.
                 </div>
               ) : (
-                <ul className="space-y-2">
-                  {activeNode.items.map((it, idx) => (
-                    <li
-                      key={`${it.name}-${idx}`}
-                      className={`rounded-xl border p-2.5 text-xs ${
-                        activeNode.kind === 'MISSING_ITEMS'
-                          ? 'border-rose-200 bg-rose-50/70'
-                          : activeNode.kind === 'PRICE_ALERT'
-                          ? 'border-amber-200 bg-amber-50/70'
-                          : 'border-slate-200 bg-slate-50/70'
-                      }`}
-                    >
-                      <div className="font-bold text-slate-900">{it.name}</div>
-                      <div className="flex items-center justify-between mt-1 text-[11px] text-slate-600">
-                        <span>
-                          Ilość: <strong>{it.quantity} {it.unit}</strong>
-                        </span>
-                        {it.totalNet > 0 && (
-                          <span className="font-mono font-bold text-slate-900">
-                            {formatPln(it.totalNet)}
-                          </span>
-                        )}
-                      </div>
-                      {it.alertReason && (
-                        <div className="mt-1 text-[11px] font-semibold text-rose-700">
-                          {it.alertReason}
-                        </div>
-                      )}
-                    </li>
-                  ))}
-                </ul>
+                <div className="rounded-xl border border-slate-200 overflow-hidden bg-white">
+                  <div className="grid grid-cols-12 gap-1 px-2.5 py-1.5 bg-slate-100 border-b border-slate-200 text-[10px] font-black uppercase tracking-wide text-slate-600">
+                    <div className="col-span-5">Nazwa pozycji</div>
+                    <div className="col-span-2 text-right">Ilość</div>
+                    <div className="col-span-2 text-right">Cena</div>
+                    <div className="col-span-3 text-right">Wartość</div>
+                  </div>
+                  <ul className="divide-y divide-slate-100">
+                    {activeNode.items.map((it, idx) => {
+                      const numQty = typeof it.quantity === 'number' ? it.quantity : Number(it.quantity);
+                      const resolvedUnitPrice =
+                        it.unitPriceNet != null
+                          ? it.unitPriceNet
+                          : Number.isFinite(numQty) && numQty > 0 && it.totalNet > 0
+                            ? Math.round((it.totalNet / numQty) * 100) / 100
+                            : null;
+                      return (
+                        <li
+                          key={`${it.name}-${idx}`}
+                          className={`px-2.5 py-2 text-xs ${
+                            activeNode.kind === 'MISSING_ITEMS'
+                              ? 'bg-rose-50/70'
+                              : activeNode.kind === 'PRICE_ALERT'
+                              ? 'bg-amber-50/70'
+                              : 'bg-white'
+                          }`}
+                        >
+                          <div className="grid grid-cols-12 gap-1 items-start">
+                            <div className="col-span-5 font-bold text-slate-900 break-words leading-snug">
+                              {it.name}
+                            </div>
+                            <div className="col-span-2 text-right font-mono text-[11px] text-slate-700 whitespace-nowrap">
+                              {it.quantity} {it.unit}
+                            </div>
+                            <div className="col-span-2 text-right font-mono text-[11px] text-slate-600 whitespace-nowrap">
+                              {resolvedUnitPrice != null ? formatPln(resolvedUnitPrice) : '—'}
+                            </div>
+                            <div className="col-span-3 text-right font-mono text-[11px] font-bold text-slate-900 whitespace-nowrap">
+                              {it.totalNet > 0 ? formatPln(it.totalNet) : '—'}
+                            </div>
+                          </div>
+                          {it.alertReason && (
+                            <div className="mt-1 text-[11px] font-semibold text-rose-700">
+                              {it.alertReason}
+                            </div>
+                          )}
+                        </li>
+                      );
+                    })}
+                  </ul>
+                </div>
+              )}
+
+              {activeNode.amountNet != null && (
+                <div className="rounded-xl bg-slate-50 border border-slate-200 p-3 flex items-center justify-between">
+                  <span className="text-xs font-bold text-slate-700">Podsumowanie wartości netto</span>
+                  <span className="font-mono text-sm font-black text-slate-900">
+                    {formatPln(activeNode.amountNet)}
+                  </span>
+                </div>
               )}
 
               <div className="pt-1 flex flex-wrap gap-2">
