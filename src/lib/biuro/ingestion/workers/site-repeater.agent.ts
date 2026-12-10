@@ -4,15 +4,12 @@
 // Uruchamiany WYŁĄCZNIE wtedy, gdy główny odczyt nie znalazł żadnego dopisku budowy (`target_site_hint`).
 // Ignoruje tabele towarów i skupia się na komentarzach, uwagach, dopiskach ręcznych i pieczątkach.
 
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 import type { SiteAliasRule, SiteRecord } from '@/lib/biuro/site-matcher';
 
-const ai = new GoogleGenAI({
-  vertexai: true,
-  project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-  location: 'global',
-});
+const ai = getVertexAiClient();
 
 export interface SiteRepeaterParams {
   buffer?: Buffer;
@@ -94,7 +91,7 @@ INSTRUKCJE KRYTYCZNE:
       const response = await generateContentWithRetry(
         ai,
         {
-          model: 'gemini-2.5-flash',
+          model: AI_MODELS.VISION_FALLBACK,
           contents: [{ role: 'user', parts }],
           config: {
             temperature: 0.1,

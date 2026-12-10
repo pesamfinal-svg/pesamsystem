@@ -365,6 +365,7 @@ export interface V2InvoiceSettlementResult {
   humanExplanationPl: string;
   proposedLinks: ProposedItemOrContractLink[];
   proposedBridges: ProposedBridgeRecord[];
+  delegatedToolsLog?: string[];
 }
 
 export interface SettleSiteV2Response {

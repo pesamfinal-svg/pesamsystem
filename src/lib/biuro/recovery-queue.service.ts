@@ -24,6 +24,9 @@ import {
     resolveInvoiceSiteForAllocation,
     rollbackInvoiceAllocationsFromDeliveries,
 } from '@/lib/biuro/normalization/delivery-allocations';
+import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
+import { resolveInvoiceDocRef } from '@/lib/biuro/normalization/invoice-id';
+import { enqueueDocumentForV2Enrichment } from '@/lib/biuro/v2/enrichment-queue.service';
 import { recordBlackboxEvent } from '@/lib/biuro/blackbox-ledger';
 import { loadSiteAliases } from '@/lib/biuro/site-aliases';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
@@ -726,12 +729,23 @@ export async function approveRecoveryItem(params: {
             },
             { merge: true }
         );
+
+        // Po zatwierdzeniu WZ z kolejki "Sprawdź" natychmiast przelicz oczekujące faktury V1 tego dostawcy,
+        // aby zatwierdzona WZ nie wisiała jako "Luźna WZ" obok czekającej faktury końcowej.
+        if (normalizedDraft.vendor_nip) {
+            await reconcilePendingInvoicesForVendor(normalizedDraft.vendor_nip).catch(err => {
+                console.warn('[recovery-queue] reconcilePendingInvoicesForVendor warning:', err);
+            });
+        }
     } else {
         // FAKTURA_BEZ_WZ lub FAKTURA_KONCOWA
         targetCollection = 'reconciled_invoices';
-        const cleanInvId = normalizedDraft.document_number.replace(/[^A-Za-z0-9]/g, '_');
-        targetId = cleanInvId;
-        const invRef = adminDb.collection('reconciled_invoices').doc(cleanInvId);
+        const resolvedInv = await resolveInvoiceDocRef(
+            normalizedDraft.vendor_nip,
+            normalizedDraft.document_number
+        );
+        targetId = resolvedInv.docId;
+        const invRef = resolvedInv.ref;
 
         const netTotal =
             normalizedDraft.total_net ??
@@ -997,6 +1011,21 @@ export async function approveRecoveryItem(params: {
         },
         { merge: true }
     );
+
+    if (targetCollection === 'reconciled_deliveries' || targetCollection === 'reconciled_invoices') {
+        void enqueueDocumentForV2Enrichment({
+            source_collection: targetCollection,
+            source_doc_id: targetId,
+            document_number: normalizedDraft.document_number || null,
+            vendor_nip: normalizedDraft.vendor_nip || null,
+            vendor_name: normalizedDraft.vendor_name || null,
+            declared_site_id: normalizedDraft.target_site_id || null,
+            printed_site_hint: normalizedDraft.target_site_name || null,
+            storage_path: item.source_file?.storage_path || null,
+            mime_type: item.source_file?.mime_type || null,
+            driver_clicked_mode: item.driver_submission_mode || null,
+        }).catch(() => { });
+    }
 
     return {
         success: true,

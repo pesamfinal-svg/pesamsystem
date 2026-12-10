@@ -4,16 +4,13 @@
 // Dla plików PDF z cyfrową warstwą tekstu (np. eksport z Comarch Optima).
 // Deterministyczna ekstrakcja tekstu (0 zł) + lekka strukturyzacja tabeli z korektą polskich znaków.
 
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { extractFullTextFromPdf, sanitizePolishErpArtifacts } from '@/lib/pdf/pdf-fast-extractor';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 
-const ai = new GoogleGenAI({
-  vertexai: true,
-  project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-  location: 'global'
-});
+const ai = getVertexAiClient();
 
 export class FastPathWorkerAgent {
   static async process(
@@ -60,7 +57,7 @@ ${fullText.slice(0, 15000)}
     const response = await generateContentWithRetry(
       ai,
       {
-        model: 'gemini-2.5-flash',
+        model: AI_MODELS.VISION_FALLBACK,
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
         config: {
           temperature: 0.1,

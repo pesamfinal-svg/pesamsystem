@@ -36,6 +36,19 @@ export function hasStrongInvoiceOrContractContentSignals(payload: CanonicalInges
   }
 
   const hasInvoiceTitle = /\bfaktur[ay]\b|\binvoice\b/i.test(title) && !/proform/i.test(title);
+  const looksLikeExplicitWzDocument =
+    !doc?.ksef_id &&
+    !hasInvoiceTitle &&
+    !ps?.has_bank_account_iban &&
+    (/\bwydani[ea]\b|\bkwit\s+wydania\b|\bpotwierdzenie\s+(?:wydania|odbioru)\b|\blist\s+przewozowy\b|\bcmr\b/i.test(
+      title
+    ) ||
+      /^(?:WZ|WZP|WZG|WZK|CMR|RO[\s/\-]?WZ)[/\-\s]/i.test(num));
+
+  if (looksLikeExplicitWzDocument) {
+    return { overrideType: null };
+  }
+
   const hasInvoiceNumberPrefix = /^(?:FV|FA|FVS|FVK|FS)[/\-\s]/i.test(num);
   const hasStrongPaymentSignals = Boolean(
     ps &&

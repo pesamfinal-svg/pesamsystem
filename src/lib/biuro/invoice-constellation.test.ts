@@ -6,6 +6,7 @@ import {
   buildSiteConstellationModel,
   buildWzConstellationModel,
   computeConstellationGeometry,
+  doesInvoiceBelongToConstellationSite,
   getInvoiceBillingMonth,
   paginateConstellationNodes,
   resolveDefaultBillingMonth,
@@ -547,4 +548,43 @@ test('getDeliveryRemainingNet does not double-count NORMALIZED track items where
 
   // Only item 2 (2 * 80 = 160) should remain unbilled — item 1 (500) was fully billed via NORMALIZED track!
   assert.equal(getDeliveryRemainingNet(normPartialWz), 160);
+});
+
+test('doesInvoiceBelongToConstellationSite includes multi-site invoices on each allocated site instead of hiding them in UNASSIGNED', () => {
+  const known = new Set(['site-1', 'site-2']);
+  const multiInv = makeInvoice({
+    target_site_id: null,
+    target_site: 'Wiele budów (2)',
+    is_multi_site: true,
+    site_allocations: [
+      {
+        site_id: 'site-1',
+        site_name: 'TC Dębica',
+        allocated_net: 120,
+        allocated_wz_net: 120,
+        share_pct: 60,
+        wz_numbers: ['WZP/1/2026/D'],
+        reconciliation_ids: ['REC-1'],
+        items_count: 1,
+      },
+      {
+        site_id: 'site-2',
+        site_name: 'Budowa 2',
+        allocated_net: 80,
+        allocated_wz_net: 80,
+        share_pct: 40,
+        wz_numbers: ['WZP/2/2026/D'],
+        reconciliation_ids: ['REC-2'],
+        items_count: 1,
+      },
+    ],
+  });
+
+  assert.equal(doesInvoiceBelongToConstellationSite(multiInv, 'site-1', known), true);
+  assert.equal(doesInvoiceBelongToConstellationSite(multiInv, 'site-2', known), true);
+  assert.equal(doesInvoiceBelongToConstellationSite(multiInv, 'UNASSIGNED', known), false);
+
+  const unassignedInv = makeInvoice({ target_site_id: null, suggested_site_id: null, is_multi_site: false });
+  assert.equal(doesInvoiceBelongToConstellationSite(unassignedInv, 'UNASSIGNED', known), true);
+  assert.equal(doesInvoiceBelongToConstellationSite(unassignedInv, 'site-1', known), false);
 });

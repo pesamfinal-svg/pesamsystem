@@ -230,6 +230,24 @@ export function resolveConstellationSiteKey(
 }
 
 /**
+ * Sprawdza, czy faktura należy do danej budowy w widoku Mapy / Paska budów.
+ * Wspiera faktury zbiorcze wielobudowowe (`is_multi_site` + `site_allocations`),
+ * dzięki czemu nie znikają z poszczególnych budów i nie wpadają sztucznie do `UNASSIGNED`.
+ */
+export function doesInvoiceBelongToConstellationSite(
+  inv: Pick<KSeFMatchResult, 'target_site_id' | 'suggested_site_id' | 'is_multi_site' | 'site_allocations'>,
+  siteId: string,
+  knownSiteIds: Set<string>
+): boolean {
+  if (inv.is_multi_site && Array.isArray(inv.site_allocations) && inv.site_allocations.length > 0) {
+    return inv.site_allocations.some(
+      alloc => resolveConstellationSiteKey(alloc.site_id, knownSiteIds) === siteId
+    );
+  }
+  return resolveConstellationSiteKey(inv.target_site_id || inv.suggested_site_id, knownSiteIds) === siteId;
+}
+
+/**
  * Miesiąc rozliczeniowy faktury (zgodnie z month-closing.ts / final-audit.agent.ts):
  * billing_month || getYearMonth(delivery_date || invoice_date)
  */

@@ -42,6 +42,7 @@ interface Props {
     sites: SiteOption[];
     invoices?: SavedInvoiceRecord[];
     deliveries?: ReconciledDelivery[];
+    v2Enabled?: boolean;
     actorUid?: string | null;
     actorName?: string | null;
     onResolved: (pendingCount: number) => void | Promise<void>;
@@ -112,6 +113,7 @@ export default function BiuroRecoveryModal({
     sites,
     invoices = [],
     deliveries = [],
+    v2Enabled = false,
     actorUid,
     actorName,
     onResolved,
@@ -231,10 +233,11 @@ export default function BiuroRecoveryModal({
         }
     }, [selectedItem]);
 
-    // Wyzwalacz V2 na otwarcie wiadomości w kolejce: natychmiast klasyfikuje grupę księgową po cechach z kartki
+    // Wyzwalacz V2 na otwarcie wiadomości w kolejce: działa wyłącznie w trybie Silnika V2
     useEffect(() => {
-        if (!isOpen || !selectedItem?.id || selectedItem.status !== 'PENDING') {
+        if (!v2Enabled || !isOpen || !selectedItem?.id || selectedItem.status !== 'PENDING') {
             setV2QueueInsight(null);
+            setV2QueueLoading(false);
             return;
         }
         let cancelled = false;
@@ -272,7 +275,7 @@ export default function BiuroRecoveryModal({
         return () => {
             cancelled = true;
         };
-    }, [isOpen, selectedItem?.id, selectedItem?.status]);
+    }, [v2Enabled, isOpen, selectedItem?.id, selectedItem?.status]);
 
     const applyV2GroupChoiceToDraft = (group: AccountingGroupV2) => {
         const nextKind: RecoveryDraftContract['doc_kind'] =
@@ -569,6 +572,7 @@ export default function BiuroRecoveryModal({
                         invoices={pendingPairingInvoices}
                         deliveries={deliveries}
                         sites={sites}
+                        v2Enabled={v2Enabled}
                         actorUid={actorUid}
                         actorName={actorName}
                         onApproved={async () => {
@@ -1100,13 +1104,13 @@ export default function BiuroRecoveryModal({
 
                                     {/* Edytor pól kontraktu */}
                                     <div className="xl:col-span-7 space-y-3">
-                                        {/* Autoklasyfikator V2 (pyta tylko przy EITHER_OR_ASK_MONIKA) */}
-                                        {v2QueueLoading && (
+                                        {/* Autoklasyfikator V2 (widoczny wyłącznie w trybie Silnika V2) */}
+                                        {v2Enabled && v2QueueLoading && (
                                             <div className="rounded-lg border border-indigo-200 bg-indigo-50/50 px-3 py-2 text-[11px] font-semibold text-indigo-800">
                                                 Graf V2 analizuje sygnały z dokumentu („Do zapłaty”, przelew, VAT, otwarte WZ)...
                                             </div>
                                         )}
-                                        {!v2QueueLoading && v2QueueInsight?.classification && (
+                                        {v2Enabled && !v2QueueLoading && v2QueueInsight?.classification && (
                                             <div
                                                 className={`rounded-xl border p-3 space-y-2 ${
                                                     v2QueueInsight.classification.certainty === 'CERTAIN'

@@ -10,6 +10,7 @@ import {
   buildSiteConstellationModel,
   buildWzConstellationModel,
   collectAvailableBillingMonths,
+  doesInvoiceBelongToConstellationSite,
   getDeliveryBillingMonth,
   getDriverNoteBillingMonth,
   getInvoiceBillingMonth,
@@ -136,13 +137,11 @@ export default function BiuroConstellationExplorer({
     [allSites, selectedSiteId]
   );
 
-  // Filtrowanie po budowie spójne z BiuroSitesTreePanel (nieznane/puste ID -> UNASSIGNED)
+  // Filtrowanie po budowie spójne z BiuroSitesTreePanel (wspiera faktury wielobudowowe + UNASSIGNED)
   const siteInvoices = useMemo(
     () =>
-      invoices.filter(
-        inv =>
-          resolveConstellationSiteKey(inv.target_site_id || inv.suggested_site_id, knownSiteIds) ===
-          activeSite.id
+      invoices.filter(inv =>
+        doesInvoiceBelongToConstellationSite(inv, activeSite.id, knownSiteIds)
       ),
     [invoices, knownSiteIds, activeSite.id]
   );
@@ -182,7 +181,7 @@ export default function BiuroConstellationExplorer({
       .filter(s => !q || s.name.toLowerCase().includes(q) || (s.location || '').toLowerCase().includes(q))
       .map(s => {
         const sInvs = invoices.filter(i => {
-          if (resolveConstellationSiteKey(i.target_site_id || i.suggested_site_id, knownSiteIds) !== s.id) {
+          if (!doesInvoiceBelongToConstellationSite(i, s.id, knownSiteIds)) {
             return false;
           }
           return !filterMonth || getInvoiceBillingMonth(i) === selectedMonth;

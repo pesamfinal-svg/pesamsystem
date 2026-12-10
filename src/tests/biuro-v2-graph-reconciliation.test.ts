@@ -31,7 +31,10 @@ import { computeDeterministicEdgesBetweenInvoiceAndTargets } from '@/lib/biuro/g
 import { runBiuroPreReconcilerWorker } from '@/lib/biuro/v2/biuro-a2a-workers';
 import { validateSettlementProposalDeterministic } from '@/lib/biuro/v2/settlement-critic.engine';
 import { auditDocumentSumAndLocateSuspectLps } from '@/lib/biuro/v2/document-sum-auditor';
+import { buildV1SyncedInvoiceFromV2Settlement } from '@/lib/biuro/v2/v2-settlement-v1-sync';
+import { formatGraphThreadsForBrainPrompt } from '@/lib/biuro/v2/brain-threads-formatter';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
+import type { KSeFMatchResult, ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import type {
   BiuroGraphNode,
   GraphNodeItem,
@@ -779,4 +782,326 @@ test('V2.9: Krytyk pilnuje sald na torze NORMALIZED (1 op. WZ = 10 szt. na FV) i
   assert.equal(overVerdict.approved, false);
   assert.equal(overVerdict.errors.some(e => e.includes('brak wolnego salda')), true);
 });
+
+test('V2.10: „WYDANIE - PRZELEW nr: WZP/1631/2026/D” z brutto 193,26 nigdy nie wpada w Fakturę końcową', () => {
+  const verdict = classifyAccountingGroupV2({
+    rawDocType: 'FAKTURA', // nawet gdyby OCR pomylił się po słowie PRZELEW i brutto
+    rawDocTitle: 'WYDANIE - PRZELEW',
+    documentNumber: 'WZP/1631/2026/D',
+    sourceOrigin: 'DRIVER_APP',
+    hasKsefId: false,
+    referencedWzNumbers: [],
+    paymentSignals: {
+      has_amount_due_label: true,
+      amount_due_gross: 193.26,
+      payment_method: 'TRANSFER',
+      has_bank_account_iban: false,
+      has_vat_rate_breakdown: false,
+      has_release_signatures: true,
+    },
+    hasContractTerms: false,
+    openVendorDeliveriesCount: 4,
+    openVendorContractsCount: 0,
+  });
+
+  assert.equal(verdict.group, 'WZ_DELIVERY');
+  assert.equal(verdict.certainty, 'CERTAIN');
+
+  // Również resolver V1 nie nadpisuje kafelka WZ na FAKTURA dla „WYDANIE - PRZELEW”
+  const signalCheck = hasStrongInvoiceOrContractContentSignals({
+    meta: {
+      ingest_id: 'ING-WZ-PRZELEW',
+      timestamp: '2026-12-10T02:02:00Z',
+      source_type: 'SCAN_VISION',
+      processed_by_agent: 'Agent-Vision',
+      fallback_occurred: false,
+      cost_usd: 0.001,
+      confidence_score: 0.9,
+      execution_time_ms: 900,
+    },
+    document: {
+      type: 'FAKTURA',
+      raw_document_title: 'WYDANIE - PRZELEW',
+      number: 'WZP/1631/2026/D',
+      issue_date: '2026-11-19',
+      seller: { name: 'Ogrodnik Ruciak i Wspólnicy Sp.J.', nip: '8722386467' },
+      buyer: { name: 'PESAM', nip: '8720004013' },
+      target_site_hint: 'TC',
+      payment_signals: {
+        has_amount_due_label: true,
+        amount_due_gross: 193.26,
+        payment_method: 'TRANSFER',
+        has_bank_account_iban: false,
+      },
+    },
+    items: [
+      {
+        lp: 1,
+        raw_name: 'TAŚMA TYNKARSKA 48MM',
+        quantity: 6,
+        raw_unit: 'szt',
+        unit_price_net: 26.19,
+        total_net: 157.14,
+        vat_rate: 23,
+      },
+    ],
+    totals: { total_net: 157.14, total_vat: 36.12, total_gross: 193.26, currency: 'PLN' },
+  });
+  assert.equal(signalCheck.overrideType, null);
+});
+
+test('V2.11: Budowniczy nitek wykrywa dopasowanie leksykalne + wymiarowe przy rozliczeniu częściowym nawet bez embeddingów', () => {
+  const nip = '8722386467';
+  const wzNode = makeGraphNode({
+    nodeId: 'GN_DEL_WZP_LEX',
+    group: 'WZ_DELIVERY',
+    docNo: 'WZP/1596/2026/D',
+    nip,
+    siteId: 'site_debica',
+    siteName: 'TC DĘBICA H400 ŚCIANA',
+    items: [
+      makeGraphItem({
+        lp: 1,
+        name: 'KOŁEK DO STYROPIANU 50MM (OPAKOWANIE)',
+        qty: 20, // na WZ wydano 20 szt., faktura rozlicza częściowo 10 szt.!
+        unit: 'szt',
+        price: 0.54,
+      }),
+    ],
+  });
+
+  const invNode = makeGraphNode({
+    nodeId: 'GN_INV_FA_LEX',
+    group: 'FINAL_INVOICE_FOR_WZ',
+    docNo: 'FA/3063/2026/D',
+    nip,
+    siteId: 'MAGAZYN',
+    siteName: 'MAGAZYN',
+    items: [
+      makeGraphItem({
+        lp: 3,
+        name: 'KOŁEK DO STYROPIANU 50MM',
+        qty: 10,
+        unit: 'szt',
+        price: 0.54,
+      }),
+    ],
+  });
+
+  const edges = computeDeterministicEdgesBetweenInvoiceAndTargets({
+    invoiceNode: invNode,
+    candidateTargets: [wzNode],
+    bridges: [],
+  });
+
+  assert.equal(edges.length, 1);
+  assert.equal(edges[0].to_node_id, wzNode.node_id);
+  assert.equal(edges[0].math_facts.dimension_matches, true);
+  assert.equal(edges[0].strength_score >= 0.7, true);
+});
+
+test('V2.12: Synchronizacja rozliczenia V2 -> V1 uzupełnia matched_quantity_total, found_wz_numbers, target_site_id i site_allocations', () => {
+  const nip = '8722386467';
+  const wzNode = makeGraphNode({
+    nodeId: 'GN_DEL_WZP_1631',
+    group: 'WZ_DELIVERY',
+    docNo: 'WZP/1631/2026/D',
+    nip,
+    siteId: 'site_tc_debica',
+    siteName: 'TC DĘBICA H400 ŚCIANA',
+    items: [
+      makeGraphItem({
+        lp: 1,
+        name: 'TAŚMA TYNKARSKA 48MM',
+        qty: 6,
+        unit: 'szt',
+        price: 26.19,
+      }),
+    ],
+  });
+  wzNode.origin_and_file.source_collection = 'reconciled_deliveries';
+  wzNode.origin_and_file.source_doc_id = 'REC-WZP-1631';
+
+  const existingInvoice: KSeFMatchResult = {
+    invoice_number: 'FA/3063/2026/D',
+    invoice_date: '2026-11-30',
+    vendor_nip: nip,
+    vendor_name: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    item_matches: [
+      {
+        ksef_item_name: 'TAŚMA TYNKARSKA 48MM',
+        ksef_quantity: 6,
+        ksef_unit: 'szt',
+        ksef_price_net: 26.19,
+        ksef_total_net: 157.14,
+        matched_quantity_total: 0,
+        missing_quantity: 6,
+        matched_deliveries: [],
+        match_track: 'RAW',
+        wz_price_net: null,
+        variance_pct: null,
+        variance_amount: null,
+        status: 'UNMATCHED',
+      },
+    ],
+    total_net_ksef: 157.14,
+    total_net_wz_matched: 0,
+    overall_status: 'MISSING_WZ_ITEMS',
+    target_site_id: null,
+    target_site: null,
+  };
+
+  const deliveryV1: ReconciledDelivery = {
+    reconciliation_id: 'REC-WZP-1631',
+    metadata: {
+      created_at: '2026-11-19T10:00:00Z',
+      status: 'MANUALLY_APPROVED',
+      confidence_score: 100,
+      source_wz_id: 'WZP/1631/2026/D',
+      document_date: '2026-11-19',
+    },
+    parties: {
+      vendor: { nip, name: 'Ogrodnik Ruciak i Wspólnicy Sp.J.' },
+      buyer: { nip: '8720004013', name: 'PESAM' },
+      target_site: 'TC DĘBICA H400 ŚCIANA',
+      target_site_id: 'site_tc_debica',
+    },
+    driver_audit: { verification_method: 'NONE', is_physically_confirmed: false },
+    items: [
+      {
+        lp: 1,
+        canonical_id: 'tasma-48',
+        raw: { name: 'TAŚMA TYNKARSKA 48MM', quantity: 6, unit: 'szt', unit_price_net: 26.19, total_net: 157.14 },
+        normalized: { standard_name: 'TAŚMA TYNKARSKA 48MM', quantity: 6, unit: 'szt', unit_price_net: 26.19, total_net: 157.14 },
+        conversion: { multiplier: 1, formula: '1:1', source: 'DEFAULT_1TO1' },
+      },
+    ],
+    financial_summary: {
+      total_net_wz: 157.14,
+      total_vat_wz: 36.14,
+      total_gross_wz: 193.28,
+      billing_status: 'OPEN',
+      budget_status: 'CHARGED_TO_SITE',
+    },
+  };
+
+  const synced = buildV1SyncedInvoiceFromV2Settlement({
+    existingRec: existingInvoice,
+    links: [
+      {
+        invoice_item_lp: 1,
+        target_node_id: wzNode.node_id,
+        target_item_lp: 1,
+        allocated_qty: 6,
+        allocated_net: 157.14,
+        track: 'RAW',
+        match_reason: 'EXACT_WZ_REF_AND_NAME',
+      },
+    ],
+    targetCache: new Map([[wzNode.node_id, wzNode]]),
+    linkedDeliveries: [deliveryV1],
+    allInvItemsCovered: true,
+    now: '2026-12-10T08:30:00Z',
+    verifiedByName: 'Monika',
+  });
+
+  assert.equal(synced.overall_status, 'FULLY_MATCHED');
+  assert.equal(synced.item_matches[0].matched_quantity_total, 6);
+  assert.equal(synced.item_matches[0].missing_quantity, 0);
+  assert.deepEqual(synced.found_wz_numbers, ['WZP/1631/2026/D']);
+  assert.equal(synced.target_site_id, 'site_tc_debica');
+  assert.equal(synced.target_site, 'TC DĘBICA H400 ŚCIANA');
+  assert.equal(synced.site_allocations?.length, 1);
+  assert.equal(synced.site_allocations?.[0].allocated_net, 157.14);
+  assert.equal(synced.requires_hitl_review, false);
+});
+
+test('V2.13: Formatowanie nici Grafu dla Mózgu V2 przekazuje sygnały dopasowania, rabat i blokadę podwyżki posortowane po sile', () => {
+  const nip = '8722386467';
+  const wzNode = makeGraphNode({
+    nodeId: 'GN_DEL_WZP_1700',
+    group: 'WZ_DELIVERY',
+    docNo: 'WZP/1700/2026/D',
+    nip,
+    siteId: 'site_tc_debica',
+    siteName: 'TC DĘBICA H400 ŚCIANA',
+    items: [
+      makeGraphItem({
+        lp: 1,
+        name: 'KOŁEK FISCHER 10x100',
+        qty: 100,
+        unit: 'szt',
+        price: 2.0,
+        gtin: '4006209501115',
+      }),
+      makeGraphItem({
+        lp: 2,
+        name: 'TAŚMA TYNKARSKA 48MM',
+        qty: 6,
+        unit: 'szt',
+        price: 20.0,
+      }),
+    ],
+  });
+
+  const fvNode = makeGraphNode({
+    nodeId: 'GN_INV_FA_3100',
+    group: 'FINAL_INVOICE_FOR_WZ',
+    docNo: 'FA/3100/2026/D',
+    nip,
+    siteId: 'site_tc_debica',
+    siteName: 'TC DĘBICA H400 ŚCIANA',
+    items: [
+      makeGraphItem({
+        lp: 1,
+        name: 'KOŁEK DIVA 10x100',
+        qty: 100,
+        unit: 'szt',
+        price: 1.8,
+        gtin: '4006209501115',
+      }),
+      makeGraphItem({
+        lp: 2,
+        name: 'TAŚMA TYNKARSKA 48MM',
+        qty: 6,
+        unit: 'szt',
+        price: 22.0,
+      }),
+    ],
+  });
+
+  const edges = computeDeterministicEdgesBetweenInvoiceAndTargets({
+    invoiceNode: fvNode,
+    candidateTargets: [wzNode],
+    bridges: [],
+  });
+
+  const formatted = formatGraphThreadsForBrainPrompt({
+    invoiceNode: fvNode,
+    targetNodes: [wzNode],
+    edges,
+  });
+
+  assert.equal(formatted.length >= 2, true);
+  for (let i = 1; i < formatted.length; i++) {
+    assert.equal(formatted[i - 1].strength_score >= formatted[i].strength_score, true);
+  }
+
+  const gtinThread = formatted.find(t => t.invoice_item_lp === 1 && t.target_item_lp === 1);
+  assert.ok(gtinThread);
+  assert.equal(gtinThread.target_doc_number, 'WZP/1700/2026/D');
+  assert.equal(gtinThread.target_site_name, 'TC DĘBICA H400 ŚCIANA');
+  assert.equal(gtinThread.matched_signals.includes('GTIN_EXACT'), true);
+  assert.equal(gtinThread.matched_signals.includes('DIMENSIONS_MATCH'), true);
+  assert.equal(gtinThread.matched_signals.includes('QTY_MATCH'), true);
+  assert.equal(gtinThread.implied_discount_pct, -10);
+  assert.equal(gtinThread.is_price_increase, false);
+
+  const priceIncreaseThread = formatted.find(t => t.invoice_item_lp === 2 && t.target_item_lp === 2);
+  assert.ok(priceIncreaseThread);
+  assert.equal(priceIncreaseThread.is_price_increase, true);
+  assert.equal(priceIncreaseThread.matched_signals.includes('PRICE_INCREASE_BLOCKED'), true);
+});
+
+
 

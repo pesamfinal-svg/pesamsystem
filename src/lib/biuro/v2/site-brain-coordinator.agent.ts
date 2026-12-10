@@ -39,8 +39,11 @@ import {
   runBiuroPythonSandboxWorker,
   runBiuroWebVerifierWorker,
 } from '@/lib/biuro/v2/biuro-a2a-workers';
+import { computeDeterministicEdgesBetweenInvoiceAndTargets } from '@/lib/biuro/graph/graph-thread-builder';
+import { formatGraphThreadsForBrainPrompt } from '@/lib/biuro/v2/brain-threads-formatter';
 import { validateSettlementProposalDeterministic } from '@/lib/biuro/v2/settlement-critic.engine';
 import type {
+  BiuroGraphEdge,
   BiuroGraphNode,
   ProposedItemOrContractLink,
   SettleSiteV2Response,
@@ -189,9 +192,12 @@ async function runBrainLoopWithModel(params: {
   invoiceNode: BiuroGraphNode;
   initialTargets: BiuroGraphNode[];
   preReport: ReturnType<typeof runBiuroPreReconcilerWorker>;
+  computedEdges?: BiuroGraphEdge[];
   optionalVendorHint?: VendorNaturalRule | null;
   monikaDirectInstruction?: string | null;
   activeSites?: Array<{ id: string; name: string }>;
+  maxTurns?: number;
+  wallClockBudgetMs?: number;
 }): Promise<{
   links: ProposedItemOrContractLink[];
   humanExplanationPl: string;
@@ -273,10 +279,11 @@ ${optionalHistoryContext}
 ${monikaPriorityBlock}
 
 ZASADY WYKONAWCZE:
-1. Znasz pełny 6-gałęziowy schemat każdego dokumentu w Grafie (nawet gdy w początkowym skrócie widzisz tylko \`items_preview\`). Gdy potrzebujesz głębszych gałęzi (\`discovered_sections\`, \`driver_voice_or_note\`, przelicznika \`normalized_pesam\` lub podglądu oryginalnego pliku PDF/JPG), wyślij \`delegate_to_doc_investigator\`.
-2. Gdy początkowa pula kandydatów nie pokrywa faktury, wyślij \`delegate_to_data_scout\` (np. z \`include_all_sites_and_vendors: true\`, frazą lub przybliżoną kwotą).
-3. Zwracaj uwagę na dwa tory jednostek w Gałęzi 5: jeśli dokument wydania ma opakowania, a faktura sztuki/m2/mb (lub odwrotnie), sprawdź Tor \`normalized_pesam\` i ustaw w propozycji \`track: "NORMALIZED"\`. Jeśli łączysz z umową/zleceniem (\`CONTRACT_AGREEMENT\`), ustaw \`track: "CONTRACT"\` i \`target_item_lp: null\`.
-4. Zawsze zweryfikuj kompletną propozycję przez \`submit_settlement_proposal_to_critic\`. Jeśli Krytyk zgłosi błędy w \`errors\`, popraw hipotezę i wyślij ponownie.`;
+1. Na starcie dostajesz pełną mapę deterministycznych nitek powiązań (\`computed_graph_threads\` — co z czym się łączy i po jakich sygnałach: nr WZ, GTIN, nazwa, wymiar, ilość, cena, rabat, wektor) zbudowaną z podstawowych danych dokumentów. Na tej podstawie SAM układasz plan działania.
+2. NIE żądaj ponownego skanowania dokumentów na ślepo — najpierw wykorzystaj dane z \`computed_graph_threads\` i \`currently_loaded_candidate_nodes\`. Dopiero gdy dla konkretnej WZ/Faktury brakuje informacji albo podejrzewasz błąd OCR / dopisek ręczny / ukryty rabat, wyślij \`delegate_to_doc_investigator\` na ten konkretny \`target_node_id\`, aby obejrzał oryginalny skan/PDF.
+3. Gdy początkowa pula kandydatów nie pokrywa faktury, wyślij \`delegate_to_data_scout\` (np. z \`include_all_sites_and_vendors: true\`, frazą lub przybliżoną kwotą).
+4. Zwracaj uwagę na dwa tory jednostek w Gałęzi 5: jeśli dokument wydania ma opakowania, a faktura sztuki/m2/mb (lub odwrotnie), sprawdź Tor \`normalized_pesam\` i ustaw w propozycji \`track: "NORMALIZED"\`. Jeśli łączysz z umową/zleceniem (\`CONTRACT_AGREEMENT\`), ustaw \`track: "CONTRACT"\` i \`target_item_lp: null\`.
+5. Zawsze zweryfikuj kompletną propozycję przez \`submit_settlement_proposal_to_critic\`. Jeśli Krytyk zgłosi błędy w \`errors\`, popraw hipotezę i wyślij ponownie.`;
 
   const summarizePoolForPrompt = () =>
     Array.from(targetPoolById.values()).map(t => ({
@@ -302,6 +309,22 @@ ZASADY WYKONAWCZE:
       })),
     }));
 
+  const effectiveEdges =
+    params.computedEdges && params.computedEdges.length > 0
+      ? params.computedEdges
+      : computeDeterministicEdgesBetweenInvoiceAndTargets({
+          invoiceNode,
+          candidateTargets: Array.from(targetPoolById.values()),
+          bridges: [],
+        });
+
+  const computedGraphThreads = formatGraphThreadsForBrainPrompt({
+    invoiceNode,
+    targetNodes: Array.from(targetPoolById.values()),
+    edges: effectiveEdges,
+    maxThreads: 60,
+  });
+
   const contents: Array<{ role: string; parts: Array<Record<string, any>> }> = [
     {
       role: 'user',
@@ -312,6 +335,7 @@ ZASADY WYKONAWCZE:
               invoice: compactInvoiceSummary,
               monika_direct_instruction: monikaDirectInstruction,
               active_sites_dictionary: activeSites,
+              computed_graph_threads: computedGraphThreads,
               pre_reconciler_0zl_snapshot: {
                 matched_ratio: preReport.matchedRatio,
                 median_matched_discount_pct: preReport.medianMatchedDiscountPct,
@@ -329,8 +353,14 @@ ZASADY WYKONAWCZE:
   ];
 
   const neighborNames = invoiceNode.items.map(it => it.raw_from_paper.raw_name);
+  const maxTurns = Math.min(Math.max(params.maxTurns ?? 4, 1), 8);
+  const wallClockBudgetMs = params.wallClockBudgetMs ?? 40000;
+  const loopStartedAt = Date.now();
 
-  for (let turn = 0; turn < 8; turn++) {
+  for (let turn = 0; turn < maxTurns; turn++) {
+    if (Date.now() - loopStartedAt > wallClockBudgetMs) {
+      break;
+    }
     const response = await generateContentWithRetry(
       ai,
       {
@@ -558,6 +588,7 @@ export async function runInteractiveBrainWithMonikaInstruction(params: {
   sourceCollection: 'reconciled_invoices' | 'biuro_recovery_queue';
   sourceDocId: string;
   monikaInstruction: string;
+  escalateToCarbon?: boolean;
 }): Promise<{
   success: boolean;
   settlementResult: V2InvoiceSettlementResult | null;
@@ -603,9 +634,16 @@ export async function runInteractiveBrainWithMonikaInstruction(params: {
       name: String(d.data()?.name || d.id),
     })) || [];
 
+  const computedEdges = computeDeterministicEdgesBetweenInvoiceAndTargets({
+    invoiceNode: inv,
+    candidateTargets: scoutRes.combinedNodes,
+    bridges,
+  });
+
   const preReport = runBiuroPreReconcilerWorker({
     invoiceNode: inv,
     twoRingTargets: scoutRes.combinedNodes,
+    edges: computedEdges,
     bridges,
   });
 
@@ -617,20 +655,26 @@ export async function runInteractiveBrainWithMonikaInstruction(params: {
     invoiceNode: inv,
     initialTargets: scoutRes.combinedNodes,
     preReport,
+    computedEdges,
     monikaDirectInstruction: params.monikaInstruction,
     activeSites,
+    maxTurns: 4,
+    wallClockBudgetMs: 40000,
   });
 
-  if (!brainOut.critic.approved && !brainOut.critic.hasPriceIncreaseBlock) {
+  if (params.escalateToCarbon && !brainOut.critic.approved && !brainOut.critic.hasPriceIncreaseBlock) {
     escalatedToCarbon = true;
-    activeModel = 'gemini-4-carbon';
+    activeModel = AI_MODELS.DEEP_SOLVER_ULTIMATE;
     const carbonOut = await runBrainLoopWithModel({
       model: activeModel,
       invoiceNode: inv,
       initialTargets: scoutRes.combinedNodes,
       preReport,
+      computedEdges,
       monikaDirectInstruction: params.monikaInstruction,
       activeSites,
+      maxTurns: 2,
+      wallClockBudgetMs: 30000,
     });
     if (
       carbonOut.critic.approved ||
@@ -664,6 +708,7 @@ export async function runInteractiveBrainWithMonikaInstruction(params: {
     humanExplanationPl: explanation,
     proposedLinks: brainOut.links,
     proposedBridges: brainOut.critic.verifiedBridgesToLearn,
+    delegatedToolsLog: brainOut.delegatedToolsLog,
   };
 
   await adminDb
@@ -692,6 +737,9 @@ export async function runInteractiveBrainWithMonikaInstruction(params: {
 export async function runSiteBrainSettlementV2(params: {
   siteId: string;
   invoiceIds?: string[];
+  skipBootstrap?: boolean;
+  skipSiteAliasPause?: boolean;
+  escalateToCarbon?: boolean;
   confirmedInvoiceAliases?: Array<{
     vendorNip: string;
     vendorName?: string | null;
@@ -712,17 +760,20 @@ export async function runSiteBrainSettlementV2(params: {
     }
   }
 
-  const [batchRes, bootstrapRes] = await Promise.all([
-    processPendingEnrichmentBatch({
-      limit: 15,
-      siteIdFilter: params.siteId,
-    }),
-    bootstrapExistingDocumentsIntoV2Graph({
-      siteId: params.siteId,
-      maxDocs: 25,
-    }),
-  ]);
-  const totalEnrichedBeforeRun = batchRes.processedCount + bootstrapRes.enrichedCount;
+  let totalEnrichedBeforeRun = 0;
+  if (!params.skipBootstrap) {
+    const [batchRes, bootstrapRes] = await Promise.all([
+      processPendingEnrichmentBatch({
+        limit: 15,
+        siteIdFilter: params.siteId,
+      }),
+      bootstrapExistingDocumentsIntoV2Graph({
+        siteId: params.siteId,
+        maxDocs: 40,
+      }),
+    ]);
+    totalEnrichedBeforeRun = batchRes.processedCount + bootstrapRes.enrichedCount;
+  }
 
   const nodesSnap = await adminDb
     .collection(NODES_COLLECTION)
@@ -808,7 +859,7 @@ export async function runSiteBrainSettlementV2(params: {
     }
   }
 
-  if (unconfirmedAliases.length > 0) {
+  if (unconfirmedAliases.length > 0 && !params.skipSiteAliasPause) {
     return {
       success: true,
       step: 'NEEDS_FINAL_INVOICE_SITE_ALIAS_CONFIRMATION',
@@ -902,6 +953,12 @@ export async function runSiteBrainSettlementV2(params: {
       continue;
     }
 
+    const computedEdges = computeDeterministicEdgesBetweenInvoiceAndTargets({
+      invoiceNode: inv,
+      candidateTargets: scoutRes.combinedNodes,
+      bridges,
+    });
+
     // Nawet jeśli w wąskim pierścieniu było 0 dokumentów, Mózg sam może wywołać `delegate_to_data_scout` szerzej!
     let activeModel: string = AI_MODELS.PRO_ARBITER;
     let escalatedToCarbon = false;
@@ -910,18 +967,24 @@ export async function runSiteBrainSettlementV2(params: {
       invoiceNode: inv,
       initialTargets: scoutRes.combinedNodes,
       preReport,
+      computedEdges,
       optionalVendorHint,
+      maxTurns: 4,
+      wallClockBudgetMs: 40000,
     });
 
-    if (!brainOut.critic.approved && !brainOut.critic.hasPriceIncreaseBlock) {
+    if (params.escalateToCarbon && !brainOut.critic.approved && !brainOut.critic.hasPriceIncreaseBlock) {
       escalatedToCarbon = true;
-      activeModel = 'gemini-4-carbon';
+      activeModel = AI_MODELS.DEEP_SOLVER_ULTIMATE;
       const carbonOut = await runBrainLoopWithModel({
         model: activeModel,
         invoiceNode: inv,
         initialTargets: scoutRes.combinedNodes,
         preReport,
+        computedEdges,
         optionalVendorHint,
+        maxTurns: 2,
+        wallClockBudgetMs: 30000,
       });
       if (
         carbonOut.critic.approved ||
@@ -957,6 +1020,7 @@ export async function runSiteBrainSettlementV2(params: {
       humanExplanationPl: explanation,
       proposedLinks: brainOut.links,
       proposedBridges: brainOut.critic.verifiedBridgesToLearn,
+      delegatedToolsLog: brainOut.delegatedToolsLog,
     };
 
     await adminDb

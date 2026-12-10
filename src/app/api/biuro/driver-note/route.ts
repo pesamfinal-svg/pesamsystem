@@ -6,7 +6,8 @@
 
 import { NextResponse } from 'next/server';
 import { createHash } from 'crypto';
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { adminDb } from '@/lib/firebase/admin';
 import { FieldValue } from 'firebase-admin/firestore';
 import {
@@ -19,11 +20,7 @@ import { getTodayWarsaw } from '@/lib/biuro/date-utils';
 import { classifyDriverNoteAging } from '@/lib/biuro/normalization/driver-note-matcher';
 import { buildKsefNoPaperRawText } from '@/lib/plac/ksef-no-paper';
 
-const ai = new GoogleGenAI({
-  vertexai: true,
-  project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-  location: 'global',
-});
+const ai = getVertexAiClient();
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -600,7 +597,7 @@ Wyciągnij dokładnie:
       });
 
       const response = await ai.models.generateContent({
-        model: audioBuffer ? 'gemini-2.5-flash' : 'gemini-2.5-flash-lite',
+        model: audioBuffer ? AI_MODELS.VISION_FALLBACK : AI_MODELS.LITE_CLASSIFIER,
         contents: [{ role: 'user', parts }],
         config: {
           temperature: 0.1,

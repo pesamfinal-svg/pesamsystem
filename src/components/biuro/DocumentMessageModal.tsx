@@ -8,9 +8,20 @@
 
 import React, { useEffect, useState } from 'react';
 import ZoomableImage from './ZoomableImage';
+import BiuroV2GraphInspector from './BiuroV2GraphInspector';
+import type { EnrichmentSourceCollection } from '@/types/biuro/knowledgeGraph.types';
 
 export type MessageDocType = 'WZ' | 'PARAGON' | 'DIRECT_INVOICE' | 'FINAL_INVOICE';
 export type MessageCollectionType = 'WZ' | 'PARAGON' | 'INVOICE' | 'RECOVERY_QUEUE';
+
+function mapMessageCollectionToV2Source(
+  col: MessageCollectionType
+): EnrichmentSourceCollection | null {
+  if (col === 'WZ' || col === 'PARAGON') return 'reconciled_deliveries';
+  if (col === 'INVOICE') return 'reconciled_invoices';
+  if (col === 'RECOVERY_QUEUE') return 'biuro_recovery_queue';
+  return null;
+}
 
 export interface MessageDisputeEntry {
   id: string;
@@ -121,6 +132,7 @@ export default function DocumentMessageModal({
     error: string | null;
   }>({ url: null, isImage: false, loading: false, error: null });
 
+  const [leftTab, setLeftTab] = useState<'DOC' | 'V2'>('DOC');
   const [showCommentBox, setShowCommentBox] = useState(false);
   const [commentText, setCommentText] = useState('');
 
@@ -134,10 +146,18 @@ export default function DocumentMessageModal({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [doc, onClose]);
 
-  // Reset pola komentarza przy zmianie wiadomości
+  // Reset pola komentarza i zakładki przy zmianie wiadomości
   useEffect(() => {
-    setShowCommentBox(false);
-    setCommentText('');
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
+      setLeftTab('DOC');
+      setShowCommentBox(false);
+      setCommentText('');
+    });
+    return () => {
+      cancelled = true;
+    };
   }, [doc?.collectionType, doc?.docId]);
 
   // Ładowanie oryginalnego pliku (zdjęcie / PDF) bezpośrednio do prawej połowy modala
@@ -276,7 +296,45 @@ export default function DocumentMessageModal({
         <div className="flex-1 grid grid-cols-1 lg:grid-cols-12 overflow-hidden">
           {/* LEWA POŁOWA */}
           <div className="lg:col-span-6 flex flex-col border-b lg:border-b-0 lg:border-r border-slate-200 overflow-hidden bg-white">
+            {(() => {
+              const v2SourceCollection = mapMessageCollectionToV2Source(doc.collectionType);
+              return v2SourceCollection ? (
+                <div className="px-5 pt-3 pb-2 border-b border-slate-200 bg-slate-50/70 flex flex-wrap items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => setLeftTab('DOC')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                      leftTab === 'DOC'
+                        ? 'bg-slate-900 text-white border-slate-900'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    📄 Dokument i pozycje ({doc.items.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setLeftTab('V2')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold border transition cursor-pointer ${
+                      leftTab === 'V2'
+                        ? 'bg-indigo-700 text-white border-indigo-700'
+                        : 'bg-indigo-50 text-indigo-900 border-indigo-200 hover:bg-indigo-100'
+                    }`}
+                  >
+                    🕸️ Metadane &amp; Nici V2 (Guzik V2)
+                  </button>
+                </div>
+              ) : null;
+            })()}
+
             <div className="flex-1 overflow-y-auto p-5 space-y-4">
+              {leftTab === 'V2' && mapMessageCollectionToV2Source(doc.collectionType) ? (
+                <BiuroV2GraphInspector
+                  sourceCollection={mapMessageCollectionToV2Source(doc.collectionType)!}
+                  sourceDocId={doc.docId}
+                  isInvoice={doc.collectionType === 'INVOICE'}
+                />
+              ) : (
+                <>
               {/* Karty statusów */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <div className="p-3 rounded-xl border border-slate-200 bg-slate-50/70 space-y-1">
@@ -339,6 +397,7 @@ export default function DocumentMessageModal({
                           <th className="p-2.5 w-8">#</th>
                           <th className="p-2.5">Pozycja</th>
                           <th className="p-2.5 text-right">Ilość</th>
+                          <th className="p-2.5 text-right">Cena jedn.</th>
                           <th className="p-2.5 text-right">Netto</th>
                         </tr>
                       </thead>
@@ -349,6 +408,11 @@ export default function DocumentMessageModal({
                             <td className="p-2.5 font-medium text-slate-800">{it.name}</td>
                             <td className="p-2.5 text-right font-mono text-slate-700 whitespace-nowrap">
                               {it.quantity !== undefined ? it.quantity : '—'} {it.unit || ''}
+                            </td>
+                            <td className="p-2.5 text-right font-mono text-slate-600 whitespace-nowrap">
+                              {it.unitPriceNet !== null && it.unitPriceNet !== undefined
+                                ? `${Number(it.unitPriceNet).toFixed(2)} zł`
+                                : '—'}
                             </td>
                             <td className="p-2.5 text-right font-mono font-semibold text-slate-800 whitespace-nowrap">
                               {it.totalNet !== null && it.totalNet !== undefined
@@ -483,6 +547,8 @@ export default function DocumentMessageModal({
                     </button>
                   </div>
                 </div>
+              )}
+                </>
               )}
             </div>
 

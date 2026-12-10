@@ -95,9 +95,11 @@ export async function POST(req: Request) {
       sourceCollection?: string;
       sourceDocId?: string;
       runV2?: boolean;
+      forceReocrFromPhoto?: boolean;
       runBrain?: boolean;
     };
 
+    const startedAt = Date.now();
     const sourceCollection = body.sourceCollection as EnrichmentSourceCollection;
     const sourceDocId = String(body.sourceDocId || '').trim();
 
@@ -113,11 +115,13 @@ export async function POST(req: Request) {
     let bootstrappedPeersCount = 0;
     let settlementRunResult: V2InvoiceSettlementResult | null = null;
 
-    if (body.runV2 || body.runBrain) {
+    if (body.runV2 || body.forceReocrFromPhoto || body.runBrain) {
       const enriched = await ensureSingleDocumentEnrichedNow({
         sourceCollection,
         sourceDocId,
-        forceRefresh: Boolean(body.runV2),
+        forceRefresh: Boolean(body.runV2 || body.forceReocrFromPhoto),
+        extractionMode: body.forceReocrFromPhoto ? 'FORCE_VISION_FILE' : 'STRUCTURED_FIRST',
+        skipEdgeRebuild: true,
       });
       node = enriched.node;
       enrichedNow = enriched.enrichedNow;
@@ -129,15 +133,16 @@ export async function POST(req: Request) {
         );
       }
 
-      // Dociągnij również sąsiednie dokumenty tego kontrahenta / budowy (WZ, FV, Umowy) ze zdjęć/bazy
+      // Szybko (równolegle w trybie STRUCTURED_FIRST) dociągnij sąsiednie dokumenty tego kontrahenta / budowy
       const boot = await bootstrapExistingDocumentsIntoV2Graph({
         siteId: node.resolved_site_id || null,
         vendorNips: node.vendor_nip ? [node.vendor_nip] : [],
-        maxDocs: 20,
+        maxDocs: 50,
+        extractionMode: 'STRUCTURED_FIRST',
       }).catch(() => null);
       bootstrappedPeersCount = boot?.enrichedCount || 0;
 
-      // Przelicz deterministyczne nitki z uwzględnieniem nowych sąsiadów
+      // Przelicz deterministyczne nitki raz dla klikniętego węzła z uwzględnieniem wszystkich sąsiadów
       await rebuildGraphEdgesForNode(node).catch(() => {});
 
       if (
@@ -149,6 +154,8 @@ export async function POST(req: Request) {
         const settleRes = await runSiteBrainSettlementV2({
           siteId: node.resolved_site_id || 'UNASSIGNED',
           invoiceIds: [node.origin_and_file.source_doc_id],
+          skipBootstrap: true,
+          skipSiteAliasPause: true,
         });
 
         settlementRunResult =
@@ -178,10 +185,12 @@ export async function POST(req: Request) {
         peersById: {},
         lastSettlementProposal: null,
         bootstrappedPeersCount: 0,
+        durationMs: Date.now() - startedAt,
+        diagnostics: null,
       });
     }
 
-    const [fromSnap, toSnap, nodeRawSnap] = await Promise.all([
+    const [fromSnap, toSnap, nodeRawSnap, vendorPeersSnap] = await Promise.all([
       adminDb
         .collection('biuro_graph_edges')
         .where('from_node_id', '==', node.node_id)
@@ -193,6 +202,14 @@ export async function POST(req: Request) {
         .limit(100)
         .get(),
       adminDb.collection('biuro_graph_nodes').doc(node.node_id).get(),
+      node.vendor_nip
+        ? adminDb
+            .collection('biuro_graph_nodes')
+            .where('vendor_nip', '==', node.vendor_nip)
+            .limit(80)
+            .get()
+            .catch(() => null)
+        : Promise.resolve(null),
     ]);
 
     const edgeById = new Map<string, BiuroGraphEdge>();
@@ -245,6 +262,17 @@ export async function POST(req: Request) {
       })
     );
 
+    const vendorPeerNodes = (vendorPeersSnap?.docs || [])
+      .map(d => d.data() as BiuroGraphNode)
+      .filter(p => p.node_id !== node!.node_id);
+    const vendorTargetPeers = vendorPeerNodes.filter(
+      p =>
+        (p.accounting_group === 'WZ_DELIVERY' ||
+          p.accounting_group === 'RESERVATION_PRE_DOC' ||
+          p.accounting_group === 'CONTRACT_AGREEMENT') &&
+        p.billing_status !== 'FULLY_BILLED'
+    );
+
     const rawNodeRecord = nodeRawSnap.data() as
       | { v2_last_settlement_proposal?: V2InvoiceSettlementResult }
       | undefined;
@@ -254,6 +282,14 @@ export async function POST(req: Request) {
       existsInGraph: true,
       enrichedNow,
       bootstrappedPeersCount,
+      durationMs: Date.now() - startedAt,
+      diagnostics: {
+        vendorNodesCount: vendorPeerNodes.length,
+        openTargetPeersCount: vendorTargetPeers.length,
+        openTargetDocNumbers: vendorTargetPeers
+          .map(p => p.parties_and_site_context?.document_number || p.origin_and_file.source_doc_id)
+          .slice(0, 10),
+      },
       node,
       edges,
       peersById,

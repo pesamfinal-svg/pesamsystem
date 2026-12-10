@@ -4,14 +4,11 @@
 // Przetwarza notatki głosowe nagrane przez kierowców na placu budowy lub w hurtowni.
 // Wykorzystuje Gemini Audio STT do wyciągnięcia intencji, materiałów i numeru WZ.
 
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 
-const ai = new GoogleGenAI({
-  vertexai: true,
-  project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-  location: 'global'
-});
+const ai = getVertexAiClient();
 
 export class AudioWorkerAgent {
   static async process(buffer: Buffer, fileName: string, mimeType?: string): Promise<CanonicalIngestPayload> {
@@ -29,7 +26,7 @@ ZASADY:
 - Jeśli wspomniał o budowie (np. "to na Kielce", "dla Tuchowa") -> target_site_hint.`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-2.5-flash',
+      model: AI_MODELS.VISION_FALLBACK,
       contents: [{
         role: 'user',
         parts: [

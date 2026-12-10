@@ -47,6 +47,12 @@ interface DocumentGraphResponse {
   existsInGraph: boolean;
   enrichedNow?: boolean;
   bootstrappedPeersCount?: number;
+  durationMs?: number;
+  diagnostics?: {
+    vendorNodesCount: number;
+    openTargetPeersCount: number;
+    openTargetDocNumbers: string[];
+  } | null;
   node: BiuroGraphNode | null;
   edges: BiuroGraphEdge[];
   peersById: Record<string, PeerSummary>;
@@ -127,7 +133,7 @@ export default function BiuroV2GraphInspector({
   onOpenPeerDoc,
 }: Props) {
   const [loading, setLoading] = useState(false);
-  const [runningMode, setRunningMode] = useState<'V2' | 'BRAIN' | 'INSTRUCT' | 'CONFIRM' | null>(null);
+  const [runningMode, setRunningMode] = useState<'V2' | 'REOCR' | 'BRAIN' | 'INSTRUCT' | 'CONFIRM' | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const [data, setData] = useState<DocumentGraphResponse | null>(null);
@@ -135,13 +141,14 @@ export default function BiuroV2GraphInspector({
   const [brainInstruction, setBrainInstruction] = useState('');
 
   const fetchGraphState = useCallback(
-    async (opts?: { runV2?: boolean; runBrain?: boolean }) => {
+    async (opts?: { runV2?: boolean; forceReocrFromPhoto?: boolean; runBrain?: boolean }) => {
       if (!sourceDocId) return;
       if (opts?.runBrain) setRunningMode('BRAIN');
+      else if (opts?.forceReocrFromPhoto) setRunningMode('REOCR');
       else if (opts?.runV2) setRunningMode('V2');
       else setLoading(true);
       setError(null);
-      if (opts?.runV2 || opts?.runBrain) setStatusMessage(null);
+      if (opts?.runV2 || opts?.forceReocrFromPhoto || opts?.runBrain) setStatusMessage(null);
 
       try {
         const headers = await getBearerHeaders();
@@ -152,6 +159,7 @@ export default function BiuroV2GraphInspector({
             sourceCollection,
             sourceDocId,
             runV2: Boolean(opts?.runV2),
+            forceReocrFromPhoto: Boolean(opts?.forceReocrFromPhoto),
             runBrain: Boolean(opts?.runBrain),
           }),
         });
@@ -160,13 +168,17 @@ export default function BiuroV2GraphInspector({
           throw new Error(json.error || 'Błąd odczytu Grafu V2.');
         }
         setData(json);
-        if (opts?.runV2 || opts?.runBrain) {
+        if (opts?.runV2 || opts?.forceReocrFromPhoto || opts?.runBrain) {
           const peerInfo =
             json.bootstrappedPeersCount && json.bootstrappedPeersCount > 0
-              ? ` Dociągnięto też ${json.bootstrappedPeersCount} powiązanych dokumentów ze zdjęć/bazy.`
+              ? ` Dociągnięto ${json.bootstrappedPeersCount} powiązanych dokumentów.`
+              : '';
+          const timeInfo =
+            typeof json.durationMs === 'number'
+              ? ` (${(json.durationMs / 1000).toFixed(1)} s)`
               : '';
           setStatusMessage(
-            `✅ Maszyna V2 przeliczyła dokument. Znaleziono ${json.edges.length} nitek powiązań.${peerInfo}`
+            `✅ Maszyna V2 przeliczyła dokument${timeInfo}. Znaleziono ${json.edges.length} nitek powiązań.${peerInfo}`
           );
           if (onV2ActionCompleted) {
             await Promise.resolve(onV2ActionCompleted());
@@ -313,9 +325,9 @@ export default function BiuroV2GraphInspector({
             className="px-3.5 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-black shadow-xs cursor-pointer transition"
           >
             {runningMode === 'V2'
-              ? '⏳ Odczytuję zdjęcie/PDF i buduję nici...'
+              ? '⏳ Przeliczam V2 i nici...'
               : node
-              ? '🔄 Przelicz V2 (Metadane + Nici)'
+              ? '🔄 Przelicz Nici V2 (z danych)'
               : '🧠 Odpal V2 na tym dokumencie'}
           </button>
 
@@ -327,8 +339,8 @@ export default function BiuroV2GraphInspector({
               className="px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-black shadow-xs cursor-pointer transition"
             >
               {runningMode === 'BRAIN'
-                ? '🤖 Mózg V2 analizuje...'
-                : '🤖 Rozlicz w Mózgu V2 (Cebula A2A)'}
+                ? '🤖 Mózg V2 analizuje nici...'
+                : '🤖 Uruchom Mózg V2 (Plan & Rozliczenie)'}
             </button>
           )}
         </div>
@@ -352,7 +364,7 @@ export default function BiuroV2GraphInspector({
           <div className="flex flex-wrap items-center justify-between gap-2">
             <span className="text-xs font-black text-slate-900">
               🤖 Werdykt Mózgu V2 ({proposal.brainModelUsed}
-              {proposal.escalatedToCarbon ? ' → Carbon' : ''})
+              {proposal.escalatedToCarbon ? ' → Eskalacja' : ''})
             </span>
             <span
               className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
@@ -369,6 +381,20 @@ export default function BiuroV2GraphInspector({
             </span>
           </div>
           <p className="text-xs text-slate-700 leading-relaxed">{proposal.humanExplanationPl}</p>
+          {proposal.delegatedToolsLog && proposal.delegatedToolsLog.length > 0 && (
+            <div className="rounded-lg border border-indigo-100 bg-indigo-50/50 px-2.5 py-2 space-y-1">
+              <div className="text-[10px] font-black uppercase tracking-wide text-indigo-800">
+                🧭 Plan i kroki wykonane przez Mózga ({proposal.delegatedToolsLog.length}):
+              </div>
+              <ul className="space-y-0.5 text-[11px] font-mono text-slate-700">
+                {proposal.delegatedToolsLog.map((step, idx) => (
+                  <li key={`${step}-${idx}`} className="truncate">
+                    {idx + 1}. {step}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
           {proposal.criticErrors?.length > 0 && (
             <div className="text-[11px] text-rose-800 bg-rose-50 border border-rose-200 rounded-lg px-2.5 py-1.5">
               <strong>Krytyk 0 zł:</strong> {proposal.criticErrors.join(' | ')}
@@ -393,10 +419,10 @@ export default function BiuroV2GraphInspector({
       {!loading && data && !data.existsInGraph && (
         <div className="rounded-xl border border-dashed border-indigo-300 bg-white p-5 text-center space-y-2">
           <div className="text-sm font-black text-slate-900">
-            Ten dokument leży jeszcze tylko w starym zapisie V1
+            Dokument jest w bazie — jeszcze bez wyliczonych nici V2
           </div>
           <p className="text-xs text-slate-600 max-w-xl mx-auto">
-            Kliknij przycisk <strong>„🧠 Odpal V2 na tym dokumencie”</strong> powyżej — system pobierze istniejące zdjęcie/PDF i podstawowy zapis z bazy, rozpisze 6-gałęziowe metadane z Wierszem 0, dociągnie dokumenty tego dostawcy oraz wyrysuje nici powiązań.
+            Kliknij <strong>„🧠 Odpal V2 na tym dokumencie”</strong> — system błyskawicznie zbuduje węzeł i nici powiązań z istniejących danych (0 zł, bez ponownego skanowania). Dopiero Mózg V2 sam zdecyduje, czy dla konkretnej WZ lub faktury trzeba zajrzeć ponownie w oryginalny skan/PDF.
           </p>
         </div>
       )}
@@ -450,10 +476,19 @@ export default function BiuroV2GraphInspector({
           {activeSubTab === 'THREADS' && (
             <div className="space-y-2.5">
               {edges.length === 0 ? (
-                <div className="rounded-xl border border-slate-200 bg-white p-4 text-xs text-slate-600 space-y-1">
+                <div className="rounded-xl border border-slate-200 bg-white p-4 text-xs text-slate-600 space-y-1.5">
                   <div className="font-bold text-slate-900">Brak wyliczonych nitek powiązań dla tego dokumentu.</div>
+                  {data?.diagnostics ? (
+                    <p className="text-[11px] text-slate-700">
+                      Przeszukano <strong>{data.diagnostics.openTargetPeersCount}</strong> otwartych WZ/Rezerwacji/Umów tego dostawcy w Grafie V2
+                      {data.diagnostics.openTargetDocNumbers.length > 0
+                        ? ` (${data.diagnostics.openTargetDocNumbers.join(', ')})`
+                        : ''}
+                      {' '}— żaden z nich nie ma obecnie pasującego numeru WZ, GTIN, wymiaru ani podobnych pozycji towarowych.
+                    </p>
+                  ) : null}
                   <p>
-                    Jeśli dokumenty drugiej strony (WZ / Faktura / Umowa) też są w starej bazie V1, kliknij <strong>„🔄 Przelicz V2”</strong> — dociągnie sąsiednie dokumenty tego kontrahenta z bazy i wyliczy nici (po numerze WZ, GTIN, ilościach, wymiarach, cenach i wektorach 256d).
+                    Jeśli dokumenty drugiej strony (WZ / Faktura / Umowa) były jeszcze tylko w bazie V1, kliknij <strong>„🔄 Przelicz V2”</strong> — błyskawicznie dociągnie sąsiednie dokumenty tego kontrahenta i przeliczy nici (po numerze WZ, GTIN, ilościach, wymiarach, cenach, nazwach i wektorach 256d).
                   </p>
                 </div>
               ) : (

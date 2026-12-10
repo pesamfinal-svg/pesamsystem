@@ -2,7 +2,8 @@
 // Pomocnik serwerowy do tworzenia wpisów `site_expenses` w statusie `PENDING_CONSERVATOR`
 // oraz automatycznej aktualizacji kwoty po sparowaniu WZ / notatki kierowcy z fakturą KSeF.
 
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { adminDb } from '@/lib/firebase/admin';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
 import { generateBatchEmbeddings } from '@/lib/biuro/normalization/item-embedding.service';
@@ -17,11 +18,7 @@ import {
 
 export { parsePolishCurrencyAmount };
 
-const ai = new GoogleGenAI({
-  vertexai: true,
-  project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-  location: 'global',
-});
+const ai = getVertexAiClient();
 
 export async function detectRepairIntentFromNote(noteText: string): Promise<{
   is_repair_expense: boolean;
@@ -36,7 +33,7 @@ export async function detectRepairIntentFromNote(noteText: string): Promise<{
     const response = await generateContentWithRetry(
       ai,
       {
-        model: 'gemini-2.5-flash-lite',
+        model: AI_MODELS.LITE_CLASSIFIER,
         contents: [
           {
             role: 'user',

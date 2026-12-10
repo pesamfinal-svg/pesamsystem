@@ -36,6 +36,7 @@ interface Props {
   invoices: SavedInvoiceRecord[];
   deliveries: ReconciledDelivery[];
   sites: SiteOption[];
+  v2Enabled?: boolean;
   onRefresh: () => void;
   onOpenInvoiceModal: (inv: SavedInvoiceRecord) => void;
 }
@@ -62,6 +63,7 @@ export default function BiuroDecisionMessenger({
   invoices,
   deliveries,
   sites,
+  v2Enabled = false,
   onRefresh,
   onOpenInvoiceModal,
 }: Props) {
@@ -101,6 +103,12 @@ export default function BiuroDecisionMessenger({
 
   const loadV2ForActiveInvoice = useCallback(
     async (forceRefresh = false) => {
+      if (!v2Enabled) {
+        setV2Context(null);
+        setV2Error(null);
+        setV2Loading(false);
+        return;
+      }
       const docId = activeInvoice?.id || activeInvoice?.invoice_number;
       if (!docId) {
         setV2Context(null);
@@ -132,25 +140,29 @@ export default function BiuroDecisionMessenger({
         setV2Loading(false);
       }
     },
-    [activeInvoice?.id, activeInvoice?.invoice_number]
+    [v2Enabled, activeInvoice?.id, activeInvoice?.invoice_number]
   );
 
-  // Wyzwalacz V2 „Na otwarcie wiadomości w Messengerze”:
-  // dociąga 2. Tok i aktualne nitki Grafu właśnie dla tego dokumentu, jeśli czekał jeszcze w paczce
+  // Wyzwalacz V2 „Na otwarcie wiadomości w Messengerze” — uruchamiany wyłącznie w trybie Silnika V2
   useEffect(() => {
     const docId = activeInvoice?.id || activeInvoice?.invoice_number;
     let cancelled = false;
 
     void (async () => {
-      if (!docId) {
-        if (!cancelled) {
-          setV2Context(null);
-          setV2Error(null);
-        }
-        return;
-      }
       await Promise.resolve();
       if (cancelled) return;
+      if (!v2Enabled) {
+        setV2Context(null);
+        setV2Error(null);
+        setV2Loading(false);
+        setShowV2Inspector(false);
+        return;
+      }
+      if (!docId) {
+        setV2Context(null);
+        setV2Error(null);
+        return;
+      }
       setV2Loading(true);
       setV2Context(null);
       setV2Error(null);
@@ -186,7 +198,7 @@ export default function BiuroDecisionMessenger({
     return () => {
       cancelled = true;
     };
-  }, [activeInvoice?.id, activeInvoice?.invoice_number]);
+  }, [v2Enabled, activeInvoice?.id, activeInvoice?.invoice_number]);
 
   const handleConfirmV2BridgeOneClick = async () => {
     if (!activeInvoice || !v2Context?.nodeId || !v2Context.pendingBridgeProposals?.length) return;
@@ -299,9 +311,10 @@ export default function BiuroDecisionMessenger({
     setBusyAction('ASSIGN_SITE');
     setFeedbackMsg(null);
     try {
+      const headers = await getBearerHeaders();
       const res = await fetch('/api/biuro/reconciled-invoices', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           invoice_number: activeInvoice.invoice_number,
           vendor_nip: activeInvoice.vendor_nip,
@@ -329,9 +342,10 @@ export default function BiuroDecisionMessenger({
     setBusyAction(`ALIAS:${invoiceItemName}`);
     setFeedbackMsg(null);
     try {
+      const headers = await getBearerHeaders();
       const res = await fetch('/api/biuro/reconciled-invoices', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           invoice_number: activeInvoice.invoice_number,
           vendor_nip: activeInvoice.vendor_nip,
@@ -359,9 +373,10 @@ export default function BiuroDecisionMessenger({
     setBusyAction(`REASSIGN:${wzId}`);
     setFeedbackMsg(null);
     try {
+      const headers = await getBearerHeaders();
       const res = await fetch('/api/biuro/reconciled-deliveries', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           reconciliation_id: wzId,
           target_site_id: targetSiteId,
@@ -481,17 +496,19 @@ export default function BiuroDecisionMessenger({
               </p>
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <button
-                type="button"
-                onClick={() => setShowV2Inspector(v => !v)}
-                className={`px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer transition ${
-                  showV2Inspector
-                    ? 'border-indigo-700 bg-indigo-700 text-white'
-                    : 'border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900'
-                }`}
-              >
-                {showV2Inspector ? '🕸️ Ukryj Nici & Metadane V2' : '🕸️ Nici & Metadane V2'}
-              </button>
+              {v2Enabled && (
+                <button
+                  type="button"
+                  onClick={() => setShowV2Inspector(v => !v)}
+                  className={`px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer transition ${
+                    showV2Inspector
+                      ? 'border-indigo-700 bg-indigo-700 text-white'
+                      : 'border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900'
+                  }`}
+                >
+                  {showV2Inspector ? '🕸️ Ukryj Nici & Metadane V2' : '🕸️ Nici & Metadane V2'}
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => onOpenInvoiceModal(activeInvoice)}
@@ -508,14 +525,14 @@ export default function BiuroDecisionMessenger({
             </div>
           )}
 
-          {/* Karta Grafu Wiedzy V2 (uruchamiana na otwarcie wiadomości) */}
-          {v2Loading && (
+          {/* Karta Grafu Wiedzy V2 (widoczna wyłącznie w trybie Silnika V2) */}
+          {v2Enabled && v2Loading && (
             <div className="px-3.5 py-2 rounded-xl border border-indigo-200 bg-indigo-50/50 text-[11px] font-semibold text-indigo-800">
               Analizuję nitki Grafu V2 dla otwartego dokumentu...
             </div>
           )}
 
-          {!v2Loading && v2Error && (
+          {v2Enabled && !v2Loading && v2Error && (
             <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-800">
               <span className="font-semibold">⚠️ Graf V2: {v2Error}</span>
               <button
@@ -528,7 +545,7 @@ export default function BiuroDecisionMessenger({
             </div>
           )}
 
-          {!v2Loading && v2Context?.classification && (
+          {v2Enabled && !v2Loading && v2Context?.classification && (
             <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-3.5 space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-2">
@@ -622,7 +639,7 @@ export default function BiuroDecisionMessenger({
             </div>
           )}
 
-          {showV2Inspector && (
+          {v2Enabled && showV2Inspector && (
             <div className="rounded-xl border border-indigo-200 bg-slate-50/40 p-3">
               <BiuroV2GraphInspector
                 sourceCollection="reconciled_invoices"

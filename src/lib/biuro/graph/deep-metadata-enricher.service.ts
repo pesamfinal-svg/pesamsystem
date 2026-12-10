@@ -275,7 +275,8 @@ ETAP 2 — ROZBIÓR WYKAZU PRZEDMIOTU TRANSAKCJI Z WIERSZEM 0 (table_header_row0
 - W contextual_meaning_pl określ znaczenie każdej pozycji na tle pozostałych pozycji i charakteru całego dokumentu.
 
 ETAP 3 — WYCIĄGNIĘCIE FAKTÓW KSIĘGOWYCH, ZAKUPOWYCH I FINANSOWYCH ZE ZMETADANOWANYCH BLOKÓW:
-- Na podstawie wszystkich zmetadanowanych bloków z Etapu 1 i 2 wypełnij sygnały płatniczo-rozliczeniowe (payment_signals: czy w dowolnym miejscu dokumentu występuje żądanie/kwota do zapłaty, forma i termin płatności, numer rachunku bankowego, rozliczenie stawek VAT, potwierdzenia wydania/odbioru), ewentualne warunki umowy/zlecenia (contract_terms), wskazania miejsca inwestycji (printed_site_hint oraz odręczne handwritten_site_note), powołane numery dokumentów wydania (referenced_wz_numbers), wydrukowaną sumę netto dokumentu (printed_total_net) oraz wszystkie dodatkowe fakty finansowo-operacyjne spoza głównego wykazu pozycji (outside_table_observations).`;
+- Na podstawie wszystkich zmetadanowanych bloków z Etapu 1 i 2 wypełnij sygnały płatniczo-rozliczeniowe (payment_signals: czy w dowolnym miejscu dokumentu występuje żądanie/kwota do zapłaty, forma i termin płatności, numer rachunku bankowego, rozliczenie stawek VAT, potwierdzenia wydania/odbioru), ewentualne warunki umowy/zlecenia (contract_terms), wskazania miejsca inwestycji (printed_site_hint oraz odręczne handwritten_site_note), powołane numery dokumentów wydania (referenced_wz_numbers), wydrukowaną sumę netto dokumentu (printed_total_net) oraz wszystkie dodatkowe fakty finansowo-operacyjne spoza głównego wykazu pozycji (outside_table_observations).
+- WAŻNE DLA WYDAŃ HURTOWNI („WYDANIE - PRZELEW nr: WZP/...”, „WZ”, „Wart. w cenach sprzed. brutto”): sam dopisek „PRZELEW” w tytule wydania albo „Wart. w cenach sprzed. brutto” przy braku słowa „Faktura” i braku numeru konta IBAN NIE czyni dokumentu fakturą — ustaw wtedy detected_doc_type: "WZ" oraz has_amount_due_label: false.`;
 
   const response = await generateContentWithRetry(
     ai,
@@ -339,6 +340,7 @@ ETAP 3 — WYCIĄGNIĘCIE FAKTÓW KSIĘGOWYCH, ZAKUPOWYCH I FINANSOWYCH ZE ZMETA
 export async function verifyAndRepairItemsWithZeroCostMath(params: {
   extraction: DeepExtractionResult;
   fileBuffer?: Buffer | null;
+  resolveFileBuffer?: () => Promise<Buffer | null>;
   mimeType?: string | null;
   allowBlindReocr?: boolean;
 }): Promise<{ items: GraphNodeItem[]; fixedLps: number[] }> {
@@ -394,7 +396,12 @@ export async function verifyAndRepairItemsWithZeroCostMath(params: {
 
   const fixedLps: number[] = [];
 
-  if (badLps.size > 0 && params.allowBlindReocr !== false && params.fileBuffer && params.fileBuffer.length > 0) {
+  const lazyBuffer =
+    badLps.size > 0 && params.allowBlindReocr !== false
+      ? params.fileBuffer ?? (params.resolveFileBuffer ? await params.resolveFileBuffer() : null)
+      : null;
+
+  if (badLps.size > 0 && params.allowBlindReocr !== false && lazyBuffer && lazyBuffer.length > 0) {
     try {
       const targetList = Array.from(badLps).sort((a, b) => a - b);
       const headerCtx = params.extraction.table_header_row0
@@ -423,7 +430,7 @@ Odczytaj OD ZERA z obrazu wyłącznie pozycje o numerach Lp: ${targetList.join('
                 {
                   inlineData: {
                     mimeType: params.mimeType || 'image/jpeg',
-                    data: params.fileBuffer.toString('base64'),
+                    data: lazyBuffer.toString('base64'),
                   },
                 },
               ],
@@ -659,6 +666,14 @@ async function loadVendorContextForClassifier(vendorNip: string | null): Promise
 export async function enrichSingleDocumentToGraphNode(params: {
   sourceCollection: EnrichmentSourceCollection;
   sourceDocId: string;
+  /**
+   * STRUCTURED_FIRST (domyślnie): błyskawicznie wykorzystuje istniejące pozycje/metadane z bazy (0 wywołań Vision!),
+   * a zdjęcie/PDF ze Storage pobiera tylko wtedy, gdy brakuje pozycji lub Matematyk 0 zł wykryje błąd wiersza/sumy.
+   * FORCE_VISION_FILE: wymusza pełny odczyt Vision 2. Toku prosto ze zdjęcia/PDF.
+   */
+  extractionMode?: 'STRUCTURED_FIRST' | 'FORCE_VISION_FILE';
+  /** W batchach bootstrapowych pomijamy przebudowę nitek dla każdego WZ z osobna i przebudowujemy je raz po paczce. */
+  skipEdgeRebuild?: boolean;
 }): Promise<BiuroGraphNode | null> {
   const { sourceCollection } = params;
   let sourceDocId = params.sourceDocId;
@@ -827,89 +842,84 @@ export async function enrichSingleDocumentToGraphNode(params: {
     }));
   }
 
-  // 1. Pobierz plik źródłowy (jeśli PDF lub skan — uruchom głęboki rozbiór Flash; dla KSeF XML użyj 0 zł danych strukturalnych)
-  const fileBuffer = !hasKsefId ? await downloadSourceBuffer(storagePath) : null;
-  let extraction: DeepExtractionResult;
+  // 1. Szybki tryb STRUCTURED_FIRST (domyślny): jeśli w bazie są już pozycje z 1. strzału i nie wymuszono FORCE_VISION_FILE,
+  // NIE pobieramy pliku ze Storage i NIE odpalamy ciężkiego Vision LLM (oszczędza 5–15 s na każdym dokumencie!).
+  const extractionMode = params.extractionMode || 'STRUCTURED_FIRST';
+  const hasFileInStorage = Boolean(
+    storagePath && mimeType && (mimeType === 'application/pdf' || mimeType.startsWith('image/'))
+  );
+  const needsVisionFilePass =
+    !hasKsefId &&
+    hasFileInStorage &&
+    (extractionMode === 'FORCE_VISION_FILE' || fallbackItems.length === 0);
 
-  if (fileBuffer && mimeType && (mimeType === 'application/pdf' || mimeType.startsWith('image/'))) {
-    try {
-      extraction = await runDeepSpatialExtractionWithFlash({
-        fileBuffer,
-        mimeType,
-        fileName: docNumber || sourceDocId,
-      });
-    } catch (err) {
-      console.warn('[deep-metadata-enricher] Flash deep pass fallback to existing payload:', err);
-      extraction = {
-        spatial_map_summary: 'Fallback z szybkiego 1. strzału.',
-        discovered_sections: [],
-        raw_document_title: rawDocTitle,
-        detected_doc_type: (rawDocType as DeepExtractionResult['detected_doc_type']) || 'NIEZNANY',
-        delivery_nature: null,
-        document_number: docNumber,
-        issue_date: issueDate,
-        printed_site_hint: printedSiteHint,
-        handwritten_site_note: null,
-        referenced_wz_numbers: referencedWzNumbers,
-        table_header_row0: null,
-        payment_signals: {},
-        contract_terms:
-        rawDocType === 'UMOWA_ZLECENIE' ||
-        (/(?:^|\b)(?:umowa|zlecenie)/i.test(rawDocTitle || '') && !/faktur/i.test(rawDocTitle || ''))
-          ? {
-              scope_description:
-                fallbackItems.map(i => i.raw_name).filter(Boolean).join('; ') ||
-                rawDocTitle ||
-                'Umowa / Zlecenie',
-              agreed_total_net: fallbackTotalNet,
-              agreed_quantity: fallbackItems[0]?.quantity ?? null,
-              agreed_unit: fallbackItems[0]?.unit ?? null,
-              agreed_unit_price_net: fallbackItems[0]?.unit_price_net ?? null,
-              period_or_deadline: null,
-            }
-          : null,
-        outside_table_observations: [],
-        items_two_column: fallbackItems,
-        printed_total_net: fallbackTotalNet,
-      };
+  let cachedFileBuffer: Buffer | null | undefined;
+  const resolveFileBuffer = async (): Promise<Buffer | null> => {
+    if (cachedFileBuffer !== undefined) return cachedFileBuffer;
+    cachedFileBuffer = hasFileInStorage ? await downloadSourceBuffer(storagePath) : null;
+    return cachedFileBuffer;
+  };
+
+  let extraction: DeepExtractionResult;
+  const buildStructuredFallbackExtraction = (summaryNote: string): DeepExtractionResult => ({
+    spatial_map_summary: summaryNote,
+    discovered_sections: [],
+    raw_document_title: rawDocTitle,
+    detected_doc_type: (rawDocType as DeepExtractionResult['detected_doc_type']) || 'NIEZNANY',
+    delivery_nature: null,
+    document_number: docNumber,
+    issue_date: issueDate,
+    printed_site_hint: printedSiteHint,
+    handwritten_site_note: null,
+    referenced_wz_numbers: referencedWzNumbers,
+    table_header_row0: null,
+    payment_signals: hasKsefId
+      ? { has_amount_due_label: true, has_vat_rate_breakdown: true, payment_method: 'TRANSFER' }
+      : rawDocType === 'FAKTURA' || rawDocType === 'FAKTURA_KORYGUJACA'
+      ? { has_amount_due_label: true, payment_method: 'TRANSFER' }
+      : {},
+    contract_terms:
+      rawDocType === 'UMOWA_ZLECENIE' ||
+      (/(?:^|\b)(?:umowa|zlecenie)/i.test(rawDocTitle || '') && !/faktur/i.test(rawDocTitle || ''))
+        ? {
+            scope_description:
+              fallbackItems.map(i => i.raw_name).filter(Boolean).join('; ') ||
+              rawDocTitle ||
+              'Umowa / Zlecenie',
+            agreed_total_net: fallbackTotalNet,
+            agreed_quantity: fallbackItems[0]?.quantity ?? null,
+            agreed_unit: fallbackItems[0]?.unit ?? null,
+            agreed_unit_price_net: fallbackItems[0]?.unit_price_net ?? null,
+            period_or_deadline: null,
+          }
+        : null,
+    outside_table_observations: [],
+    items_two_column: fallbackItems,
+    printed_total_net: fallbackTotalNet,
+  });
+
+  if (needsVisionFilePass) {
+    const fileBuffer = await resolveFileBuffer();
+    if (fileBuffer) {
+      try {
+        extraction = await runDeepSpatialExtractionWithFlash({
+          fileBuffer,
+          mimeType: mimeType!,
+          fileName: docNumber || sourceDocId,
+        });
+      } catch (err) {
+        console.warn('[deep-metadata-enricher] Flash deep pass fallback to existing payload:', err);
+        extraction = buildStructuredFallbackExtraction('Fallback z szybkiego 1. strzału.');
+      }
+    } else {
+      extraction = buildStructuredFallbackExtraction('Wzbogacenie na podstawie danych zapisanych z 1. strzału.');
     }
   } else {
-    extraction = {
-      spatial_map_summary: hasKsefId
+    extraction = buildStructuredFallbackExtraction(
+      hasKsefId
         ? 'Strukturalny strumień cyfrowy KSeF (0 zł, bez potrzeby OCR).'
-        : 'Wzbogacenie na podstawie danych zapisanych z 1. strzału.',
-      discovered_sections: [],
-      raw_document_title: rawDocTitle,
-      detected_doc_type: (rawDocType as DeepExtractionResult['detected_doc_type']) || 'NIEZNANY',
-      delivery_nature: null,
-      document_number: docNumber,
-      issue_date: issueDate,
-      printed_site_hint: printedSiteHint,
-      handwritten_site_note: null,
-      referenced_wz_numbers: referencedWzNumbers,
-      table_header_row0: null,
-      payment_signals: hasKsefId
-        ? { has_amount_due_label: true, has_vat_rate_breakdown: true, payment_method: 'TRANSFER' }
-        : {},
-      contract_terms:
-        rawDocType === 'UMOWA_ZLECENIE' ||
-        (/(?:^|\b)(?:umowa|zlecenie)/i.test(rawDocTitle || '') && !/faktur/i.test(rawDocTitle || ''))
-          ? {
-              scope_description:
-                fallbackItems.map(i => i.raw_name).filter(Boolean).join('; ') ||
-                rawDocTitle ||
-                'Umowa / Zlecenie',
-              agreed_total_net: fallbackTotalNet,
-              agreed_quantity: fallbackItems[0]?.quantity ?? null,
-              agreed_unit: fallbackItems[0]?.unit ?? null,
-              agreed_unit_price_net: fallbackItems[0]?.unit_price_net ?? null,
-              period_or_deadline: null,
-            }
-          : null,
-      outside_table_observations: [],
-      items_two_column: fallbackItems,
-      printed_total_net: fallbackTotalNet,
-    };
+        : 'Szybkie wzbogacenie Grafu V2 z istniejących danych strukturalnych 1. strzału.'
+    );
   }
 
   // Jeśli ekstrakcja 2. toku zwróciła puste pozycje, zachowaj pozycje z 1. strzału
@@ -917,11 +927,12 @@ export async function enrichSingleDocumentToGraphNode(params: {
     extraction.items_two_column = fallbackItems;
   }
 
-  // 2. Matematyk 0 zł + Ślepy Re-OCR uszkodzonych wierszy / błędnych GTIN
+  // 2. Matematyk 0 zł + opcjonalny Ślepy Re-OCR wyłącznie gdy faktycznie wykryto błędny wiersz lub sumę
   const { items: verifiedItems, fixedLps } = await verifyAndRepairItemsWithZeroCostMath({
     extraction,
-    fileBuffer,
+    resolveFileBuffer: hasFileInStorage && !hasKsefId ? resolveFileBuffer : undefined,
     mimeType,
+    allowBlindReocr: extractionMode === 'FORCE_VISION_FILE' || fallbackItems.length === 0,
   });
 
   // Zachowaj zużyte już salda z V1 przy dociąganiu istniejących dokumentów WZ
@@ -981,6 +992,7 @@ export async function enrichSingleDocumentToGraphNode(params: {
   const classification = classifyAccountingGroupV2({
     rawDocType: extraction.detected_doc_type !== 'NIEZNANY' ? extraction.detected_doc_type : rawDocType,
     rawDocTitle: extraction.raw_document_title || rawDocTitle,
+    documentNumber: docNumber || extraction.document_number || null,
     sourceOrigin,
     hasKsefId,
     referencedWzNumbers: mergedWzRefs,
@@ -1112,11 +1124,15 @@ export async function enrichSingleDocumentToGraphNode(params: {
   };
 
   await adminDb.collection(NODES_COLLECTION).doc(nodeId).set(graphNode, { merge: true });
-  await rebuildGraphEdgesForNode(graphNode);
+  if (!params.skipEdgeRebuild) {
+    await rebuildGraphEdgesForNode(graphNode);
+  }
 
-  // Synchronizacja ze zwykłą tabelą źródłową:
-  // - Jeśli 2. Tok naprawił błędny wiersz i dopiął sumę idealnie na 0,00 zł -> bezpiecznie podmienia ten wiersz w tabeli źródłowej.
-  // - Jeśli po Re-OCR nadal zostaje delta >= 0,01 zł -> NIC nie podmienia po cichu, tylko wystawia ostrzeżenie dla Moniki w Messengerze.
+  // Ścisła izolacja V2 -> V1:
+  // Wzbogacanie w tle (Mózg V2) zapisuje pełny audyt sumy, naprawione pozycje i nici WYŁĄCZNIE
+  // w `biuro_graph_nodes` / `biuro_graph_edges`. Nigdy po cichu nie nadpisuje pól księgowych V1
+  // (`items`, `item_matches`, `financial_summary`, `draft_contract`, `requires_hitl_review`),
+  // aby V2 nie rozwalało starego silnika V1 ani nie tworzyło literalnych pól z kropką w Firestore.
   const finalSumAudit = auditDocumentSumAndLocateSuspectLps({
     items: verifiedItems.map(it => ({
       lp: it.lp,
@@ -1129,100 +1145,17 @@ export async function enrichSingleDocumentToGraphNode(params: {
 
   try {
     const sourceRef = adminDb.collection(sourceCollection).doc(sourceDocId);
-    if (!finalSumAudit.hasDocumentSumMismatch && fixedLps.length > 0) {
-      const fixedSet = new Set(fixedLps);
-      const verifiedByLp = new Map(verifiedItems.map(it => [it.lp, it]));
-
-      if (sourceCollection === 'reconciled_deliveries' && Array.isArray(rawData.items)) {
-        const nextItems = (rawData.items as ReconciledDelivery['items']).map(it => {
-          const rep = fixedSet.has(it.lp) ? verifiedByLp.get(it.lp) : null;
-          if (!rep) return it;
-          return {
-            ...it,
-            raw: {
-              ...it.raw,
-              name: rep.raw_from_paper.raw_name,
-              quantity: rep.raw_from_paper.quantity,
-              unit: rep.raw_from_paper.unit,
-              unit_price_net: rep.raw_from_paper.unit_price_net ?? it.raw.unit_price_net,
-              total_net: rep.raw_from_paper.total_net ?? it.raw.total_net,
-            },
-            normalized: {
-              ...it.normalized,
-              quantity: rep.normalized_pesam.quantity,
-              unit_price_net: rep.normalized_pesam.unit_price_net ?? it.normalized.unit_price_net,
-              total_net: rep.normalized_pesam.total_net ?? it.normalized.total_net,
-            },
-          };
-        });
-        await sourceRef.set(
-          {
-            items: nextItems,
-            'financial_summary.total_net_wz': calculatedTotalNet,
-            v2_repaired_lps: fixedLps,
-            v2_repaired_at: now,
-            v2_sum_mismatch_warning: null,
-          },
-          { merge: true }
-        );
-      } else if (sourceCollection === 'reconciled_invoices' && Array.isArray(rawData.item_matches)) {
-        const nextMatches = (rawData.item_matches as KSeFMatchResult['item_matches']).map((m, idx) => {
-          const lp = idx + 1;
-          const rep = fixedSet.has(lp) ? verifiedByLp.get(lp) : null;
-          if (!rep) return m;
-          return {
-            ...m,
-            ksef_item_name: rep.raw_from_paper.raw_name,
-            ksef_quantity: rep.raw_from_paper.quantity,
-            ksef_unit: rep.raw_from_paper.unit,
-            ksef_price_net: rep.raw_from_paper.unit_price_net ?? m.ksef_price_net,
-            ksef_total_net: rep.raw_from_paper.total_net ?? m.ksef_total_net,
-          };
-        });
-        await sourceRef.set(
-          {
-            item_matches: nextMatches,
-            total_net_ksef: calculatedTotalNet,
-            v2_repaired_lps: fixedLps,
-            v2_repaired_at: now,
-            v2_sum_mismatch_warning: null,
-          },
-          { merge: true }
-        );
-      } else if (sourceCollection === 'biuro_recovery_queue' && rawData.draft_contract?.items) {
-        const nextDraftItems = (rawData.draft_contract.items as Array<Record<string, any>>).map(it => {
-          const rep = fixedSet.has(it.lp) ? verifiedByLp.get(it.lp) : null;
-          if (!rep) return it;
-          return {
-            ...it,
-            raw_name: rep.raw_from_paper.raw_name,
-            quantity: rep.raw_from_paper.quantity,
-            raw_unit: rep.raw_from_paper.unit,
-            unit_price_net: rep.raw_from_paper.unit_price_net,
-            total_net: rep.raw_from_paper.total_net,
-          };
-        });
-        await sourceRef.set(
-          {
-            'draft_contract.items': nextDraftItems,
-            'draft_contract.total_net': calculatedTotalNet,
-            v2_repaired_lps: fixedLps,
-            v2_repaired_at: now,
-            v2_sum_mismatch_warning: null,
-          },
-          { merge: true }
-        );
-      }
-    } else if (finalSumAudit.hasDocumentSumMismatch) {
-      // Nie dopięto na 0,00 zł -> NIE nadpisujemy pozycji po cichu, tylko oznaczamy dla Moniki
-      await sourceRef.set(
-        {
-          v2_sum_mismatch_warning: finalSumAudit.reasonPl,
-          ...(sourceCollection === 'reconciled_invoices' ? { requires_hitl_review: true } : {}),
-        },
-        { merge: true }
-      );
-    }
+    await sourceRef.set(
+      {
+        v2_graph_node_id: graphNode.node_id,
+        v2_enriched_at: now,
+        v2_sum_mismatch_warning: finalSumAudit.hasDocumentSumMismatch
+          ? finalSumAudit.reasonPl
+          : null,
+        ...(fixedLps.length > 0 ? { v2_repaired_lps: fixedLps, v2_repaired_at: now } : {}),
+      },
+      { merge: true }
+    );
   } catch (syncErr) {
     console.warn('[deep-metadata-enricher] Non-fatal source sync warning:', syncErr);
   }

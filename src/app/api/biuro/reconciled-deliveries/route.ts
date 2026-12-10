@@ -8,6 +8,7 @@ import { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import { saveSiteAliasIfSpecific } from '@/lib/biuro/site-aliases';
 import type { SiteRecord } from '@/lib/biuro/site-matcher';
 import { reconcilePendingInvoicesForVendor } from '@/lib/biuro/normalization/reconcile-pending-invoices';
+import { resolveInvoiceDocRef } from '@/lib/biuro/normalization/invoice-id';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -189,11 +190,10 @@ export async function DELETE(req: Request) {
     if (linkedInvoiceNos.length > 0) {
       try {
         for (const invNo of linkedInvoiceNos) {
-          const cleanInvId = invNo.replace(/[^A-Za-z0-9]/g, '_');
-          const invRef = adminDb.collection('reconciled_invoices').doc(cleanInvId);
-          const invSnap = await invRef.get();
+          const resolvedInv = await resolveInvoiceDocRef(vendorNip || undefined, invNo);
+          const invSnap = await resolvedInv.ref.get();
           if (invSnap.exists && invSnap.data()?.overall_status === 'FULLY_MATCHED') {
-            await invRef.update({ overall_status: 'PARTIAL_MATCH' });
+            await resolvedInv.ref.update({ overall_status: 'PARTIAL_MATCH' });
           }
         }
         await reconcilePendingInvoicesForVendor(vendorNip || undefined);

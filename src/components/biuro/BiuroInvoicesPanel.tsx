@@ -21,6 +21,7 @@ import {
   isWithWzInvoice,
 } from '@/lib/biuro/document-labels';
 import type { OriginalViewerTarget } from './BiuroOriginalViewer';
+import { getBiuroAuthHeaders } from '@/lib/biuro/client-auth';
 
 export interface SavedInvoiceRecord extends KSeFMatchResult {
   id?: string;
@@ -172,9 +173,10 @@ export default function BiuroInvoicesPanel({
     const key = inv.id || inv.invoice_number;
     setAssigningSiteInvKey(key);
     try {
+      const headers = await getBiuroAuthHeaders({ 'Content-Type': 'application/json' });
       await fetch('/api/biuro/reconciled-invoices', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           invoice_number: inv.invoice_number,
           vendor_nip: inv.vendor_nip,
@@ -192,9 +194,10 @@ export default function BiuroInvoicesPanel({
     e.stopPropagation();
     setMarkingDirectNo(inv.invoice_number);
     try {
+      const headers = await getBiuroAuthHeaders({ 'Content-Type': 'application/json' });
       await fetch('/api/biuro/reconciled-invoices', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           invoice_number: inv.invoice_number,
           mark_as_direct_exception: true,
@@ -209,14 +212,19 @@ export default function BiuroInvoicesPanel({
   const handleDelete = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
     if (!confirm('Usunąć tę fakturę z listy rozliczeń?')) return;
-    await fetch(`/api/biuro/reconciled-invoices?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+    const headers = await getBiuroAuthHeaders();
+    await fetch(`/api/biuro/reconciled-invoices?id=${encodeURIComponent(id)}`, {
+      method: 'DELETE',
+      headers,
+    });
     onRefresh();
   };
 
   const handleRecalculate = async () => {
     setRecalculating(true);
     try {
-      await fetch('/api/biuro/reconciled-invoices', { method: 'POST' });
+      const headers = await getBiuroAuthHeaders();
+      await fetch('/api/biuro/reconciled-invoices', { method: 'POST', headers });
       onRefresh();
     } finally {
       setRecalculating(false);

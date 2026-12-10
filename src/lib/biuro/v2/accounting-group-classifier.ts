@@ -17,6 +17,7 @@ import type { VendorBillingMode } from '@/types/biuro/vendorRule.types';
 export interface ClassifyAccountingGroupInput {
   rawDocType: string | null | undefined;
   rawDocTitle: string | null | undefined;
+  documentNumber?: string | null;
   sourceOrigin: 'DRIVER_APP' | 'BIURO_UPLOAD' | 'KSEF_STREAM';
   hasKsefId: boolean;
   referencedWzNumbers: string[];
@@ -32,6 +33,7 @@ export function classifyAccountingGroupV2(
 ): AccountingClassificationVerdict {
   const title = String(params.rawDocTitle || '').trim();
   const titleLower = title.toLowerCase();
+  const docNoUpper = String(params.documentNumber || '').trim().toUpperCase();
   const rawType = String(params.rawDocType || '').toUpperCase();
   const ps = params.paymentSignals || {};
   const isPaperFromField = params.sourceOrigin === 'DRIVER_APP' && !params.hasKsefId;
@@ -62,15 +64,27 @@ export function classifyAccountingGroupV2(
     };
   }
 
+  // 2B. Twardy kwit wydania / WYDANIE - PRZELEW (np. "WYDANIE - PRZELEW nr: WZP/1631/2026/D" z "Wart. w cenach sprzed. brutto"):
+  // Brak słowa "Faktura", brak KSeF ID i brak rachunku IBAN -> NIE wolno mylić dopisku "PRZELEW" z fakturą!
+  const looksLikeExplicitWzDocument =
+    !params.hasKsefId &&
+    !looksLikeInvoiceTitle &&
+    !ps.has_bank_account_iban &&
+    (/\bwydani[ea]\b|\bkwit\s+wydania\b|\bpotwierdzenie\s+(?:wydania|odbioru)\b|\blist\s+przewozowy\b|\bcmr\b/i.test(
+      titleLower
+    ) ||
+      /^(?:WZ|WZP|WZG|WZK|CMR|RO[\s/\-]?WZ)[/\-\s]/i.test(docNoUpper));
+
   // 3. Czy dokument jest twardo Fakturą?
   const hasStrongInvoiceSignals =
-    rawType === 'FAKTURA' ||
-    rawType === 'FAKTURA_KORYGUJACA' ||
-    looksLikeInvoiceTitle ||
-    params.hasKsefId ||
-    Boolean(ps.has_amount_due_label) ||
-    Boolean(ps.has_bank_account_iban) ||
-    (Boolean(ps.has_vat_rate_breakdown) && ps.payment_method !== undefined && ps.payment_method !== 'UNKNOWN');
+    !looksLikeExplicitWzDocument &&
+    (rawType === 'FAKTURA' ||
+      rawType === 'FAKTURA_KORYGUJACA' ||
+      looksLikeInvoiceTitle ||
+      params.hasKsefId ||
+      Boolean(ps.has_amount_due_label) ||
+      Boolean(ps.has_bank_account_iban) ||
+      (Boolean(ps.has_vat_rate_breakdown) && ps.payment_method !== undefined && ps.payment_method !== 'UNKNOWN'));
 
   // 4. Jeśli NIE jest fakturą -> Rezerwacja/Przed-dokument albo WZ
   if (!hasStrongInvoiceSignals) {

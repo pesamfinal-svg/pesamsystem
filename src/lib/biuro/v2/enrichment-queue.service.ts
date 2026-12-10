@@ -73,23 +73,20 @@ export async function enqueueDocumentForV2Enrichment(
 
   await adminDb.collection(QUEUE_COLLECTION).doc(queueId).set(record, { merge: true });
 
-  const pendingSnap = await adminDb
-    .collection(QUEUE_COLLECTION)
-    .where('status', '==', 'PENDING')
-    .limit(50)
-    .get();
-  const pendingCount = pendingSnap.size;
-  const threshold = options?.threshold ?? DEFAULT_ENRICHMENT_BATCH_THRESHOLD;
-  const shouldTrigger = (options?.autoTriggerBatch ?? true) && pendingCount >= threshold;
-
-  if (shouldTrigger) {
-    // Wyzwolenie w tle bez blokowania szybkiej odpowiedzi 1. strzału
-    void processPendingEnrichmentBatch({ limit: Math.max(threshold, 15) }).catch(err => {
-      console.warn('[enrichment-queue] Background batch warning:', err);
+  // Natychmiastowa, bezkosztowa indeksacja `STRUCTURED_FIRST` w tle (0 zł AI, bez ponownego OCR),
+  // dzięki czemu KAŻDY wgrany dokument jest od razu dostępny zarówno dla V1, jak i V2 (bez czekania na 10 szt.).
+  const autoTrigger = options?.autoTriggerBatch ?? true;
+  if (autoTrigger) {
+    void ensureSingleDocumentEnrichedNow({
+      sourceCollection: entry.source_collection,
+      sourceDocId: entry.source_doc_id,
+      extractionMode: 'STRUCTURED_FIRST',
+    }).catch(err => {
+      console.warn('[enrichment-queue] Fast STRUCTURED_FIRST V2 indexing warning:', err);
     });
   }
 
-  return { queueId, pendingCount, batchTriggered: shouldTrigger };
+  return { queueId, pendingCount: 1, batchTriggered: autoTrigger };
 }
 
 export async function processPendingEnrichmentBatch(options?: {
@@ -172,6 +169,8 @@ export async function ensureSingleDocumentEnrichedNow(params: {
   sourceCollection: EnrichmentSourceCollection;
   sourceDocId: string;
   forceRefresh?: boolean;
+  extractionMode?: 'STRUCTURED_FIRST' | 'FORCE_VISION_FILE';
+  skipEdgeRebuild?: boolean;
 }): Promise<{ node: BiuroGraphNode | null; enrichedNow: boolean }> {
   let effectiveDocId = params.sourceDocId;
   let nodeId = buildGraphNodeId(params.sourceCollection, effectiveDocId);
@@ -211,6 +210,8 @@ export async function ensureSingleDocumentEnrichedNow(params: {
   const node = await enrichSingleDocumentToGraphNode({
     sourceCollection: params.sourceCollection,
     sourceDocId: effectiveDocId,
+    extractionMode: params.extractionMode || 'STRUCTURED_FIRST',
+    skipEdgeRebuild: Boolean(params.skipEdgeRebuild),
   });
 
   if (node) {
@@ -236,14 +237,15 @@ export async function ensureSingleDocumentEnrichedNow(params: {
 
 /**
  * Dociąga istniejące już wcześniej dokumenty z bazy (`reconciled_deliveries`, `reconciled_invoices`,
- * `biuro_contracts`, `biuro_recovery_queue`) do Grafu V2 (`biuro_graph_nodes` + `biuro_graph_edges`),
- * jeśli nie zostały jeszcze wzbogacone w 2. Toku.
+ * `biuro_contracts`, `biuro_recovery_queue`) do Grafu V2 (`biuro_graph_nodes`) równolegle i błyskawicznie
+ * w trybie STRUCTURED_FIRST (bez zbędnego ponownego OCR z PDF/zdjęć, chyba że brakuje pozycji).
  */
 export async function bootstrapExistingDocumentsIntoV2Graph(options?: {
   siteId?: string | null;
   vendorNips?: string[];
   maxDocs?: number;
   forceRefresh?: boolean;
+  extractionMode?: 'STRUCTURED_FIRST' | 'FORCE_VISION_FILE';
 }): Promise<{
   scannedCount: number;
   enrichedCount: number;
@@ -251,24 +253,63 @@ export async function bootstrapExistingDocumentsIntoV2Graph(options?: {
   failedCount: number;
   enrichedNodeIds: string[];
 }> {
-  const maxDocs = Math.min(Math.max(options?.maxDocs ?? 25, 1), 80);
-  const cleanNips = new Set(
-    (options?.vendorNips || []).map(n => n.replace(/\D/g, '')).filter(n => n.length === 10)
+  const maxDocs = Math.min(Math.max(options?.maxDocs ?? 50, 1), 100);
+  const cleanNips = Array.from(
+    new Set((options?.vendorNips || []).map(n => n.replace(/\D/g, '')).filter(n => n.length === 10))
   );
+  const cleanNipSet = new Set(cleanNips);
   const siteId = options?.siteId || null;
 
-  const candidates: Array<{
-    sourceCollection: EnrichmentSourceCollection;
-    sourceDocId: string;
-    priority: number;
-  }> = [];
+  const candByKey = new Map<
+    string,
+    {
+      sourceCollection: EnrichmentSourceCollection;
+      sourceDocId: string;
+      priority: number;
+    }
+  >();
+
+  const addCandidate = (
+    sourceCollection: EnrichmentSourceCollection,
+    sourceDocId: string,
+    priority: number
+  ) => {
+    const key = `${sourceCollection}__${sourceDocId}`;
+    const prev = candByKey.get(key);
+    if (!prev || priority < prev.priority) {
+      candByKey.set(key, { sourceCollection, sourceDocId, priority });
+    }
+  };
 
   try {
-    const [delSnap, invSnap, conSnap, rqSnap] = await Promise.all([
+    // Jeśli znamy NIP-y dostawców, odpytaj je BEZPOŚREDNIO (żaden limit 150 ich nigdy nie utnie!)
+    const nipQueries = cleanNips.slice(0, 5).flatMap(nip => [
+      adminDb
+        .collection('reconciled_deliveries')
+        .where('parties.vendor.nip', '==', nip)
+        .limit(100)
+        .get()
+        .catch(() => null),
+      adminDb
+        .collection('reconciled_invoices')
+        .where('vendor_nip', '==', nip)
+        .limit(100)
+        .get()
+        .catch(() => null),
+      adminDb
+        .collection('biuro_contracts')
+        .where('vendor_nip', '==', nip)
+        .limit(40)
+        .get()
+        .catch(() => null),
+    ]);
+
+    const [delSnap, invSnap, conSnap, rqSnap, ...nipSnapResults] = await Promise.all([
       adminDb.collection('reconciled_deliveries').limit(150).get(),
       adminDb.collection('reconciled_invoices').limit(150).get(),
       adminDb.collection('biuro_contracts').limit(80).get().catch(() => null),
-      adminDb.collection('biuro_recovery_queue').where('status', '==', 'PENDING').limit(60).get().catch(() => null),
+      adminDb.collection('biuro_recovery_queue').where('status', '==', 'PENDING').limit(80).get().catch(() => null),
+      ...nipQueries,
     ]);
 
     const discoveredSiteVendorNips = new Set<string>(cleanNips);
@@ -290,18 +331,36 @@ export async function bootstrapExistingDocumentsIntoV2Graph(options?: {
       }
     }
 
+    // Dodaj wyniki bezpośrednich zapytań per NIP
+    for (let i = 0; i < nipSnapResults.length; i++) {
+      const snap = nipSnapResults[i];
+      if (!snap) continue;
+      const colIdx = i % 3;
+      for (const d of snap.docs) {
+        const data = d.data() as Record<string, any>;
+        if (colIdx === 0) {
+          const isOpen = data.financial_summary?.billing_status !== 'FULLY_BILLED';
+          addCandidate('reconciled_deliveries', d.id, isOpen ? 0 : 4);
+        } else if (colIdx === 1) {
+          const isOpen =
+            data.overall_status !== 'FULLY_MATCHED' &&
+            data.overall_status !== 'DIRECT_INVOICE_APPROVED' &&
+            data.overall_status !== 'SUBCONTRACTOR_SERVICE_APPROVED';
+          addCandidate('reconciled_invoices', d.id, isOpen ? 1 : 4);
+        } else {
+          addCandidate('biuro_contracts', d.id, 1);
+        }
+      }
+    }
+
     for (const d of delSnap.docs) {
       const data = d.data() as Record<string, any>;
       const delSite = data.parties?.target_site_id || null;
       const nip = String(data.parties?.vendor?.nip || '').replace(/\D/g, '');
       const isOpen = data.financial_summary?.billing_status !== 'FULLY_BILLED';
       if (siteId && delSite !== siteId && !discoveredSiteVendorNips.has(nip)) continue;
-      if (!siteId && cleanNips.size > 0 && !cleanNips.has(nip)) continue;
-      candidates.push({
-        sourceCollection: 'reconciled_deliveries',
-        sourceDocId: d.id,
-        priority: isOpen ? 1 : 4,
-      });
+      if (!siteId && cleanNipSet.size > 0 && !cleanNipSet.has(nip)) continue;
+      addCandidate('reconciled_deliveries', d.id, isOpen ? 0 : 4);
     }
 
     for (const d of invSnap.docs) {
@@ -313,12 +372,8 @@ export async function bootstrapExistingDocumentsIntoV2Graph(options?: {
         data.overall_status !== 'DIRECT_INVOICE_APPROVED' &&
         data.overall_status !== 'SUBCONTRACTOR_SERVICE_APPROVED';
       if (siteId && invSite !== siteId && !discoveredSiteVendorNips.has(nip)) continue;
-      if (!siteId && cleanNips.size > 0 && !cleanNips.has(nip)) continue;
-      candidates.push({
-        sourceCollection: 'reconciled_invoices',
-        sourceDocId: d.id,
-        priority: isOpen ? 0 : 4,
-      });
+      if (!siteId && cleanNipSet.size > 0 && !cleanNipSet.has(nip)) continue;
+      addCandidate('reconciled_invoices', d.id, isOpen ? 1 : 4);
     }
 
     if (conSnap) {
@@ -327,12 +382,8 @@ export async function bootstrapExistingDocumentsIntoV2Graph(options?: {
         const conSite = data.site_id || data.target_site_id || null;
         const nip = String(data.vendor_nip || '').replace(/\D/g, '');
         if (siteId && conSite && conSite !== siteId && !discoveredSiteVendorNips.has(nip)) continue;
-        if (!siteId && cleanNips.size > 0 && !cleanNips.has(nip)) continue;
-        candidates.push({
-          sourceCollection: 'biuro_contracts',
-          sourceDocId: d.id,
-          priority: 2,
-        });
+        if (!siteId && cleanNipSet.size > 0 && !cleanNipSet.has(nip)) continue;
+        addCandidate('biuro_contracts', d.id, 1);
       }
     }
 
@@ -342,19 +393,15 @@ export async function bootstrapExistingDocumentsIntoV2Graph(options?: {
         const rqSite = data.draft_contract?.target_site_id || null;
         const nip = String(data.draft_contract?.vendor_nip || '').replace(/\D/g, '');
         if (siteId && rqSite && rqSite !== siteId && !discoveredSiteVendorNips.has(nip)) continue;
-        if (!siteId && cleanNips.size > 0 && !cleanNips.has(nip)) continue;
-        candidates.push({
-          sourceCollection: 'biuro_recovery_queue',
-          sourceDocId: d.id,
-          priority: 3,
-        });
+        if (!siteId && cleanNipSet.size > 0 && !cleanNipSet.has(nip)) continue;
+        addCandidate('biuro_recovery_queue', d.id, 2);
       }
     }
   } catch (err) {
     console.warn('[enrichment-queue] bootstrap scan warning:', err);
   }
 
-  candidates.sort((a, b) => a.priority - b.priority);
+  const candidates = Array.from(candByKey.values()).sort((a, b) => a.priority - b.priority);
 
   let scannedCount = 0;
   let enrichedCount = 0;
@@ -362,27 +409,74 @@ export async function bootstrapExistingDocumentsIntoV2Graph(options?: {
   let failedCount = 0;
   const enrichedNodeIds: string[] = [];
 
-  for (const cand of candidates) {
-    if (enrichedCount >= maxDocs) break;
-    scannedCount += 1;
-    try {
-      const res = await ensureSingleDocumentEnrichedNow({
-        sourceCollection: cand.sourceCollection,
-        sourceDocId: cand.sourceDocId,
-        forceRefresh: Boolean(options?.forceRefresh),
-      });
-      if (res.node) {
-        if (res.enrichedNow) {
-          enrichedCount += 1;
-          enrichedNodeIds.push(res.node.node_id);
-        } else {
-          alreadyReadyCount += 1;
+  // Szybki pre-check w paczce, które węzły są już ENRICHED_V2 (jednym zapytaniem getAll zamiast po kolei!)
+  let toProcess = candidates;
+  if (!options?.forceRefresh && candidates.length > 0) {
+    const existingSet = new Set<string>();
+    const refs = candidates.map(c =>
+      adminDb.collection(NODES_COLLECTION).doc(buildGraphNodeId(c.sourceCollection, c.sourceDocId))
+    );
+    for (let i = 0; i < refs.length; i += 40) {
+      try {
+        const snaps = await adminDb.getAll(...refs.slice(i, i + 40));
+        for (const s of snaps) {
+          if (s.exists) {
+            const d = s.data() as BiuroGraphNode;
+            const docNo = String(d?.parties_and_site_context?.document_number || '').toUpperCase();
+            const title = String(d?.accounting_classification?.raw_document_title || '').toLowerCase();
+            const looksMisclassifiedWz =
+              d.accounting_group === 'FINAL_INVOICE_FOR_WZ' &&
+              !title.includes('faktur') &&
+              (/\bwydani[ea]\b/.test(title) || /^(?:WZ|WZP|WZG|WZK|CMR)[/\-\s]/i.test(docNo));
+            if (d?.enrichment_status === 'ENRICHED_V2' && !looksMisclassifiedWz) {
+              existingSet.add(s.id);
+            }
+          }
         }
+      } catch {
+        // ignore pre-check errors
       }
-    } catch (err) {
-      failedCount += 1;
-      console.warn('[enrichment-queue] bootstrap doc warning:', cand.sourceDocId, err);
     }
+    toProcess = candidates.filter(c => {
+      const nid = buildGraphNodeId(c.sourceCollection, c.sourceDocId);
+      if (existingSet.has(nid)) {
+        alreadyReadyCount += 1;
+        scannedCount += 1;
+        return false;
+      }
+      return true;
+    });
+  }
+
+  const sliceToRun = toProcess.slice(0, maxDocs);
+  const CONCURRENCY = 6;
+  for (let i = 0; i < sliceToRun.length; i += CONCURRENCY) {
+    const chunk = sliceToRun.slice(i, i + CONCURRENCY);
+    await Promise.all(
+      chunk.map(async cand => {
+        scannedCount += 1;
+        try {
+          const res = await ensureSingleDocumentEnrichedNow({
+            sourceCollection: cand.sourceCollection,
+            sourceDocId: cand.sourceDocId,
+            forceRefresh: Boolean(options?.forceRefresh),
+            extractionMode: options?.extractionMode || 'STRUCTURED_FIRST',
+            skipEdgeRebuild: true, // przebudujemy nitki raz po paczce!
+          });
+          if (res.node) {
+            if (res.enrichedNow) {
+              enrichedCount += 1;
+              enrichedNodeIds.push(res.node.node_id);
+            } else {
+              alreadyReadyCount += 1;
+            }
+          }
+        } catch (err) {
+          failedCount += 1;
+          console.warn('[enrichment-queue] bootstrap doc warning:', cand.sourceDocId, err);
+        }
+      })
+    );
   }
 
   return {

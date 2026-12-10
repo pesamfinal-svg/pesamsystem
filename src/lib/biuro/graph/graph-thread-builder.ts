@@ -13,7 +13,7 @@
 import { DeterministicMathEngine } from '@/lib/biuro/normalization/deterministic-math.engine';
 import { extractDimensionsTokens, validateGtinChecksum } from '@/lib/biuro/normalization/gtin-validator';
 import { cosineSimilarity } from '@/lib/biuro/normalization/item-embedding.service';
-import { normalizeAndMatchWzNumber } from '@/lib/biuro/wz-search';
+import { normalizeAndMatchWzNumber, scoreTextMatchForLookup } from '@/lib/biuro/wz-search';
 import {
   findMatchingEmbeddingBridgeInMemory,
   loadVendorEmbeddingBridges,
@@ -264,11 +264,21 @@ export function computeDeterministicEdgesBetweenInvoiceAndTargets(params: {
           continue;
         }
 
-        // 3. Silna nitka ilościowo-wymiarowo-cenowa (np. proces eliminacji 9/10 -> Diva 10x100 vs Kołek Fischer 10x100)
+        const nameScore = scoreTextMatchForLookup(
+          invItem.raw_from_paper.raw_name,
+          tgtItem.raw_from_paper.raw_name
+        );
+
+        // 3. Silna nitka ilościowo-wymiarowo-cenowa (również przy rozliczeniu częściowym ze zgodnym wymiarem i podobną nazwą)
         const discountPlausible =
           impliedDiscountPct === null || (impliedDiscountPct <= 0.05 && impliedDiscountPct >= -35);
+        const partialQtyFits = invQty > 0 && invQty <= remRaw + 0.001;
 
-        if (qtyMatches && dimMatches && discountPlausible) {
+        if (
+          dimMatches &&
+          discountPlausible &&
+          (qtyMatches || (partialQtyFits && (nameScore.tokenOverlapRatio >= 0.45 || vecSim >= 0.65)))
+        ) {
           edges.push({
             edge_id: `${invoiceNode.node_id}_lp${invItem.lp}__QTYDIM__${target.node_id}_lp${tgtItem.lp}`,
             from_node_id: invoiceNode.node_id,
@@ -278,9 +288,9 @@ export function computeDeterministicEdgesBetweenInvoiceAndTargets(params: {
             vendor_nip: invNip,
             site_id: effectiveSiteId,
             edge_kind: 'QTY_DIM_DISCOUNT_MATCH',
-            strength_score: Math.round((0.74 + Math.max(0, vecSim) * 0.2) * 1000) / 1000,
+            strength_score: Math.round((0.74 + Math.max(0, vecSim, nameScore.tokenOverlapRatio * 0.8) * 0.2) * 1000) / 1000,
             math_facts: {
-              qty_matches: true,
+              qty_matches: qtyMatches,
               dimension_matches: true,
               implied_discount_pct: impliedDiscountPct,
               is_price_increase: isPriceIncrease,
@@ -291,8 +301,17 @@ export function computeDeterministicEdgesBetweenInvoiceAndTargets(params: {
           continue;
         }
 
-        // 4. Nitka wektorowa (wysokie podobieństwo embeddingów >= 0.78)
-        if (vecSim >= 0.78) {
+        // 4. Nitka semantyczna / leksykalna (wektor 256d >= 0.72 LUB wyraźna zbieżność tokenów i synonimów budowlanych)
+        const hasSemanticMatch = vecSim >= 0.72;
+        const hasLexicalMatch =
+          nameScore.tokenOverlapRatio >= 0.5 &&
+          nameScore.matchedCount >= (nameScore.totalTokens <= 2 ? 1 : 2);
+        const hasHybridHint =
+          (vecSim >= 0.58 || nameScore.tokenOverlapRatio >= 0.33) &&
+          (dimMatches || qtyMatches);
+
+        if (hasSemanticMatch || hasLexicalMatch || hasHybridHint) {
+          const effectiveScore = Math.max(vecSim, nameScore.tokenOverlapRatio * 0.85, 0.58);
           edges.push({
             edge_id: `${invoiceNode.node_id}_lp${invItem.lp}__VEC__${target.node_id}_lp${tgtItem.lp}`,
             from_node_id: invoiceNode.node_id,
@@ -302,13 +321,13 @@ export function computeDeterministicEdgesBetweenInvoiceAndTargets(params: {
             vendor_nip: invNip,
             site_id: effectiveSiteId,
             edge_kind: 'VECTOR_SIMILARITY_CANDIDATE',
-            strength_score: Math.round(vecSim * 1000) / 1000,
+            strength_score: Math.min(0.95, Math.round(effectiveScore * 1000) / 1000),
             math_facts: {
               qty_matches: qtyMatches,
               dimension_matches: dimMatches,
               implied_discount_pct: impliedDiscountPct,
               is_price_increase: isPriceIncrease,
-              vector_cosine: Math.round(vecSim * 1000) / 1000,
+              vector_cosine: vecSim > 0 ? Math.round(vecSim * 1000) / 1000 : null,
             },
             updated_at: now,
           });

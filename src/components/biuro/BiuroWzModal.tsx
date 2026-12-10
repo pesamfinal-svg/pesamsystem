@@ -16,6 +16,7 @@ interface SiteOption {
 interface Props {
   delivery: ReconciledDelivery;
   sites: SiteOption[];
+  v2Enabled?: boolean;
   backToInvoiceLabel?: string | null;
   onBackToInvoice?: () => void;
   onClose: () => void;
@@ -29,6 +30,7 @@ interface Props {
 export default function BiuroWzModal({
   delivery,
   sites,
+  v2Enabled = false,
   backToInvoiceLabel,
   onBackToInvoice,
   onClose,
@@ -39,6 +41,7 @@ export default function BiuroWzModal({
   onOpenOriginal,
 }: Props) {
   const [modalTab, setModalTab] = useState<'V1' | 'V2'>('V1');
+  const effectiveModalTab = v2Enabled ? modalTab : 'V1';
   const hasSite = Boolean(delivery.parties.target_site_id);
   const confidenceMeta = getSiteConfidenceMeta(
     delivery.parties.site_match_confidence,
@@ -120,36 +123,38 @@ export default function BiuroWzModal({
           </div>
         </div>
 
-        {/* Pasek zakładek: Szczegóły V1 vs Metadane i Nici V2 */}
-        <div className="px-6 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1">
-            <button
-              type="button"
-              onClick={() => setModalTab('V1')}
-              className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition ${
-                modalTab === 'V1' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              📄 Szczegóły WZ
-            </button>
-            <button
-              type="button"
-              onClick={() => setModalTab('V2')}
-              className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition ${
-                modalTab === 'V2' ? 'bg-indigo-700 text-white' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              🕸️ Metadane & Nici V2 (Guzik V2)
-            </button>
+        {/* Pasek zakładek: Szczegóły V1 vs Metadane i Nici V2 (widoczny wyłącznie w trybie Silnika V2) */}
+        {v2Enabled && (
+          <div className="px-6 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1">
+              <button
+                type="button"
+                onClick={() => setModalTab('V1')}
+                className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition ${
+                  effectiveModalTab === 'V1' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                📄 Szczegóły WZ
+              </button>
+              <button
+                type="button"
+                onClick={() => setModalTab('V2')}
+                className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition ${
+                  effectiveModalTab === 'V2' ? 'bg-indigo-700 text-white' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                🕸️ Metadane & Nici V2
+              </button>
+            </div>
+            <span className="text-[11px] text-slate-500">
+              Zobacz metadane i nici łączące to WZ z fakturami w Grafie V2.
+            </span>
           </div>
-          <span className="text-[11px] text-slate-500">
-            Zobacz 6-gałęziowe metadane, Wiersz 0 i nici łączące to WZ z fakturami.
-          </span>
-        </div>
+        )}
 
         {/* Treść modalu */}
         <div className="p-6 overflow-y-auto space-y-5">
-          {modalTab === 'V2' ? (
+          {effectiveModalTab === 'V2' ? (
             <BiuroV2GraphInspector
               sourceCollection="reconciled_deliveries"
               sourceDocId={delivery.reconciliation_id}

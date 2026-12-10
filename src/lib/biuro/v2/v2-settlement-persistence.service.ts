@@ -11,12 +11,14 @@ import {
   applyInvoiceAllocationsToDeliveries,
   resolveInvoiceSiteForAllocation,
 } from '@/lib/biuro/normalization/delivery-allocations';
+import { resolveInvoiceDocRef } from '@/lib/biuro/normalization/invoice-id';
 import { rebuildGraphEdgesForNode } from '@/lib/biuro/graph/graph-thread-builder';
+import { buildV1SyncedInvoiceFromV2Settlement } from './v2-settlement-v1-sync';
 import type {
   BiuroGraphNode,
   ProposedItemOrContractLink,
 } from '@/types/biuro/knowledgeGraph.types';
-import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
+import type { KSeFMatchResult, ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 
 const NODES_COLLECTION = 'biuro_graph_nodes';
 
@@ -26,6 +28,8 @@ export interface PersistV2SettlementOutcome {
   updatedDeliveryDocIds: string[];
   updatedInvoiceDocId: string | null;
 }
+
+export { buildV1SyncedInvoiceFromV2Settlement };
 
 export async function persistApprovedV2Settlement(params: {
   invoiceNode: BiuroGraphNode;
@@ -177,82 +181,50 @@ export async function persistApprovedV2Settlement(params: {
   // Synchronizuj `reconciled_invoices` i `reconciled_deliveries` (V1-kompatybilny widok Biura)
   let updatedInvoiceDocId: string | null = null;
   if (invoiceNode.origin_and_file.source_collection === 'reconciled_invoices') {
-    const recInvRef = adminDb.collection('reconciled_invoices').doc(invoiceDocId);
-    const recSnap = await recInvRef.get();
+    let recInvRef = adminDb.collection('reconciled_invoices').doc(invoiceDocId);
+    let recSnap = await recInvRef.get();
+    if (!recSnap.exists && invoiceNumber) {
+      const resolvedInv = await resolveInvoiceDocRef(
+        invoiceNode.vendor_nip,
+        invoiceNumber
+      );
+      const fallbackSnap = await resolvedInv.ref.get();
+      if (fallbackSnap.exists) {
+        recInvRef = resolvedInv.ref;
+        recSnap = fallbackSnap;
+      }
+    }
+
     if (recSnap.exists) {
       const existingRec = recSnap.data() as KSeFMatchResult;
-      const updatedMatches: KSeFMatchResult['item_matches'] = (existingRec.item_matches || []).map(
-        (m, idx) => {
-          const lp = idx + 1;
-          const lpLinks = links.filter(l => l.invoice_item_lp === lp);
-          if (lpLinks.length === 0) return m;
 
-          const deliveryRefs = lpLinks
-            .map(lk => {
-              const tgt = targetCache.get(lk.target_node_id);
-              if (!tgt || tgt.origin_and_file.source_collection !== 'reconciled_deliveries' || lk.target_item_lp == null) {
-                return null;
-              }
-              const tgtItem = tgt.items?.find(i => i.lp === lk.target_item_lp);
-              const unitPriceNet =
-                lk.track === 'NORMALIZED'
-                  ? tgtItem?.normalized_pesam?.unit_price_net ?? tgtItem?.raw_from_paper?.unit_price_net ?? m.ksef_price_net ?? 0
-                  : tgtItem?.raw_from_paper?.unit_price_net ?? m.ksef_price_net ?? 0;
-              return {
-                reconciliation_id: tgt.origin_and_file.source_doc_id,
-                wz_number:
-                  tgt.parties_and_site_context?.document_number ||
-                  tgt.origin_and_file.source_doc_id,
-                lp: lk.target_item_lp,
-                quantity: lk.allocated_qty,
-                unit_price_net: unitPriceNet,
-                match_track: (lk.track === 'NORMALIZED' ? 'NORMALIZED' : 'RAW') as 'RAW' | 'NORMALIZED',
-                site_id: tgt.resolved_site_id || null,
-                site_name: tgt.parties_and_site_context?.site_resolution?.declared_site_name || null,
-                allocated_invoice_net: lk.allocated_net,
-              };
-            })
-            .filter((x): x is NonNullable<typeof x> => Boolean(x));
-
-          return {
-            ...m,
-            status: 'AUTO_APPROVED',
-            matched_deliveries:
-              deliveryRefs.length > 0 ? deliveryRefs : m.matched_deliveries || [],
-            alert_reason: undefined,
-          };
+      // Pobierz powiązane WZ z Firestore, aby kalkulator V1 poprawnie wyliczył `site_allocations` i `target_site_id`
+      const deliveryIdsToFetch = Array.from(
+        new Set([
+          ...updatedDeliveryDocIds,
+          ...(existingRec.item_matches || []).flatMap(m =>
+            (m.matched_deliveries || []).map(d => d.reconciliation_id).filter(Boolean)
+          ),
+        ])
+      );
+      const linkedDeliveries: ReconciledDelivery[] = [];
+      for (const dId of deliveryIdsToFetch) {
+        const dSnap = await adminDb.collection('reconciled_deliveries').doc(dId).get();
+        if (dSnap.exists) {
+          linkedDeliveries.push(dSnap.data() as ReconciledDelivery);
         }
-      );
+      }
 
-      const nextOverall: KSeFMatchResult['overall_status'] = allInvItemsCovered
-        ? 'FULLY_MATCHED'
-        : 'PARTIAL_MATCH';
-
-      const totalMatchedNet = DeterministicMathEngine.roundCurrency(
-        updatedMatches
-          .filter(m => m.status === 'AUTO_APPROVED')
-          .reduce((s, m) => s + (m.ksef_total_net || 0), 0)
-      );
-
-      const mergedRec: KSeFMatchResult = {
-        ...existingRec,
-        item_matches: updatedMatches,
-        overall_status: nextOverall,
-        total_net_wz_matched: totalMatchedNet,
-        requires_hitl_review: !allInvItemsCovered,
-        pending_monika_alert: !allInvItemsCovered,
-        ...(allInvItemsCovered
-          ? {
-              monika_alert_reasons: [],
-              biuro_verified: {
-                is_verified: true,
-                verified_at: now,
-                verified_by: verifiedByName || 'System V2 (Cebula A2A)',
-                verified_by_uid: verifiedByUid || null,
-              },
-            }
-          : {}),
-      };
+      const mergedRec = buildV1SyncedInvoiceFromV2Settlement({
+        existingRec,
+        links,
+        targetCache,
+        linkedDeliveries,
+        allInvItemsCovered,
+        now,
+        verifiedByName,
+        verifiedByUid,
+      });
 
       await recInvRef.set(
         {
@@ -261,7 +233,7 @@ export async function persistApprovedV2Settlement(params: {
         },
         { merge: true }
       );
-      updatedInvoiceDocId = invoiceDocId;
+      updatedInvoiceDocId = recInvRef.id;
 
       const allocSite = resolveInvoiceSiteForAllocation(mergedRec);
       await applyInvoiceAllocationsToDeliveries(

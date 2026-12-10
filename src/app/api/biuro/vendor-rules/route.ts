@@ -2,17 +2,14 @@
 // API do zarządzania regułami dostawców w języku naturalnym (`biuro_vendor_rules`)
 
 import { NextResponse } from 'next/server';
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { adminDb } from '@/lib/firebase/admin';
 import type { VendorBillingMode, VendorNaturalRule } from '@/types/biuro/vendorRule.types';
 
 export const runtime = 'nodejs';
 
-const ai = new GoogleGenAI({
-  vertexai: true,
-  project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-  location: 'global',
-});
+const ai = getVertexAiClient();
 
 export async function GET() {
   try {
@@ -57,7 +54,7 @@ export async function POST(req: Request) {
     if (!parsedName || !parsedMode) {
       try {
         const aiRes = await ai.models.generateContent({
-          model: 'gemini-2.5-flash-lite',
+          model: AI_MODELS.LITE_CLASSIFIER,
           contents: [
             {
               role: 'user',

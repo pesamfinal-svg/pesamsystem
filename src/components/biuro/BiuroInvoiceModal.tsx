@@ -17,6 +17,7 @@ interface SiteOption {
 interface Props {
   invoice: SavedInvoiceRecord;
   sites: SiteOption[];
+  v2Enabled?: boolean;
   backToWzLabel?: string | null;
   onBackToWz?: () => void;
   onClose: () => void;
@@ -29,6 +30,7 @@ interface Props {
 export default function BiuroInvoiceModal({
   invoice,
   sites,
+  v2Enabled = false,
   backToWzLabel,
   onBackToWz,
   onClose,
@@ -38,6 +40,7 @@ export default function BiuroInvoiceModal({
   onOpenWz,
 }: Props) {
   const [modalTab, setModalTab] = useState<'V1' | 'V2'>('V1');
+  const effectiveModalTab = v2Enabled ? modalTab : 'V1';
   const sourceFile = invoice.source_file;
   const v2DocId = invoice.id || invoice.invoice_number;
   return (
@@ -144,36 +147,38 @@ export default function BiuroInvoiceModal({
           </div>
         </div>
 
-        {/* Pasek zakładek: V1 vs Metadane i Nici V2 */}
-        <div className="px-6 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
-          <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1">
-            <button
-              type="button"
-              onClick={() => setModalTab('V1')}
-              className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition ${
-                modalTab === 'V1' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              📋 Rozliczenie faktury
-            </button>
-            <button
-              type="button"
-              onClick={() => setModalTab('V2')}
-              className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition ${
-                modalTab === 'V2' ? 'bg-indigo-700 text-white' : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              🕸️ Metadane & Nici V2 (Guzik V2)
-            </button>
+        {/* Pasek zakładek: V1 vs Metadane i Nici V2 (widoczny wyłącznie w trybie Silnika V2) */}
+        {v2Enabled && (
+          <div className="px-6 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1">
+              <button
+                type="button"
+                onClick={() => setModalTab('V1')}
+                className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition ${
+                  effectiveModalTab === 'V1' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                📋 Rozliczenie faktury
+              </button>
+              <button
+                type="button"
+                onClick={() => setModalTab('V2')}
+                className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition ${
+                  effectiveModalTab === 'V2' ? 'bg-indigo-700 text-white' : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                🕸️ Metadane & Nici V2
+              </button>
+            </div>
+            <span className="text-[11px] text-slate-500">
+              Zobacz metadane, wyliczone nici powiązań oraz plan i akcje Mózgu V2 dla tej faktury.
+            </span>
           </div>
-          <span className="text-[11px] text-slate-500">
-            Kliknij zakładkę V2, aby zobaczyć pełne metadane, nici powiązań lub odpalić maszynę V2 dla tej faktury.
-          </span>
-        </div>
+        )}
 
         {/* Treść modalu */}
         <div className="p-5 overflow-y-auto bg-slate-50/50 space-y-4">
-          {modalTab === 'V2' ? (
+          {effectiveModalTab === 'V2' ? (
             <BiuroV2GraphInspector
               sourceCollection="reconciled_invoices"
               sourceDocId={v2DocId}

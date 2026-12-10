@@ -25,6 +25,7 @@ interface Props {
   invoices: SavedInvoiceRecord[];
   deliveries: ReconciledDelivery[];
   sites: SiteOption[];
+  v2Enabled?: boolean;
   actorUid?: string | null;
   actorName?: string | null;
   onApproved: () => void | Promise<void>;
@@ -83,6 +84,7 @@ export default function BiuroSmartPairingView({
   invoices,
   deliveries,
   sites,
+  v2Enabled = false,
   actorUid,
   actorName,
   onApproved,
@@ -90,6 +92,7 @@ export default function BiuroSmartPairingView({
   const [selectedInvoiceKey, setSelectedInvoiceKey] = useState<string | null>(null);
   const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null);
   const [leftTab, setLeftTab] = useState<'PREVIEW' | 'ITEMS' | 'V2'>('ITEMS');
+  const effectiveLeftTab = !v2Enabled && leftTab === 'V2' ? 'ITEMS' : leftTab;
   const [expandedWzId, setExpandedWzId] = useState<string | null>(null);
   const [confirmDirectMagazyn, setConfirmDirectMagazyn] = useState(false);
   const [transportMode, setTransportMode] = useState<'PROPORTIONAL_SPLIT' | 'ASSIGNED_TO_SITE'>('PROPORTIONAL_SPLIT');
@@ -235,7 +238,11 @@ export default function BiuroSmartPairingView({
   const handleApproveOk = async () => {
     if (!activeInvoice) return;
     if (!hasLinkedWzOrProposal && !confirmDirectMagazyn) {
-      setFeedback('⚠️ Wybierz przynajmniej jeden kwit WZ po prawej (albo zaznacz potwierdzenie księgowania bez WZ), albo przejdź na zakładkę „Metadane & Nici V2”.');
+      setFeedback(
+        v2Enabled
+          ? '⚠️ Wybierz przynajmniej jeden kwit WZ po prawej (albo zaznacz potwierdzenie księgowania bez WZ), albo przejdź na zakładkę „Metadane & Nici V2”.'
+          : '⚠️ Wybierz przynajmniej jeden kwit WZ po prawej (albo zaznacz potwierdzenie księgowania bez WZ).'
+      );
       return;
     }
     setSubmitting(true);
@@ -379,7 +386,7 @@ export default function BiuroSmartPairingView({
                     type="button"
                     onClick={() => setLeftTab('ITEMS')}
                     className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
-                      leftTab === 'ITEMS' ? 'bg-slate-900 text-white' : 'text-slate-600'
+                      effectiveLeftTab === 'ITEMS' ? 'bg-slate-900 text-white' : 'text-slate-600'
                     }`}
                   >
                     Pozycje ({activeInvoice.item_matches?.length || 0})
@@ -389,25 +396,27 @@ export default function BiuroSmartPairingView({
                       type="button"
                       onClick={() => setLeftTab('PREVIEW')}
                       className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
-                        leftTab === 'PREVIEW' ? 'bg-slate-900 text-white' : 'text-slate-600'
+                        effectiveLeftTab === 'PREVIEW' ? 'bg-slate-900 text-white' : 'text-slate-600'
                       }`}
                     >
                       Skan / PDF
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={() => setLeftTab('V2')}
-                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
-                      leftTab === 'V2' ? 'bg-indigo-700 text-white' : 'text-indigo-800 hover:bg-indigo-50'
-                    }`}
-                  >
-                    🕸️ Metadane & Nici V2
-                  </button>
+                  {v2Enabled && (
+                    <button
+                      type="button"
+                      onClick={() => setLeftTab('V2')}
+                      className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                        effectiveLeftTab === 'V2' ? 'bg-indigo-700 text-white' : 'text-indigo-800 hover:bg-indigo-50'
+                      }`}
+                    >
+                      🕸️ Metadane & Nici V2
+                    </button>
+                  )}
                 </div>
               </div>
 
-              {leftTab === 'V2' ? (
+              {effectiveLeftTab === 'V2' && v2Enabled ? (
                 <div className="flex-1 overflow-y-auto pr-1">
                   <BiuroV2GraphInspector
                     sourceCollection="reconciled_invoices"
@@ -416,7 +425,7 @@ export default function BiuroSmartPairingView({
                     onV2ActionCompleted={onApproved}
                   />
                 </div>
-              ) : leftTab === 'PREVIEW' && fvPreviewUrl ? (
+              ) : effectiveLeftTab === 'PREVIEW' && fvPreviewUrl ? (
                 <div className="flex-1 min-h-[380px] rounded-xl border border-slate-200 bg-slate-50 overflow-hidden flex items-center justify-center p-2">
                   {isImagePath(activeInvoice.source_file?.mime_type, activeInvoice.source_file?.storage_path) ? (
                     // eslint-disable-next-line @next/next/no-img-element
@@ -652,13 +661,15 @@ export default function BiuroSmartPairingView({
                   <span className="text-xs font-black text-slate-800">
                     📦 Powiązane kwity wydania / rezerwacje dostawcy ({activeLinkedDeliveryIds.length} wybrane)
                   </span>
-                  <button
-                    type="button"
-                    onClick={() => setLeftTab('V2')}
-                    className="text-[11px] font-bold text-indigo-700 hover:underline cursor-pointer"
-                  >
-                    Sprawdź w Grafie V2 ↗
-                  </button>
+                  {v2Enabled && (
+                    <button
+                      type="button"
+                      onClick={() => setLeftTab('V2')}
+                      className="text-[11px] font-bold text-indigo-700 hover:underline cursor-pointer"
+                    >
+                      Sprawdź w Grafie V2 ↗
+                    </button>
+                  )}
                 </div>
                 <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
                   {vendorOpenDeliveries.map(d => {

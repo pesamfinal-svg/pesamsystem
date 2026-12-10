@@ -4,6 +4,7 @@
 import React, { useState } from 'react';
 import type { KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
 import { getDocumentNatureMeta, getInvoiceStatusMeta, getSiteConfidenceMeta } from '@/lib/biuro/document-labels';
+import { getBiuroAuthHeaders } from '@/lib/biuro/client-auth';
 
 import type { WzItemLookupCandidate } from '@/app/api/biuro/wz-semantic-search/route';
 
@@ -53,9 +54,10 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
       : result.target_site || (isSubcontractor ? 'Usługa Podwykonawcy (Biuro)' : 'Zakup bezpośredni (Biuro)');
 
     try {
+      const headers = await getBiuroAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/biuro/reconciled-invoices', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           invoice_number: result.invoice_number,
           ...(isSubcontractor
@@ -93,9 +95,10 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
     const chosenSite = sites.find(s => s.id === selectedSiteId);
     const siteName = chosenSite ? chosenSite.name : approvedSiteName || result.target_site || undefined;
     try {
+      const headers = await getBiuroAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/biuro/reconciled-invoices', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           invoice_number: result.invoice_number,
           approve_manager_invoice: true,
@@ -130,9 +133,10 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
     setAliasMessage(null);
     setApproveError(null);
     try {
+      const headers = await getBiuroAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/biuro/reconciled-invoices', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           invoice_number: result.invoice_number,
           link_alias: {
@@ -178,9 +182,10 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
       null;
 
     try {
+      const headers = await getBiuroAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/biuro/wz-semantic-search', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           mode: 'INVOICE_ITEM_LOOKUP',
           query: item.ksef_item_name,
@@ -227,9 +232,10 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
     setReassigningWzId(cand.reconciliation_id);
     setApproveError(null);
     try {
+      const headers = await getBiuroAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/biuro/reconciled-deliveries', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           reconciliation_id: cand.reconciliation_id,
           target_site_id: targetId,
@@ -267,9 +273,10 @@ export default function InvoiceReconciliationCard({ result, sites = [], onUpdate
     setAliasMessage(null);
     setApproveError(null);
     try {
+      const headers = await getBiuroAuthHeaders({ 'Content-Type': 'application/json' });
       const res = await fetch('/api/biuro/reconciled-invoices', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           invoice_number: result.invoice_number,
           link_alias: {

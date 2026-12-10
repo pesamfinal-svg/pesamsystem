@@ -56,20 +56,30 @@ export async function generateBatchEmbeddings(
 
   for (const model of modelsToTry) {
     try {
-      const response = await ai.models.embedContent({
-        model,
-        contents: toFetch,
-        config: {
-          outputDimensionality: 256,
-        },
-      });
+      const CHUNK_SIZE = 50;
+      for (let offset = 0; offset < toFetch.length; offset += CHUNK_SIZE) {
+        const chunk = toFetch.slice(offset, offset + CHUNK_SIZE);
+        const timeoutPromise = new Promise<never>((_, reject) =>
+          setTimeout(() => reject(new Error(`Embedding timeout (10s) on ${model}`)), 10000)
+        );
+        const response = await Promise.race([
+          ai.models.embedContent({
+            model,
+            contents: chunk,
+            config: {
+              outputDimensionality: 256,
+            },
+          }),
+          timeoutPromise,
+        ]);
 
-      const embeddings = response.embeddings || [];
-      for (let i = 0; i < toFetch.length; i++) {
-        const values = embeddings[i]?.values;
-        if (Array.isArray(values) && values.length > 0) {
-          memoryEmbeddingCache.set(toFetch[i], values);
-          result.set(toFetch[i], values);
+        const embeddings = response.embeddings || [];
+        for (let i = 0; i < chunk.length; i++) {
+          const values = embeddings[i]?.values;
+          if (Array.isArray(values) && values.length > 0) {
+            memoryEmbeddingCache.set(chunk[i], values);
+            result.set(chunk[i], values);
+          }
         }
       }
       if (result.size > 0) return result;

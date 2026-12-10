@@ -9,15 +9,12 @@
 //   5. Wszystkie rozbieżne → HITL_MISMATCH
 
 import { NextResponse } from 'next/server';
-import { GoogleGenAI, Type } from '@google/genai';
+import { Type } from '@google/genai';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { db } from '@/lib/firebase/config';
 import { collection, query, where, getDocs, orderBy, limit } from 'firebase/firestore';
 
-const ai = new GoogleGenAI({
-    vertexai: true,
-    project: process.env.GCP_PROJECT_ID || 'pesam-system-81165',
-    location: 'global'
-});
+const ai = getVertexAiClient();
 
 export const runtime = 'nodejs';
 
@@ -209,7 +206,7 @@ ZASADY OCENY:
 Dla każdej pozycji kierowcy wskaż najlepiej pasującą pozycję z WZ (lub null jeśli brak).`;
 
     const response = await ai.models.generateContent({
-        model: 'gemini-2.5-flash-lite',
+        model: AI_MODELS.LITE_CLASSIFIER,
         contents: [{ role: 'user', parts: [{ text: prompt }] }],
         config: {
             temperature: 0.1,

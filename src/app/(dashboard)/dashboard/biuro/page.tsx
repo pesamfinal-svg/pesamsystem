@@ -31,6 +31,7 @@ import type { BiuroUploadMode } from '@/types/biuro/recoveryQueue.types';
 import { sanitizePolishErpArtifacts } from '@/lib/pdf/polish-erp-sanitizer';
 import { getDocumentNatureMeta, getSiteConfidenceMeta } from '@/lib/biuro/document-labels';
 import { doesWzMatchLocalQuery } from '@/lib/biuro/wz-search';
+import { getBiuroAuthHeaders } from '@/lib/biuro/client-auth';
 
 interface IngestHistoryRecord {
   id: string;
@@ -82,8 +83,32 @@ interface SiteOption {
 }
 
 export default function BiuroPage() {
-  const { user } = useAuth();
+  const { user, firebaseUser } = useAuth();
   const [activeTab, setActiveTab] = useState<MainTab>('sites_tree');
+  const [engineMode, setEngineMode] = useState<'V1' | 'V2'>('V1');
+
+  useEffect(() => {
+    try {
+      const saved = window.localStorage.getItem('pesam_biuro_engine_mode');
+      if (saved === 'V1' || saved === 'V2') {
+        setEngineMode(saved);
+      }
+    } catch {
+      // ignore localStorage errors in restricted contexts
+    }
+  }, []);
+
+  const handleSelectEngineMode = useCallback((nextMode: 'V1' | 'V2') => {
+    setEngineMode(nextMode);
+    if (nextMode === 'V1') {
+      setV2SettleTarget(null);
+    }
+    try {
+      window.localStorage.setItem('pesam_biuro_engine_mode', nextMode);
+    } catch {
+      // ignore localStorage errors
+    }
+  }, []);
 
   // Tryb importu w Biurze, opcjonalna budowa wybrana przez Monikę oraz licznik/modal kolejki "🚨 Sprawdź"
   const [biuroUploadMode, setBiuroUploadMode] = useState<BiuroUploadMode>('FINAL_INVOICE_FOR_WZ');
@@ -176,11 +201,15 @@ export default function BiuroPage() {
 
   // Pobranie zapisanych WZ, bazy dostawców i listy budów z Firestore
   const loadAppData = useCallback(async () => {
+    const authHeaders = await getBiuroAuthHeaders();
     await Promise.all([
       // 1. Zapisane WZ
       (async () => {
         try {
-          const resDeliveries = await fetch('/api/biuro/reconciled-deliveries', { cache: 'no-store' });
+          const resDeliveries = await fetch('/api/biuro/reconciled-deliveries', {
+            cache: 'no-store',
+            headers: authHeaders,
+          });
           const txtD = await resDeliveries.text();
           if (txtD.startsWith('{')) {
             const jsonD = JSON.parse(txtD);
@@ -196,12 +225,17 @@ export default function BiuroPage() {
       // 1b. Zapisane Faktury (z WZ / bez WZ / Podwykonawcy)
       (async () => {
         try {
-          const resInv = await fetch('/api/biuro/reconciled-invoices', { cache: 'no-store' });
+          const resInv = await fetch('/api/biuro/reconciled-invoices', {
+            cache: 'no-store',
+            headers: authHeaders,
+          });
           const txtInv = await resInv.text();
           if (txtInv.startsWith('{')) {
             const jsonInv = JSON.parse(txtInv);
             if (jsonInv.success && Array.isArray(jsonInv.data)) {
               setSavedInvoices(jsonInv.data);
+            } else if (!resInv.ok) {
+              console.warn('[Biuro] Nie udało się pobrać faktur:', resInv.status, jsonInv.error);
             }
           }
         } catch {
@@ -361,7 +395,7 @@ export default function BiuroPage() {
 
   useEffect(() => {
     void loadAppData();
-  }, [loadAppData]);
+  }, [loadAppData, firebaseUser?.uid]);
 
   const handleRecoveryResolved = useCallback(
     async (nextPendingCount: number) => {
@@ -456,8 +490,10 @@ export default function BiuroPage() {
       if (user?.uid) formData.append('submittedByUid', user.uid);
       if (force) formData.append('force', 'true');
 
+      const authHeaders = await getBiuroAuthHeaders();
       const res = await fetch('/api/biuro/process-document', {
         method: 'POST',
+        headers: authHeaders,
         body: formData,
         signal: controller.signal,
       });
@@ -583,8 +619,10 @@ export default function BiuroPage() {
           if (user?.uid) formData.append('submittedByUid', user.uid);
           if (force) formData.append('force', 'true');
 
+          const authHeaders = await getBiuroAuthHeaders();
           const res = await fetch('/api/biuro/process-document', {
             method: 'POST',
+            headers: authHeaders,
             body: formData,
           });
           const json = await res.json();
@@ -844,14 +882,61 @@ export default function BiuroPage() {
 
   return (
     <div className="space-y-6 pb-12 font-sans max-w-7xl mx-auto">
-      {/* ── NAGŁÓWEK MODUŁU BIURO (BEZ DUPLIKACJI SIDEBARA/HEADERA) ── */}
-      <div className="space-y-1">
-        <h1 className="text-2xl font-black text-slate-900 tracking-tight">
-          Obieg dokumentów i rozliczenia budów
-        </h1>
-        <p className="text-xs text-slate-500">
-          Wgrywaj dokumenty, przypisuj WZ do budów, rozliczaj faktury oraz przeglądaj powiązania na projektach.
-        </p>
+      {/* ── NAGŁÓWEK MODUŁU BIURO + PRZEŁĄCZNIK SILNIKA V1 / V2 ── */}
+      <div className="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div className="space-y-1">
+          <h1 className="text-2xl font-black text-slate-900 tracking-tight">
+            Obieg dokumentów i rozliczenia budów
+          </h1>
+          <p className="text-xs text-slate-500">
+            Wgrywaj dokumenty, przypisuj WZ do budów, rozliczaj faktury oraz przeglądaj powiązania na projektach.
+          </p>
+        </div>
+
+        {/* Wyraźny globalny przełącznik silnika dopasowań V1 vs V2 */}
+        <div className="flex flex-col items-start lg:items-end gap-1.5">
+          <div
+            role="group"
+            aria-label="Wybór silnika rozliczeń Biura"
+            className="inline-flex rounded-xl border border-slate-300 bg-slate-100 p-1 shadow-xs"
+          >
+            <button
+              type="button"
+              onClick={() => handleSelectEngineMode('V1')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-black transition cursor-pointer flex items-center gap-1.5 ${
+                engineMode === 'V1'
+                  ? 'bg-slate-900 text-white shadow-xs'
+                  : 'text-slate-700 hover:text-slate-950'
+              }`}
+            >
+              <span>⚙️</span>
+              <span>Silnik V1 (Klasyczny)</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectEngineMode('V2')}
+              className={`px-3.5 py-1.5 rounded-lg text-xs font-black transition cursor-pointer flex items-center gap-1.5 ${
+                engineMode === 'V2'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'text-indigo-800 hover:bg-indigo-50'
+              }`}
+            >
+              <span>🧠</span>
+              <span>Silnik V2 (Graf & Mózg)</span>
+            </button>
+          </div>
+          <div
+            className={`text-[11px] font-semibold px-2.5 py-1 rounded-lg border ${
+              engineMode === 'V2'
+                ? 'bg-indigo-50 border-indigo-200 text-indigo-900'
+                : 'bg-slate-50 border-slate-200 text-slate-600'
+            }`}
+          >
+            {engineMode === 'V2'
+              ? 'Tryb V2: aktywne Nici powiązań, Metadane, Mózg V2 oraz „Rozlicz budowę (V2)”. Wgrane dokumenty są wspólne dla V1 i V2.'
+              : 'Tryb V1: klasyczny obieg i parowanie bez modułów V2. Wgrane dokumenty są wspólne i od razu dostępne także dla V2.'}
+          </div>
+        </div>
       </div>
 
       {/* ── PASEK ZAKŁADEK POD LINIĄ + MENU ZAAWANSOWANE ── */}
@@ -1120,6 +1205,7 @@ export default function BiuroPage() {
           invoices={savedInvoices}
           deliveries={savedDeliveries}
           sites={sites}
+          v2Enabled={engineMode === 'V2'}
           onRefresh={() => void loadAppData()}
           onOpenInvoiceModal={(inv) => setModalInvoiceKey(inv.id || inv.invoice_number)}
         />
@@ -1129,13 +1215,18 @@ export default function BiuroPage() {
       {activeTab === 'ingest_lab' && (
         <div className="space-y-6">
           <div className="bg-white p-6 rounded-2xl border border-slate-200 shadow-sm space-y-4">
-            <div>
-              <h2 className="text-base font-extrabold text-slate-900">
-                Wprowadź dokument WZ lub fakturę (Automatyczny Potok 8 Agentów)
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                Upuść plik PDF, skan z telefonu lub XML/JSON KSeF. System automatycznie rozpozna pozycje, dopasuje budowę z Twojej listy, przeliczy jednostki i zapisze WZ w bazie.
-              </p>
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div>
+                <h2 className="text-base font-extrabold text-slate-900">
+                  Wprowadź dokument WZ lub fakturę (Automatyczny Potok 8 Agentów)
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Upuść plik PDF, skan z telefonu lub XML/JSON KSeF. System automatycznie rozpozna pozycje, dopasuje budowę z Twojej listy, przeliczy jednostki i zapisze dokument w bazie.
+                </p>
+              </div>
+              <span className="px-2.5 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-[11px] font-bold text-emerald-800 shrink-0">
+                Wspólna baza: dokumenty widoczne od razu w V1 i V2
+              </span>
             </div>
 
             {/* 2 wyraźne tryby importu w Biurze */}
@@ -2033,16 +2124,21 @@ export default function BiuroPage() {
             setModalInvoiceKey(inv.id || inv.invoice_number);
           }}
           onOpenOriginal={(target) => setOriginalViewer(target)}
-          onOpenV2SiteSettlement={(siteId, siteName) => setV2SettleTarget({ siteId, siteName })}
+          onOpenV2SiteSettlement={
+            engineMode === 'V2'
+              ? (siteId, siteName) => setV2SettleTarget({ siteId, siteName })
+              : undefined
+          }
         />
       )}
 
-      {v2SettleTarget && (
+      {engineMode === 'V2' && v2SettleTarget && (
         <BiuroV2SiteSettlementModal
           isOpen={Boolean(v2SettleTarget)}
           siteId={v2SettleTarget.siteId}
           siteName={v2SettleTarget.siteName}
           sites={sites}
+          getIdToken={async () => (firebaseUser ? await firebaseUser.getIdToken() : null)}
           onClose={() => setV2SettleTarget(null)}
           onCompleted={() => void loadAppData()}
           onOpenMessenger={() => setActiveTab('decision_messenger')}
@@ -2412,9 +2508,10 @@ export default function BiuroPage() {
                     setIsCleaningUp(true);
                     setCleanupNotice(null);
                     try {
+                      const authHeaders = await getBiuroAuthHeaders({ 'Content-Type': 'application/json' });
                       const res = await fetch('/api/biuro/cleanup', {
                         method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
+                        headers: authHeaders,
                         body: JSON.stringify({ scopes: selected }),
                       });
                       const json = (await res.json()) as {
@@ -2839,6 +2936,7 @@ export default function BiuroPage() {
         <BiuroWzModal
           delivery={modalWz}
           sites={sites}
+          v2Enabled={engineMode === 'V2'}
           backToInvoiceLabel={
             modalReturnInvoiceKey
               ? savedInvoices.find(
@@ -2878,6 +2976,7 @@ export default function BiuroPage() {
         <BiuroInvoiceModal
           invoice={modalInvoice}
           sites={sites}
+          v2Enabled={engineMode === 'V2'}
           onOpenOriginal={(target) => setOriginalViewer(target)}
           onOpenWz={(wzRecId) => {
             const currentInvKey = modalInvoice.id || modalInvoice.invoice_number;
@@ -2908,7 +3007,11 @@ export default function BiuroPage() {
           onUpdated={loadAppData}
           onDelete={async (id) => {
             if (!confirm('Usunąć tę fakturę z listy rozliczeń?')) return;
-            await fetch(`/api/biuro/reconciled-invoices?id=${encodeURIComponent(id)}`, { method: 'DELETE' });
+            const authHeaders = await getBiuroAuthHeaders();
+            await fetch(`/api/biuro/reconciled-invoices?id=${encodeURIComponent(id)}`, {
+              method: 'DELETE',
+              headers: authHeaders,
+            });
             setModalInvoiceKey(null);
             setModalReturnWzId(null);
             await loadAppData();
@@ -2983,6 +3086,7 @@ export default function BiuroPage() {
         sites={sites}
         invoices={savedInvoices}
         deliveries={savedDeliveries}
+        v2Enabled={engineMode === 'V2'}
         actorUid={user?.uid || null}
         actorName={
           [user?.firstName, user?.lastName].filter(Boolean).join(' ') || user?.email || 'Biuro'
