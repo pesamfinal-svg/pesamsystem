@@ -67,9 +67,34 @@ export class GatekeeperAgent {
 
     const items = payload.items;
 
-    // 3. TWARDA WALIDACJA KAŻDEGO WIERSZA (quantity * unit_price_net ≈ total_net)
+    // 3. TWARDA WALIDACJA KAŻDEGO WIERSZA (liczbowość + quantity * unit_price_net ≈ total_net)
     const rowIssues: GatekeeperRowIssue[] = [];
     for (const it of items) {
+      const qtyInvalid = typeof it.quantity !== 'number' || !Number.isFinite(it.quantity) || it.quantity <= 0;
+      const priceCorrupted =
+        it.unit_price_net !== null &&
+        it.unit_price_net !== undefined &&
+        (typeof it.unit_price_net !== 'number' || !Number.isFinite(it.unit_price_net) || it.unit_price_net < 0);
+      const totalCorrupted =
+        it.total_net !== null &&
+        it.total_net !== undefined &&
+        (typeof it.total_net !== 'number' || !Number.isFinite(it.total_net));
+
+      if (qtyInvalid || priceCorrupted || totalCorrupted) {
+        rowIssues.push({
+          lp: it.lp,
+          raw_name: it.raw_name,
+          quantity: typeof it.quantity === 'number' && Number.isFinite(it.quantity) ? it.quantity : 0,
+          unit_price_net:
+            typeof it.unit_price_net === 'number' && Number.isFinite(it.unit_price_net) ? it.unit_price_net : 0,
+          expected_total_net: 0,
+          declared_total_net:
+            typeof it.total_net === 'number' && Number.isFinite(it.total_net) ? it.total_net : 0,
+          diff_pln: 0,
+        });
+        continue;
+      }
+
       const hasQty = typeof it.quantity === 'number' && Number.isFinite(it.quantity) && it.quantity !== 0;
       const hasPrice =
         typeof it.unit_price_net === 'number' &&

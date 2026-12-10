@@ -92,6 +92,18 @@ export class DualUnitEngine {
         requiresHitl = true;
         hitlNote = discoveredGeometry.hitl_reason || 'Niska pewność przelicznika geometrii';
       }
+    } else {
+      const sPackMatch = rawUnitClean.match(/^s(\d{2,4})$/);
+      if (sPackMatch) {
+        const packCount = Number(sPackMatch[1]);
+        if (Number.isFinite(packCount) && packCount >= 10 && packCount <= 5000) {
+          multiplier = packCount;
+          formula = `1 ${raw.raw_unit} = ${packCount} szt`;
+          accountingUnit = 'szt';
+          source = 'AUTO_GEOMETRY_DISCOVERY';
+          confidence = 0.95;
+        }
+      }
     }
 
     // ── Deterministyczne Przeliczenie Matematyczne ──
