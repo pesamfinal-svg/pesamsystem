@@ -57,8 +57,9 @@ export function validateSettlementProposalDeterministic(params: {
   const invItems = invoiceNode.items || [];
   const invItemByLp = new Map(invItems.map(it => [it.lp, it]));
 
-  // Śledzenie wolnych sald w tej symulacji (ochrona przed podwójną alokacją!)
-  const remainingItemQty = new Map<string, number>();
+  // Śledzenie wolnych sald w tej symulacji (ochrona przed podwójną alokacją na torze RAW i NORMALIZED!)
+  const remainingItemRawQty = new Map<string, number>();
+  const remainingItemNormQty = new Map<string, number>();
   const remainingContractNet = new Map<string, number>();
 
   for (const t of targetNodes) {
@@ -69,13 +70,16 @@ export function validateSettlementProposalDeterministic(params: {
       remainingContractNet.set(t.node_id, Math.max(0, DeterministicMathEngine.roundCurrency(limit - used)));
     } else {
       for (const it of t.items || []) {
-        const rem = it.billing_allocation_state?.remaining_raw_qty ?? it.raw_from_paper.quantity;
-        remainingItemQty.set(`${t.node_id}#${it.lp}`, rem);
+        const remRaw = it.billing_allocation_state?.remaining_raw_qty ?? it.raw_from_paper.quantity;
+        const remNorm = it.billing_allocation_state?.remaining_norm_qty ?? it.normalized_pesam?.quantity ?? remRaw;
+        remainingItemRawQty.set(`${t.node_id}#${it.lp}`, remRaw);
+        remainingItemNormQty.set(`${t.node_id}#${it.lp}`, remNorm);
       }
     }
   }
 
   const allocatedQtyByInvLp = new Map<number, number>();
+  const invLpTrackMap = new Map<number, 'RAW' | 'NORMALIZED' | 'CONTRACT'>();
   const observedDiscounts: Array<{ lp: number; pct: number; isHardCodeOrExactRef: boolean }> = [];
 
   for (const link of proposedLinks) {
@@ -175,12 +179,15 @@ export function validateSettlementProposalDeterministic(params: {
       }
     }
 
-    // Kontrola wolnego salda ilości (brak podwójnej alokacji!)
+    // Kontrola wolnego salda ilości (brak podwójnej alokacji! Obsługuje RAW oraz NORMALIZED)
     const poolKey = `${tgtNode.node_id}#${tgtItem.lp}`;
-    const remQty = remainingItemQty.get(poolKey) ?? 0;
+    const isNormTrack = link.track === 'NORMALIZED';
+    const remQty = isNormTrack
+      ? remainingItemNormQty.get(poolKey) ?? 0
+      : remainingItemRawQty.get(poolKey) ?? 0;
     if (link.allocated_qty <= 0 || link.allocated_qty > remQty + 0.001) {
       errors.push(
-        `Podwójna alokacja lub brak wolnego salda na ${tgtNode.parties_and_site_context?.document_number || tgtNode.node_id} poz. ${tgtItem.lp}: żądano ${link.allocated_qty}, dostępne ${remQty}.`
+        `Podwójna alokacja lub brak wolnego salda (${isNormTrack ? 'tor NORMALIZED' : 'tor RAW'}) na ${tgtNode.parties_and_site_context?.document_number || tgtNode.node_id} poz. ${tgtItem.lp}: żądano ${link.allocated_qty}, dostępne ${remQty}.`
       );
       continue;
     }
@@ -220,11 +227,28 @@ export function validateSettlementProposalDeterministic(params: {
       });
     }
 
-    // Odejmij saldo w symulacji
-    remainingItemQty.set(
-      poolKey,
-      Math.max(0, DeterministicMathEngine.roundUnits(remQty - link.allocated_qty))
-    );
+    // Odejmij saldo w symulacji na obu torach (proporcjonalnie między RAW i NORMALIZED)
+    const curRaw = remainingItemRawQty.get(poolKey) ?? 0;
+    const curNorm = remainingItemNormQty.get(poolKey) ?? 0;
+    const tgtRawTotal = tgtItem.raw_from_paper.quantity || 0;
+    const tgtNormTotal = tgtItem.normalized_pesam?.quantity || tgtRawTotal;
+    const normPerRaw = tgtRawTotal > 0 && tgtNormTotal > 0 ? tgtNormTotal / tgtRawTotal : 1;
+
+    if (isNormTrack) {
+      const nextNorm = Math.max(0, DeterministicMathEngine.roundUnits(curNorm - link.allocated_qty));
+      const rawDelta = normPerRaw > 0 ? link.allocated_qty / normPerRaw : link.allocated_qty;
+      const nextRaw = Math.max(0, DeterministicMathEngine.roundUnits(curRaw - rawDelta));
+      remainingItemNormQty.set(poolKey, nextNorm);
+      remainingItemRawQty.set(poolKey, nextRaw);
+    } else {
+      const nextRaw = Math.max(0, DeterministicMathEngine.roundUnits(curRaw - link.allocated_qty));
+      const normDelta = link.allocated_qty * normPerRaw;
+      const nextNorm = Math.max(0, DeterministicMathEngine.roundUnits(curNorm - normDelta));
+      remainingItemRawQty.set(poolKey, nextRaw);
+      remainingItemNormQty.set(poolKey, nextNorm);
+    }
+
+    invLpTrackMap.set(link.invoice_item_lp, link.track);
     allocatedQtyByInvLp.set(
       link.invoice_item_lp,
       DeterministicMathEngine.roundUnits((allocatedQtyByInvLp.get(link.invoice_item_lp) || 0) + link.allocated_qty)
@@ -280,11 +304,17 @@ export function validateSettlementProposalDeterministic(params: {
   let remainingInvoiceGapNet = 0;
   for (const invItem of invItems) {
     const allocQty = allocatedQtyByInvLp.get(invItem.lp) || 0;
-    if (allocQty + 0.001 < invItem.raw_from_paper.quantity) {
+    const trackUsed = invLpTrackMap.get(invItem.lp);
+    const expectedInvQty =
+      trackUsed === 'NORMALIZED' && invItem.normalized_pesam?.quantity > 0
+        ? invItem.normalized_pesam.quantity
+        : invItem.raw_from_paper.quantity;
+
+    if (allocQty + 0.001 < expectedInvQty) {
       unmatchedInvoiceLps.push(invItem.lp);
       const ratio =
-        invItem.raw_from_paper.quantity > 0
-          ? (invItem.raw_from_paper.quantity - allocQty) / invItem.raw_from_paper.quantity
+        expectedInvQty > 0
+          ? (expectedInvQty - allocQty) / expectedInvQty
           : 1;
       remainingInvoiceGapNet = DeterministicMathEngine.roundCurrency(
         remainingInvoiceGapNet + (invItem.raw_from_paper.total_net || 0) * ratio

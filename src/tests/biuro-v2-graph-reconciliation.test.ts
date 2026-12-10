@@ -669,3 +669,114 @@ test('V2.8: CMB (REQUIRE_WZ_REF) + brak WZ w bazie, ale jest CMR/potwierdzenie 3
   assert.equal(verdict.requiresMonikaOneClickBridge, true);
   assert.equal(verdict.softWarningsForMonika.length > 0, true);
 });
+
+test('V2.9: Krytyk pilnuje sald na torze NORMALIZED (1 op. WZ = 10 szt. na FV) i blokuje podwójną alokację', () => {
+  const nip = '8722410651';
+  const wzItem = makeGraphItem({
+    lp: 1,
+    name: 'Kołek szybkiego montażu 8x80 (op. 10 szt)',
+    qty: 1,
+    unit: 'op.',
+    price: 50.0,
+  });
+  wzItem.normalized_pesam = {
+    standard_name: 'Kołek szybkiego montażu 8x80',
+    quantity: 10,
+    unit: 'szt',
+    unit_price_net: 5.0,
+    total_net: 50.0,
+    conversion_formula: '1 op. = 10 szt',
+  };
+  wzItem.billing_allocation_state = {
+    billed_raw_qty: 0,
+    remaining_raw_qty: 1,
+    remaining_norm_qty: 10,
+    invoice_allocations: [],
+  };
+
+  const wzNode = makeGraphNode({
+    nodeId: 'GN_DEL_NORM_1',
+    group: 'WZ_DELIVERY',
+    docNo: 'WZP/NORM/1',
+    nip,
+    siteId: 'site_tuchow',
+    siteName: 'Tuchów',
+    items: [wzItem],
+  });
+
+  const invOk = makeGraphNode({
+    nodeId: 'GN_INV_NORM_OK',
+    group: 'FINAL_INVOICE_FOR_WZ',
+    docNo: 'FV/NORM/1',
+    nip,
+    siteId: 'site_tuchow',
+    siteName: 'Tuchów',
+    items: [
+      makeGraphItem({
+        lp: 1,
+        name: 'Kołek szybkiego montażu 8x80',
+        qty: 10,
+        unit: 'szt',
+        price: 5.0,
+      }),
+    ],
+  });
+
+  // 10 szt. z FV na torze NORMALIZED mieści się w remaining_norm_qty = 10 (mimo że remaining_raw_qty = 1 op.!)
+  const okVerdict = validateSettlementProposalDeterministic({
+    invoiceNode: invOk,
+    targetNodes: [wzNode],
+    proposedLinks: [
+      {
+        invoice_item_lp: 1,
+        target_node_id: wzNode.node_id,
+        target_item_lp: 1,
+        allocated_qty: 10,
+        allocated_net: 50.0,
+        track: 'NORMALIZED',
+        match_reason: 'EXACT_WZ_REF_AND_NAME',
+      },
+    ],
+  });
+  assert.equal(okVerdict.approved, true);
+  assert.equal(okVerdict.unmatchedInvoiceLps.length, 0);
+  assert.equal(okVerdict.errors.length, 0);
+
+  // Próba zużycia 11 szt. na torze NORMALIZED (ponad saldo 10 szt.) -> twardy błąd Krytyka!
+  const invOver = makeGraphNode({
+    nodeId: 'GN_INV_NORM_OVER',
+    group: 'FINAL_INVOICE_FOR_WZ',
+    docNo: 'FV/NORM/2',
+    nip,
+    siteId: 'site_tuchow',
+    siteName: 'Tuchów',
+    items: [
+      makeGraphItem({
+        lp: 1,
+        name: 'Kołek szybkiego montażu 8x80',
+        qty: 11,
+        unit: 'szt',
+        price: 5.0,
+      }),
+    ],
+  });
+
+  const overVerdict = validateSettlementProposalDeterministic({
+    invoiceNode: invOver,
+    targetNodes: [wzNode],
+    proposedLinks: [
+      {
+        invoice_item_lp: 1,
+        target_node_id: wzNode.node_id,
+        target_item_lp: 1,
+        allocated_qty: 11,
+        allocated_net: 55.0,
+        track: 'NORMALIZED',
+        match_reason: 'EXACT_WZ_REF_AND_NAME',
+      },
+    ],
+  });
+  assert.equal(overVerdict.approved, false);
+  assert.equal(overVerdict.errors.some(e => e.includes('brak wolnego salda')), true);
+});
+

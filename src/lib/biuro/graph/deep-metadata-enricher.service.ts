@@ -660,8 +660,20 @@ export async function enrichSingleDocumentToGraphNode(params: {
   sourceCollection: EnrichmentSourceCollection;
   sourceDocId: string;
 }): Promise<BiuroGraphNode | null> {
-  const { sourceCollection, sourceDocId } = params;
-  const docSnap = await adminDb.collection(sourceCollection).doc(sourceDocId).get();
+  const { sourceCollection } = params;
+  let sourceDocId = params.sourceDocId;
+  let docSnap = await adminDb.collection(sourceCollection).doc(sourceDocId).get();
+  if (!docSnap.exists && sourceCollection === 'reconciled_invoices') {
+    const byNo = await adminDb
+      .collection('reconciled_invoices')
+      .where('invoice_number', '==', sourceDocId)
+      .limit(1)
+      .get();
+    if (!byNo.empty) {
+      docSnap = byNo.docs[0];
+      sourceDocId = docSnap.id;
+    }
+  }
   if (!docSnap.exists) return null;
 
   const rawData = docSnap.data() as Record<string, any>;
@@ -747,7 +759,14 @@ export async function enrichSingleDocumentToGraphNode(params: {
     referencedWzNumbers = inv.referenced_wz_numbers || [];
     rawDocType = 'FAKTURA';
     rawDocTitle = 'Faktura VAT';
-    billingStatus = inv.overall_status === 'FULLY_MATCHED' || inv.overall_status === 'DIRECT_INVOICE_APPROVED' ? 'FULLY_BILLED' : 'OPEN';
+    billingStatus =
+      inv.overall_status === 'FULLY_MATCHED' ||
+      inv.overall_status === 'DIRECT_INVOICE_APPROVED' ||
+      inv.overall_status === 'SUBCONTRACTOR_SERVICE_APPROVED'
+        ? 'FULLY_BILLED'
+        : inv.overall_status === 'PARTIAL_MATCH'
+        ? 'PARTIALLY_BILLED'
+        : 'OPEN';
     fallbackTotalNet = inv.total_net_ksef ?? null;
     fallbackItems = (inv.item_matches || []).map((m, idx) => ({
       lp: idx + 1,
@@ -904,6 +923,38 @@ export async function enrichSingleDocumentToGraphNode(params: {
     fileBuffer,
     mimeType,
   });
+
+  // Zachowaj zużyte już salda z V1 przy dociąganiu istniejących dokumentów WZ
+  if (sourceCollection === 'reconciled_deliveries' && Array.isArray(rawData.items)) {
+    const v1ByLp = new Map<number, ReconciledDelivery['items'][number]>(
+      (rawData.items as ReconciledDelivery['items']).map(it => [it.lp, it])
+    );
+    for (const gItem of verifiedItems) {
+      const prev = v1ByLp.get(gItem.lp);
+      if (!prev) continue;
+      const billedRaw = prev.billed_raw_qty ?? prev.billed_quantity ?? 0;
+      const billedNorm = prev.billed_norm_qty ?? 0;
+      const rawTotal = gItem.raw_from_paper.quantity || 0;
+      const normTotal = gItem.normalized_pesam.quantity || rawTotal;
+      const normPerRaw = rawTotal > 0 && normTotal > 0 ? normTotal / rawTotal : 1;
+      const effectiveRawUsed = DeterministicMathEngine.roundUnits(
+        billedRaw + (normPerRaw > 0 ? billedNorm / normPerRaw : billedNorm)
+      );
+      const effectiveNormUsed = DeterministicMathEngine.roundUnits(billedRaw * normPerRaw + billedNorm);
+      gItem.billing_allocation_state = {
+        billed_raw_qty: effectiveRawUsed,
+        remaining_raw_qty: Math.max(0, DeterministicMathEngine.roundUnits(rawTotal - effectiveRawUsed)),
+        remaining_norm_qty: Math.max(0, DeterministicMathEngine.roundUnits(normTotal - effectiveNormUsed)),
+        invoice_allocations: (prev.invoice_allocations || []).map(a => ({
+          invoice_doc_id: a.invoice_number,
+          invoice_number: a.invoice_number,
+          allocated_qty: a.quantity,
+          track: a.match_track,
+          allocated_at: a.allocated_at,
+        })),
+      };
+    }
+  }
 
   // 3. Generowanie embeddingów 256d dla pozycji oraz podsumowania dokumentu/umowy
   const summaryTextForEmbedding = extraction.contract_terms?.scope_description

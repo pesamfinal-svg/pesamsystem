@@ -42,9 +42,51 @@ export default function BiuroV2SiteSettlementModal({
   getIdToken,
 }: Props) {
   const [loading, setLoading] = useState(false);
+  const [bootstrapping, setBootstrapping] = useState(false);
+  const [bootstrapMsg, setBootstrapMsg] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<SettleSiteV2Response | null>(null);
   const [selectedAliasTargets, setSelectedAliasTargets] = useState<Record<string, string>>({});
+
+  const runBootstrapExistingDocs = async () => {
+    setBootstrapping(true);
+    setBootstrapMsg(null);
+    setError(null);
+    try {
+      const token = getIdToken ? await getIdToken() : null;
+      const res = await fetch('/api/biuro/v2/bootstrap-graph', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          siteId,
+          maxDocs: 25,
+          forceRefresh: false,
+        }),
+      });
+      const json = (await res.json()) as {
+        success?: boolean;
+        enrichedCount?: number;
+        alreadyInGraphCount?: number;
+        skippedCount?: number;
+        error?: string;
+      };
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się zaindeksować istniejących dokumentów do V2.');
+      }
+      setBootstrapMsg(
+        `⚡ Wzbogacono ze zdjęć/bazy do Grafu V2: ${json.enrichedCount ?? 0} nowych (już w Grafie: ${
+          json.alreadyInGraphCount ?? 0
+        }).`
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Błąd indeksowania dokumentów do V2.');
+    } finally {
+      setBootstrapping(false);
+    }
+  };
 
   const runSettlement = async (
     confirmedAliases?: Array<{
@@ -94,11 +136,18 @@ export default function BiuroV2SiteSettlementModal({
   };
 
   useEffect(() => {
-    if (isOpen && siteId) {
+    if (!isOpen || !siteId) return;
+    let cancelled = false;
+    void Promise.resolve().then(() => {
+      if (cancelled) return;
       setResult(null);
       setError(null);
+      setBootstrapMsg(null);
       void runSettlement();
-    }
+    });
+    return () => {
+      cancelled = true;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, siteId]);
 
@@ -133,7 +182,7 @@ export default function BiuroV2SiteSettlementModal({
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-900/50 p-4 backdrop-blur-xs">
       <div className="w-full max-w-3xl rounded-2xl border border-slate-200 bg-white shadow-xl overflow-hidden flex flex-col max-h-[90vh]">
         {/* Nagłówek */}
-        <div className="px-5 py-4 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-3">
+        <div className="px-5 py-4 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-3">
           <div>
             <div className="flex items-center gap-2">
               <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-800 text-[10px] font-black uppercase">
@@ -145,13 +194,27 @@ export default function BiuroV2SiteSettlementModal({
               Pierścień Budowy + Pierścień Kontrahenta (WZ, Rezerwacje i Umowy) · Warstwa 0 zł → Pracownicy Flash → Mózg 3.1 Pro / 4 Carbon → Krytyk 0 zł
             </p>
           </div>
-          <button
-            type="button"
-            onClick={onClose}
-            className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
-          >
-            Zamknij
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={loading || bootstrapping}
+              onClick={async () => {
+                await runBootstrapExistingDocs();
+                await runSettlement();
+              }}
+              className="px-3 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 text-xs font-bold text-indigo-900 cursor-pointer"
+              title="Dociąga stare dokumenty i zdjęcia ze Storage dla tej budowy do Grafu V2 i uruchamia rozliczenie"
+            >
+              {bootstrapping ? 'Indeksuję zdjęcia/baze...' : '⚡ Dociągnij istniejące dokumenty + Odśwież'}
+            </button>
+            <button
+              type="button"
+              onClick={onClose}
+              className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-bold text-slate-700 hover:bg-slate-100 cursor-pointer"
+            >
+              Zamknij
+            </button>
+          </div>
         </div>
 
         {/* Treść */}
@@ -162,8 +225,14 @@ export default function BiuroV2SiteSettlementModal({
                 Trwa analiza Grafu Wiedzy i rozliczanie budowy (V2)...
               </div>
               <p className="text-xs text-indigo-700">
-                Dociągam zaległe dokumenty z kolejki paczkowej 2. Toku, sprawdzam aliasy budów Faktur Końcowych oraz uruchamiam Cebulę A2A.
+                Dociągam istniejące dokumenty z bazy i zdjęć (WZ, Faktury, Umowy), sprawdzam aliasy budów Faktur Końcowych oraz uruchamiam Cebulę A2A.
               </p>
+            </div>
+          )}
+
+          {bootstrapMsg && (
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50 px-3.5 py-2 text-xs font-semibold text-indigo-900">
+              {bootstrapMsg}
             </div>
           )}
 
@@ -259,9 +328,15 @@ export default function BiuroV2SiteSettlementModal({
                 </div>
               </div>
 
+              {greenList.length > 0 && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2 text-xs font-semibold text-emerald-900">
+                  ✅ Zielone rozliczenia ({greenList.length}) zostały automatycznie zapisane w bazie (Graf V2 + rozliczenie WZ/Faktur).
+                </div>
+              )}
+
               {typeof result.enrichedBeforeRunCount === 'number' && result.enrichedBeforeRunCount > 0 && (
                 <div className="text-[11px] text-slate-500">
-                  Przed rozliczeniem dociągnięto w locie {result.enrichedBeforeRunCount} dokument(ów) z kolejki paczkowej 2. Toku.
+                  Przed rozliczeniem dociągnięto w locie {result.enrichedBeforeRunCount} dokument(ów) do Grafu V2.
                 </div>
               )}
 

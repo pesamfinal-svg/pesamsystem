@@ -173,7 +173,8 @@ export async function ensureSingleDocumentEnrichedNow(params: {
   sourceDocId: string;
   forceRefresh?: boolean;
 }): Promise<{ node: BiuroGraphNode | null; enrichedNow: boolean }> {
-  const nodeId = buildGraphNodeId(params.sourceCollection, params.sourceDocId);
+  let effectiveDocId = params.sourceDocId;
+  let nodeId = buildGraphNodeId(params.sourceCollection, effectiveDocId);
 
   if (!params.forceRefresh) {
     try {
@@ -184,6 +185,24 @@ export async function ensureSingleDocumentEnrichedNow(params: {
           return { node: existingNode, enrichedNow: false };
         }
       }
+      if (params.sourceCollection === 'reconciled_invoices') {
+        const byNo = await adminDb
+          .collection('reconciled_invoices')
+          .where('invoice_number', '==', effectiveDocId)
+          .limit(1)
+          .get();
+        if (!byNo.empty) {
+          effectiveDocId = byNo.docs[0].id;
+          nodeId = buildGraphNodeId(params.sourceCollection, effectiveDocId);
+          const byNoNodeSnap = await adminDb.collection(NODES_COLLECTION).doc(nodeId).get();
+          if (byNoNodeSnap.exists) {
+            const existingNode = byNoNodeSnap.data() as BiuroGraphNode;
+            if (existingNode.enrichment_status === 'ENRICHED_V2') {
+              return { node: existingNode, enrichedNow: false };
+            }
+          }
+        }
+      }
     } catch {
       // fallback to enriching now
     }
@@ -191,11 +210,11 @@ export async function ensureSingleDocumentEnrichedNow(params: {
 
   const node = await enrichSingleDocumentToGraphNode({
     sourceCollection: params.sourceCollection,
-    sourceDocId: params.sourceDocId,
+    sourceDocId: effectiveDocId,
   });
 
   if (node) {
-    const queueId = buildEnrichmentQueueDocId(params.sourceCollection, params.sourceDocId);
+    const queueId = buildEnrichmentQueueDocId(params.sourceCollection, node.origin_and_file.source_doc_id);
     await adminDb
       .collection(QUEUE_COLLECTION)
       .doc(queueId)
@@ -203,7 +222,7 @@ export async function ensureSingleDocumentEnrichedNow(params: {
         {
           id: queueId,
           source_collection: params.sourceCollection,
-          source_doc_id: params.sourceDocId,
+          source_doc_id: node.origin_and_file.source_doc_id,
           status: 'DONE',
           processed_at: new Date().toISOString(),
         },
@@ -214,3 +233,164 @@ export async function ensureSingleDocumentEnrichedNow(params: {
 
   return { node, enrichedNow: Boolean(node) };
 }
+
+/**
+ * Dociąga istniejące już wcześniej dokumenty z bazy (`reconciled_deliveries`, `reconciled_invoices`,
+ * `biuro_contracts`, `biuro_recovery_queue`) do Grafu V2 (`biuro_graph_nodes` + `biuro_graph_edges`),
+ * jeśli nie zostały jeszcze wzbogacone w 2. Toku.
+ */
+export async function bootstrapExistingDocumentsIntoV2Graph(options?: {
+  siteId?: string | null;
+  vendorNips?: string[];
+  maxDocs?: number;
+  forceRefresh?: boolean;
+}): Promise<{
+  scannedCount: number;
+  enrichedCount: number;
+  alreadyReadyCount: number;
+  failedCount: number;
+  enrichedNodeIds: string[];
+}> {
+  const maxDocs = Math.min(Math.max(options?.maxDocs ?? 25, 1), 80);
+  const cleanNips = new Set(
+    (options?.vendorNips || []).map(n => n.replace(/\D/g, '')).filter(n => n.length === 10)
+  );
+  const siteId = options?.siteId || null;
+
+  const candidates: Array<{
+    sourceCollection: EnrichmentSourceCollection;
+    sourceDocId: string;
+    priority: number;
+  }> = [];
+
+  try {
+    const [delSnap, invSnap, conSnap, rqSnap] = await Promise.all([
+      adminDb.collection('reconciled_deliveries').limit(150).get(),
+      adminDb.collection('reconciled_invoices').limit(150).get(),
+      adminDb.collection('biuro_contracts').limit(80).get().catch(() => null),
+      adminDb.collection('biuro_recovery_queue').where('status', '==', 'PENDING').limit(60).get().catch(() => null),
+    ]);
+
+    const discoveredSiteVendorNips = new Set<string>(cleanNips);
+
+    for (const d of invSnap.docs) {
+      const data = d.data() as Record<string, any>;
+      const invSite = data.target_site_id || data.suggested_site_id || null;
+      const nip = String(data.vendor_nip || '').replace(/\D/g, '');
+      if (siteId && invSite === siteId && nip.length === 10) {
+        discoveredSiteVendorNips.add(nip);
+      }
+    }
+    for (const d of delSnap.docs) {
+      const data = d.data() as Record<string, any>;
+      const delSite = data.parties?.target_site_id || null;
+      const nip = String(data.parties?.vendor?.nip || '').replace(/\D/g, '');
+      if (siteId && delSite === siteId && nip.length === 10) {
+        discoveredSiteVendorNips.add(nip);
+      }
+    }
+
+    for (const d of delSnap.docs) {
+      const data = d.data() as Record<string, any>;
+      const delSite = data.parties?.target_site_id || null;
+      const nip = String(data.parties?.vendor?.nip || '').replace(/\D/g, '');
+      const isOpen = data.financial_summary?.billing_status !== 'FULLY_BILLED';
+      if (siteId && delSite !== siteId && !discoveredSiteVendorNips.has(nip)) continue;
+      if (!siteId && cleanNips.size > 0 && !cleanNips.has(nip)) continue;
+      candidates.push({
+        sourceCollection: 'reconciled_deliveries',
+        sourceDocId: d.id,
+        priority: isOpen ? 1 : 4,
+      });
+    }
+
+    for (const d of invSnap.docs) {
+      const data = d.data() as Record<string, any>;
+      const invSite = data.target_site_id || data.suggested_site_id || null;
+      const nip = String(data.vendor_nip || '').replace(/\D/g, '');
+      const isOpen =
+        data.overall_status !== 'FULLY_MATCHED' &&
+        data.overall_status !== 'DIRECT_INVOICE_APPROVED' &&
+        data.overall_status !== 'SUBCONTRACTOR_SERVICE_APPROVED';
+      if (siteId && invSite !== siteId && !discoveredSiteVendorNips.has(nip)) continue;
+      if (!siteId && cleanNips.size > 0 && !cleanNips.has(nip)) continue;
+      candidates.push({
+        sourceCollection: 'reconciled_invoices',
+        sourceDocId: d.id,
+        priority: isOpen ? 0 : 4,
+      });
+    }
+
+    if (conSnap) {
+      for (const d of conSnap.docs) {
+        const data = d.data() as Record<string, any>;
+        const conSite = data.site_id || data.target_site_id || null;
+        const nip = String(data.vendor_nip || '').replace(/\D/g, '');
+        if (siteId && conSite && conSite !== siteId && !discoveredSiteVendorNips.has(nip)) continue;
+        if (!siteId && cleanNips.size > 0 && !cleanNips.has(nip)) continue;
+        candidates.push({
+          sourceCollection: 'biuro_contracts',
+          sourceDocId: d.id,
+          priority: 2,
+        });
+      }
+    }
+
+    if (rqSnap) {
+      for (const d of rqSnap.docs) {
+        const data = d.data() as Record<string, any>;
+        const rqSite = data.draft_contract?.target_site_id || null;
+        const nip = String(data.draft_contract?.vendor_nip || '').replace(/\D/g, '');
+        if (siteId && rqSite && rqSite !== siteId && !discoveredSiteVendorNips.has(nip)) continue;
+        if (!siteId && cleanNips.size > 0 && !cleanNips.has(nip)) continue;
+        candidates.push({
+          sourceCollection: 'biuro_recovery_queue',
+          sourceDocId: d.id,
+          priority: 3,
+        });
+      }
+    }
+  } catch (err) {
+    console.warn('[enrichment-queue] bootstrap scan warning:', err);
+  }
+
+  candidates.sort((a, b) => a.priority - b.priority);
+
+  let scannedCount = 0;
+  let enrichedCount = 0;
+  let alreadyReadyCount = 0;
+  let failedCount = 0;
+  const enrichedNodeIds: string[] = [];
+
+  for (const cand of candidates) {
+    if (enrichedCount >= maxDocs) break;
+    scannedCount += 1;
+    try {
+      const res = await ensureSingleDocumentEnrichedNow({
+        sourceCollection: cand.sourceCollection,
+        sourceDocId: cand.sourceDocId,
+        forceRefresh: Boolean(options?.forceRefresh),
+      });
+      if (res.node) {
+        if (res.enrichedNow) {
+          enrichedCount += 1;
+          enrichedNodeIds.push(res.node.node_id);
+        } else {
+          alreadyReadyCount += 1;
+        }
+      }
+    } catch (err) {
+      failedCount += 1;
+      console.warn('[enrichment-queue] bootstrap doc warning:', cand.sourceDocId, err);
+    }
+  }
+
+  return {
+    scannedCount,
+    enrichedCount,
+    alreadyReadyCount,
+    failedCount,
+    enrichedNodeIds,
+  };
+}
+

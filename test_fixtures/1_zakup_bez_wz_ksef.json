@@ -1,0 +1,48 @@
+{
+  "meta": {
+    "ingest_id": "TEST-FIXTURE-ZAKUP-BEZ-WZ-01",
+    "timestamp": "2026-11-25T10:15:00.000Z",
+    "source_type": "KSEF_JSON",
+    "processed_by_agent": "Agent-KSeF",
+    "fallback_occurred": false,
+    "cost_usd": 0,
+    "confidence_score": 1,
+    "execution_time_ms": 5
+  },
+  "document": {
+    "type": "FAKTURA",
+    "number": "FV/USL/112/2026",
+    "issue_date": "2026-11-25",
+    "delivery_date": "2026-11-25",
+    "is_correction": false,
+    "seller": {
+      "name": "KOP-TRANS USŁUGI SPRZĘTEM BUDOWLANYM SP. Z O.O.",
+      "nip": "5252000019"
+    },
+    "buyer": {
+      "name": "\"PESAM\" SP. Z O.O. SP. KOMANDYTOWA",
+      "nip": "8720004013"
+    },
+    "target_site_hint": "Kielce",
+    "ksef_id": "5252000019-20261125-AB12CD340001-9F",
+    "referenced_wz_numbers": [],
+    "invoice_category": "SUBCONTRACTOR_SERVICE"
+  },
+  "items": [
+    {
+      "lp": 1,
+      "raw_name": "Usługa koparką gąsienicową z operatorem (wykop pod przyłącze)",
+      "quantity": 5,
+      "raw_unit": "godz",
+      "unit_price_net": 90.00,
+      "total_net": 450.00,
+      "vat_rate": 23
+    }
+  ],
+  "totals": {
+    "total_net": 450.00,
+    "total_vat": 103.50,
+    "total_gross": 553.50,
+    "currency": "PLN"
+  }
+}

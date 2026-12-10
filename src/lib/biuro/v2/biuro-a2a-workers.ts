@@ -13,7 +13,6 @@ import { DeterministicMathEngine } from '@/lib/biuro/normalization/deterministic
 import { cosineSimilarity } from '@/lib/biuro/normalization/item-embedding.service';
 import { normalizeSearchText, scoreTextMatchForLookup } from '@/lib/biuro/wz-search';
 import { computeDeterministicEdgesBetweenInvoiceAndTargets } from '@/lib/biuro/graph/graph-thread-builder';
-import { BIURO_KNOWLEDGE_GRAPH_SKILL_PROMPT } from '@/lib/biuro/v2/knowledge-graph-skill.prompt';
 import type {
   BiuroGraphEdge,
   BiuroGraphNode,
@@ -676,8 +675,7 @@ export async function runBiuroDocInvestigatorWorker(params: {
     const ai = getVertexAiClient();
     const parts: Array<Record<string, any>> = [
       {
-        text: `Jesteś Subagentem Śledczym Dokumentu (biuro-doc-investigator). Wykonujesz konkretne zadanie zlecone przez Mózg Koordynator.
-${BIURO_KNOWLEDGE_GRAPH_SKILL_PROMPT}
+        text: `Jesteś Subagentem Śledczym Dokumentu (biuro-doc-investigator). Wykonujesz konkretne zadanie zlecone przez Mózg Koordynator na jednym dokumencie (skan/PDF + pełne 6-gałęziowe drzewo JSON). Odpowiadasz zwięźle i ściśle na podstawie załączonego dokumentu oraz wykazu pozycji z Wierszem 0 — nie masz własnych narzędzi delegujących.
 
 ZADANIE OD MÓZGU: "${params.taskInstructionFromBrain}"
 

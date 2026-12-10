@@ -2,6 +2,7 @@
 'use client';
 
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { auth } from '@/lib/firebase/config';
 import type { DriverNoteRecord } from '@/components/biuro/BiuroDriverNotesPanel';
 import BiuroSmartPairingView from '@/components/biuro/BiuroSmartPairingView';
 import type { SavedInvoiceRecord } from '@/components/biuro/BiuroInvoicesPanel';
@@ -79,7 +80,7 @@ function reasonBadgeMeta(reason: RecoveryQueueReason): { label: string; cls: str
             };
         case 'GATEKEEPER_DISCREPANCY':
             return {
-                label: '⚖️ Rozbieżność kwot >1.5%',
+                label: '⚖️ Rozbieżność kwot ≥ 0,01 zł',
                 cls: 'bg-orange-100 text-orange-900 border-orange-300',
             };
         case 'INVALID_NIP_OR_WZ':
@@ -240,24 +241,33 @@ export default function BiuroRecoveryModal({
         setV2QueueLoading(true);
         setV2QueueInsight(null);
 
-        fetch('/api/biuro/v2/on-open-message', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                sourceCollection: 'biuro_recovery_queue',
-                sourceDocId: selectedItem.id,
-            }),
-        })
-            .then(r => r.json())
-            .then((json: OnOpenMessageV2Response) => {
-                if (!cancelled && json?.success) {
+        void (async () => {
+            try {
+                const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+                try {
+                    const token = await auth.currentUser?.getIdToken();
+                    if (token) headers.Authorization = `Bearer ${token}`;
+                } catch {
+                    // ignore token fallback
+                }
+                const res = await fetch('/api/biuro/v2/on-open-message', {
+                    method: 'POST',
+                    headers,
+                    body: JSON.stringify({
+                        sourceCollection: 'biuro_recovery_queue',
+                        sourceDocId: selectedItem.id,
+                    }),
+                });
+                const json = (await res.json()) as OnOpenMessageV2Response;
+                if (!cancelled && res.ok && json?.success) {
                     setV2QueueInsight(json);
                 }
-            })
-            .catch(() => {})
-            .finally(() => {
+            } catch {
+                // ignore background V2 classification error
+            } finally {
                 if (!cancelled) setV2QueueLoading(false);
-            });
+            }
+        })();
 
         return () => {
             cancelled = true;
@@ -463,7 +473,7 @@ export default function BiuroRecoveryModal({
                                 Kolejka weryfikacji Biura (Sprawdź)
                             </h2>
                             <p className="text-xs text-slate-500">
-                                Nowi kontrahenci, duplikaty WZ/FV, rozbieżności &gt;1.5% i błędy odczytu — nic nie trafia do księgowości bez zatwierdzenia.
+                                Nowi kontrahenci, duplikaty WZ/FV, rozbieżności od +0,01 zł i błędy odczytu — nic nie trafia do księgowości bez zatwierdzenia.
                             </p>
                         </div>
                     </div>

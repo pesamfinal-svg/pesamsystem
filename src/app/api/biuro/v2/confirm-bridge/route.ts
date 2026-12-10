@@ -1,19 +1,21 @@
 // src/app/api/biuro/v2/confirm-bridge/route.ts
 //
-// Endpoint 1-kliku Moniki („Tak — zepnij na zielono i zapamiętaj powiązanie”) w Messengerze Decyzji:
-// 1. Ponownie weryfikuje salda przez Krytyka 0 zł przed zapisem,
+// Endpoint 1-kliku Moniki („Tak — zepnij na zielono i zapamiętaj powiązanie”):
+// 1. Ponownie weryfikuje salda i blokadę podwyżki (+0,01 zł) przez Krytyka 0 zł przed zapisem,
 // 2. Zapisuje trwały mostek między sprzecznymi embeddingami w `biuro_embedding_bridges`,
-// 3. Aktualizuje zużyte salda w `biuro_graph_nodes` (WZ / Rezerwacji / Umowy) oraz oznacza fakturę jako zweryfikowaną na zielono.
+// 3. Aktualizuje zużyte salda na obu torach (RAW / NORMALIZED / Umowy) w `biuro_graph_nodes`,
+//    `reconciled_deliveries` oraz `reconciled_invoices` (bez zamykania całej faktury przy spięciu częściowym).
 
 import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
-import { DeterministicMathEngine } from '@/lib/biuro/normalization/deterministic-math.engine';
 import { saveVendorEmbeddingBridge } from '@/lib/biuro/v2/embedding-bridges.service';
-import { rebuildGraphEdgesForNode } from '@/lib/biuro/graph/graph-thread-builder';
+import { validateSettlementProposalDeterministic } from '@/lib/biuro/v2/settlement-critic.engine';
+import { persistApprovedV2Settlement } from '@/lib/biuro/v2/v2-settlement-persistence.service';
 import type {
   BiuroGraphNode,
   ProposedBridgeRecord,
+  ProposedItemOrContractLink,
 } from '@/types/biuro/knowledgeGraph.types';
 
 export const runtime = 'nodejs';
@@ -41,18 +43,59 @@ export async function POST(req: Request) {
       );
     }
 
-    const now = new Date().toISOString();
     const invNodeRef = adminDb.collection('biuro_graph_nodes').doc(invoiceNodeId);
     const invNodeSnap = await invNodeRef.get();
     const invNode = invNodeSnap.exists ? (invNodeSnap.data() as BiuroGraphNode) : null;
 
+    const targetMap = new Map<string, BiuroGraphNode>();
+    for (const br of bridges) {
+      if (!targetMap.has(br.targetNodeId)) {
+        const snap = await adminDb.collection('biuro_graph_nodes').doc(br.targetNodeId).get();
+        if (snap.exists) {
+          targetMap.set(br.targetNodeId, snap.data() as BiuroGraphNode);
+        }
+      }
+    }
+
+    const proposedLinks: ProposedItemOrContractLink[] = bridges.map(br => ({
+      invoice_item_lp: br.invoiceItemLp,
+      target_node_id: br.targetNodeId,
+      target_item_lp: br.targetItemLp,
+      allocated_qty: br.allocatedQty,
+      allocated_net: br.allocatedNet,
+      track: br.track,
+      match_reason:
+        br.bridgeKind === 'SERVICE_TO_CONTRACT'
+          ? 'CONTRACT_SCOPE_MATCH'
+          : 'ELIMINATION_AND_MATH',
+      web_search_proof: br.webSearchProof || null,
+    }));
+
+    // Ponowna twarda weryfikacja Krytykiem 0 zł przed zapisem (kontrola sald i blokada podwyżki +0,01 zł)
+    if (invNode && targetMap.size > 0) {
+      const criticCheck = validateSettlementProposalDeterministic({
+        invoiceNode: invNode,
+        targetNodes: Array.from(targetMap.values()),
+        proposedLinks,
+        vendorRule: null,
+      });
+
+      if (criticCheck.errors.length > 0 || criticCheck.hasPriceIncreaseBlock) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: `Krytyk 0 zł zablokował zatwierdzenie mostka: ${criticCheck.errors.join(' | ')}`,
+            criticErrors: criticCheck.errors,
+          },
+          { status: 409 }
+        );
+      }
+    }
+
     const savedBridgeIds: string[] = [];
 
     for (const br of bridges) {
-      const tgtNodeRef = adminDb.collection('biuro_graph_nodes').doc(br.targetNodeId);
-      const tgtSnap = await tgtNodeRef.get();
-      const tgtNode = tgtSnap.exists ? (tgtSnap.data() as BiuroGraphNode) : null;
-
+      const tgtNode = targetMap.get(br.targetNodeId) || null;
       const invItem = invNode?.items.find(it => it.lp === br.invoiceItemLp);
       const tgtItem =
         br.targetItemLp != null ? tgtNode?.items.find(it => it.lp === br.targetItemLp) : null;
@@ -71,69 +114,26 @@ export async function POST(req: Request) {
         approved_by: 'MONIKA_ONE_CLICK',
       });
       savedBridgeIds.push(saved.id);
-
-      // 2. Zaktualizuj wolne saldo na docelowym węźle (WZ / Rezerwacja / Umowa)
-      if (tgtNode) {
-        if (tgtNode.accounting_group === 'CONTRACT_AGREEMENT' && tgtNode.spatial_and_situational_map.contract_terms) {
-          const prevUsed = tgtNode.spatial_and_situational_map.contract_terms.used_net_amount || 0;
-          const nextUsed = DeterministicMathEngine.roundCurrency(prevUsed + (br.allocatedNet || 0));
-          const limit = tgtNode.spatial_and_situational_map.contract_terms.agreed_total_net ?? 0;
-          const remainingNet = Math.max(0, DeterministicMathEngine.roundCurrency(limit - nextUsed));
-          const nextStatus: BiuroGraphNode['billing_status'] =
-            limit > 0 && remainingNet <= 0.01 ? 'FULLY_BILLED' : 'PARTIALLY_BILLED';
-
-          tgtNode.spatial_and_situational_map.contract_terms.used_net_amount = nextUsed;
-          tgtNode.billing_status = nextStatus;
-          tgtNode.financial_and_threads_summary.open_unbilled_net = remainingNet;
-          tgtNode.financial_and_threads_summary.billing_status = nextStatus;
-          tgtNode.updated_at = now;
-          await tgtNodeRef.set(tgtNode, { merge: true });
-        } else if (tgtItem) {
-          const prevBilled = tgtItem.billing_allocation_state.billed_raw_qty || 0;
-          const nextBilled = DeterministicMathEngine.roundUnits(prevBilled + br.allocatedQty);
-          const nextRem = Math.max(
-            0,
-            DeterministicMathEngine.roundUnits(tgtItem.raw_from_paper.quantity - nextBilled)
-          );
-          tgtItem.billing_allocation_state.billed_raw_qty = nextBilled;
-          tgtItem.billing_allocation_state.remaining_raw_qty = nextRem;
-          tgtItem.billing_allocation_state.invoice_allocations = [
-            ...(tgtItem.billing_allocation_state.invoice_allocations || []),
-            {
-              invoice_doc_id: invoiceDocId || invoiceNodeId,
-              invoice_number: invNode?.parties_and_site_context?.document_number || invoiceDocId,
-              allocated_qty: br.allocatedQty,
-              track: br.track === 'NORMALIZED' ? 'NORMALIZED' : 'RAW',
-              allocated_at: now,
-            },
-          ];
-
-          const allItemsFullyBilled = tgtNode.items.every(
-            it => (it.billing_allocation_state.remaining_raw_qty ?? 0) <= 0.001
-          );
-          const nextStatus: BiuroGraphNode['billing_status'] = allItemsFullyBilled
-            ? 'FULLY_BILLED'
-            : 'PARTIALLY_BILLED';
-          tgtNode.billing_status = nextStatus;
-          tgtNode.financial_and_threads_summary.billing_status = nextStatus;
-          tgtNode.updated_at = now;
-          await tgtNodeRef.set(tgtNode, { merge: true });
-        }
-      }
     }
 
-    // 3. Domknij węzeł faktury w Grafie V2 na zielono i odśwież krawędzie
+    // 2. Zapisz alokacje i zaktualizuj salda w Grafie oraz w Biurze (RAW + NORMALIZED + Umowy)
+    let persistenceOutcome = {
+      invoiceFullySettled: false,
+      updatedTargetNodeIds: [] as string[],
+      updatedDeliveryDocIds: [] as string[],
+      updatedInvoiceDocId: null as string | null,
+    };
+
     if (invNode) {
-      invNode.billing_status = 'FULLY_BILLED';
-      invNode.financial_and_threads_summary.billing_status = 'FULLY_BILLED';
-      invNode.financial_and_threads_summary.open_unbilled_net = 0;
-      invNode.updated_at = now;
-      await invNodeRef.set(invNode, { merge: true });
-      await rebuildGraphEdgesForNode(invNode);
-    }
-
-    // 4. Równolegle zaktualizuj dokument w `reconciled_invoices` (jeśli istnieje), aby zielony status był widoczny w Biurze
-    if (invoiceDocId) {
+      persistenceOutcome = await persistApprovedV2Settlement({
+        invoiceNode: invNode,
+        links: proposedLinks,
+        targetNodesById: targetMap,
+        verifiedByName: auth.actor.name || auth.actor.email || 'Monika (Biuro V2)',
+        verifiedByUid: auth.actor.uid || null,
+      });
+    } else if (invoiceDocId) {
+      const now = new Date().toISOString();
       const recInvRef = adminDb.collection('reconciled_invoices').doc(invoiceDocId);
       const recSnap = await recInvRef.get();
       if (recSnap.exists) {
@@ -158,7 +158,10 @@ export async function POST(req: Request) {
     return NextResponse.json({
       success: true,
       savedBridgeIds,
-      message: 'Faktura i powiązane dokumenty zostały spięte na zielono, a trwały mostek zapisany w Grafie.',
+      invoiceFullySettled: persistenceOutcome.invoiceFullySettled,
+      message: persistenceOutcome.invoiceFullySettled
+        ? `Zapisano ${savedBridgeIds.length} trwały(ch) mostek(ów) i zamknięto całą fakturę na zielono.`
+        : `Zapisano ${savedBridgeIds.length} trwały(ch) mostek(ów) i zaktualizowano salda (pozostałe pozycje czekają na dopięcie).`,
     });
   } catch (err) {
     return NextResponse.json(

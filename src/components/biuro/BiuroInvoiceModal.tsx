@@ -1,9 +1,10 @@
 // src/components/biuro/BiuroInvoiceModal.tsx
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import type { SavedInvoiceRecord } from './BiuroInvoicesPanel';
 import InvoiceReconciliationCard from './InvoiceReconciliationCard';
+import BiuroV2GraphInspector from './BiuroV2GraphInspector';
 import { isDirectNoWzInvoice, isSubcontractorInvoice } from '@/lib/biuro/document-labels';
 import type { OriginalViewerTarget } from './BiuroOriginalViewer';
 
@@ -36,7 +37,9 @@ export default function BiuroInvoiceModal({
   onOpenOriginal,
   onOpenWz,
 }: Props) {
+  const [modalTab, setModalTab] = useState<'V1' | 'V2'>('V1');
   const sourceFile = invoice.source_file;
+  const v2DocId = invoice.id || invoice.invoice_number;
   return (
     <div
       className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4"
@@ -141,67 +144,110 @@ export default function BiuroInvoiceModal({
           </div>
         </div>
 
-        {/* Treść modalu: podział wielobudowowy + istniejący InvoiceReconciliationCard */}
+        {/* Pasek zakładek: V1 vs Metadane i Nici V2 */}
+        <div className="px-6 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1">
+            <button
+              type="button"
+              onClick={() => setModalTab('V1')}
+              className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition ${
+                modalTab === 'V1' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              📋 Rozliczenie faktury
+            </button>
+            <button
+              type="button"
+              onClick={() => setModalTab('V2')}
+              className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition ${
+                modalTab === 'V2' ? 'bg-indigo-700 text-white' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              🕸️ Metadane & Nici V2 (Guzik V2)
+            </button>
+          </div>
+          <span className="text-[11px] text-slate-500">
+            Kliknij zakładkę V2, aby zobaczyć pełne metadane, nici powiązań lub odpalić maszynę V2 dla tej faktury.
+          </span>
+        </div>
+
+        {/* Treść modalu */}
         <div className="p-5 overflow-y-auto bg-slate-50/50 space-y-4">
-          {invoice.is_multi_site && Array.isArray(invoice.site_allocations) && invoice.site_allocations.length > 1 && (
-            <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3.5 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-xs font-black text-indigo-950">
-                  🔀 Podział faktury zbiorczej na budowy ({invoice.site_allocations.length})
-                </span>
-                <span className="font-mono text-xs font-black text-indigo-900">
-                  Razem: {(invoice.total_net_ksef || 0).toFixed(2)} zł netto
-                </span>
-              </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
-                {invoice.site_allocations.map((alloc, i) => (
-                  <div
-                    key={`${alloc.site_id || 'UNASSIGNED'}-${i}`}
-                    className="rounded-lg border border-indigo-200 bg-white px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                  >
-                    <div className="min-w-0">
-                      <div className="font-bold text-slate-900 truncate">{alloc.site_name}</div>
-                      {alloc.wz_numbers.length > 0 && (
-                        <div className="text-[10px] text-slate-500 truncate">
-                          WZ: {alloc.wz_numbers.join(', ')}
-                        </div>
-                      )}
-                    </div>
-                    <div className="text-right font-mono shrink-0">
-                      <div className="font-black text-slate-900">{alloc.allocated_net.toFixed(2)} zł</div>
-                      <div className="text-[10px] text-indigo-700 font-bold">{alloc.share_pct}%</div>
-                    </div>
+          {modalTab === 'V2' ? (
+            <BiuroV2GraphInspector
+              sourceCollection="reconciled_invoices"
+              sourceDocId={v2DocId}
+              isInvoice
+              onV2ActionCompleted={onUpdated}
+              onOpenPeerDoc={(peerCol, peerId) => {
+                if (peerCol === 'reconciled_deliveries' && onOpenWz) {
+                  onOpenWz(peerId);
+                }
+              }}
+            />
+          ) : (
+            <>
+              {invoice.is_multi_site && Array.isArray(invoice.site_allocations) && invoice.site_allocations.length > 1 && (
+                <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-xs font-black text-indigo-950">
+                      🔀 Podział faktury zbiorczej na budowy ({invoice.site_allocations.length})
+                    </span>
+                    <span className="font-mono text-xs font-black text-indigo-900">
+                      Razem: {(invoice.total_net_ksef || 0).toFixed(2)} zł netto
+                    </span>
                   </div>
-                ))}
-              </div>
-              {invoice.transport_resolution && (
-                <div className="text-[11px] text-sky-900 bg-sky-50 border border-sky-200 rounded-lg px-2.5 py-1.5">
-                  🚚 {invoice.transport_resolution.explanation_pl}
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+                    {invoice.site_allocations.map((alloc, i) => (
+                      <div
+                        key={`${alloc.site_id || 'UNASSIGNED'}-${i}`}
+                        className="rounded-lg border border-indigo-200 bg-white px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-900 truncate">{alloc.site_name}</div>
+                          {alloc.wz_numbers.length > 0 && (
+                            <div className="text-[10px] text-slate-500 truncate">
+                              WZ: {alloc.wz_numbers.join(', ')}
+                            </div>
+                          )}
+                        </div>
+                        <div className="text-right font-mono shrink-0">
+                          <div className="font-black text-slate-900">{alloc.allocated_net.toFixed(2)} zł</div>
+                          <div className="text-[10px] text-indigo-700 font-bold">{alloc.share_pct}%</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                  {invoice.transport_resolution && (
+                    <div className="text-[11px] text-sky-900 bg-sky-50 border border-sky-200 rounded-lg px-2.5 py-1.5">
+                      🚚 {invoice.transport_resolution.explanation_pl}
+                    </div>
+                  )}
                 </div>
               )}
-            </div>
-          )}
 
-          {Array.isArray(invoice.resolved_pre_invoice_links) && invoice.resolved_pre_invoice_links.length > 0 && (
-            <div className="rounded-xl border border-teal-200 bg-teal-50/60 px-3.5 py-2.5 text-xs text-teal-950 space-y-1">
-              <div className="font-black">📋 Powiązano z dokumentem rezerwacji / wydania przed fakturą:</div>
-              {invoice.resolved_pre_invoice_links.map((lk, idx) => (
-                <div key={idx} className="font-mono text-[11px]">
-                  {lk.invoice_wz_ref ? `${lk.invoice_wz_ref} → ` : ''}
-                  <strong>{lk.matched_doc_number}</strong>
-                  {lk.matched_doc_title ? ` (${lk.matched_doc_title})` : ''}
-                  {lk.discount_pct > 0 ? ` · rabat -${lk.discount_pct.toFixed(1)}%` : ''}
+              {Array.isArray(invoice.resolved_pre_invoice_links) && invoice.resolved_pre_invoice_links.length > 0 && (
+                <div className="rounded-xl border border-teal-200 bg-teal-50/60 px-3.5 py-2.5 text-xs text-teal-950 space-y-1">
+                  <div className="font-black">📋 Powiązano z dokumentem rezerwacji / wydania przed fakturą:</div>
+                  {invoice.resolved_pre_invoice_links.map((lk, idx) => (
+                    <div key={idx} className="font-mono text-[11px]">
+                      {lk.invoice_wz_ref ? `${lk.invoice_wz_ref} → ` : ''}
+                      <strong>{lk.matched_doc_number}</strong>
+                      {lk.matched_doc_title ? ` (${lk.matched_doc_title})` : ''}
+                      {lk.discount_pct > 0 ? ` · rabat -${lk.discount_pct.toFixed(1)}%` : ''}
+                    </div>
+                  ))}
                 </div>
-              ))}
-            </div>
-          )}
+              )}
 
-          <InvoiceReconciliationCard
-            result={invoice}
-            sites={sites}
-            onUpdated={onUpdated}
-            onOpenWz={onOpenWz}
-          />
+              <InvoiceReconciliationCard
+                result={invoice}
+                sites={sites}
+                onUpdated={onUpdated}
+                onOpenWz={onOpenWz}
+              />
+            </>
+          )}
         </div>
 
         {/* Stopka modalu */}

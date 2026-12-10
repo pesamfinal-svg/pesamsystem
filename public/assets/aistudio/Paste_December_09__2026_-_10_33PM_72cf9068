@@ -1,0 +1,925 @@
+# Specyfikacja Techniczna i Plan Wdrożenia (Dla Programisty / Agenta Codera): PESAM Biuro V2
+
+## Cel i Zasady Nadrzędne dla Agenta Codera
+
+Wdrożenie równoległego **Trybu Alternatywnego V2** w module Biuro/Plac (Next.js `16.2.6` App Router, TypeScript `5`, Firebase Admin / Firestore, Vertex AI `@google/genai`, `@a2a-js/sdk`).
+
+> [!IMPORTANT]
+> **Żelazne wytyczne dla Agenta Codera (NIE ŁAMAĆ):**
+> 1. **Zero regresji V1:** Nie wolno usuwać ani psuć obecnego potoku `V1` (`process-document`, `ksef-reconciler`, `reconciliation-orchestrator`, `BiuroRecoveryModal`, `npm test`). Wszystkie rozszerzenia typów w plikach współdzielonych z V1 muszą być **opcjonalne (`?`)**.
+> 2. **Next.js 16.2.6 App Router (`AGENTS.md`):** W dynamicznych Route Handlerach (np. `app/api/biuro/v2/agents/[agentId]/a2a/route.ts`) parametr `ctx.params` jest asynchroniczny — zawsze używaj `const { agentId } = await ctx.params;`. Wszystkie mutujące i odpytujące bazy Route Handlery oznaczaj `export const runtime = 'nodejs';`.
+> 3. **Zakaz liczenia arytmetyki przez LLM:** Żaden prompt LLM nie może wyliczać iloczynów, sum ani rabatów. Całą arytmetykę wykonuje wyłącznie `DeterministicMathEngine` (`src/lib/biuro/normalization/deterministic-math.engine.ts`).
+> 4. **Klient i modele Vertex AI:** Nigdy nie twórz własnych instancji `new GoogleGenAI(...)` z zahardkodowanymi modelami — zawsze importuj `AI_MODELS, getVertexAiClient` z `src/lib/ai/ai-models.config.ts` oraz `generateContentWithRetry` z `src/lib/ai/gemini-retry.ts`.
+> 5. **Autoryzacja API:** Każdy nowy endpoint HTTP w `src/app/api/biuro/v2/**/route.ts` musi na starcie wywoływać `verifyApiRequestAuth(req)` z `src/lib/auth/api-auth.ts`.
+
+---
+
+## Przepływ Danych End-to-End
+
+```mermaid
+flowchart TD
+    A["1. Wgranie pliku (Plac / Biuro) -> POST /api/biuro/process-document"] --> B["Szybki 1. Strzał (~1-2 s): treść dokumentu wygrywa z mylnym kafelkiem kierownika + zachowanie printed_site_hint i declared_site_id"]
+    B --> C["Zapis aliasu z WZ kierowcy (biuro_vendor_site_aliases) + wpis do kolejki paczkowej (biuro_enrichment_queue)"]
+    C -->|"Próg >= 10 plików w kolejce"| D["POST /api/biuro/v2/enrich-batch (w tle)"]
+    C -->|"Monika klika wiadomość w Messengerze (<10 plików)"| E["POST /api/biuro/v2/on-open-message (natychmiast dla 1 dokumentu)"]
+    D --> F["deep-metadata-enricher (Gemini 3.5 Flash + Matematyk 0 zł + GTIN + Ślepy Re-OCR wiersza)"]
+    E --> F
+    F --> G["accounting-group-classifier (0 zł: 'Do zapłaty'/przelew/IBAN/VAT + otwarte WZ/Umowy -> CERTAIN lub EITHER_OR_ASK_MONIKA)"]
+    G --> H["graph-thread-builder (0 zł, czysty kod): węzły biuro_graph_nodes + nitki biuro_graph_edges"]
+    H --> I["Monika klika 'Rozlicz budowę (V2)' -> POST /api/biuro/v2/settle-site"]
+    I --> J["Krok 0: Bramka Aliasów (TYLKO niepotwierdzone nazwy budów na Fakturach Końcowych -> nasza budowa z podpowiedzią z WZ)"]
+    J --> K["Cebula A2A (2 Pierścienie: Budowa + Kontrahent 'Ryszard'): Pre-Reconciler 0 zł -> Agenci A2A Flash -> Mózg 3.1 Pro (asekuracja 4 Carbon) -> Krytyk 0 zł"]
+    K --> L["Messenger: 1-klik 'Tak' -> POST /api/biuro/v2/confirm-bridge -> zielony status + trwały wpis w biuro_embedding_bridges"]
+```
+
+---
+
+## Mapa Wszystkich Plików (Co Utworzyć i Co Zmodyfikować)
+
+| Status | Ścieżka pliku | Rola pliku w architekturze V2 |
+|---|---|---|
+| `[MODIFY]` | [canonicalDocument.ts](file:///c:/Users/Prezes/Desktop/pesamsystem/src/types/biuro/canonicalDocument.ts) | Dodanie `'UMOWA_ZLECENIE'`, rozdzielenie `printed_site_hint` od `declared_site_id`, sygnały płatności `payment_signals` oraz `gtin`/`pkwiu` na pozycjach. |
+| `[NEW]` | `src/types/biuro/knowledgeGraph.types.ts` | Wszystkie kontrakty TypeScript/JSON dla Grafu Wiedzy, Kolejki 2. Toku, Autoklasyfikatora, Aliasów Kontrahenta, Mostków Embeddingów oraz API V2. |
+| `[NEW]` | `src/lib/biuro/normalization/gtin-validator.ts` | Deterministyczna suma kontrolna `GTIN-8/12/13/14` (modulo 10) i normalizacja kodów EAN/PKWiU. |
+| `[MODIFY]` | [ksef.agent.ts](file:///c:/Users/Prezes/Desktop/pesamsystem/src/lib/biuro/ingestion/workers/ksef.agent.ts) | Wyciąganie `GTIN`, `PKWiU`, terminu/formy płatności (`Platnosc`) z XML KSeF do `CanonicalIngestPayload`. |
+| `[MODIFY]` | [ingestion-gate.ts](file:///c:/Users/Prezes/Desktop/pesamsystem/src/lib/biuro/ingestion-gate.ts) | Zabezpieczenie przed pomyłką kafelka kierownika: twarde cechy faktury/umowy z OCR wygrywają z błędnie klikniętym kafelkiem `WZ`. |
+| `[NEW]` | `src/lib/biuro/vendor-site-aliases.service.ts` | Słownik aliasów budów per NIP dostawcy (`"TC"`, `"ściana na Stomilu"`) uczony automatycznie z WZ kierowców i zatwierdzany przez Monikę dla Faktur Końcowych. |
+| `[NEW]` | `src/lib/biuro/v2/enrichment-queue.service.ts` | Kolejka paczkowa `biuro_enrichment_queue` (dopisywanie po 1. strzale, wyzwalacz po uzbieraniu 10 dokumentów, pobieranie pojedynczego dokumentu dla Messengera). |
+| `[MODIFY]` | [route.ts](file:///c:/Users/Prezes/Desktop/pesamsystem/src/app/api/biuro/process-document/route.ts) | Naprawa nadpisywania `target_site_hint` (zachowanie `printed_site_hint`), zapis aliasu z WZ kierowcy oraz zakolejkowanie dokumentu do paczki 2. Toku. |
+| `[NEW]` | `src/lib/biuro/graph/deep-metadata-enricher.service.ts` | 2. Tok (`gemini-3.5-flash` + Matematyk 0 zł + Ślepy Re-OCR wiersza): Mapa Przestrzenna, `Wiersz 0`, `GTIN`, sygnały płatności (*„Do zapłaty”*, przelew, IBAN), warunki Umów/Rezerwacji i embeddingi 256d. |
+| `[NEW]` | `src/lib/biuro/v2/accounting-group-classifier.ts` | Deterministyczny klasyfikator grupy księgowej (`CERTAIN` vs `EITHER_OR_ASK_MONIKA` — pyta Monikę tylko w szarej strefie). |
+| `[NEW]` | `src/lib/biuro/graph/graph-thread-builder.ts` | 100% deterministyczne (0 zł, bez AI) budowanie węzłów `biuro_graph_nodes` i nitek `biuro_graph_edges` w Firestore. |
+| `[NEW]` | `src/lib/biuro/v2/embedding-bridges.service.ts` | Odczyt i zapis trwałych mostków między sprzecznymi embeddingami/nazwami per NIP (`biuro_embedding_bridges`, np. `Diva 10x100 ↔ Kołek Fischer`). |
+| `[MODIFY]` | [registry.ts](file:///c:/Users/Prezes/Desktop/pesamsystem/src/lib/agents/registry.ts) | Dopisanie 4 biurowych `A2AAgentCard`: `biuro-pre-reconciler`, `biuro-data-scout`, `biuro-graph-inspector`, `biuro-web-verifier`. |
+| `[NEW]` | `src/lib/biuro/v2/biuro-a2a-workers.ts` | Logika wykonawcza 4 powyższych pracowników A2A (w 2 pierścieniach: Pierścień Budowy + Pierścień Kontrahenta). |
+| `[NEW]` | `src/lib/biuro/v2/settlement-critic.engine.ts` | Matematyczny Krytyk Rozliczenia 0 zł (kontrola sald WZ, Rezerwacji i limitów Umów, brak podwójnej alokacji, blokada podwyżki `+0,01 zł`). |
+| `[NEW]` | `src/lib/biuro/v2/site-brain-coordinator.agent.ts` | Główny Mózg Koordynator (`gemini-3.1-pro-preview`) z automatyczną eskalacją do `gemini-4-carbon` + Python Solvera oraz generatorem 2-zdaniowych wyjaśnień dla Messengera. |
+| `[NEW]` | `src/app/api/biuro/v2/agents/[agentId]/a2a/route.ts` | Serwer protokołu Google A2A (`@a2a-js/sdk` JSON/Task) dla 4 biurowych pracowników A2A. |
+| `[NEW]` | `src/app/api/biuro/v2/enrich-batch/route.ts` | Endpoint HTTP przetwarzający paczkę z `biuro_enrichment_queue` (automat co 10 plików lub ręczne wymuszenie). |
+| `[NEW]` | `src/app/api/biuro/v2/on-open-message/route.ts` | Endpoint wywoływany przy kliknięciu wiadomości przez Monikę w Messengerze — w locie dociąga 2. Tok, klasyfikację i nitki Grafu dla otwartego dokumentu. |
+| `[NEW]` | `src/app/api/biuro/v2/settle-site/route.ts` | Endpoint „Rozlicz budowę (V2)” (obsługuje Krok 0 Bramki Aliasów Faktur Końcowych oraz pełny przebieg Cebuli A2A). |
+| `[NEW]` | `src/app/api/biuro/v2/confirm-bridge/route.ts` | Endpoint 1-kliku „Tak, zatwierdź” w Messengerze — spina dokumenty na zielono, aktualizuje alokacje WZ/Umowy i zapisuje trwały mostek embeddingów. |
+| `[NEW]` | `src/components/biuro/BiuroV2SiteSettlementModal.tsx` | Modal „Rozlicz budowę (V2)” z tabelą Kroku 0 (potwierdzenie aliasów z Faktur Końcowych) i podglądem postępu Cebuli A2A. |
+| `[MODIFY]` | [BiuroDecisionMessenger.tsx](file:///c:/Users/Prezes/Desktop/pesamsystem/src/components/biuro/BiuroDecisionMessenger.tsx) | Hook `on-open-message` po kliknięciu wątku, karta wyboru 2 opcji dla `EITHER_OR_ASK_MONIKA` oraz karta wyjaśnienia Grafu V2 z przyciskiem 1-klik „Tak”. |
+| `[MODIFY]` | [BiuroRecoveryModal.tsx](file:///c:/Users/Prezes/Desktop/pesamsystem/src/components/biuro/BiuroRecoveryModal.tsx) | Integracja z `on-open-message` i zawężenie pytań o typ dokumentu do przypadków `EITHER_OR_ASK_MONIKA` z podaniem dowodu z kartki. |
+| `[MODIFY]` | [BiuroSitesTreePanel.tsx](file:///c:/Users/Prezes/Desktop/pesamsystem/src/components/biuro/BiuroSitesTreePanel.tsx) | Dodanie przycisku `Rozlicz budowę (V2)` przy wybranej budowie (obok nienaruszonego widoku V1). |
+| `[MODIFY]` | [page.tsx](file:///c:/Users/Prezes/Desktop/pesamsystem/src/app/(dashboard)/dashboard/biuro/page.tsx) | Podpięcie stanu `BiuroV2SiteSettlementModal` i licznika kolejki paczkowej 2. Toku. |
+| `[NEW]` | `src/tests/biuro-v2-graph-reconciliation.test.ts` | Komplet testów jednostkowych i integracyjnych V2 (dopisany również do `testEntries` w [run-tests.mjs](file:///c:/Users/Prezes/Desktop/pesamsystem/scripts/run-tests.mjs)). |
+
+---
+
+## Kontrakty Danych, Struktury JSON i Kolekcje Firestore
+
+### 1. Rozszerzenie `src/types/biuro/canonicalDocument.ts` (`[MODIFY]`)
+
+Dopisujemy opcjonalne pola, zachowując 100% kompatybilności wstecznej z V1:
+
+```ts
+export interface DocumentPaymentSignals {
+  has_amount_due_label?: boolean;           // Widnieje "Do zapłaty" / "Pozostaje do zapłaty"
+  amount_due_gross?: number | null;
+  payment_method?: 'TRANSFER' | 'CASH' | 'CARD' | 'PAID' | 'UNKNOWN';
+  payment_due_text?: string | null;         // np. "przelew 14 dni", "Termin: 2026-12-23"
+  has_bank_account_iban?: boolean;          // Wykryto nr rachunku bankowego (26 cyfr / PL...)
+  has_vat_rate_breakdown?: boolean;         // Tabela stawek VAT (np. 23%, 8%)
+  has_fiscal_receipt_header?: boolean;      // Napis "PARAGON FISKALNY"
+  has_release_signatures?: boolean;         // Pola "Wydał / Odebrał" bez sekcji płatności
+}
+
+// W CanonicalIngestPayload['document']:
+// type: 'WZ' | 'FAKTURA' | 'FAKTURA_KORYGUJACA' | 'UMOWA_ZLECENIE' | 'NOTATKA_KIEROWCY' | 'NIEZNANY';
+// printed_site_hint?: string | null;       // Zawsze surowy napis z kartki (np. "TC", "Stomil")
+// declared_site_id?: string | null;        // ID budowy wybranej z listy przez kierownika/Monikę
+// declared_site_name?: string | null;      // Oficjalna nazwa wybranej budowy
+// payment_signals?: DocumentPaymentSignals;
+
+// W CanonicalIngestPayload['items'][number]:
+// gtin?: string | null;                    // Kod EAN/GTIN z kolumny tabeli lub KSeF FaWiersz.GTIN
+// pkwiu?: string | null;                   // Kod PKWiU z tabeli lub KSeF FaWiersz.PKWiU
+// discount_pct?: number | null;            // Rabat % wierszowy (jeśli wydrukowany)
+```
+
+---
+
+### 2. Pełny Kontrakt `src/types/biuro/knowledgeGraph.types.ts` (`[NEW]`)
+
+Ten plik definiuje struktury JSON zapisywane w 5 nowych kolekcjach Firestore (`biuro_enrichment_queue`, `biuro_graph_nodes`, `biuro_graph_edges`, `biuro_vendor_site_aliases`, `biuro_embedding_bridges`) oraz payloady wymiany między modułami i API.
+
+```ts
+import type { DocumentPaymentSignals, ItemSemanticProfile } from './canonicalDocument';
+
+export type AccountingGroupV2 =
+  | 'WZ_DELIVERY'               // Zwykłe WZ / dowód dostawy
+  | 'RESERVATION_PRE_DOC'       // Rezerwacja / zamówienie / specyfikacja przed fakturą
+  | 'CONTRACT_AGREEMENT'        // Umowa / zlecenie z wykonawcą (np. "Firma Ryszard - zbrojenie")
+  | 'FINAL_INVOICE_FOR_WZ'      // Faktura końcowa rozliczająca WZ/Rezerwacje
+  | 'DIRECT_INVOICE_NO_WZ'      // Faktura bez WZ (zakup bezpośredni / usługa z umowy)
+  | 'PAPER_INVOICE_FROM_FIELD'  // Faktura papierowa sfotografowana na budowie (bez KSeF ID)
+  | 'FISCAL_RECEIPT';           // Paragon fiskalny
+
+export interface AccountingClassificationVerdict {
+  group: AccountingGroupV2;
+  is_paper_from_field: boolean;
+  certainty: 'CERTAIN' | 'EITHER_OR_ASK_MONIKA';
+  /** Wypełniane TYLKO dla EITHER_OR_ASK_MONIKA (dokładnie 2 sensowne opcje zamiast 4) */
+  either_or_choices?: Array<{
+    group: AccountingGroupV2;
+    button_label_pl: string;
+  }>;
+  evidence_summary_pl: string;  // np. "Wykryto 'Do zapłaty 1 283,91 zł', przelew 14 dni, IBAN oraz 2 otwarte WZ tego dostawcy na tej budowie."
+}
+
+/** Kolekcja Firestore: `biuro_enrichment_queue/{queueItemId}` */
+export interface EnrichmentQueueRecord {
+  id: string;
+  source_collection: 'reconciled_deliveries' | 'reconciled_invoices' | 'biuro_recovery_queue' | 'biuro_contracts';
+  source_doc_id: string;
+  document_number: string | null;
+  vendor_nip: string | null;
+  vendor_name: string | null;
+  declared_site_id: string | null;
+  printed_site_hint: string | null;
+  storage_path: string | null;
+  mime_type: string | null;
+  driver_clicked_mode?: string | null;
+  status: 'PENDING' | 'PROCESSING' | 'DONE' | 'FAILED';
+  created_at: string;
+  processed_at?: string | null;
+  error_message?: string | null;
+}
+
+export interface DeepContractTerms {
+  scope_description: string;        // np. "Wykonanie zbrojenia stropu na budowie Tuchów"
+  agreed_total_net: number | null;  // Limit / kwota ryczałtowa netto umowy
+  agreed_unit_price_net?: number | null;
+  agreed_quantity?: number | null;
+  agreed_unit?: string | null;
+  period_or_deadline?: string | null;
+  used_net_amount: number;          // Ile już rozliczono fakturami (pilnowane przez Krytyka 0 zł)
+}
+
+export interface GraphOutsideObservation {
+  kind:
+    | 'TRANSPORT_OR_DELIVERY_FEE'
+    | 'RETURNABLE_PACKAGING_NOTE'
+    | 'CONTRACT_OR_ORDER_REFERENCE'
+    | 'HANDWRITTEN_NOTE'
+    | 'DISCOUNT_OR_REBATE_NOTE'
+    | 'OTHER';
+  raw_text: string;
+  situational_meaning_pl: string;
+}
+
+export interface GraphNodeItem {
+  lp: number;
+  raw_from_paper: {
+    raw_name: string;
+    vendor_item_code?: string | null;
+    gtin?: string | null;
+    gtin_checksum_valid?: boolean | null;
+    pkwiu?: string | null;
+    quantity: number;
+    unit: string;
+    unit_price_net: number | null;
+    total_net: number | null;
+    vat_rate?: number | null;
+  };
+  normalized_pesam: {
+    standard_name: string;
+    quantity: number;
+    unit: string;
+    unit_price_net: number | null;
+    total_net: number | null;
+    conversion_formula: string;
+  };
+  semantic_and_context: {
+    contextual_meaning_pl: string | null; // Znaczenie pozycji na tle sąsiednich wierszy i Wiersza 0
+    category: string | null;
+    brand_or_model: string | null;
+    dimensions_normalized: string | null; // np. "10x100", "240L"
+    pack_qty: number | null;
+    pack_unit: string | null;
+    embedding_256d?: number[];
+  };
+  zero_cost_math_audit: {
+    row_math_ok: boolean;
+    formula_checked: string | null;       // np. "5 * 45.00 = 225.00"
+    blind_reocr_repaired: boolean;
+    repair_note?: string | null;
+  };
+  billing_allocation_state: {
+    billed_raw_qty: number;
+    remaining_raw_qty: number;
+    remaining_norm_qty: number;
+    invoice_allocations: Array<{
+      invoice_doc_id: string;
+      invoice_number: string;
+      allocated_qty: number;
+      track: 'RAW' | 'NORMALIZED';
+      allocated_at: string;
+    }>;
+  };
+}
+
+/**
+ * Kolekcja Firestore: `biuro_graph_nodes/{nodeId}`
+ * 6-gałęziowe Drzewo Dokumentu (identyczne strukturalnie dla WZ, Rezerwacji, Umowy, Faktury i Paragonu).
+ * UWAGA dla Codera: nazwy 6 gałęzi nie zaczynają się od cyfry, aby działały bezpośrednio w zapytaniach
+ * Firestore `.where('parties_and_site_context.vendor.nip', '==', ...)` oraz w notacji z kropką TypeScript.
+ * Dodatkowo kluczowe pola indeksowe są zduplikowane płasko na górze obiektu dla maksymalnej szybkości indeksów.
+ */
+export interface BiuroGraphNode {
+  node_id: string;                        // np. "GN_DEL_REC-20261209-WZP44"
+  schema_version: '2.0';
+  enrichment_status: 'FAST_PASS_ONLY' | 'ENRICHED_V2';
+  updated_at: string;
+
+  // Płaskie klucze indeksowe pod błyskawiczne filtry Firestore (.where):
+  vendor_nip: string | null;
+  resolved_site_id: string | null;
+  accounting_group: AccountingGroupV2;
+  billing_status: 'OPEN' | 'PARTIALLY_BILLED' | 'FULLY_BILLED' | 'NOT_APPLICABLE';
+  detected_categories: string[];          // Pod zapytania `array-contains` w biuro-data-scout
+
+  /** Gałąź 1: Pochodzenie dokumentu, wybór kafelka kierownika i pliki (Storage + Google Drive HD) */
+  origin_and_file: {
+    source_collection: 'reconciled_deliveries' | 'reconciled_invoices' | 'biuro_recovery_queue' | 'biuro_contracts' | 'driver_notes';
+    source_doc_id: string;
+    source_origin: 'DRIVER_APP' | 'BIURO_UPLOAD' | 'KSEF_STREAM';
+    submitted_by_uid?: string | null;
+    submitted_by_name?: string | null;
+    driver_clicked_tile?: string | null;
+    driver_voice_or_note?: string | null;
+    files: {
+      preview_storage_path: string | null;
+      hd_google_drive_file_id?: string | null;
+      mime_type: string | null;
+      page_count?: number;
+    };
+  };
+
+  /** Gałąź 2: Grupa księgowa (Autoklasyfikator V2) i sygnały płatnicze z kartki */
+  accounting_classification: AccountingClassificationVerdict & {
+    raw_document_title: string | null;
+    delivery_nature?: 'STANDARD_RELEASE' | 'PRE_INVOICE_RESERVATION_OR_ORDER' | null;
+    asked_monika: boolean;
+    payment_signals: DocumentPaymentSignals;
+  };
+
+  /** Gałąź 3: Podmioty, reguła Moniki dla kontrahenta oraz Budowa (wybór z listy ORAZ druk z kartki) */
+  parties_and_site_context: {
+    document_number: string | null;
+    document_number_tokens: string[];
+    issue_date: string | null;
+    referenced_wz_numbers: string[];
+    vendor: {
+      nip: string | null;
+      nip_checksum_valid: boolean;
+      ocr_raw_name: string | null;
+      canonical_name: string | null;
+      monika_rule_mode?: 'REQUIRE_WZ_REF' | 'AGGREGATE_WZ_NO_REF' | 'DIRECT_NO_WZ' | 'SUBCONTRACTOR_SERVICE' | null;
+      monika_rule_summary?: string | null;
+    };
+    buyer: {
+      nip: string | null;
+      name: string | null;
+    };
+    site_resolution: {
+      declared_site_id: string | null;
+      declared_site_name: string | null;
+      declared_by_role: 'MANAGER_APP_PICKER' | 'MONIKA_BIURO' | 'ALIAS_AUTO' | 'NONE';
+      printed_site_hint_on_paper: string | null;
+      handwritten_site_note?: string | null;
+      has_site_conflict: boolean;
+      learned_vendor_alias_recorded?: {
+        vendor_nip: string;
+        phrases_linked_to_site: string[];
+        target_site_id: string;
+      } | null;
+    };
+  };
+
+  /** Gałąź 4: Swobodna Mapa Przestrzenna, Wiersz 0, obserwacje spoza tabeli i warunki Umów */
+  spatial_and_situational_map: {
+    spatial_map_summary: string;
+    table_header_row0: string[] | null;
+    outside_table_observations: GraphOutsideObservation[];
+    contract_terms: DeepContractTerms | null;
+    doc_summary_embedding_256d?: number[];
+  };
+
+  /** Gałąź 5: Pozycje dokumentu (Tor RAW + Tor NORMALIZED + Semantyka + Matematyk 0 zł + Alokacje) */
+  items: GraphNodeItem[];
+
+  /** Gałąź 6: Podsumowanie kwotowe, otwarte saldo i skrót powiązanych nitek */
+  financial_and_threads_summary: {
+    currency: 'PLN' | 'EUR';
+    calculated_total_net: number | null;
+    printed_total_net: number | null;
+    open_unbilled_net: number | null;
+    billing_status: 'OPEN' | 'PARTIALLY_BILLED' | 'FULLY_BILLED' | 'NOT_APPLICABLE';
+    manager_signature_status?: 'SIGNED_ON_UPLOAD' | 'UNSIGNED' | 'DISPUTED';
+    linked_threads_preview: {
+      driver_note_id?: string | null;
+      known_vendor_bridges_applicable: string[];
+    };
+  };
+}
+
+export type GraphEdgeKind =
+  | 'EXACT_WZ_OR_DOC_REF'        // Faktura wprost wymienia nr WZ / Rezerwacji / Umowy
+  | 'GTIN_EXACT_MATCH'           // Zgodny zwalidowany kod EAN/GTIN pozycji
+  | 'LEARNED_EMBEDDING_BRIDGE'   // Trwały mostek zapisany w biuro_embedding_bridges
+  | 'QTY_DIM_DISCOUNT_MATCH'     // Zgodna ilość + wymiar (np. 10x100) + FV <= WZ
+  | 'CONTRACT_SCOPE_AND_AMOUNT'  // Faktura usługowa <-> Umowa/Zlecenie tego kontrahenta
+  | 'VECTOR_SIMILARITY_CANDIDATE'; // Podobieństwo wektorowe >= 0.78 u tego samego kontrahenta
+
+/** Kolekcja Firestore: `biuro_graph_edges/{edgeId}` */
+export interface BiuroGraphEdge {
+  edge_id: string;
+  from_node_id: string;          // Zwykle węzeł Faktury
+  from_item_lp?: number | null;
+  to_node_id: string;            // Węzeł WZ / Rezerwacji / Umowy / Notatki kierowcy
+  to_item_lp?: number | null;
+  vendor_nip: string | null;
+  site_id: string | null;
+  edge_kind: GraphEdgeKind;
+  strength_score: number;        // 0.0 - 1.0 (wyliczane deterministycznie)
+  math_facts: {
+    qty_matches: boolean;
+    dimension_matches: boolean;
+    implied_discount_pct: number | null;
+    is_price_increase: boolean;  // true jeśli FV > WZ/Umowa choćby o +0.01 zł
+    vector_cosine?: number | null;
+  };
+  updated_at: string;
+}
+
+/** Kolekcja Firestore: `biuro_vendor_site_aliases/{vendorNip}__{canonicalPhrase}` */
+export interface VendorSiteAliasRecord {
+  id: string;
+  vendor_nip: string;
+  vendor_name?: string | null;
+  raw_vendor_phrase: string;     // np. "TC", "STOMIL", "ściana na Stomilu"
+  canonical_phrase: string;      // np. "TC", "STOMIL", "SCIANA NA STOMILU"
+  target_site_id: string;
+  target_site_name: string;
+  source: 'LEARNED_FROM_DRIVER_WZ' | 'CONFIRMED_BY_MONIKA_ON_INVOICE';
+  confirmed_by_biuro: boolean;   // true = Faktura Końcowa tego NIP-u nie pyta ponownie w Kroku 0
+  evidence_wz_numbers: string[];
+  usage_count: number;
+  updated_at: string;
+}
+
+/** Kolekcja Firestore: `biuro_embedding_bridges/{bridgeId}` */
+export interface VendorEmbeddingBridge {
+  id: string;
+  vendor_nip: string;
+  invoice_raw_name: string;      // np. "DIVA 10x100"
+  invoice_clean_key: string;
+  invoice_embedding_256d?: number[];
+  target_raw_name: string;       // np. "Kołek rozp. Fischer 10x100" lub tytuł Umowy
+  target_clean_key: string;
+  target_embedding_256d?: number[];
+  bridge_kind: 'MATERIAL_ITEM_ALIAS' | 'SERVICE_TO_CONTRACT';
+  web_search_proof?: string | null;
+  approved_by: 'MONIKA_ONE_CLICK' | 'AUTO_GOOGLE_VERIFIED';
+  usage_count: number;
+  created_at: string;
+  updated_at: string;
+}
+```
+
+#### Wzorcowy przykład JSON Drzewa Dokumentu (`BiuroGraphNode` w `biuro_graph_nodes/{nodeId}`)
+Każdy dokument w systemie (WZ, Rezerwacja, Umowa, Faktura, Paragon) musi być zapisywany dokładnie w tym 6-gałęziowym układzie:
+
+```json
+{
+  "node_id": "GN_DEL_REC-20261209-WZP44",
+  "schema_version": "2.0",
+  "enrichment_status": "ENRICHED_V2",
+  "updated_at": "2026-12-09T22:10:15.120Z",
+  "vendor_nip": "8722410651",
+  "resolved_site_id": "site_debica_hb400",
+  "accounting_group": "WZ_DELIVERY",
+  "billing_status": "OPEN",
+  "detected_categories": ["kolek_rozporowy", "worki_budowlane"],
+
+  "origin_and_file": {
+    "source_collection": "reconciled_deliveries",
+    "source_doc_id": "REC-20261209-WZP44",
+    "source_origin": "DRIVER_APP",
+    "submitted_by_uid": "uid_kierownik_marek",
+    "submitted_by_name": "Marek Kowalski",
+    "driver_clicked_tile": "WZ",
+    "driver_voice_or_note": "Dostawa zamocowań i worków od Ogrodnika pod ścianę na Stomilu",
+    "files": {
+      "preview_storage_path": "biuro_originals/2026-12/WZ_WZP_44_2026_D_run881.jpg",
+      "hd_google_drive_file_id": "1aBcDeFgHiJkLmNoPqRsTuVwXyZ",
+      "mime_type": "image/jpeg",
+      "page_count": 1
+    }
+  },
+
+  "accounting_classification": {
+    "group": "WZ_DELIVERY",
+    "raw_document_title": "Wydanie zewnętrzne WZ",
+    "delivery_nature": "STANDARD_RELEASE",
+    "is_paper_from_field": true,
+    "certainty": "CERTAIN",
+    "asked_monika": false,
+    "evidence_summary_pl": "Tytuł 'Wydanie zewnętrzne', podpisy 'Wydał / Odebrał', brak sekcji 'Do zapłaty', konta IBAN i tabeli stawek VAT.",
+    "payment_signals": {
+      "has_amount_due_label": false,
+      "amount_due_gross": null,
+      "payment_method": "UNKNOWN",
+      "payment_due_text": null,
+      "has_bank_account_iban": false,
+      "has_vat_rate_breakdown": false,
+      "has_fiscal_receipt_header": false,
+      "has_release_signatures": true
+    }
+  },
+
+  "parties_and_site_context": {
+    "document_number": "WZP/44/2026/D",
+    "document_number_tokens": ["WZP", "44", "2026", "D"],
+    "issue_date": "2026-12-09",
+    "referenced_wz_numbers": [],
+    "vendor": {
+      "nip": "8722410651",
+      "nip_checksum_valid": true,
+      "ocr_raw_name": "P.H.U. OGRODNIK Sp z o.o.",
+      "canonical_name": "Ogrodnik Sp. z o.o.",
+      "monika_rule_mode": "AGGREGATE_WZ_NO_REF",
+      "monika_rule_summary": "Faktury zbiorcze bez numerów WZ — spinać po tej samej budowie, ilościach i spójnym rabacie (FV <= WZ)."
+    },
+    "buyer": {
+      "nip": "8730000000",
+      "name": "PESAM Sp. z o.o."
+    },
+    "site_resolution": {
+      "declared_site_id": "site_debica_hb400",
+      "declared_site_name": "Dębica Ściana HB 400",
+      "declared_by_role": "MANAGER_APP_PICKER",
+      "printed_site_hint_on_paper": "ściana na Stomilu",
+      "handwritten_site_note": "TC / Stomil",
+      "has_site_conflict": false,
+      "learned_vendor_alias_recorded": {
+        "vendor_nip": "8722410651",
+        "phrases_linked_to_site": ["SCIANA NA STOMILU", "TC"],
+        "target_site_id": "site_debica_hb400"
+      }
+    }
+  },
+
+  "spatial_and_situational_map": {
+    "spatial_map_summary": "1 strona A4, skan z telefonu. U góry pieczątka Ogrodnik i numer WZP/44/2026/D. W polu Uwagi wydruk 'ściana na Stomilu' i dopisek 'TC'. Pośrodku wykaz 2 pozycji z nagłówkiem kolumn. Na dole dopisek o 1 palecie EURO zwrotnej i podpisy.",
+    "table_header_row0": ["Lp", "Indeks / Kod EAN", "Nazwa towaru", "Ilość", "J.m.", "Cena jedn. netto", "Wartość netto"],
+    "outside_table_observations": [
+      {
+        "kind": "RETURNABLE_PACKAGING_NOTE",
+        "raw_text": "Wydano na 1 palecie EURO (zwrotna do 30 dni)",
+        "situational_meaning_pl": "Kaucja paletowa — wymaga weryfikacji zwrotu przy ewentualnym fakturowaniu palety."
+      }
+    ],
+    "contract_terms": null,
+    "doc_summary_embedding_256d": [0.0314, -0.0782, 0.1145]
+  },
+
+  "items": [
+    {
+      "lp": 1,
+      "raw_from_paper": {
+        "raw_name": "Kołek rozp. Fischer SX 10x100 (op. 50 szt.)",
+        "vendor_item_code": "FSX-10100",
+        "gtin": "4006209700105",
+        "gtin_checksum_valid": true,
+        "pkwiu": null,
+        "quantity": 5,
+        "unit": "op.",
+        "unit_price_net": 45.00,
+        "total_net": 225.00,
+        "vat_rate": 23
+      },
+      "normalized_pesam": {
+        "standard_name": "Kołek rozporowy Fischer SX Ø10x100 mm",
+        "quantity": 250,
+        "unit": "szt",
+        "unit_price_net": 0.90,
+        "total_net": 225.00,
+        "conversion_formula": "1 op. = 50 szt (multiplier: 50)"
+      },
+      "semantic_and_context": {
+        "contextual_meaning_pl": "Element złączny — kołek rozporowy 10x100 w paczkach po 50 szt.",
+        "category": "kolek_rozporowy",
+        "brand_or_model": "Fischer SX",
+        "dimensions_normalized": "10x100",
+        "pack_qty": 50,
+        "pack_unit": "szt",
+        "embedding_256d": [0.0912, 0.0441, -0.1208]
+      },
+      "zero_cost_math_audit": {
+        "row_math_ok": true,
+        "formula_checked": "5 * 45.00 = 225.00",
+        "blind_reocr_repaired": false
+      },
+      "billing_allocation_state": {
+        "billed_raw_qty": 0,
+        "remaining_raw_qty": 5,
+        "remaining_norm_qty": 250,
+        "invoice_allocations": []
+      }
+    }
+  ],
+
+  "financial_and_threads_summary": {
+    "currency": "PLN",
+    "calculated_total_net": 266.56,
+    "printed_total_net": 266.56,
+    "open_unbilled_net": 266.56,
+    "billing_status": "OPEN",
+    "manager_signature_status": "SIGNED_ON_UPLOAD",
+    "linked_threads_preview": {
+      "driver_note_id": "DN-20261209-112",
+      "known_vendor_bridges_applicable": ["Kołek rozp. Fischer SX 10x100 <-> DIVA 10x100"]
+    }
+  }
+}
+```
+
+---
+
+### 3. Przykładowe Struktury JSON Przesyłane Między Endpointami HTTP i Agentami A2A
+
+#### A) `POST /api/biuro/v2/on-open-message` (gdy Monika otwiera wiadomość w Messengerze)
+**Request JSON:**
+```json
+{
+  "sourceCollection": "biuro_recovery_queue",
+  "sourceDocId": "RQ-20261209-8812"
+}
+```
+**Response JSON:**
+```json
+{
+  "success": true,
+  "nodeId": "GN_RQ_RQ-20261209-8812",
+  "enrichmentPerformedNow": true,
+  "classification": {
+    "group": "FINAL_INVOICE_FOR_WZ",
+    "is_paper_from_field": true,
+    "certainty": "CERTAIN",
+    "evidence_summary_pl": "Na zdjęciu od kierownika wykryto 'Faktura VAT', 'Do zapłaty: 1 283,91 zł', przelew 14 dni oraz 2 otwarte WZ tego dostawcy na budowie Dębica Ściana HB 400."
+  },
+  "candidateEdgesCount": 9,
+  "pendingMonikaBridgeExplanationPl": "Na tej fakturze z WZ #44 na budowę Tuchów zgadza się 9 z 10 pozycji (rabat -10%). Została para: na FV 'Diva 10x100' (5 op. × 40,50 zł), a na WZ 'Kołek rozp. Fischer 10x100' (5 op. × 45,00 zł). Zgadzają się ilości, wymiar 10x100, budowa i rabat -10%. Jeśli potwierdzisz, że 'Diva' = 'Kołek Fischer', cała faktura i WZ domkną się na zielono (0,00 zł różnicy).",
+  "pendingBridgeProposal": {
+    "invoiceDocId": "FA_3061_2026_D",
+    "invoiceItemLp": 10,
+    "invoiceRawName": "Diva 10x100",
+    "targetNodeId": "GN_DEL_REC-44",
+    "targetDocId": "REC-44",
+    "targetItemLp": 10,
+    "targetRawName": "Kołek rozp. Fischer 10x100",
+    "bridgeKind": "MATERIAL_ITEM_ALIAS"
+  }
+}
+```
+
+#### B) `POST /api/biuro/v2/settle-site` (kliknięcie „Rozlicz budowę V2”)
+**Request JSON (Krok 1 — sprawdzenie Bramki Aliasów i start rozliczenia):**
+```json
+{
+  "siteId": "site_debica_hb400",
+  "invoiceIds": ["FA_3061_2026_D"],
+  "confirmedInvoiceAliases": [
+    {
+      "vendorNip": "8722410651",
+      "rawVendorPhrase": "STOMIL",
+      "targetSiteId": "site_debica_hb400",
+      "targetSiteName": "Dębica Ściana HB 400"
+    }
+  ]
+}
+```
+**Response JSON (gdy Krok 0 wymaga jeszcze potwierdzenia nowego opisu budowy na Fakturze Końcowej):**
+```json
+{
+  "success": true,
+  "step": "NEEDS_FINAL_INVOICE_SITE_ALIAS_CONFIRMATION",
+  "unconfirmedInvoiceSiteAliases": [
+    {
+      "invoiceId": "FA_3061_2026_D",
+      "invoiceNumber": "FA/3061/2026/D",
+      "vendorNip": "8722410651",
+      "vendorName": "Ogrodnik Sp. z o.o.",
+      "printedInvoiceSitePhrase": "STOMIL",
+      "suggestedSiteId": "site_debica_hb400",
+      "suggestedSiteName": "Dębica Ściana HB 400",
+      "suggestionEvidence": "Kierowcy przypisali 3 dokumenty WZ z napisami 'TC' i 'ściana na Stomilu' od tego dostawcy do budowy Dębica Ściana HB 400."
+    }
+  ]
+}
+```
+**Response JSON (gdy aliasy Faktur Końcowych są znane/potwierdzone i przeszła Cebula A2A):**
+```json
+{
+  "success": true,
+  "step": "SETTLEMENT_COMPLETED",
+  "enrichedBeforeRunCount": 2,
+  "autoClosedGreenInvoices": ["FA_991_CMB"],
+  "needsOneClickMessengerInvoices": [
+    {
+      "invoiceId": "FA_3061_2026_D",
+      "invoiceNumber": "FA/3061/2026/D",
+      "brainModelUsed": "gemini-3.1-pro-preview",
+      "escalatedToCarbon": false,
+      "criticApproved": true,
+      "humanExplanationPl": "Na tej fakturze z WZ #44 na budowę Dębica zgadza się 9 z 10 pozycji (rabat -10%). Została para 'Diva 10x100' ↔ 'Kołek rozp. Fischer 10x100'...",
+      "proposedBridges": [
+        {
+          "vendorNip": "8722410651",
+          "invoiceItemLp": 10,
+          "invoiceRawName": "Diva 10x100",
+          "targetNodeId": "GN_DEL_REC-44",
+          "targetDocId": "REC-44",
+          "targetItemLp": 10,
+          "targetRawName": "Kołek rozp. Fischer 10x100",
+          "bridgeKind": "MATERIAL_ITEM_ALIAS",
+          "webSearchProof": "Diva 10x100 to kołek rozporowy montażowy Ø10x100 mm"
+        }
+      ]
+    }
+  ],
+  "blockedPriceIncreaseInvoices": []
+}
+```
+
+#### C) Komunikacja A2A (`POST /api/biuro/v2/agents/[agentId]/a2a`)
+Używa istniejącego standardu z `src/lib/agents/a2aHelper.ts` (`dispatchA2ATask` → `buildA2ATaskResponse` z `@a2a-js/sdk`), gdzie ustrukturyzowany JSON wejścia przekazywany jest w `context.session`, a wynikowy JSON pracownika A2A wraca w `artifacts[0]` (`name: "result-data"`).
+
+---
+
+## Szczegółowe Wytyczne Implementacyjne i Sygnatury Funkcji (Plik po Pliku)
+
+### Krok 1: Walidacja GTIN, KSeF XML i Odporność na Pomyłkę Kierownika
+
+#### 1.1. `[NEW]` `src/lib/biuro/normalization/gtin-validator.ts`
+- **Przeznaczenie:** Sprawdzanie sumy kontrolnej kodów kreskowych EAN/GTIN (`8, 12, 13, 14` cyfr) — eliminuje literówki OCR typu zgubiona cyfra `590150390525` zamiast `5906150390525`.
+- **Funkcje do utworzenia:**
+  - `export function cleanGtinDigits(raw: string | null | undefined): string` — zostawia wyłącznie cyfry.
+  - `export function validateGtinChecksum(raw: string | null | undefined): { valid: boolean; normalized: string | null; reason?: string }` — sprawdza długość `8 | 12 | 13 | 14` oraz algorytm GS1 modulo 10 (od prawej przed cyfrą kontrolną na przemian wagi `3` i `1`).
+  - `export function extractDimensionsTokens(text: string): string | null` — wyciąga znormalizowany wymiar z nazwy (np. `"10x100"`, `"10*100"`, `"Ø10x100"` → `"10x100"`).
+
+#### 1.2. `[MODIFY]` [ksef.agent.ts](file:///c:/Users/Prezes/Desktop/pesamsystem/src/lib/biuro/ingestion/workers/ksef.agent.ts)
+- Przy mapowaniu `FaWiersz` odczytaj `wiersz.GTIN` → `item.gtin` oraz `wiersz.PKWiU` → `item.pkwiu`.
+- Przy mapowaniu `Fa.Platnosc` wypełnij `payload.document.payment_signals` (`FormaPlatnosci === 6` → `'TRANSFER'`, `TerminPlatnosci`, `RachunekBankowy.NrRB` → `has_bank_account_iban: true`, `has_vat_rate_breakdown: true`).
+
+#### 1.3. `[MODIFY]` [ingestion-gate.ts](file:///c:/Users/Prezes/Desktop/pesamsystem/src/lib/biuro/ingestion-gate.ts)
+- Dodaj funkcję:
+  ```ts
+  export function hasStrongInvoiceOrContractContentSignals(payload: CanonicalIngestPayload): {
+    overrideType: 'FAKTURA' | 'UMOWA_ZLECENIE' | null;
+    reason?: string;
+  }
+  ```
+- Logika: jeśli kierownik kliknął w apce `driverSubmissionMode === 'WZ'`, ale `payload.document.type === 'FAKTURA'` (lub `raw_document_title` zawiera `Faktura VAT`, lub `payment_signals?.has_amount_due_label` / `has_bank_account_iban` jest `true`), **nie wymuszaj `WZ`** w liniach `70` i `104-106`, lecz zachowaj odczytany typ z dokumentu; analogicznie dla `UMOWA_ZLECENIE` (*„Umowa”*, *„Zlecenie wykonania”*).
+
+---
+
+### Krok 2: Słownik Aliasów Budów Dostawcy i Kolejka Paczkowa 2. Toku
+
+#### 2.1. `[NEW]` `src/lib/biuro/vendor-site-aliases.service.ts`
+- **Przeznaczenie:** Zapamiętywanie, jak dany dostawca (NIP) nazywa nasze budowy na podstawie WZ przypisanych przez kierowców oraz potwierdzeń Moniki na Fakturach Końcowych.
+- **Funkcje do utworzenia:**
+  - `export function normalizeVendorSitePhrase(phrase: string): string` — wielkie litery, bez polskich znaków, redukcja spacji; **dopuszcza długość `>= 2` znaki** (np. `"TC"`), ponieważ rekord jest zawsze izolowany kluczem `vendor_nip`.
+  - `export async function recordDriverWzVendorSiteHint(params: { vendorNip: string | null; vendorName?: string | null; printedSiteHint: string | null; chosenSiteId: string; chosenSiteName: string; wzNumber?: string | null }): Promise<void>` — wywoływana przy zapisie WZ z wybraną przez kierownika/kierowcę budową z listy; tworzy lub inkrementuje wpis `LEARNED_FROM_DRIVER_WZ` w `biuro_vendor_site_aliases`.
+  - `export async function resolveFinalInvoiceSiteAlias(params: { vendorNip: string | null; printedInvoicePhrase: string | null }): Promise<{ status: 'CONFIRMED' | 'SUGGESTED_FROM_DRIVER_WZ' | 'UNKNOWN'; record: VendorSiteAliasRecord | null }>` — sprawdza, czy dla Faktury Końcowej tego NIP-u alias jest już zatwierdzony przez Biuro (`confirmed_by_biuro === true`), czy mamy podpowiedź z WZ kierowców.
+  - `export async function confirmVendorInvoiceSiteAlias(params: { vendorNip: string; vendorName?: string | null; rawVendorPhrase: string; targetSiteId: string; targetSiteName: string }): Promise<VendorSiteAliasRecord>` — zapisuje decyzję Moniki z Kroku 0 (`confirmed_by_biuro: true`, `source: 'CONFIRMED_BY_MONIKA_ON_INVOICE'`).
+
+#### 2.2. `[NEW]` `src/lib/biuro/v2/enrichment-queue.service.ts`
+- **Przeznaczenie:** Zarządzanie kolejką paczkową `biuro_enrichment_queue`.
+- **Stała:** `export const DEFAULT_ENRICHMENT_BATCH_THRESHOLD = 10;`
+- **Funkcje do utworzenia:**
+  - `export async function enqueueDocumentForV2Enrichment(entry: Omit<EnrichmentQueueRecord, 'id' | 'status' | 'created_at'>): Promise<{ queueId: string; pendingCount: number; batchTriggered: boolean }>` — zapisuje dokument ze statusem `'PENDING'`, liczy oczekujące dokumenty i jeśli `pendingCount >= DEFAULT_ENRICHMENT_BATCH_THRESHOLD`, wywołuje asynchronicznie (`void processPendingEnrichmentBatch({ limit: 15 })`) bez blokowania requestu kierowcy.
+  - `export async function processPendingEnrichmentBatch(options?: { limit?: number; siteIdFilter?: string; vendorNipsFilter?: string[] }): Promise<{ processedCount: number; nodeIds: string[] }>` — pobiera oczekujące rekordy i przepuszcza każdy przez `enrichSingleDocumentToGraphNode`.
+  - `export async function ensureSingleDocumentEnrichedNow(params: { sourceCollection: EnrichmentQueueRecord['source_collection']; sourceDocId: string }): Promise<BiuroGraphNode | null>` — wywoływana przez `/api/biuro/v2/on-open-message`, gdy Monika kliknie wiadomość w Messengerze.
+
+#### 2.3. `[MODIFY]` [route.ts](file:///c:/Users/Prezes/Desktop/pesamsystem/src/app/api/biuro/process-document/route.ts)
+- W liniach `972–974` oraz `1412–1414`:
+  ```ts
+  if (finalPayload?.document && !finalPayload.document.printed_site_hint) {
+    finalPayload.document.printed_site_hint = finalPayload.document.target_site_hint || null;
+  }
+  if (explicitSiteName && finalPayload?.document) {
+    finalPayload.document.declared_site_id = explicitSiteId || null;
+    finalPayload.document.declared_site_name = explicitSiteName;
+    finalPayload.document.target_site_hint = explicitSiteName; // zachowane dla kompatybilności V1!
+  }
+  ```
+- Po zapisaniu dokumentu (`reconciled_deliveries`, `reconciled_invoices` lub `biuro_recovery_queue`):
+  1. Jeśli `explicitSiteId && finalPayload.document.printed_site_hint && finalPayload.document.type === 'WZ'`, wywołaj `void recordDriverWzVendorSiteHint(...)`.
+  2. Wywołaj `void enqueueDocumentForV2Enrichment(...)`.
+
+---
+
+### Krok 3: Drugi Tok Metadanych, Autoklasyfikator Księgowy i Deterministyczny Budowniczy Grafu
+
+#### 3.1. `[NEW]` `src/lib/biuro/graph/deep-metadata-enricher.service.ts`
+- **Przeznaczenie:** Głęboki odczyt 2. Toku na `AI_MODELS.VISION_PRIMARY` (`gemini-3.5-flash` z fallbackiem `AI_MODELS.VISION_FALLBACK`) + Matematyk 0 zł + Ślepy Re-OCR wiersza.
+- **Funkcje do utworzenia:**
+  - `export async function runDeepSpatialExtractionWithFlash(params: { fileBuffer: Buffer; mimeType: string; fileName: string }): Promise<DeepExtractionResult>`
+    - Jedno wywołanie `generateContentWithRetry` ze strukturą JSON wymuszającą kolejność pól w `responseSchema` (co działa jako łańcuch kroków bez liczenia w głowie):
+      1. `spatial_map_summary` (swobodny opis bloków na stronach i odfiltrowanie pustych stron QR),
+      2. `table_header_row0` (dokładna lista kolumn nagłówka z 1. strony przenoszona na strony kontynuacji lub `null`, gdy to luźne wiersze bez nagłówka),
+      3. `payment_signals` (`has_amount_due_label`, `payment_method`, `payment_due_text`, `has_bank_account_iban`, `has_vat_rate_breakdown`, `has_fiscal_receipt_header`, `has_release_signatures`),
+      4. `contract_terms` (wypełniane dla umów/zleceń: zakres prac, kwota/stawka, ilość, termin),
+      5. `items_two_column` (`raw_columns` z `gtin`, `pkwiu`, `quantity`, `unit`, `unit_price_net`, `total_net` **bez jakichkolwiek własnych przeliczeń** + `contextual_meaning_pl`, `category`, `dimensions_normalized`),
+      6. `outside_table_observations` (transport w stopce, kaucje, powołania na umowy/WZ, dopiski długopisem).
+  - `export async function verifyAndRepairItemsWithZeroCostMath(params: { extraction: DeepExtractionResult; fileBuffer?: Buffer | null; mimeType?: string | null }): Promise<{ items: GraphNodeItem[]; fixedLps: number[] }>`
+    - Używa `DeterministicMathEngine.roundCurrency(qty * price)` oraz `validateGtinChecksum(item.gtin)` i `validatePolishNip` z `contractor-memory.ts`.
+    - Jeśli w wierszu `lp` iloczyn nie zgadza się z `total_net` (> `0.05 zł` i > `0.6%`) lub `gtin` ma błędną cyfrę kontrolną → wywołuje **Ślepy Re-OCR** wyłącznie dla `table_header_row0` + wiersza `lp ± 1` na `AI_MODELS.PRO_ARBITER` (`gemini-3.1-pro-preview`) bez przekazywania błędnej wartości z 1. odczytu.
+  - `export async function enrichSingleDocumentToGraphNode(params: { sourceCollection: EnrichmentQueueRecord['source_collection']; sourceDocId: string }): Promise<BiuroGraphNode>`
+    - Pobiera dokument z Firestore i plik z `adminStorage` (jeśli to PDF/obraz; dla `KSEF_XML` korzysta bezpośrednio z pól XML 0 zł), uruchamia ekstrakcję + Matematyka 0 zł, generuje wektory `generateBatchEmbeddings` (`src/lib/biuro/normalization/item-embedding.service.ts`), wywołuje `classifyAccountingGroupV2`, zapisuje `BiuroGraphNode` w `biuro_graph_nodes` i wywołuje `rebuildGraphEdgesForNode(node)`.
+
+#### 3.2. `[NEW]` `src/lib/biuro/v2/accounting-group-classifier.ts`
+- **Przeznaczenie:** Automatyczna ocena grupy księgowej dokumentu, żeby nie męczyć Moniki 4 przyciskami po każdym wrzucie kierownika.
+- **Funkcja główna:**
+  ```ts
+  export function classifyAccountingGroupV2(params: {
+    rawDocType: string | null;
+    rawDocTitle: string | null;
+    sourceOrigin: 'DRIVER_APP' | 'BIURO_UPLOAD' | 'KSEF_STREAM';
+    hasKsefId: boolean;
+    referencedWzNumbers: string[];
+    paymentSignals?: DocumentPaymentSignals;
+    hasContractTerms: boolean;
+    openVendorDeliveriesCount: number;
+    openVendorContractsCount: number;
+    vendorRuleMode?: 'REQUIRE_WZ_REF' | 'AGGREGATE_WZ_NO_REF' | 'DIRECT_NO_WZ' | 'SUBCONTRACTOR_SERVICE' | null;
+  }): AccountingClassificationVerdict
+  ```
+- **Reguły deterministyczne:**
+  - `has_fiscal_receipt_header` → `{ group: 'FISCAL_RECEIPT', certainty: 'CERTAIN' }`.
+  - `hasContractTerms` lub tytuł *„Umowa / Zlecenie”* bez sekcji VAT/Faktura → `{ group: 'CONTRACT_AGREEMENT', certainty: 'CERTAIN' }`.
+  - Brak `has_amount_due_label`, brak `has_vat_rate_breakdown`, brak słowa *„Faktura”* w tytule → jeśli tytuł zawiera *„Rezerwacja / Zamówienie / Specyfikacja”* → `RESERVATION_PRE_DOC` (`CERTAIN`), inaczej `WZ_DELIVERY` (`CERTAIN`).
+  - Jest fakturą (`rawDocType === 'FAKTURA'` lub `has_amount_due_label` lub `has_vat_rate_breakdown`):
+    - `isPaper = sourceOrigin === 'DRIVER_APP' && !hasKsefId`.
+    - Jeśli `referencedWzNumbers.length > 0` lub `openVendorDeliveriesCount > 0` lub `vendorRuleMode` to `'REQUIRE_WZ_REF' | 'AGGREGATE_WZ_NO_REF'` → `{ group: 'FINAL_INVOICE_FOR_WZ', is_paper_from_field: isPaper, certainty: 'CERTAIN' }`.
+    - Jeśli `payment_method === 'CARD' || payment_method === 'CASH'` lub `openVendorContractsCount > 0` lub `vendorRuleMode` to `'DIRECT_NO_WZ' | 'SUBCONTRACTOR_SERVICE'` → `{ group: isPaper ? 'PAPER_INVOICE_FROM_FIELD' : 'DIRECT_INVOICE_NO_WZ', is_paper_from_field: isPaper, certainty: 'CERTAIN' }`.
+    - **Szara strefa (jedyny przypadek pytania Moniki!):** faktura przelewowa (`payment_method === 'TRANSFER'` lub `has_bank_account_iban`), zero numerów WZ na kartce, zero otwartych WZ w bazie i brak reguły dostawcy → `certainty: 'EITHER_OR_ASK_MONIKA'` z 2 przyciskami: `DIRECT_INVOICE_NO_WZ` (*„Faktura bez WZ (zakup bezpośredni)”*) oraz `FINAL_INVOICE_FOR_WZ` (*„Faktura końcowa (czekamy na WZ z budowy)”*).
+
+#### 3.3. `[NEW]` `src/lib/biuro/graph/graph-thread-builder.ts`
+- **Przeznaczenie:** Czyste funkcje deterministyczne (0 zł, zero AI) spinające nitki `biuro_graph_edges` między węzłami Grafu.
+- **Funkcje do utworzenia:**
+  - `export async function rebuildGraphEdgesForNode(node: BiuroGraphNode): Promise<BiuroGraphEdge[]>`
+  - `export function computeDeterministicEdgesBetweenInvoiceAndTargets(params: { invoiceNode: BiuroGraphNode; candidateTargets: BiuroGraphNode[]; bridges: VendorEmbeddingBridge[] }): BiuroGraphEdge[]`
+    - Używa `normalizeAndMatchWzNumber` z `src/lib/biuro/wz-search.ts` dla `EXACT_WZ_OR_DOC_REF`.
+    - Porównuje zwalidowane `gtin` dla `GTIN_EXACT_MATCH`.
+    - Sprawdza `biuro_embedding_bridges` po kluczu `VendorMemoryAgent.cleanKey(...)` oraz podobieństwie wektorów mostka (`>= 0.92`) dla `LEARNED_EMBEDDING_BRIDGE`.
+    - Porównuje ilość (w Torze `RAW` i `NORMALIZED` przez `DualUnitEngine`), wymiar z `extractDimensionsTokens` (`10x100 === 10x100`) i relację ceny `DeterministicMathEngine.calculatePriceVariance` dla `QTY_DIM_DISCOUNT_MATCH`.
+    - Liczy `cosineSimilarity` (`src/lib/biuro/normalization/item-embedding.service.ts`) między pozycją faktury a zakresem `CONTRACT_AGREEMENT` dla `CONTRACT_SCOPE_AND_AMOUNT` oraz między pozycjami towarowymi dla `VECTOR_SIMILARITY_CANDIDATE`.
+
+#### 3.4. `[NEW]` `src/lib/biuro/v2/embedding-bridges.service.ts`
+- **Funkcje do utworzenia:**
+  - `export async function loadVendorEmbeddingBridges(vendorNip: string): Promise<VendorEmbeddingBridge[]>`
+  - `export async function saveVendorEmbeddingBridge(params: Omit<VendorEmbeddingBridge, 'id' | 'usage_count' | 'created_at' | 'updated_at'>): Promise<VendorEmbeddingBridge>` — zapisuje trwały mostek pod `vendor_nip` w `biuro_embedding_bridges` i jednocześnie dopisuje alias do `vendor_catalogs/{nip}/items/...` (kompatybilność z pamięcią dostawców V1!).
+
+---
+
+### Krok 4: Cebula A2A, Mózg Koordynator (`3.1 Pro` -> `4 Carbon`) i Krytyk 0 zł
+
+#### 4.1. `[MODIFY]` [registry.ts](file:///c:/Users/Prezes/Desktop/pesamsystem/src/lib/agents/registry.ts)
+- Dodaj tablicę `BIURO_V2_A2A_AGENTS: A2AAgentCard[]` i dołącz ją do `PESAM_A2A_REGISTRY` (lub eksportuj pomocnik `getBiuroAgentsDescriptionForBrain()`):
+  - `id: "biuro-pre-reconciler"`, endpoint: `"/api/biuro/v2/agents/biuro-pre-reconciler/a2a"`
+  - `id: "biuro-data-scout"`, endpoint: `"/api/biuro/v2/agents/biuro-data-scout/a2a"`
+  - `id: "biuro-graph-inspector"`, endpoint: `"/api/biuro/v2/agents/biuro-graph-inspector/a2a"`
+  - `id: "biuro-web-verifier"`, endpoint: `"/api/biuro/v2/agents/biuro-web-verifier/a2a"`
+
+#### 4.2. `[NEW]` `src/lib/biuro/v2/biuro-a2a-workers.ts`
+- **Funkcje wykonawcze dla 4 pracowników (wywoływane zarówno lokalnie bez narzutu sieci, jak i przez endpoint A2A JSON-RPC):**
+  1. `export async function runBiuroPreReconcilerWorker(params: { invoiceNode: BiuroGraphNode; twoRingTargets: BiuroGraphNode[]; edges: BiuroGraphEdge[]; vendorRule?: VendorNaturalRule | null; bridges: VendorEmbeddingBridge[] }): Promise<PreReconcilerReport>`
+     - Warstwa 0 zł: spina pozycje pewne (`GTIN_EXACT_MATCH`, `LEARNED_EMBEDDING_BRIDGE`, `EXACT_WZ_OR_DOC_REF` ze zgodną nazwą) przy `FV <= WZ/Umowa` zgodnie z regułą Moniki (CMB vs Ogrodnik vs Usługa/Umowa).
+     - Wylicza medianę rabatu z już spiętych pozycji (np. `-10%` z 9/10 pozycji) i zwraca dokładny bilans otwartych luk na fakturze oraz wolnych sald w obu pierścieniach.
+  2. `export async function runBiuroDataScoutWorker(params: { siteId: string | null; vendorNips: string[]; categoryFilter?: string; textOrDimQuery?: string; queryEmbedding?: number[] }): Promise<{ siteRingNodes: BiuroGraphNode[]; vendorRingNodes: BiuroGraphNode[] }>`
+     - **Kluczowa zasada 2 Pierścieni:** pobiera z `biuro_graph_nodes` otwarte dokumenty z `resolved_site_id === siteId` (**Pierścień Budowy**) **ORAZ** wszystkie otwarte dokumenty (`WZ`, `RESERVATION_PRE_DOC`, `CONTRACT_AGREEMENT`) dla `vendor_nip in vendorNips` nawet z `resolved_site_id === null` (**Pierścień Kontrahenta** — np. umowa firmy Ryszard!).
+  3. `export async function runBiuroGraphInspectorWorker(params: { invoiceNodeId: string; vendorNip: string | null; siteId: string | null }): Promise<GraphInspectorFindings>`
+     - Sprawdza otwarte Umowy (`contract_terms`), Rezerwacje (`RO-WZ`), notatki kierowców, obserwacje spoza tabeli (`outside_table_observations`, np. transport dopisany w stopce) oraz ewentualny konflikt `declared_site_id !== match(printed_site_hint)`.
+  4. `export async function runBiuroWebVerifierWorker(params: { productName: string; row0Headers: string[] | null; neighborItems: string[]; expectedDimensions?: string | null }): Promise<{ decodedProductType: string; matchesCategory: string | null; proofSummaryPl: string }>`
+     - Wykorzystuje mechanizm Google Search (`tools: [{ googleSearch: {} }]` na `AI_MODELS.VISION_PRIMARY` jak w `web_search_product_identity` z `src/lib/biuro/normalization/reconciliation-tools.ts`), ale zawsze wstrzykuje `Wiersz 0` i sąsiednie pozycje z tej samej faktury (np. dział zamocowań wokół `Diva 10x100`).
+
+#### 4.3. `[NEW]` `src/lib/biuro/v2/settlement-critic.engine.ts`
+- **Funkcja główna (0 zł, 100% deterministyczna):**
+  ```ts
+  export function validateSettlementProposalDeterministic(params: {
+    invoiceNode: BiuroGraphNode;
+    targetNodes: BiuroGraphNode[];
+    proposedLinks: ProposedItemOrContractLink[];
+    vendorRule?: VendorNaturalRule | null;
+    policy?: BiuroMatchingPolicy;
+  }): {
+    approved: boolean;
+    hasPriceIncreaseBlock: boolean;
+    requiresMonikaOneClickBridge: boolean;
+    errors: string[];
+    unmatchedInvoiceLps: number[];
+    remainingInvoiceGapNet: number;
+    verifiedBridgesToLearn: ProposedBridgeRecord[];
+  }
+  ```
+- Sprawdza:
+  1. Brak przekroczenia wolnego salda `remaining_qty` na żadnym WZ/Rezerwacji i brak przekroczenia `agreed_total_net - used_net_amount` na żadnej Umowie (`CONTRACT_AGREEMENT`).
+  2. Brak przekroczenia ceny jednostkowej WZ lub kwoty Umowy nawet o `+0.01 zł` (`DeterministicMathEngine.roundCurrency`).
+  3. Zgodność z regułą kontrahenta i spójnością rabatu całej faktury (np. blokada nagłej anomalii `-75%`, gdy 9/10 pozycji ma `-10%`).
+  4. Ustawia `requiresMonikaOneClickBridge = true` zawsze, gdy użyto nowego połączenia o niskim podobieństwie nazw/embeddingów (np. pierwszy raz `Diva 10x100 ↔ Kołek Fischer` lub pierwsze podpięcie pod nową Umowę Ryszarda).
+
+#### 4.4. `[NEW]` `src/lib/biuro/v2/site-brain-coordinator.agent.ts`
+- **Funkcja główna:**
+  ```ts
+  export async function runSiteBrainSettlementV2(params: {
+    siteId: string;
+    invoiceIds?: string[];
+    confirmedInvoiceAliases?: Array<{
+      vendorNip: string;
+      rawVendorPhrase: string;
+      targetSiteId: string;
+      targetSiteName: string;
+    }>;
+  }): Promise<SettleSiteV2Response>
+  ```
+- **Algorytm krok po kroku:**
+  1. Zapisuje przekazane `confirmedInvoiceAliases` przez `confirmVendorInvoiceSiteAlias`.
+  2. Wywołuje `processPendingEnrichmentBatch({ siteIdFilter: siteId })` dla ewentualnych świeżych dokumentów (<10 szt. w kolejce).
+  3. Sprawdza wszystkie nierozliczone Faktury Końcowe wchodzące w zakres: jeśli któraś ma `printed_site_hint` bez potwierdzonego aliasu w `resolveFinalInvoiceSiteAlias`, zwraca `step: 'NEEDS_FINAL_INVOICE_SITE_ALIAS_CONFIRMATION'` wraz z podpowiedzią wyuczoną z WZ kierowców.
+  4. Dla każdej faktury odpala `runBiuroPreReconcilerWorker` (0 zł). Jeśli `unmatched === 0` i `Krytyk 0 zł` daje `approved: true` bez nowych mostków → zamyka na zielono w 0 ms LLM!
+  5. Jeśli zostały luki, uruchamia pętlę Function Calling na **`AI_MODELS.PRO_ARBITER` (`gemini-3.1-pro-preview`)** z narzędziami odpowiadającymi pracownikom A2A (`biuro_data_scout`, `biuro_graph_inspector`, `biuro_web_verifier`, `submit_candidate_settlement_to_critic`).
+  6. **Automatyczna asekuracja `Gemini 4 Carbon`:** jeśli po pętli `gemini-3.1-pro-preview` nadal `unmatchedInvoiceLps.length > 0` (mimo że dostawca ma otwarte WZ/Rezerwacje/Umowy w bazie) albo `Krytyk 0 zł` odrzucił wariant `3.1 Pro`, orkiestrator automatycznie powtarza rozwiązanie dla tej faktury na modelu **`gemini-4-carbon`** z dołączonym narzędziem `run_dynamic_python_solver` z `reconciliation-tools.ts`.
+  7. Generuje krótkie, 2–3 zdaniowe ludzkie podsumowanie nitek do Messengera (`humanExplanationPl`).
+
+---
+
+### Krok 5: Endpointy Next.js App Router (`src/app/api/biuro/v2/...`)
+
+1. **`[NEW]` `src/app/api/biuro/v2/agents/[agentId]/a2a/route.ts`**
+   - `export const runtime = 'nodejs';`
+   - Sygnatura zgodna z Next.js 16.2.6:
+     `export async function POST(req: Request, ctx: RouteContext<'/api/biuro/v2/agents/[agentId]/a2a'>)`
+   - Odczytuje `const { agentId } = await ctx.params;`, wywołuje odpowiedniego workera z `biuro-a2a-workers.ts` i zwraca `NextResponse.json(buildA2ATaskResponse(...))`.
+2. **`[NEW]` `src/app/api/biuro/v2/enrich-batch/route.ts`**
+   - `POST`: autoryzacja `verifyApiRequestAuth(req)` → `processPendingEnrichmentBatch({ limit })`.
+   - `GET`: zwraca licznik `{ pendingCount, enrichedTotalCount }` dla paska stanu w Biurze.
+3. **`[NEW]` `src/app/api/biuro/v2/on-open-message/route.ts`**
+   - `POST`: autoryzacja → `ensureSingleDocumentEnrichedNow({ sourceCollection, sourceDocId })` → zwraca aktualną klasyfikację `AccountingClassificationVerdict`, nitki Grafu i ewentualną gotową propozycję 1-kliku z wyjaśnieniem.
+4. **`[NEW]` `src/app/api/biuro/v2/settle-site/route.ts`**
+   - `POST`: autoryzacja → `runSiteBrainSettlementV2(body)`.
+5. **`[NEW]` `src/app/api/biuro/v2/confirm-bridge/route.ts`**
+   - `POST`: autoryzacja → wywołuje ponownie `validateSettlementProposalDeterministic` (żeby przed zapisem mieć 100% gwarancji sald), wywołuje istniejące `applyInvoiceAllocationsToDeliveries` (`src/lib/biuro/normalization/delivery-allocations.ts`) lub aktualizuje `used_net_amount` na Umowie, ustawia fakturę na `FULLY_MATCHED` (`biuro_verified.is_verified = true`) i zapisuje trwały mostek przez `saveVendorEmbeddingBridge`.
+
+---
+
+### Krok 6: Komponenty UI w Biurze
+
+1. **`[NEW]` `src/components/biuro/BiuroV2SiteSettlementModal.tsx`**
+   - Props: `{ isOpen: boolean; siteId: string; siteName: string; onClose: () => void; onCompleted: () => void; getIdToken: () => Promise<string> }`.
+   - Jeśli odpowiedź `/api/biuro/v2/settle-site` zwraca `NEEDS_FINAL_INVOICE_SITE_ALIAS_CONFIRMATION`, renderuje tabelę z opisami budów z Faktur Końcowych i pre-wybranym dropdownem `suggestedSiteId` (z dopiskiem skąd pochodzi podpowiedź z WZ kierowców) + przycisk **„Zatwierdź aliasy dostawców i rozlicz budowę”**.
+   - Po `SETTLEMENT_COMPLETED` pokazuje licznik faktur zamkniętych od razu na zielono oraz przycisk przejścia do Messengera dla spraw 1-kliku.
+2. **`[MODIFY]` [BiuroDecisionMessenger.tsx](file:///c:/Users/Prezes/Desktop/pesamsystem/src/components/biuro/BiuroDecisionMessenger.tsx) i [BiuroRecoveryModal.tsx](file:///c:/Users/Prezes/Desktop/pesamsystem/src/components/biuro/BiuroRecoveryModal.tsx)**
+   - `useEffect` na zmianę aktywnej wiadomości: wywołuje `POST /api/biuro/v2/on-open-message`, pokazując delikatny wskaźnik *„Analizuję nitki Grafu V2...”* (tylko gdy dokument czekał w paczce).
+   - Jeśli `classification.certainty === 'CERTAIN'`, pokazuje zieloną plakietkę z rozpoznaną grupą i dowodem z kartki (bez zmuszania Moniki do wybierania typu z 4 opcji). Jeśli `EITHER_OR_ASK_MONIKA`, pokazuje dokładnie 2 przyciski z `either_or_choices`.
+   - Jeśli wątek ma `pendingBridgeProposal`, nad Split-View HD wyświetla ramkę z `humanExplanationPl` i zielonym przyciskiem **„Tak — zepnij na zielono i zapamiętaj powiązanie (1 klik)”** uderzającym w `POST /api/biuro/v2/confirm-bridge`.
+3. **`[MODIFY]` [BiuroSitesTreePanel.tsx](file:///c:/Users/Prezes/Desktop/pesamsystem/src/components/biuro/BiuroSitesTreePanel.tsx) oraz [page.tsx](file:///c:/Users/Prezes/Desktop/pesamsystem/src/app/(dashboard)/dashboard/biuro/page.tsx)**
+   - Przy nagłówku wybranej budowy dodaj przycisk `🧠 Rozlicz budowę (V2)` otwierający `BiuroV2SiteSettlementModal`, a na górnym pasku dyskretny status paczek 2. Toku.
+
+---
+
+## Kolejność Realizacji dla Agenta Codera (7 Bezpiecznych Etapów)
+
+1. **Etap 1 (Typy i Walidatory 0 zł):** `canonicalDocument.ts`, `knowledgeGraph.types.ts`, `gtin-validator.ts`, rozszerzenie `ksef.agent.ts`.
+2. **Etap 2 (Wejście, Aliasy WZ i Kolejka Paczkowa):** `ingestion-gate.ts`, `vendor-site-aliases.service.ts`, `enrichment-queue.service.ts`, wpięcie w `process-document/route.ts`.
+3. **Etap 3 (2. Tok, Autoklasyfikator i Nitki Grafu):** `accounting-group-classifier.ts`, `embedding-bridges.service.ts`, `deep-metadata-enricher.service.ts`, `graph-thread-builder.ts`.
+4. **Etap 4 (Cebula A2A, Mózg i Krytyk 0 zł):** `registry.ts`, `biuro-a2a-workers.ts`, `settlement-critic.engine.ts`, `site-brain-coordinator.agent.ts`.
+5. **Etap 5 (Endpointy API V2):** `agents/[agentId]/a2a/route.ts`, `enrich-batch/route.ts`, `on-open-message/route.ts`, `settle-site/route.ts`, `confirm-bridge/route.ts`.
+6. **Etap 6 (UI Biura i Messengera):** `BiuroV2SiteSettlementModal.tsx`, `BiuroDecisionMessenger.tsx`, `BiuroRecoveryModal.tsx`, `BiuroSitesTreePanel.tsx`, `biuro/page.tsx`.
+7. **Etap 7 (Testy i Build):** `src/tests/biuro-v2-graph-reconciliation.test.ts` + rejestracja w `scripts/run-tests.mjs` + `npm test` + `npm run build`.
+
+---
+
+## Plan Weryfikacji (Verification Plan)
+
+### Testy Automatyczne (Obowiązkowe dla Codera przed zakończeniem pracy)
+1. Dodanie `'src/tests/biuro-v2-graph-reconciliation.test.ts'` do tablicy `testEntries` w [run-tests.mjs](file:///c:/Users/Prezes/Desktop/pesamsystem/scripts/run-tests.mjs) i uruchomienie pełnej paczki (V1 + V2):
+   ```powershell
+   npm test
+   ```
+   Plik `biuro-v2-graph-reconciliation.test.ts` musi pokrywać minimum 6 testów deterministycznych (bez wymagania połączenia z siecią):
+   - `validateGtinChecksum` — wykrycie brakującej cyfry (`590150390525` → `valid: false`) i poprawnego EAN-13 (`5906150390525` → `valid: true`).
+   - `hasStrongInvoiceOrContractContentSignals` — kierownik kliknął `WZ`, ale dokument ma `has_amount_due_label: true` i `payment_method: 'TRANSFER'` → blokada nadpisania na `WZ`.
+   - `classifyAccountingGroupV2` — rozróżnienie `CERTAIN` (faktura z otwartymi WZ na budowie / paragon / umowa) od `EITHER_OR_ASK_MONIKA` (faktura przelewowa bez nr WZ i bez otwartych WZ w bazie → dokładnie 2 opcje wyboru).
+   - `vendor-site-aliases` — nauka krótkiego skrótu `"TC"` i opisu `"ściana na Stomilu"` z WZ kierowców dla konkretnego `vendor_nip` oraz podpowiedź dla Faktury Końcowej z napisem `"STOMIL"`.
+   - `computeDeterministicEdgesBetweenInvoiceAndTargets` + `validateSettlementProposalDeterministic` — scenariusz Ogrodnika 9/10 pozycji z rabatem `-10%` + 10. pozycja `Diva 10x100` (5 op. × 40,50 zł) vs `Kołek rozp. Fischer 10x100` (5 op. × 45,00 zł) → wykrycie pary eliminacją, wymuszenie 1-kliku za pierwszym razem, a po zapisaniu `VendorEmbeddingBridge` automatyczne spięcie w Warstwie 0 zł na kolejnej fakturze.
+   - Scenariusz **Pierścienia Kontrahenta („Firma Ryszard”)** — Umowa bez kodu budowy i Faktura od tego samego NIP-u → spięcie przez `CONTRACT_SCOPE_AND_AMOUNT` oraz twarda blokada Krytyka 0 zł przy przekroczeniu kwoty umowy o `+0,01 zł`.
+2. Pełna kompilacja produkcyjna TypeScript i Next.js 16.2.6:
+   ```powershell
+   npm run build
+   ```

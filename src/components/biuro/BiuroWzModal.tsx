@@ -1,10 +1,11 @@
 // src/components/biuro/BiuroWzModal.tsx
 'use client';
 
-import React from 'react';
+import React, { useState } from 'react';
 import type { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import { getDocumentNatureMeta, getSiteConfidenceMeta } from '@/lib/biuro/document-labels';
 import type { OriginalViewerTarget } from './BiuroOriginalViewer';
+import BiuroV2GraphInspector from './BiuroV2GraphInspector';
 
 interface SiteOption {
   id: string;
@@ -37,6 +38,7 @@ export default function BiuroWzModal({
   onOpenInvoice,
   onOpenOriginal,
 }: Props) {
+  const [modalTab, setModalTab] = useState<'V1' | 'V2'>('V1');
   const hasSite = Boolean(delivery.parties.target_site_id);
   const confidenceMeta = getSiteConfidenceMeta(
     delivery.parties.site_match_confidence,
@@ -118,8 +120,48 @@ export default function BiuroWzModal({
           </div>
         </div>
 
+        {/* Pasek zakładek: Szczegóły V1 vs Metadane i Nici V2 */}
+        <div className="px-6 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex rounded-xl border border-slate-200 bg-slate-50 p-1">
+            <button
+              type="button"
+              onClick={() => setModalTab('V1')}
+              className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition ${
+                modalTab === 'V1' ? 'bg-slate-900 text-white' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              📄 Szczegóły WZ
+            </button>
+            <button
+              type="button"
+              onClick={() => setModalTab('V2')}
+              className={`px-3 py-1 rounded-lg text-xs font-bold cursor-pointer transition ${
+                modalTab === 'V2' ? 'bg-indigo-700 text-white' : 'text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              🕸️ Metadane & Nici V2 (Guzik V2)
+            </button>
+          </div>
+          <span className="text-[11px] text-slate-500">
+            Zobacz 6-gałęziowe metadane, Wiersz 0 i nici łączące to WZ z fakturami.
+          </span>
+        </div>
+
         {/* Treść modalu */}
         <div className="p-6 overflow-y-auto space-y-5">
+          {modalTab === 'V2' ? (
+            <BiuroV2GraphInspector
+              sourceCollection="reconciled_deliveries"
+              sourceDocId={delivery.reconciliation_id}
+              isInvoice={false}
+              onOpenPeerDoc={(peerCol, peerId) => {
+                if (peerCol === 'reconciled_invoices') {
+                  onOpenInvoice(peerId, delivery.reconciliation_id);
+                }
+              }}
+            />
+          ) : (
+            <>
           {/* Wybór budowy PESAM */}
           <div
             className={`p-4 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
@@ -345,6 +387,8 @@ export default function BiuroWzModal({
               </table>
             </div>
           </div>
+            </>
+          )}
         </div>
 
         {/* Stopka modalu */}

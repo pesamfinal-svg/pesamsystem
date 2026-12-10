@@ -13,6 +13,7 @@ import {
 import { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 import { adminDb } from '@/lib/firebase/admin';
+import { enqueueDocumentForV2Enrichment } from '@/lib/biuro/v2/enrichment-queue.service';
 
 export const runtime = 'nodejs';
 
@@ -104,6 +105,20 @@ export async function POST(req: Request) {
         resolvedInvoiceSite
       );
     }
+
+    // V2: Zapisz fakturę z KSeF również do kolejki 2. Toku Grafu Wiedzy
+    void enqueueDocumentForV2Enrichment({
+      source_collection: 'reconciled_invoices',
+      source_doc_id: cleanInvId,
+      document_number: ksefInvoice.invoice_number || null,
+      vendor_nip: ksefInvoice.vendor_nip || null,
+      vendor_name: ksefInvoice.vendor_name || null,
+      declared_site_id: matchResult.target_site_id || null,
+      printed_site_hint: ksefInvoice.target_site_hint || null,
+      storage_path: null,
+      mime_type: null,
+      driver_clicked_mode: null,
+    }).catch(() => {});
 
     return NextResponse.json({
       success: true,

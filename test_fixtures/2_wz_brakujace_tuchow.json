@@ -1,0 +1,55 @@
+{
+  "meta": {
+    "ingest_id": "TEST-FIXTURE-WZ-TUCHOW-02",
+    "timestamp": "2026-11-27T11:30:00.000Z",
+    "source_type": "KSEF_JSON",
+    "processed_by_agent": "Agent-KSeF",
+    "fallback_occurred": false,
+    "cost_usd": 0,
+    "confidence_score": 1,
+    "execution_time_ms": 5
+  },
+  "document": {
+    "type": "WZ",
+    "number": "WZP/1650/2026/D",
+    "issue_date": "2026-11-27",
+    "delivery_date": "2026-11-27",
+    "is_correction": false,
+    "seller": {
+      "name": "Ogrodnik Ruciak i Wspólnicy Sp.J.",
+      "nip": "8722386467"
+    },
+    "buyer": {
+      "name": "\"PESAM\" SP. Z O.O. SP. KOMANDYTOWA",
+      "nip": "8720004013"
+    },
+    "target_site_hint": "Tuchów"
+  },
+  "items": [
+    { "lp": 1, "raw_name": "TAŚMA TYNKARSKA 48MM*50M", "quantity": 8, "raw_unit": "szt", "unit_price_net": 37.00, "total_net": 296.00, "vat_rate": 23 },
+    { "lp": 2, "raw_name": "DELUXE 1L ALLZWECK BLUME DO PODŁÓG", "quantity": 1, "raw_unit": "szt", "unit_price_net": 6.57, "total_net": 6.57, "vat_rate": 23 },
+    { "lp": 3, "raw_name": "GUMOWCE MĘSKIE /DAMSKIE", "quantity": 1, "raw_unit": "Par", "unit_price_net": 46.27, "total_net": 46.27, "vat_rate": 23 },
+    { "lp": 4, "raw_name": "TASMA BLUE 48/50", "quantity": 3, "raw_unit": "szt", "unit_price_net": 17.69, "total_net": 53.07, "vat_rate": 23 },
+    { "lp": 5, "raw_name": "MIARA ZWIJANA 5M/19MM BESSTO", "quantity": 5, "raw_unit": "szt", "unit_price_net": 13.37, "total_net": 66.85, "vat_rate": 23 },
+    { "lp": 6, "raw_name": "WORKI NA ŚMIECI FASTEC 240L/10SZT CZARNE 50MY 1046", "quantity": 4, "raw_unit": "szt", "unit_price_net": 16.92, "total_net": 67.68, "vat_rate": 23 },
+    { "lp": 7, "raw_name": "WORKI NA ŚMIECI/GRUZ FASTEC 240L/5SZT CZARNE 70MY 0569", "quantity": 3, "raw_unit": "szt", "unit_price_net": 11.51, "total_net": 34.53, "vat_rate": 23 },
+    { "lp": 8, "raw_name": "TEKTURA FALISTA (20M X 1M)", "quantity": 1, "raw_unit": "szt", "unit_price_net": 36.30, "total_net": 36.30, "vat_rate": 23 },
+    { "lp": 9, "raw_name": "OPASKI ZACISKOWE 4,8X500 CZARNE", "quantity": 1, "raw_unit": "szt", "unit_price_net": 21.63, "total_net": 21.63, "vat_rate": 23 },
+    { "lp": 10, "raw_name": "TEKTURA FALISTA 1M*15M 2W 190-200G/M2", "quantity": 6, "raw_unit": "SZT", "unit_price_net": 27.73, "total_net": 166.38, "vat_rate": 23 },
+    { "lp": 11, "raw_name": "TARCZA DO CIĘCIA METALU 10SZT KLINGSPOR A 60 EXTRA 125 X 1,0 X 22", "quantity": 2, "raw_unit": "opak.", "unit_price_net": 37.85, "total_net": 75.70, "vat_rate": 23 },
+    { "lp": 12, "raw_name": "TASMA TYNKARSKA 38*50", "quantity": 3, "raw_unit": "szt", "unit_price_net": 32.21, "total_net": 96.63, "vat_rate": 23 },
+    { "lp": 13, "raw_name": "OSTRZA BI-METAL 18MM*10SZT", "quantity": 3, "raw_unit": "szt", "unit_price_net": 8.50, "total_net": 25.50, "vat_rate": 23 },
+    { "lp": 14, "raw_name": "KLEJ FIX-EXPERT CRYSTAL POWER 290ML", "quantity": 1, "raw_unit": "szt", "unit_price_net": 24.72, "total_net": 24.72, "vat_rate": 23 },
+    { "lp": 15, "raw_name": "SILIKON USZCZELNIACH DEKARSKI BEZBARWNY 280ML", "quantity": 1, "raw_unit": "szt", "unit_price_net": 19.24, "total_net": 19.24, "vat_rate": 23 },
+    { "lp": 16, "raw_name": "ŁOPATA DO ŚN LSP20 OPRAWNA /JAK D-1 ECO", "quantity": 1, "raw_unit": "szt", "unit_price_net": 23.10, "total_net": 23.10, "vat_rate": 23 },
+    { "lp": 17, "raw_name": "SZPACHELKA 100", "quantity": 1, "raw_unit": "szt", "unit_price_net": 2.16, "total_net": 2.16, "vat_rate": 23 },
+    { "lp": 18, "raw_name": "SZPACHELKA 8CM MAL", "quantity": 1, "raw_unit": "szt", "unit_price_net": 1.93, "total_net": 1.93, "vat_rate": 23 },
+    { "lp": 19, "raw_name": "SZPACH 60MM 06060", "quantity": 1, "raw_unit": "szt", "unit_price_net": 1.78, "total_net": 1.78, "vat_rate": 23 }
+  ],
+  "totals": {
+    "total_net": 1066.04,
+    "total_vat": 245.19,
+    "total_gross": 1311.23,
+    "currency": "PLN"
+  }
+}

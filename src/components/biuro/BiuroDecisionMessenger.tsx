@@ -8,10 +8,23 @@
 
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import { auth } from '@/lib/firebase/config';
 import type { ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
 import type { OnOpenMessageV2Response } from '@/types/biuro/knowledgeGraph.types';
 import type { SavedInvoiceRecord } from './BiuroInvoicesPanel';
+import BiuroV2GraphInspector from './BiuroV2GraphInspector';
+
+async function getBearerHeaders(): Promise<Record<string, string>> {
+  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  try {
+    const token = await auth.currentUser?.getIdToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
+  } catch {
+    // fallback if client auth token unavailable
+  }
+  return headers;
+}
 
 interface SiteOption {
   id: string;
@@ -72,6 +85,8 @@ export default function BiuroDecisionMessenger({
   const [feedbackMsg, setFeedbackMsg] = useState<string | null>(null);
   const [v2Context, setV2Context] = useState<OnOpenMessageV2Response | null>(null);
   const [v2Loading, setV2Loading] = useState(false);
+  const [v2Error, setV2Error] = useState<string | null>(null);
+  const [showV2Inspector, setShowV2Inspector] = useState(false);
   const [monikaBrainInput, setMonikaBrainInput] = useState('');
   const [delegatedToolsUsed, setDelegatedToolsUsed] = useState<string[]>([]);
 
@@ -84,38 +99,89 @@ export default function BiuroDecisionMessenger({
     return threads[0];
   }, [threads, selectedKey]);
 
+  const loadV2ForActiveInvoice = useCallback(
+    async (forceRefresh = false) => {
+      const docId = activeInvoice?.id || activeInvoice?.invoice_number;
+      if (!docId) {
+        setV2Context(null);
+        setV2Error(null);
+        return;
+      }
+      setV2Loading(true);
+      setV2Error(null);
+      if (forceRefresh) setV2Context(null);
+      try {
+        const headers = await getBearerHeaders();
+        const res = await fetch('/api/biuro/v2/on-open-message', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            sourceCollection: 'reconciled_invoices',
+            sourceDocId: docId,
+            forceRefresh,
+          }),
+        });
+        const json = (await res.json()) as OnOpenMessageV2Response;
+        if (!res.ok || !json?.success) {
+          throw new Error(json?.error || `Błąd Grafu V2 (HTTP ${res.status})`);
+        }
+        setV2Context(json);
+      } catch (err: unknown) {
+        setV2Error(err instanceof Error ? err.message : 'Nie udało się pobrać analizy Grafu V2.');
+      } finally {
+        setV2Loading(false);
+      }
+    },
+    [activeInvoice?.id, activeInvoice?.invoice_number]
+  );
+
   // Wyzwalacz V2 „Na otwarcie wiadomości w Messengerze”:
   // dociąga 2. Tok i aktualne nitki Grafu właśnie dla tego dokumentu, jeśli czekał jeszcze w paczce
   useEffect(() => {
     const docId = activeInvoice?.id || activeInvoice?.invoice_number;
-    if (!docId) {
-      setV2Context(null);
-      return;
-    }
     let cancelled = false;
-    setV2Loading(true);
-    setV2Context(null);
-    setMonikaBrainInput('');
-    setDelegatedToolsUsed([]);
 
-    fetch('/api/biuro/v2/on-open-message', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        sourceCollection: 'reconciled_invoices',
-        sourceDocId: docId,
-      }),
-    })
-      .then(r => r.json())
-      .then((json: OnOpenMessageV2Response) => {
-        if (!cancelled && json?.success) {
-          setV2Context(json);
+    void (async () => {
+      if (!docId) {
+        if (!cancelled) {
+          setV2Context(null);
+          setV2Error(null);
         }
-      })
-      .catch(() => {})
-      .finally(() => {
+        return;
+      }
+      await Promise.resolve();
+      if (cancelled) return;
+      setV2Loading(true);
+      setV2Context(null);
+      setV2Error(null);
+      setMonikaBrainInput('');
+      setDelegatedToolsUsed([]);
+      try {
+        const headers = await getBearerHeaders();
+        const res = await fetch('/api/biuro/v2/on-open-message', {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            sourceCollection: 'reconciled_invoices',
+            sourceDocId: docId,
+          }),
+        });
+        const json = (await res.json()) as OnOpenMessageV2Response;
+        if (!cancelled) {
+          if (!res.ok || !json?.success) {
+            setV2Error(json?.error || `Błąd Grafu V2 (HTTP ${res.status})`);
+          } else {
+            setV2Context(json);
+          }
+        }
+      } catch (err: unknown) {
+        if (!cancelled) {
+          setV2Error(err instanceof Error ? err.message : 'Błąd połączenia z API Grafu V2.');
+        }
+      } finally {
         if (!cancelled) setV2Loading(false);
-      });
+      }
+    })();
 
     return () => {
       cancelled = true;
@@ -127,9 +193,10 @@ export default function BiuroDecisionMessenger({
     setBusyAction('V2_CONFIRM_BRIDGE');
     setFeedbackMsg(null);
     try {
+      const headers = await getBearerHeaders();
       const res = await fetch('/api/biuro/v2/confirm-bridge', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           invoiceNodeId: v2Context.nodeId,
           invoiceDocId: activeInvoice.id || activeInvoice.invoice_number,
@@ -158,9 +225,10 @@ export default function BiuroDecisionMessenger({
     setBusyAction('V2_INSTRUCT_BRAIN');
     setFeedbackMsg(null);
     try {
+      const headers = await getBearerHeaders();
       const res = await fetch('/api/biuro/v2/instruct-brain', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           sourceCollection: 'reconciled_invoices',
           sourceDocId: docId,
@@ -412,13 +480,26 @@ export default function BiuroDecisionMessenger({
                     : `Wykryto ${problemItems.length} pozycję(e) wymagającą decyzji (podwyżka ceny, anomalia rabatowa lub brak dopasowania).`)}
               </p>
             </div>
-            <button
-              type="button"
-              onClick={() => onOpenInvoiceModal(activeInvoice)}
-              className="px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
-            >
-              Pełna karta faktury ↗
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowV2Inspector(v => !v)}
+                className={`px-3 py-1.5 rounded-xl border text-xs font-bold cursor-pointer transition ${
+                  showV2Inspector
+                    ? 'border-indigo-700 bg-indigo-700 text-white'
+                    : 'border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900'
+                }`}
+              >
+                {showV2Inspector ? '🕸️ Ukryj Nici & Metadane V2' : '🕸️ Nici & Metadane V2'}
+              </button>
+              <button
+                type="button"
+                onClick={() => onOpenInvoiceModal(activeInvoice)}
+                className="px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
+              >
+                Pełna karta faktury ↗
+              </button>
+            </div>
           </div>
 
           {feedbackMsg && (
@@ -434,6 +515,19 @@ export default function BiuroDecisionMessenger({
             </div>
           )}
 
+          {!v2Loading && v2Error && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-rose-800">
+              <span className="font-semibold">⚠️ Graf V2: {v2Error}</span>
+              <button
+                type="button"
+                onClick={() => void loadV2ForActiveInvoice(true)}
+                className="px-2.5 py-1 rounded-lg border border-rose-300 bg-white hover:bg-rose-100 text-[11px] font-bold text-rose-900 cursor-pointer"
+              >
+                🔄 Odpal V2 ponownie
+              </button>
+            </div>
+          )}
+
           {!v2Loading && v2Context?.classification && (
             <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-3.5 space-y-2">
               <div className="flex flex-wrap items-center justify-between gap-2">
@@ -446,17 +540,26 @@ export default function BiuroDecisionMessenger({
                     {v2Context.enrichmentPerformedNow ? ' · wzbogacono teraz' : ''}
                   </span>
                 </div>
-                <span
-                  className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
-                    v2Context.classification.certainty === 'CERTAIN'
-                      ? 'bg-emerald-100 text-emerald-800'
-                      : 'bg-amber-100 text-amber-900'
-                  }`}
-                >
-                  {v2Context.classification.certainty === 'CERTAIN'
-                    ? 'Rozpoznano automatycznie'
-                    : 'Szara strefa — wybierz 1 z 2'}
-                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={() => void loadV2ForActiveInvoice(true)}
+                    className="px-2 py-0.5 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-100 text-[10px] font-bold text-indigo-900 cursor-pointer"
+                  >
+                    🔄 Przelicz V2
+                  </button>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                      v2Context.classification.certainty === 'CERTAIN'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : 'bg-amber-100 text-amber-900'
+                    }`}
+                  >
+                    {v2Context.classification.certainty === 'CERTAIN'
+                      ? 'Rozpoznano automatycznie'
+                      : 'Szara strefa — wybierz 1 z 2'}
+                  </span>
+                </div>
               </div>
               <p className="text-xs text-slate-700">{v2Context.classification.evidence_summary_pl}</p>
 
@@ -516,6 +619,20 @@ export default function BiuroDecisionMessenger({
                   </button>
                 </div>
               </div>
+            </div>
+          )}
+
+          {showV2Inspector && (
+            <div className="rounded-xl border border-indigo-200 bg-slate-50/40 p-3">
+              <BiuroV2GraphInspector
+                sourceCollection="reconciled_invoices"
+                sourceDocId={activeInvoice.id || activeInvoice.invoice_number}
+                isInvoice
+                onV2ActionCompleted={() => {
+                  void loadV2ForActiveInvoice(false);
+                  onRefresh();
+                }}
+              />
             </div>
           )}
 

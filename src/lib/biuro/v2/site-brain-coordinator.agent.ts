@@ -25,9 +25,11 @@ import {
   resolveFinalInvoiceSiteAlias,
 } from '@/lib/biuro/vendor-site-aliases.service';
 import {
+  bootstrapExistingDocumentsIntoV2Graph,
   ensureSingleDocumentEnrichedNow,
   processPendingEnrichmentBatch,
 } from '@/lib/biuro/v2/enrichment-queue.service';
+import { persistApprovedV2Settlement } from '@/lib/biuro/v2/v2-settlement-persistence.service';
 import { loadVendorEmbeddingBridges } from '@/lib/biuro/v2/embedding-bridges.service';
 import {
   runBiuroDataScoutWorker,
@@ -237,10 +239,13 @@ async function runBrainLoopWithModel(params: {
       lp: it.lp,
       already_matched_in_pre_pass: !preReport.unmatchedInvoiceLps.includes(it.lp) && !monikaDirectInstruction,
       raw_name: it.raw_from_paper.raw_name,
+      gtin: it.raw_from_paper.gtin || null,
+      pkwiu: it.raw_from_paper.pkwiu || null,
       qty: it.raw_from_paper.quantity,
       unit: it.raw_from_paper.unit,
       unit_price_net: it.raw_from_paper.unit_price_net,
       total_net: it.raw_from_paper.total_net,
+      normalized_pesam: it.normalized_pesam,
       dimensions: it.semantic_and_context.dimensions_normalized,
       category: it.semantic_and_context.category,
       contextual_meaning: it.semantic_and_context.contextual_meaning_pl,
@@ -574,6 +579,14 @@ export async function runInteractiveBrainWithMonikaInstruction(params: {
   }
 
   const nip = inv.vendor_nip || '';
+  if (nip || inv.resolved_site_id) {
+    await bootstrapExistingDocumentsIntoV2Graph({
+      siteId: inv.resolved_site_id || null,
+      vendorNips: nip ? [nip] : [],
+      maxDocs: 15,
+    }).catch(() => {});
+  }
+
   const [scoutRes, bridges, sitesSnap] = await Promise.all([
     runBiuroDataScoutWorker({
       siteId: inv.resolved_site_id,
@@ -699,10 +712,17 @@ export async function runSiteBrainSettlementV2(params: {
     }
   }
 
-  const batchRes = await processPendingEnrichmentBatch({
-    limit: 15,
-    siteIdFilter: params.siteId,
-  });
+  const [batchRes, bootstrapRes] = await Promise.all([
+    processPendingEnrichmentBatch({
+      limit: 15,
+      siteIdFilter: params.siteId,
+    }),
+    bootstrapExistingDocumentsIntoV2Graph({
+      siteId: params.siteId,
+      maxDocs: 25,
+    }),
+  ]);
+  const totalEnrichedBeforeRun = batchRes.processedCount + bootstrapRes.enrichedCount;
 
   const nodesSnap = await adminDb
     .collection(NODES_COLLECTION)
@@ -792,7 +812,7 @@ export async function runSiteBrainSettlementV2(params: {
     return {
       success: true,
       step: 'NEEDS_FINAL_INVOICE_SITE_ALIAS_CONFIRMATION',
-      enrichedBeforeRunCount: batchRes.processedCount,
+      enrichedBeforeRunCount: totalEnrichedBeforeRun,
       unconfirmedInvoiceSiteAliases: unconfirmedAliases,
     };
   }
@@ -839,7 +859,16 @@ export async function runSiteBrainSettlementV2(params: {
     });
 
     if (preCritic.approved && !preCritic.requiresMonikaOneClickBridge) {
-      autoClosedGreenInvoices.push({
+      const targetPoolMap = new Map(scoutRes.combinedNodes.map(t => [t.node_id, t]));
+      await persistApprovedV2Settlement({
+        invoiceNode: inv,
+        links: preReport.deterministicLinks,
+        targetNodesById: targetPoolMap,
+        verifiedByName: 'Automat V2 (Warstwa 0 zł)',
+        markFullySettled: true,
+      }).catch(err => console.warn('[site-brain] Błąd zapisu AUTO_CLOSED_GREEN (pre-pass):', err));
+
+      const greenRecord: V2InvoiceSettlementResult = {
         invoiceId: inv.origin_and_file.source_doc_id,
         invoiceNumber: inv.parties_and_site_context.document_number || inv.node_id,
         invoiceNodeId: inv.node_id,
@@ -855,7 +884,21 @@ export async function runSiteBrainSettlementV2(params: {
         }),
         proposedLinks: preReport.deterministicLinks,
         proposedBridges: [],
-      });
+      };
+
+      await adminDb
+        .collection(NODES_COLLECTION)
+        .doc(inv.node_id)
+        .set(
+          {
+            v2_last_settlement_proposal: greenRecord,
+            updated_at: new Date().toISOString(),
+          },
+          { merge: true }
+        )
+        .catch(() => {});
+
+      autoClosedGreenInvoices.push(greenRecord);
       continue;
     }
 
@@ -928,6 +971,15 @@ export async function runSiteBrainSettlementV2(params: {
       )
       .catch(() => { });
 
+    if (resultRecord.status === 'AUTO_CLOSED_GREEN') {
+      await persistApprovedV2Settlement({
+        invoiceNode: inv,
+        links: brainOut.links,
+        verifiedByName: `Automat V2 (${activeModel})`,
+        markFullySettled: true,
+      }).catch(err => console.warn('[site-brain] Błąd zapisu AUTO_CLOSED_GREEN (Mózg):', err));
+    }
+
     if (resultRecord.status === 'BLOCKED_PRICE_INCREASE') {
       blockedPriceIncreaseInvoices.push(resultRecord);
     } else if (resultRecord.status === 'AUTO_CLOSED_GREEN') {
@@ -942,7 +994,7 @@ export async function runSiteBrainSettlementV2(params: {
   return {
     success: true,
     step: 'SETTLEMENT_COMPLETED',
-    enrichedBeforeRunCount: batchRes.processedCount,
+    enrichedBeforeRunCount: totalEnrichedBeforeRun,
     autoClosedGreenInvoices,
     needsOneClickMessengerInvoices,
     blockedPriceIncreaseInvoices,

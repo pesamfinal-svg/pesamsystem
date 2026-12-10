@@ -6,12 +6,14 @@
 'use client';
 
 import React, { useMemo, useState } from 'react';
+import { auth } from '@/lib/firebase/config';
 import type {
   MonikaAlertReason,
   PairingSeriesOption,
   ReconciledDelivery,
 } from '@/types/biuro/reconciledDelivery.types';
 import type { SavedInvoiceRecord } from './BiuroInvoicesPanel';
+import BiuroV2GraphInspector from './BiuroV2GraphInspector';
 
 interface SiteOption {
   id: string;
@@ -87,7 +89,9 @@ export default function BiuroSmartPairingView({
 }: Props) {
   const [selectedInvoiceKey, setSelectedInvoiceKey] = useState<string | null>(null);
   const [selectedProposalId, setSelectedProposalId] = useState<string | null>(null);
-  const [leftTab, setLeftTab] = useState<'PREVIEW' | 'ITEMS'>('ITEMS');
+  const [leftTab, setLeftTab] = useState<'PREVIEW' | 'ITEMS' | 'V2'>('ITEMS');
+  const [expandedWzId, setExpandedWzId] = useState<string | null>(null);
+  const [confirmDirectMagazyn, setConfirmDirectMagazyn] = useState(false);
   const [transportMode, setTransportMode] = useState<'PROPORTIONAL_SPLIT' | 'ASSIGNED_TO_SITE'>('PROPORTIONAL_SPLIT');
   const [transportSiteId, setTransportSiteId] = useState<string>('');
   const [manualDeliveryIds, setManualDeliveryIds] = useState<string[] | null>(null);
@@ -145,12 +149,65 @@ export default function BiuroSmartPairingView({
     );
   }, [activeInvoice, activeProposal, manualDeliveryIds]);
 
+  const selectedDeliveriesObjects = useMemo(() => {
+    const idSet = new Set(activeLinkedDeliveryIds);
+    return vendorOpenDeliveries.filter(d => idSet.has(d.reconciliation_id));
+  }, [activeLinkedDeliveryIds, vendorOpenDeliveries]);
+
+  const selectedDeliveriesSumNet = useMemo(
+    () =>
+      Math.round(
+        selectedDeliveriesObjects.reduce((s, d) => s + (d.financial_summary?.total_net_wz || 0), 0) * 100
+      ) / 100,
+    [selectedDeliveriesObjects]
+  );
+
+  const hasLinkedWzOrProposal =
+    (activeProposal?.steps?.length || 0) > 0 ||
+    activeLinkedDeliveryIds.length > 0 ||
+    (activeInvoice?.item_matches || []).some(m => (m.matched_deliveries || []).length > 0);
+
   const activeSiteAllocations = useMemo(() => {
+    if (manualDeliveryIds !== null) {
+      if (selectedDeliveriesObjects.length === 0) return [];
+      const totalSelected = selectedDeliveriesObjects.reduce(
+        (s, d) => s + Math.max(0, d.financial_summary?.total_net_wz || 0),
+        0
+      );
+      const bySite = new Map<
+        string,
+        { site_id: string | null; site_name: string; allocated_net: number; wz_numbers: string[]; items_count: number }
+      >();
+      for (const d of selectedDeliveriesObjects) {
+        const sid = d.parties?.target_site_id || 'UNASSIGNED';
+        const sname = d.parties?.target_site || 'Nieprzypisana budowa';
+        const prev = bySite.get(sid) || {
+          site_id: d.parties?.target_site_id || null,
+          site_name: sname,
+          allocated_net: 0,
+          wz_numbers: [],
+          items_count: 0,
+        };
+        prev.allocated_net += d.financial_summary?.total_net_wz || 0;
+        prev.wz_numbers.push(d.metadata.source_wz_id);
+        prev.items_count += d.items?.length || 0;
+        bySite.set(sid, prev);
+      }
+      return Array.from(bySite.values()).map(entry => ({
+        site_id: entry.site_id,
+        site_name: entry.site_name,
+        allocated_net: Math.round(entry.allocated_net * 100) / 100,
+        share_pct:
+          totalSelected > 0 ? Math.round((entry.allocated_net / totalSelected) * 1000) / 10 : 0,
+        wz_numbers: entry.wz_numbers,
+        items_count: entry.items_count,
+      }));
+    }
     if (activeProposal?.site_allocations && activeProposal.site_allocations.length > 0) {
       return activeProposal.site_allocations;
     }
     return activeInvoice?.site_allocations || [];
-  }, [activeInvoice, activeProposal]);
+  }, [activeInvoice, activeProposal, manualDeliveryIds, selectedDeliveriesObjects]);
 
   const activeTransport = activeProposal?.transport_resolution || activeInvoice?.transport_resolution || null;
 
@@ -158,6 +215,8 @@ export default function BiuroSmartPairingView({
     setSelectedInvoiceKey(inv.id || inv.invoice_number);
     setSelectedProposalId(inv.pairing_proposals?.[0]?.id || null);
     setManualDeliveryIds(null);
+    setExpandedWzId(null);
+    setConfirmDirectMagazyn(false);
     setTransportMode(
       inv.transport_resolution?.mode === 'ASSIGNED_TO_SITE' ? 'ASSIGNED_TO_SITE' : 'PROPORTIONAL_SPLIT'
     );
@@ -170,23 +229,37 @@ export default function BiuroSmartPairingView({
     const exists = base.includes(recId);
     const next = exists ? base.filter(id => id !== recId) : [...base, recId];
     setManualDeliveryIds(next);
+    if (next.length > 0) setConfirmDirectMagazyn(false);
   };
 
   const handleApproveOk = async () => {
     if (!activeInvoice) return;
+    if (!hasLinkedWzOrProposal && !confirmDirectMagazyn) {
+      setFeedback('⚠️ Wybierz przynajmniej jeden kwit WZ po prawej (albo zaznacz potwierdzenie księgowania bez WZ), albo przejdź na zakładkę „Metadane & Nici V2”.');
+      return;
+    }
     setSubmitting(true);
     setFeedback(null);
     try {
+      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+      try {
+        const token = await auth.currentUser?.getIdToken();
+        if (token) headers.Authorization = `Bearer ${token}`;
+      } catch {
+        // fallback if auth token not ready
+      }
       const chosenSiteObj = sites.find(s => s.id === transportSiteId);
       const res = await fetch('/api/biuro/reconciled-invoices', {
         method: 'PATCH',
-        headers: { 'Content-Type': 'application/json' },
+        headers,
         body: JSON.stringify({
           invoice_number: activeInvoice.invoice_number,
           vendor_nip: activeInvoice.vendor_nip,
           approve_pairing_series: {
             proposal_id: manualDeliveryIds === null ? activeProposal?.id || null : null,
             selected_delivery_ids: manualDeliveryIds !== null ? manualDeliveryIds : undefined,
+            confirm_direct_magazyn: !hasLinkedWzOrProposal && confirmDirectMagazyn,
+            allow_partial_close_to_magazyn: confirmDirectMagazyn,
             transport_mode: activeTransport ? transportMode : undefined,
             transport_site_id:
               activeTransport && transportMode === 'ASSIGNED_TO_SITE' ? transportSiteId || null : null,
@@ -205,6 +278,7 @@ export default function BiuroSmartPairingView({
       }
       setFeedback(`✅ Zatwierdzono parowanie i podział kosztów dla faktury ${activeInvoice.invoice_number}.`);
       setManualDeliveryIds(null);
+      setConfirmDirectMagazyn(false);
       await Promise.resolve(onApproved());
     } catch (err: unknown) {
       setFeedback(`❌ ${err instanceof Error ? err.message : 'Błąd zapisu.'}`);
@@ -300,7 +374,7 @@ export default function BiuroSmartPairingView({
                     <strong className="text-slate-900">{(activeInvoice.total_net_ksef || 0).toFixed(2)} zł netto</strong>
                   </p>
                 </div>
-                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5">
+                <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 flex-wrap">
                   <button
                     type="button"
                     onClick={() => setLeftTab('ITEMS')}
@@ -321,10 +395,28 @@ export default function BiuroSmartPairingView({
                       Skan / PDF
                     </button>
                   )}
+                  <button
+                    type="button"
+                    onClick={() => setLeftTab('V2')}
+                    className={`px-2.5 py-1 rounded-md text-[11px] font-bold cursor-pointer ${
+                      leftTab === 'V2' ? 'bg-indigo-700 text-white' : 'text-indigo-800 hover:bg-indigo-50'
+                    }`}
+                  >
+                    🕸️ Metadane & Nici V2
+                  </button>
                 </div>
               </div>
 
-              {leftTab === 'PREVIEW' && fvPreviewUrl ? (
+              {leftTab === 'V2' ? (
+                <div className="flex-1 overflow-y-auto pr-1">
+                  <BiuroV2GraphInspector
+                    sourceCollection="reconciled_invoices"
+                    sourceDocId={activeInvoice.id || activeInvoice.invoice_number}
+                    isInvoice
+                    onV2ActionCompleted={onApproved}
+                  />
+                </div>
+              ) : leftTab === 'PREVIEW' && fvPreviewUrl ? (
                 <div className="flex-1 min-h-[380px] rounded-xl border border-slate-200 bg-slate-50 overflow-hidden flex items-center justify-center p-2">
                   {isImagePath(activeInvoice.source_file?.mime_type, activeInvoice.source_file?.storage_path) ? (
                     // eslint-disable-next-line @next/next/no-img-element
@@ -453,36 +545,59 @@ export default function BiuroSmartPairingView({
               </div>
 
               {/* Podział kwotowy faktury na budowy (site_allocations) */}
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-black text-emerald-950">
+              <div
+                className={`rounded-xl border p-3 space-y-2 ${
+                  !hasLinkedWzOrProposal
+                    ? 'border-amber-300 bg-amber-50/60'
+                    : 'border-emerald-200 bg-emerald-50/40'
+                }`}
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-xs font-black text-slate-900">
                     🏗️ Rozdział kosztu faktury na budowy
                   </span>
-                  <span className="font-mono text-xs font-black text-emerald-900">
-                    Razem: {(activeInvoice.total_net_ksef || 0).toFixed(2)} zł netto
+                  <span className="font-mono text-xs font-black text-slate-900">
+                    Faktura: {(activeInvoice.total_net_ksef || 0).toFixed(2)} zł · Wybrane WZ: {selectedDeliveriesSumNet.toFixed(2)} zł
                   </span>
                 </div>
-                <div className="space-y-1.5">
-                  {activeSiteAllocations.map((alloc, i) => (
-                    <div
-                      key={`${alloc.site_id || 'UNASSIGNED'}-${i}`}
-                      className="rounded-lg border border-emerald-200 bg-white px-3 py-2 flex items-center justify-between gap-2 text-xs"
-                    >
-                      <div className="min-w-0">
-                        <div className="font-bold text-slate-900 truncate">{alloc.site_name}</div>
-                        <div className="text-[11px] text-slate-500 truncate">
-                          {alloc.wz_numbers.length > 0
-                            ? `Dokumenty: ${alloc.wz_numbers.join(', ')}`
-                            : `${alloc.items_count} poz.`}
+
+                {!hasLinkedWzOrProposal ? (
+                  <div className="rounded-lg border border-amber-300 bg-white px-3 py-2 text-xs text-amber-950 space-y-1">
+                    <div className="font-black">
+                      ⚠️ Brak dopasowanych dokumentów WZ — faktura nie może być bezmyślnie zamknięta jako rozliczona na Magazyn.
+                    </div>
+                    <p className="text-[11px] text-slate-700">
+                      Zaznacz poniżej powiązane WZ ({vendorOpenDeliveries.length} dostępne) albo przełącz zakładkę po lewej na{' '}
+                      <strong>„🕸️ Metadane &amp; Nici V2”</strong>, aby uruchomić Mózg V2 i zobaczyć wszystkie nici powiązań.
+                    </p>
+                  </div>
+                ) : activeSiteAllocations.length === 0 ? (
+                  <div className="text-xs text-slate-600">
+                    Wybrano WZ ({selectedDeliveriesObjects.length} szt.), kliknij OK aby przeliczyć dopasowanie pozycji.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5">
+                    {activeSiteAllocations.map((alloc, i) => (
+                      <div
+                        key={`${alloc.site_id || 'UNASSIGNED'}-${i}`}
+                        className="rounded-lg border border-emerald-200 bg-white px-3 py-2 flex items-center justify-between gap-2 text-xs"
+                      >
+                        <div className="min-w-0">
+                          <div className="font-bold text-slate-900 truncate">{alloc.site_name}</div>
+                          <div className="text-[11px] text-slate-500 truncate">
+                            {alloc.wz_numbers.length > 0
+                              ? `Dokumenty: ${alloc.wz_numbers.join(', ')}`
+                              : `${alloc.items_count} poz. (bez WZ)`}
+                          </div>
+                        </div>
+                        <div className="text-right shrink-0 font-mono">
+                          <div className="font-black text-slate-900">{alloc.allocated_net.toFixed(2)} zł</div>
+                          <div className="text-[10px] text-emerald-700 font-bold">{alloc.share_pct}%</div>
                         </div>
                       </div>
-                      <div className="text-right shrink-0 font-mono">
-                        <div className="font-black text-slate-900">{alloc.allocated_net.toFixed(2)} zł</div>
-                        <div className="text-[10px] text-emerald-700 font-bold">{alloc.share_pct}%</div>
-                      </div>
-                    </div>
-                  ))}
-                </div>
+                    ))}
+                  </div>
+                )}
               </div>
 
               {/* Rozliczenie transportu (jeśli występuje) */}
@@ -531,42 +646,101 @@ export default function BiuroSmartPairingView({
                 </div>
               )}
 
-              {/* Dopasowane / dostępne dokumenty wydania dostawcy (możliwość ręcznej korekty ptaszkami) */}
+              {/* Dopasowane / dostępne dokumenty wydania dostawcy (możliwość ręcznej korekty ptaszkami i podglądu pozycji!) */}
               <div className="rounded-xl border border-slate-200 bg-slate-50/50 p-3 space-y-2">
-                <div className="text-xs font-black text-slate-800">
-                  📦 Powiązane kwity wydania / rezerwacje dostawcy ({activeLinkedDeliveryIds.length} wybrane)
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-xs font-black text-slate-800">
+                    📦 Powiązane kwity wydania / rezerwacje dostawcy ({activeLinkedDeliveryIds.length} wybrane)
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setLeftTab('V2')}
+                    className="text-[11px] font-bold text-indigo-700 hover:underline cursor-pointer"
+                  >
+                    Sprawdź w Grafie V2 ↗
+                  </button>
                 </div>
-                <div className="max-h-44 overflow-y-auto space-y-1.5 pr-1">
+                <div className="max-h-56 overflow-y-auto space-y-1.5 pr-1">
                   {vendorOpenDeliveries.map(d => {
                     const checked = activeLinkedDeliveryIds.includes(d.reconciliation_id);
+                    const isExpanded = expandedWzId === d.reconciliation_id;
+                    const wzScanUrl = buildPreviewUrl(d.metadata?.source_file);
                     return (
-                      <label
+                      <div
                         key={d.reconciliation_id}
-                        className={`flex items-center justify-between gap-2 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer transition ${
-                          checked ? 'border-emerald-300 bg-emerald-50/60' : 'border-slate-200 bg-white hover:bg-slate-50'
+                        className={`rounded-lg border transition ${
+                          checked ? 'border-emerald-300 bg-emerald-50/60' : 'border-slate-200 bg-white'
                         }`}
                       >
-                        <div className="flex items-center gap-2 min-w-0">
-                          <input
-                            type="checkbox"
-                            checked={checked}
-                            onChange={() => toggleManualDelivery(d.reconciliation_id)}
-                            className="rounded border-slate-300"
-                          />
-                          <div className="min-w-0">
-                            <div className="font-mono font-bold text-slate-900 truncate">
-                              {d.metadata.source_wz_id}
-                              {d.metadata.raw_document_title ? ` (${d.metadata.raw_document_title})` : ''}
+                        <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 text-xs">
+                          <label className="flex items-center gap-2 min-w-0 flex-1 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={checked}
+                              onChange={() => toggleManualDelivery(d.reconciliation_id)}
+                              className="rounded border-slate-300"
+                            />
+                            <div className="min-w-0">
+                              <div className="font-mono font-bold text-slate-900 truncate">
+                                {d.metadata.source_wz_id}
+                                {d.metadata.raw_document_title ? ` (${d.metadata.raw_document_title})` : ''}
+                              </div>
+                              <div className="text-[10px] text-slate-500 truncate">
+                                {d.parties.target_site} · {(d.metadata.document_date || d.metadata.created_at).slice(0, 10)} ·{' '}
+                                {d.items?.length || 0} poz.
+                              </div>
                             </div>
-                            <div className="text-[10px] text-slate-500 truncate">
-                              {d.parties.target_site} · {(d.metadata.document_date || d.metadata.created_at).slice(0, 10)}
-                            </div>
+                          </label>
+                          <div className="flex items-center gap-2 shrink-0">
+                            <span className="font-mono font-bold text-slate-700">
+                              {(d.financial_summary.total_net_wz || 0).toFixed(2)} zł
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedWzId(prev => (prev === d.reconciliation_id ? null : d.reconciliation_id))
+                              }
+                              className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 text-[10px] font-bold text-slate-700 cursor-pointer"
+                            >
+                              {isExpanded ? 'Zwiń ▴' : 'Pozycje ▾'}
+                            </button>
                           </div>
                         </div>
-                        <span className="font-mono font-bold text-slate-700 shrink-0">
-                          {(d.financial_summary.total_net_wz || 0).toFixed(2)} zł
-                        </span>
-                      </label>
+
+                        {isExpanded && (
+                          <div className="border-t border-slate-200 bg-white/90 px-3 py-2 space-y-1.5 text-[11px]">
+                            <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500">
+                              <span>Pozycje z kwitu {d.metadata.source_wz_id}:</span>
+                              {wzScanUrl && (
+                                <a
+                                  href={wzScanUrl}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="font-bold text-blue-700 hover:underline"
+                                >
+                                  Otwórz skan WZ ↗
+                                </a>
+                              )}
+                            </div>
+                            {(d.items || []).map(it => (
+                              <div
+                                key={`${d.reconciliation_id}-it-${it.lp}`}
+                                className="flex items-center justify-between gap-2 border-b border-slate-100 pb-1 last:border-b-0"
+                              >
+                                <span className="text-slate-800 truncate">
+                                  {it.lp}. {it.raw?.name || it.normalized?.standard_name || 'Pozycja'}
+                                </span>
+                                <span className="font-mono text-slate-600 shrink-0">
+                                  {it.raw?.quantity ?? it.normalized?.quantity ?? 0}{' '}
+                                  {it.raw?.unit || it.normalized?.unit || 'szt'} ×{' '}
+                                  {(it.raw?.unit_price_net ?? 0).toFixed(2)} zł ={' '}
+                                  <strong>{(it.raw?.total_net ?? 0).toFixed(2)} zł</strong>
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
                     );
                   })}
                   {vendorOpenDeliveries.length === 0 && (
@@ -575,11 +749,30 @@ export default function BiuroSmartPairingView({
                 </div>
               </div>
 
+              {!hasLinkedWzOrProposal && (
+                <label className="flex items-start gap-2 rounded-xl border border-amber-300 bg-amber-50 p-2.5 text-xs text-amber-950 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={confirmDirectMagazyn}
+                    onChange={e => setConfirmDirectMagazyn(e.target.checked)}
+                    className="mt-0.5 rounded border-amber-400"
+                  />
+                  <span>
+                    <strong>Potwierdzam zaksięgowanie całości ({(activeInvoice.total_net_ksef || 0).toFixed(2)} zł) bez powiązanego WZ</strong>{' '}
+                    (np. towar bezpośrednio na Magazyn lub brak kwitu WZ).
+                  </span>
+                </label>
+              )}
+
               {/* Główny przycisk zatwierdzania OK */}
               <div className="pt-1 flex items-center justify-end gap-2">
                 <button
                   type="button"
-                  disabled={submitting || (transportMode === 'ASSIGNED_TO_SITE' && Boolean(activeTransport) && !transportSiteId)}
+                  disabled={
+                    submitting ||
+                    (!hasLinkedWzOrProposal && !confirmDirectMagazyn) ||
+                    (transportMode === 'ASSIGNED_TO_SITE' && Boolean(activeTransport) && !transportSiteId)
+                  }
                   onClick={() => void handleApproveOk()}
                   className="w-full sm:w-auto px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-black shadow-sm cursor-pointer transition"
                 >

@@ -1,0 +1,49 @@
+{
+  "meta": {
+    "ingest_id": "TEST-FIXTURE-KOREKTA-KIELCE-03",
+    "timestamp": "2026-11-30T16:10:00.000Z",
+    "source_type": "KSEF_JSON",
+    "processed_by_agent": "Agent-KSeF",
+    "fallback_occurred": false,
+    "cost_usd": 0,
+    "confidence_score": 1,
+    "execution_time_ms": 5
+  },
+  "document": {
+    "type": "FAKTURA_KORYGUJACA",
+    "number": "FK/3062/K1/2026/D",
+    "issue_date": "2026-11-30",
+    "delivery_date": "2026-11-30",
+    "is_correction": true,
+    "corrected_invoice_number": "FA/3062/2026/D",
+    "seller": {
+      "name": "Ogrodnik Ruciak i Wspólnicy Sp.J.",
+      "nip": "8722386467"
+    },
+    "buyer": {
+      "name": "\"PESAM\" SP. Z O.O. SP. KOMANDYTOWA",
+      "nip": "8720004013"
+    },
+    "target_site_hint": "Kielce",
+    "ksef_id": "8722386467-20261130-KOR306200001-11",
+    "referenced_wz_numbers": [],
+    "invoice_category": "MATERIAL_PURCHASE"
+  },
+  "items": [
+    {
+      "lp": 1,
+      "raw_name": "WKRĘT FARMERSKI 4,8/50 RAL (korekta ilości +100 szt.)",
+      "quantity": 100,
+      "raw_unit": "szt",
+      "unit_price_net": 0.31,
+      "total_net": 31.00,
+      "vat_rate": 23
+    }
+  ],
+  "totals": {
+    "total_net": 31.00,
+    "total_vat": 7.13,
+    "total_gross": 38.13,
+    "currency": "PLN"
+  }
+}

@@ -119,6 +119,8 @@ export async function PATCH(req: Request) {
       approve_pairing_series?: {
         proposal_id?: string | null;
         selected_delivery_ids?: string[];
+        confirm_direct_magazyn?: boolean;
+        allow_partial_close_to_magazyn?: boolean;
         transport_mode?: 'PROPORTIONAL_SPLIT' | 'ASSIGNED_TO_SITE';
         transport_site_id?: string | null;
         transport_site_name?: string | null;
@@ -157,6 +159,28 @@ export async function PATCH(req: Request) {
         ? (existingInv.pairing_proposals || []).find(p => p.id === approve_pairing_series.proposal_id)
         : (existingInv.pairing_proposals || [])[0];
 
+      const hasExistingMatches = (existingInv.item_matches || []).some(
+        m => (m.matched_deliveries || []).length > 0
+      );
+      const hasManualDeliveries =
+        Array.isArray(approve_pairing_series.selected_delivery_ids) &&
+        approve_pairing_series.selected_delivery_ids.length > 0;
+
+      if (
+        (!chosenProposal || chosenProposal.steps.length === 0) &&
+        !hasManualDeliveries &&
+        !hasExistingMatches &&
+        !approve_pairing_series.confirm_direct_magazyn
+      ) {
+        return NextResponse.json(
+          {
+            error:
+              'Brak wybranych ani dopasowanych dokumentów WZ. Zaznacz WZ z listy po prawej stronie (lub przełącz zakładkę na „Metadane & Nici V2”), albo zaznacz wyraźne potwierdzenie księgowania bez WZ.',
+          },
+          { status: 400 }
+        );
+      }
+
       if (chosenProposal && chosenProposal.steps.length > 0) {
         const sim = simulateGlobalPairingSeriesDeterministic(
           {
@@ -193,7 +217,7 @@ export async function PATCH(req: Request) {
         if (sim.ok && sim.simulatedResult) {
           nextResult = sim.simulatedResult;
         }
-      } else if (approve_pairing_series.selected_delivery_ids && approve_pairing_series.selected_delivery_ids.length > 0) {
+      } else if (hasManualDeliveries) {
         // Monika ręcznie zaznaczyła konkretne WZ/rezerwacje w modalu -> przelicz istniejącym KSeFReconciler na tej puli
         const recalculated = KSeFReconciler.reconcileWithTier2Fallback({
           ksefInvoice: {
@@ -225,24 +249,27 @@ export async function PATCH(req: Request) {
         };
       }
 
+      const canCloseAsFullyMatched =
+        nextResult.overall_status === 'FULLY_MATCHED' ||
+        nextResult.overall_status === 'PRICE_DISCREPANCY' ||
+        Boolean(approve_pairing_series.confirm_direct_magazyn) ||
+        Boolean(approve_pairing_series.allow_partial_close_to_magazyn);
+
+      const finalOverallStatus = canCloseAsFullyMatched ? 'FULLY_MATCHED' : nextResult.overall_status;
+
       const verifiedResult = enrichAndComputeSiteAllocations({
         result: {
           ...nextResult,
           biuro_verified: {
-            is_verified: true,
+            is_verified: canCloseAsFullyMatched,
             verified_at: nowIso,
             verified_by: approve_pairing_series.approved_by_name || 'Biuro',
             verified_by_uid: approve_pairing_series.approved_by_uid || null,
           },
-          overall_status:
-            nextResult.overall_status === 'PRICE_DISCREPANCY' ||
-            nextResult.overall_status === 'PARTIAL_MATCH' ||
-            nextResult.overall_status === 'MISSING_WZ_ITEMS'
-              ? 'FULLY_MATCHED'
-              : nextResult.overall_status,
-          requires_hitl_review: false,
-          pending_monika_alert: false,
-          monika_alert_reasons: [],
+          overall_status: finalOverallStatus,
+          requires_hitl_review: !canCloseAsFullyMatched,
+          pending_monika_alert: !canCloseAsFullyMatched,
+          monika_alert_reasons: canCloseAsFullyMatched ? [] : nextResult.monika_alert_reasons || ['PARTIAL_OR_AMBIGUOUS'],
         },
         deliveries: vendorDeliveries,
         policy: DEFAULT_BIURO_MATCHING_POLICY,
@@ -251,8 +278,10 @@ export async function PATCH(req: Request) {
         transportOverrideSiteName: approve_pairing_series.transport_site_name || null,
       });
 
-      verifiedResult.pending_monika_alert = false;
-      verifiedResult.monika_alert_reasons = [];
+      if (canCloseAsFullyMatched) {
+        verifiedResult.pending_monika_alert = false;
+        verifiedResult.monika_alert_reasons = [];
+      }
 
       await rollbackInvoiceAllocationsFromDeliveries(existingInv.invoice_number);
       const allocSite = resolveInvoiceSiteForAllocation(verifiedResult);

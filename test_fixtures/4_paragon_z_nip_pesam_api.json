@@ -1,0 +1,22 @@
+{
+  "description": "Dane testowe paragonu z NIP PESAM (ścieżka /api/plac/parse-receipt). Można wgrać dowolne zdjęcie w /plac/meldunek -> Paragon lub wysłać poniższy obiekt jako pole 'preParsed' w FormData na POST /api/plac/parse-receipt.",
+  "endpoint": "/api/plac/parse-receipt",
+  "formFields": {
+    "siteName": "Ryglice",
+    "eventDate": "2026-11-28",
+    "driverName": "Kierowca Testowy",
+    "driverNoteComment": "Dokupione pianka i kotwy na szybko, sprzedawca nabił NIP PESAM na paragon.",
+    "preParsed": {
+      "amount_gross": 150.00,
+      "vendor_name": "PHU METAL-BUD DĘBICA",
+      "vendor_nip": "8722410651",
+      "receipt_date": "2026-11-28",
+      "has_buyer_nip_pesam": true,
+      "is_refund": false,
+      "amount_needs_confirmation": false,
+      "description": "Pianka montażowa + kotwy stalowe (paragon z NIP PESAM)",
+      "category": "MATERIAL",
+      "transcript": "Kupiłem piankę i kotwy za 150 zł brutto na budowę Ryglice, paragon z NIP-em PESAM."
+    }
+  }
+}
