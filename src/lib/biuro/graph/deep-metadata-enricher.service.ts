@@ -65,7 +65,11 @@ export interface DeepExtractionResult {
     unit: string;
     unit_price_net: number | null;
     total_net: number | null;
+    unit_price_gross?: number | null;
+    total_gross?: number | null;
+    vat_amount?: number | null;
     vat_rate?: number | null;
+    raw_column_cells?: Array<{ header: string; value: string }> | null;
     contextual_meaning_pl: string | null;
     category: string | null;
     brand_or_model: string | null;
@@ -137,9 +141,46 @@ const DEEP_EXTRACTION_SCHEMA = {
           pkwiu: { type: Type.STRING, nullable: true },
           quantity: { type: Type.NUMBER },
           unit: { type: Type.STRING },
-          unit_price_net: { type: Type.NUMBER, nullable: true },
-          total_net: { type: Type.NUMBER, nullable: true },
+          unit_price_net: {
+            type: Type.NUMBER,
+            nullable: true,
+            description: 'Cena jednostkowa NETTO (np. z kolumny „Cena sprzed. netto”). Nigdy nie wpisuj tu ceny brutto.',
+          },
+          total_net: {
+            type: Type.NUMBER,
+            nullable: true,
+            description: 'Wartość NETTO pozycji (np. z kolumny „Wartość w cenach sprzed. netto”). Nigdy nie wpisuj tu wartości brutto.',
+          },
+          unit_price_gross: {
+            type: Type.NUMBER,
+            nullable: true,
+            description: 'Cena jednostkowa BRUTTO, jeśli widnieje na dokumencie (np. „Cena sprzed. brutto”).',
+          },
+          total_gross: {
+            type: Type.NUMBER,
+            nullable: true,
+            description: 'Wartość BRUTTO pozycji, jeśli widnieje na dokumencie (np. „Wartość w cenach sprzed. brutto”).',
+          },
+          vat_amount: {
+            type: Type.NUMBER,
+            nullable: true,
+            description: 'Kwota VAT pozycji, jeśli widnieje osobno (np. „Odchyl. na VAT”, „Kwota VAT”).',
+          },
           vat_rate: { type: Type.INTEGER, nullable: true },
+          raw_column_cells: {
+            type: Type.ARRAY,
+            nullable: true,
+            description:
+              'Wszystkie wartości liczbowe/cenowe z wiersza dokładnie z nazwą kolumny z Wiersza 0 (legenda), np. [{header:"Cena sprzed. netto", value:"12,98"}, {header:"Cena sprzed. brutto", value:"15,96"}].',
+            items: {
+              type: Type.OBJECT,
+              properties: {
+                header: { type: Type.STRING },
+                value: { type: Type.STRING },
+              },
+              required: ['header', 'value'],
+            },
+          },
           contextual_meaning_pl: { type: Type.STRING, nullable: true },
           category: { type: Type.STRING, nullable: true },
           brand_or_model: { type: Type.STRING, nullable: true },
@@ -547,6 +588,15 @@ Odczytaj OD ZERA z obrazu wyłącznie pozycje o numerach Lp: ${targetList.join('
     });
     const normDim = it.dimensions_normalized || extractDimensionsTokens(it.raw_name);
     const wasRepaired = fixedLps.includes(it.lp);
+    const columnLegendMap: Record<string, string | number | null> = {};
+    if (Array.isArray(it.raw_column_cells)) {
+      for (const cell of it.raw_column_cells) {
+        const hdr = String(cell?.header || '').trim();
+        if (hdr) {
+          columnLegendMap[hdr] = cell?.value ?? null;
+        }
+      }
+    }
 
     return {
       lp: it.lp,
@@ -560,7 +610,13 @@ Odczytaj OD ZERA z obrazu wyłącznie pozycje o numerach Lp: ${targetList.join('
         unit: dual.raw.unit,
         unit_price_net: dual.raw.unit_price_net,
         total_net: dual.raw.total_net,
+        unit_price_gross: it.unit_price_gross ?? null,
+        total_gross: it.total_gross ?? null,
+        vat_amount: it.vat_amount ?? null,
         vat_rate: dual.raw.vat_rate ?? 23,
+        ...(Object.keys(columnLegendMap).length > 0
+          ? { column_values_with_legend: columnLegendMap }
+          : {}),
       },
       normalized_pesam: {
         standard_name: dual.normalized.standard_name,

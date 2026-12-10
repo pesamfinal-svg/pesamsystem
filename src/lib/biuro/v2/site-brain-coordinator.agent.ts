@@ -24,6 +24,8 @@ import {
   confirmVendorInvoiceSiteAlias,
   resolveFinalInvoiceSiteAlias,
 } from '@/lib/biuro/vendor-site-aliases.service';
+import { loadSiteAliases } from '@/lib/biuro/site-aliases';
+import { matchSiteFromHint, type SiteRecord } from '@/lib/biuro/site-matcher';
 import {
   bootstrapExistingDocumentsIntoV2Graph,
   ensureSingleDocumentEnrichedNow,
@@ -261,6 +263,10 @@ async function runBrainLoopWithModel(params: {
       unit: it.raw_from_paper.unit,
       unit_price_net: it.raw_from_paper.unit_price_net,
       total_net: it.raw_from_paper.total_net,
+      unit_price_gross: it.raw_from_paper.unit_price_gross ?? null,
+      total_gross: it.raw_from_paper.total_gross ?? null,
+      vat_amount: it.raw_from_paper.vat_amount ?? null,
+      column_values_with_legend: it.raw_from_paper.column_values_with_legend ?? null,
       normalized_pesam: it.normalized_pesam,
       dimensions: it.semantic_and_context.dimensions_normalized,
       category: it.semantic_and_context.category,
@@ -305,6 +311,7 @@ ZASADY WYKONAWCZE:
       site_name: t.parties_and_site_context?.site_resolution?.declared_site_name,
       printed_site_hint: t.parties_and_site_context?.site_resolution?.printed_site_hint_on_paper,
       open_unbilled_net: t.financial_and_threads_summary?.open_unbilled_net,
+      table_header_row0: t.spatial_and_situational_map?.table_header_row0 ?? null,
       contract_terms: t.spatial_and_situational_map?.contract_terms,
       items_preview: (t.items || []).slice(0, 15).map(i => ({
         lp: i.lp,
@@ -312,6 +319,10 @@ ZASADY WYKONAWCZE:
         rem_raw_qty: i.billing_allocation_state.remaining_raw_qty,
         raw_unit: i.raw_from_paper.unit,
         raw_price_net: i.raw_from_paper.unit_price_net,
+        raw_price_gross: i.raw_from_paper.unit_price_gross ?? null,
+        raw_total_net: i.raw_from_paper.total_net ?? null,
+        raw_total_gross: i.raw_from_paper.total_gross ?? null,
+        column_values_with_legend: i.raw_from_paper.column_values_with_legend ?? null,
         norm_qty_rem: i.billing_allocation_state.remaining_norm_qty,
         norm_unit: i.normalized_pesam.unit,
         norm_price_net: i.normalized_pesam.unit_price_net,
@@ -815,17 +826,60 @@ export async function runSiteBrainSettlementV2(params: {
     message: 'Pobieram otwarte dokumenty i sprawdzam aliasy budów na Fakturach Końcowych...',
   });
 
-  const nodesSnap = await adminDb
-    .collection(NODES_COLLECTION)
-    .where('billing_status', 'in', ['OPEN', 'PARTIALLY_BILLED'])
-    .limit(150)
-    .get();
+  const [nodesSnap, sitesSnap, globalSiteAliases] = await Promise.all([
+    adminDb
+      .collection(NODES_COLLECTION)
+      .where('billing_status', 'in', ['OPEN', 'PARTIALLY_BILLED'])
+      .limit(150)
+      .get(),
+    adminDb.collection('sites').get().catch(() => null),
+    loadSiteAliases().catch(() => []),
+  ]);
+
+  const activeSites: SiteRecord[] = sitesSnap
+    ? sitesSnap.docs.map(d => ({ id: d.id, ...(d.data() as Omit<SiteRecord, 'id'>) }))
+    : [];
 
   const allOpenNodes = nodesSnap.docs.map(d => d.data() as BiuroGraphNode);
+
+  // Uzupełnij brakujące przypisania budów na otwartych węzłach (WZ i faktury) na podstawie globalnych aliasów budów (np. "TC" -> TC DĘBICA H400 ŚCIANA)
+  if (activeSites.length > 0 && globalSiteAliases.length > 0) {
+    for (const node of allOpenNodes) {
+      if (node.resolved_site_id) continue;
+      const hint = (
+        node.parties_and_site_context?.site_resolution?.printed_site_hint_on_paper ||
+        node.parties_and_site_context?.site_resolution?.declared_site_name ||
+        ''
+      ).trim();
+      if (!hint) continue;
+      const matched = matchSiteFromHint(hint, activeSites, globalSiteAliases);
+      if (matched.status === 'MATCHED' && matched.matchedSiteId) {
+        node.resolved_site_id = matched.matchedSiteId;
+        node.parties_and_site_context.site_resolution.declared_site_id = matched.matchedSiteId;
+        node.parties_and_site_context.site_resolution.declared_site_name = matched.matchedSiteName;
+        node.parties_and_site_context.site_resolution.declared_by_role = 'ALIAS_AUTO';
+        adminDb
+          .collection(NODES_COLLECTION)
+          .doc(node.node_id)
+          .set(
+            {
+              resolved_site_id: matched.matchedSiteId,
+              parties_and_site_context: node.parties_and_site_context,
+              updated_at: new Date().toISOString(),
+            },
+            { merge: true }
+          )
+          .catch(() => {});
+      }
+    }
+  }
+
   const invoiceIdFilter =
     params.invoiceIds && params.invoiceIds.length > 0 ? new Set(params.invoiceIds) : null;
 
-  const targetInvoices = allOpenNodes.filter(n => {
+  const rawTargetInvoices = allOpenNodes.filter(n => {
+    // Dokumenty z kolekcji dostaw WZ nigdy nie są fakturami do rozliczenia
+    if (n.origin_and_file?.source_collection === 'reconciled_deliveries') return false;
     const isInv =
       n.accounting_group === 'FINAL_INVOICE_FOR_WZ' ||
       n.accounting_group === 'DIRECT_INVOICE_NO_WZ' ||
@@ -846,6 +900,17 @@ export async function runSiteBrainSettlementV2(params: {
         Boolean(n.parties_and_site_context.site_resolution.printed_site_hint_on_paper))
     );
   });
+
+  // Deduplikacja po (source_collection + source_doc_id), aby ten sam dokument nie był liczony podwójnie
+  const dedupedInvoicesMap = new Map<string, BiuroGraphNode>();
+  for (const inv of rawTargetInvoices) {
+    const key = `${inv.origin_and_file?.source_collection || 'unknown'}__${inv.origin_and_file?.source_doc_id || inv.node_id}`;
+    const prev = dedupedInvoicesMap.get(key);
+    if (!prev || (prev.enrichment_status !== 'ENRICHED_V2' && inv.enrichment_status === 'ENRICHED_V2')) {
+      dedupedInvoicesMap.set(key, inv);
+    }
+  }
+  const targetInvoices = Array.from(dedupedInvoicesMap.values());
 
   const unconfirmedAliases: UnconfirmedInvoiceSiteAliasItem[] = [];
   for (const inv of targetInvoices) {

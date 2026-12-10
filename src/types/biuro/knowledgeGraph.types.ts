@@ -108,7 +108,12 @@ export interface GraphNodeItem {
     unit: string;
     unit_price_net: number | null;
     total_net: number | null;
+    unit_price_gross?: number | null;
+    total_gross?: number | null;
+    vat_amount?: number | null;
     vat_rate?: number | null;
+    /** Mapa: dokładna nazwa kolumny z Wiersza 0 -> surowa wartość z papieru */
+    column_values_with_legend?: Record<string, string | number | null> | null;
   };
   normalized_pesam: {
     standard_name: string;

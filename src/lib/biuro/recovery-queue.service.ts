@@ -29,6 +29,7 @@ import { resolveInvoiceDocRef } from '@/lib/biuro/normalization/invoice-id';
 import { enqueueDocumentForV2Enrichment } from '@/lib/biuro/v2/enrichment-queue.service';
 import { recordBlackboxEvent } from '@/lib/biuro/blackbox-ledger';
 import { loadSiteAliases } from '@/lib/biuro/site-aliases';
+import { matchSiteFromHint, type SiteRecord } from '@/lib/biuro/site-matcher';
 import { BiuroMatchingPolicy, DEFAULT_BIURO_MATCHING_POLICY } from '@/types/biuro/matchingPolicy.types';
 import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
 import type { KSeFMatchResult, ReconciledDelivery } from '@/types/biuro/reconciledDelivery.types';
@@ -432,6 +433,44 @@ export async function listRecoveryQueue(
         const snap = await query.get();
         const rows = snap.docs.map(d => ({ ...(d.data() as RecoveryQueueItem), id: d.id }));
         rows.sort((a, b) => (b.created_at || '').localeCompare(a.created_at || ''));
+
+        if (status === 'PENDING' && rows.some(r => r.draft_contract && !r.draft_contract.target_site_id)) {
+            try {
+                const [sitesSnap, siteAliases] = await Promise.all([
+                    adminDb.collection('sites').get(),
+                    loadSiteAliases(),
+                ]);
+                const activeSites: SiteRecord[] = sitesSnap.docs.map(d => ({
+                    id: d.id,
+                    ...(d.data() as Omit<SiteRecord, 'id'>),
+                }));
+                for (const row of rows) {
+                    if (!row.draft_contract || row.draft_contract.target_site_id) continue;
+                    const rawHint = (
+                        row.draft_contract.target_site_name ||
+                        row.extracted_payload?.document?.target_site_hint ||
+                        ''
+                    ).trim();
+                    if (!rawHint || rawHint.toUpperCase() === 'NIE PRZYPISANO') continue;
+                    const matched = matchSiteFromHint(rawHint, activeSites, siteAliases);
+                    if (matched.status === 'MATCHED' && matched.matchedSiteId) {
+                        row.draft_contract.target_site_id = matched.matchedSiteId;
+                        row.draft_contract.target_site_name = matched.matchedSiteName;
+                        adminDb
+                            .collection(RECOVERY_COLLECTION)
+                            .doc(row.id)
+                            .update({
+                                'draft_contract.target_site_id': matched.matchedSiteId,
+                                'draft_contract.target_site_name': matched.matchedSiteName,
+                            })
+                            .catch(() => {});
+                    }
+                }
+            } catch (aliasErr) {
+                console.warn('[RecoveryQueue] auto-match site aliases warning:', aliasErr);
+            }
+        }
+
         return rows;
     } catch (err) {
         console.warn('[RecoveryQueue] listRecoveryQueue error:', err);
@@ -730,10 +769,9 @@ export async function approveRecoveryItem(params: {
             { merge: true }
         );
 
-        // Po zatwierdzeniu WZ z kolejki "Sprawdź" natychmiast przelicz oczekujące faktury V1 tego dostawcy,
-        // aby zatwierdzona WZ nie wisiała jako "Luźna WZ" obok czekającej faktury końcowej.
+        // Przelicz oczekujące faktury V1 w tle, aby nie blokować i nie zawieszać przycisku "Zatwierdź" w Biurze.
         if (normalizedDraft.vendor_nip) {
-            await reconcilePendingInvoicesForVendor(normalizedDraft.vendor_nip).catch(err => {
+            void reconcilePendingInvoicesForVendor(normalizedDraft.vendor_nip).catch(err => {
                 console.warn('[recovery-queue] reconcilePendingInvoicesForVendor warning:', err);
             });
         }
@@ -1011,6 +1049,54 @@ export async function approveRecoveryItem(params: {
         },
         { merge: true }
     );
+
+    // Propaguj przypisaną budowę do innych oczekujących zgłoszeń z tą samą wskazówką (np. "TC")
+    const originalHint = (
+        item.draft_contract?.target_site_name ||
+        item.extracted_payload?.document?.target_site_hint ||
+        ''
+    ).trim();
+    if (
+        normalizedDraft.target_site_id &&
+        normalizedDraft.target_site_name &&
+        originalHint &&
+        !item.draft_contract?.target_site_id
+    ) {
+        const normHint = originalHint.toLowerCase();
+        try {
+            const pendingSnap = await adminDb
+                .collection(RECOVERY_COLLECTION)
+                .where('status', '==', 'PENDING')
+                .limit(100)
+                .get();
+            const batch = adminDb.batch();
+            let propagated = 0;
+            for (const pDoc of pendingSnap.docs) {
+                if (pDoc.id === params.queueId) continue;
+                const pData = pDoc.data() as RecoveryQueueItem;
+                if (pData.draft_contract?.target_site_id) continue;
+                const pHint = (
+                    pData.draft_contract?.target_site_name ||
+                    pData.extracted_payload?.document?.target_site_hint ||
+                    ''
+                )
+                    .trim()
+                    .toLowerCase();
+                if (pHint && pHint === normHint) {
+                    batch.update(pDoc.ref, {
+                        'draft_contract.target_site_id': normalizedDraft.target_site_id,
+                        'draft_contract.target_site_name': normalizedDraft.target_site_name,
+                    });
+                    propagated++;
+                }
+            }
+            if (propagated > 0) {
+                await batch.commit();
+            }
+        } catch (propErr) {
+            console.warn('[recovery-queue] propagate site hint warning:', propErr);
+        }
+    }
 
     if (targetCollection === 'reconciled_deliveries' || targetCollection === 'reconciled_invoices') {
         void enqueueDocumentForV2Enrichment({

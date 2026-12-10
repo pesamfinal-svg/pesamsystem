@@ -364,9 +364,12 @@ export default function BiuroRecoveryModal({
 
         setSubmitting(true);
         setErrorMsg(null);
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 45_000);
         try {
             const res = await fetch('/api/biuro/recovery-queue', {
                 method: 'POST',
+                signal: controller.signal,
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     action: 'APPROVE',
@@ -393,8 +396,13 @@ export default function BiuroRecoveryModal({
                 onClose();
             }
         } catch (err: unknown) {
-            setErrorMsg(err instanceof Error ? err.message : 'Błąd zatwierdzania.');
+            if (err instanceof DOMException && err.name === 'AbortError') {
+                setErrorMsg('Przekroczono czas oczekiwania na zapis (45 s). Odśwież kolejkę i sprawdź, czy dokument się zapisał.');
+            } else {
+                setErrorMsg(err instanceof Error ? err.message : 'Błąd zatwierdzania.');
+            }
         } finally {
+            clearTimeout(timeoutId);
             setSubmitting(false);
         }
     };
@@ -403,9 +411,12 @@ export default function BiuroRecoveryModal({
         if (!selectedItem) return;
         setSubmitting(true);
         setErrorMsg(null);
+        const controller = new AbortController();
+        const timeoutId = setTimeout(() => controller.abort(), 30_000);
         try {
             const res = await fetch('/api/biuro/recovery-queue', {
                 method: 'POST',
+                signal: controller.signal,
                 headers: { 'Content-Type': 'application/json' },
                 body: JSON.stringify({
                     action: 'REJECT',
@@ -436,8 +447,13 @@ export default function BiuroRecoveryModal({
                 onClose();
             }
         } catch (err: unknown) {
-            setErrorMsg(err instanceof Error ? err.message : 'Błąd odrzucenia.');
+            if (err instanceof DOMException && err.name === 'AbortError') {
+                setErrorMsg('Przekroczono czas oczekiwania na odrzucenie (30 s). Spróbuj ponownie.');
+            } else {
+                setErrorMsg(err instanceof Error ? err.message : 'Błąd odrzucenia.');
+            }
         } finally {
+            clearTimeout(timeoutId);
             setSubmitting(false);
         }
     };
