@@ -1,0 +1,46 @@
+@import "tailwindcss";
+@import "react-grid-layout/css/styles.css";
+
+.react-grid-item.react-grid-placeholder {
+  background: rgba(29, 78, 216, 0.12) !important;
+  border: 1.5px dashed rgba(29, 78, 216, 0.45);
+  border-radius: 0.75rem;
+}
+
+.react-grid-item > .react-resizable-handle::after {
+  border-right-color: rgba(100, 116, 139, 0.55) !important;
+  border-bottom-color: rgba(100, 116, 139, 0.55) !important;
+}
+
+@layer base {
+  :root {
+    --font-display: "Plus Jakarta Sans", system-ui, -apple-system, sans-serif;
+    --font-body: "Manrope", system-ui, -apple-system, sans-serif;
+    --font-mono: "IBM Plex Mono", ui-monospace, SFMono-Regular, monospace;
+  }
+
+  body {
+    font-family: var(--font-body);
+    background-color: #f8fafc;
+    color: #0f172a;
+  }
+
+  h1, h2, h3, h4 {
+    font-family: var(--font-display);
+  }
+
+  .font-mono,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  input[type="number"]::-webkit-inner-spin-button,
+  input[type="number"]::-webkit-outer-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  input[type="number"] {
+    -moz-appearance: textfield;
+  }
+}

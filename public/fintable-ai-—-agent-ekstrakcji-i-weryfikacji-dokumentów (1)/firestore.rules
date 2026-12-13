@@ -1,0 +1,131 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.token.email_verified == true;
+    }
+
+    function isValidDocType(t) {
+      return t in ['FAKTURA_VAT', 'FAKTURA_ZALICZKOWA', 'WZ', 'PARAGON', 'KOREKTA', 'RACHUNEK', 'PROFORMA', 'INNY'];
+    }
+
+    function isValidMathMode(m) {
+      return m in ['NETTO_DRIVEN', 'BRUTTO_DRIVEN', 'QUANTITY_ONLY'];
+    }
+
+    function isValidVatMode(v) {
+      return v in ['PER_BUCKET', 'PER_LINE', 'EXEMPT'];
+    }
+
+    function isValidNip(nip) {
+      return nip is string && nip.size() >= 2 && nip.size() <= 20 && nip.matches('^[A-Z0-9\\-]+$');
+    }
+
+    function isValidContractorTemplate(data) {
+      return data.keys().hasAll([
+        'ownerId', 'contractorNip', 'contractorName', 'documentType',
+        'templateName', 'verbalDescription', 'mathMode', 'vatAggregationMode',
+        'columns', 'extractionRules', 'sampleCount', 'createdAt', 'updatedAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'contractorNip', 'contractorName', 'documentType',
+        'templateName', 'verbalDescription', 'mathMode', 'vatAggregationMode',
+        'columns', 'extractionRules', 'sampleCount', 'createdAt', 'updatedAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && isValidNip(data.contractorNip)
+      && data.contractorName is string && data.contractorName.size() >= 1 && data.contractorName.size() <= 200
+      && isValidDocType(data.documentType)
+      && data.templateName is string && data.templateName.size() >= 1 && data.templateName.size() <= 160
+      && data.verbalDescription is string && data.verbalDescription.size() >= 1 && data.verbalDescription.size() <= 2000
+      && isValidMathMode(data.mathMode)
+      && isValidVatMode(data.vatAggregationMode)
+      && data.columns is list && data.columns.size() >= 1 && data.columns.size() <= 24
+      && data.columns[0] is map
+      && data.extractionRules is map && data.extractionRules.keys().size() <= 16
+      && data.sampleCount is int && data.sampleCount >= 0 && data.sampleCount <= 1000000
+      && data.createdAt is timestamp
+      && data.updatedAt is timestamp;
+    }
+
+    function isValidDocumentAudit(data) {
+      return data.keys().hasAll([
+        'ownerId', 'documentNumber', 'documentType', 'contractorNip',
+        'contractorName', 'templateId', 'mathVerified', 'mathSummary',
+        'totalNet', 'totalVat', 'totalGross', 'currency', 'lineItemCount', 'createdAt'
+      ])
+      && data.keys().hasOnly([
+        'ownerId', 'documentNumber', 'documentType', 'contractorNip',
+        'contractorName', 'templateId', 'mathVerified', 'mathSummary',
+        'totalNet', 'totalVat', 'totalGross', 'currency', 'lineItemCount', 'createdAt'
+      ])
+      && isValidId(data.ownerId)
+      && data.ownerId == request.auth.uid
+      && data.documentNumber is string && data.documentNumber.size() >= 1 && data.documentNumber.size() <= 120
+      && isValidDocType(data.documentType)
+      && isValidNip(data.contractorNip)
+      && data.contractorName is string && data.contractorName.size() >= 1 && data.contractorName.size() <= 200
+      && isValidId(data.templateId)
+      && data.mathVerified is bool
+      && data.mathSummary is string && data.mathSummary.size() >= 1 && data.mathSummary.size() <= 600
+      && (data.totalNet is int || data.totalNet is float)
+      && (data.totalVat is int || data.totalVat is float)
+      && (data.totalGross is int || data.totalGross is float)
+      && data.currency is string && data.currency.size() >= 1 && data.currency.size() <= 8
+      && data.lineItemCount is int && data.lineItemCount >= 0 && data.lineItemCount <= 2000
+      && data.createdAt is timestamp;
+    }
+
+    match /contractorTemplates/{templateId} {
+      allow get: if isSignedIn() && isValidId(templateId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(templateId)
+        && isValidContractorTemplate(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isSignedIn()
+        && isValidId(templateId)
+        && existing().ownerId == request.auth.uid
+        && isValidContractorTemplate(incoming())
+        && incoming().ownerId == existing().ownerId
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'contractorNip', 'contractorName', 'documentType', 'templateName',
+          'verbalDescription', 'mathMode', 'vatAggregationMode', 'columns',
+          'extractionRules', 'sampleCount', 'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isValidId(templateId) && existing().ownerId == request.auth.uid;
+    }
+
+    match /documentAudits/{auditId} {
+      allow get: if isSignedIn() && isValidId(auditId) && existing().ownerId == request.auth.uid;
+      allow list: if isSignedIn() && existing().ownerId == request.auth.uid;
+      allow create: if isSignedIn()
+        && isValidId(auditId)
+        && isValidDocumentAudit(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isSignedIn() && isValidId(auditId) && existing().ownerId == request.auth.uid;
+    }
+  }
+}

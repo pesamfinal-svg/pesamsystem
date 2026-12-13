@@ -1,0 +1,3120 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  ArrowLeft,
+  Bot,
+  CheckCircle2,
+  Cloud,
+  FileSearch,
+  LogIn,
+  LogOut,
+  Monitor,
+  Sparkles,
+  Trash2,
+  Upload,
+} from 'lucide-react';
+import { AgentTracePanel } from './components/AgentTracePanel';
+import { ConstructionSitesView } from './components/ConstructionSitesView';
+import { DocumentViewer } from './components/DocumentViewer';
+import { EmployeesSignaturesView } from './components/EmployeesSignaturesView';
+import { ErrorBoundary } from './components/ErrorBoundary';
+import { QdlatyOsWorkspace } from './components/QdlatyOsWorkspace';
+import {
+  type FiszkaId,
+  FiszkaWorkspace,
+  getFiszkaFocusViewport,
+} from './components/FiszkaWorkspace';
+import {
+  type DatabaseSubTab,
+  DocumentsDatabaseWorkspace,
+} from './components/DocumentsDatabaseWorkspace';
+import {
+  applyPipelineEvent,
+  createInitialPipelineState,
+  LivePipelineFlowchart,
+  type LivePipelineState,
+} from './components/LivePipelineFlowchart';
+import { MathAndSkillsView } from './components/MathAndSkillsView';
+import {
+  OriginalDocumentModal,
+  type OriginalPreviewRequest,
+} from './components/OriginalDocumentModal';
+import { TemplatesLibraryView } from './components/TemplatesLibraryView';
+import {
+  buildProductMemoryKeys,
+  evaluateApprovalWorkflow,
+  evaluateSitePurchaseRules,
+  getDepartmentIdFromCategory,
+  normalizeProductKey,
+} from './lib/categoryCatalog';
+import {
+  clearAllDocumentOriginalFiles,
+  deleteDocumentOriginalFile,
+  getDocumentOriginalFile,
+  saveDocumentOriginalFile,
+} from './lib/documentImageStore';
+import { captureCurrentDeviceOrigin } from './lib/deviceInfo';
+import {
+  computeDatabaseKpis,
+  extractSiteLabel,
+  flattenIncomingLineItems,
+} from './lib/documentsDatabaseAnalytics';
+import { auth, googleProvider } from './lib/firebase';
+import {
+  deleteTemplateFromFirestore,
+  fetchUserAudits,
+  fetchUserTemplates,
+  saveDocumentAuditToFirestore,
+  saveTemplateToFirestore,
+} from './lib/firestoreStore';
+import { getTemplateLifecycleStatus, getTemplateSchemaVersion } from './lib/incomingRouter';
+import { fmtMoney, normalizeNip, verifyDocumentMath } from './lib/mathEngine';
+import { PRESET_CONTRACTOR_TEMPLATES } from './lib/presetTemplates';
+import { normalizeSiteText } from './lib/siteMatcher';
+import {
+  approveTemplateVersion,
+  findMatchingContractorTemplate,
+  synthesizeContractorTemplate,
+} from './lib/templateSynthesizer';
+import { DEFAULT_SIGNATURE_POLICY } from './lib/osCapabilityManual';
+import {
+  applyCorrectionToIncomingRecord,
+  buildNextEmployeeSignatureVersion,
+  getDefaultOsWidgetsForRole,
+  rehydrateDocumentForWorkspace,
+  requestAccountingCorrection,
+  resolveUserOsSettings,
+  upsertPhysicalSignatureOnRecord,
+} from './lib/osDesktopEngine';
+import { DEFAULT_WORKSPACE_FUNCTIONS } from './lib/workspaceFunctions';
+import type {
+  AgentAnalysisResult,
+  AgentStreamEvent,
+  AgentTraceStep,
+  BoundingBox,
+  ConstructionSite,
+  ContractorTemplate,
+  CustomMetadataRule,
+  DocumentAuditRecord,
+  DocumentClassificationProfile,
+  EmployeeProfile,
+  EmployeeSignatureReference,
+  ExtractedFinancialDocument,
+  FunctionSignatureHit,
+  IncomingDocumentRecord,
+  OperatorPermissions,
+  OperatorProfile,
+  OsDesktopWidgetConfig,
+  PhysicalSignatureVerification,
+  ProductCategoryMemoryEntry,
+  QdlatyOsJsonPack,
+  SignaturePolicyConfig,
+  SitePurchaseRule,
+  UserOsSettings,
+  VisualCommandBookmark,
+  WorkspaceFunction,
+} from './lib/types';
+
+type ActiveWorkspace = 'upload' | 'database' | 'os';
+type ActiveTab = 'analyzer' | 'templates' | 'sites' | 'employees' | 'math-skills';
+
+const LOCAL_TEMPLATES_KEY = 'fintable_saved_templates_v2';
+const LOCAL_INCOMING_DOCS_KEY = 'fintable_incoming_documents_v1';
+const LOCAL_SITES_KEY = 'fintable_construction_sites_v1';
+const LOCAL_CATEGORY_MEMORY_KEY = 'fintable_category_memory_v1';
+const LOCAL_OPERATOR_KEY = 'fintable_active_operator_v1';
+const LOCAL_VISUAL_BOOKMARKS_KEY = 'fintable_visual_bookmarks_v1';
+const LOCAL_EMPLOYEES_KEY = 'fintable_employees_v1';
+const LOCAL_WORKSPACE_FUNCTIONS_KEY = 'fintable_workspace_functions_v1';
+const LOCAL_QDLATY_OS_SETTINGS_KEY = 'fintable_qdlaty_os_settings_v1';
+const LOCAL_QDLATY_SIGNATURE_POLICY_KEY = 'fintable_qdlaty_signature_policy_v1';
+const DELETED_PRESETS_KEY = 'fintable_deleted_preset_templates_v1';
+
+const DEFAULT_OPERATORS: OperatorProfile[] = [
+  { id: 'op_boss', name: 'Szef (Właściciel)', role: 'SZEF' },
+  { id: 'op_office', name: 'Monika (Biuro / Księgowość)', role: 'BIURO' },
+  { id: 'op_procurement', name: 'Dział Zaopatrzenia', role: 'ZAOPATRZENIE' },
+];
+
+const DEFAULT_EMPLOYEES: EmployeeProfile[] = DEFAULT_OPERATORS.map((op) => ({
+  id: op.id,
+  name: op.name,
+  role: op.role,
+  signatureReferences: [],
+  createdAtIso: '2026-01-01T00:00:00.000Z',
+}));
+
+function loadDeletedPresetIds(): Set<string> {
+  try {
+    const raw = localStorage.getItem(DELETED_PRESETS_KEY);
+    if (!raw) return new Set();
+    const parsed = JSON.parse(raw) as string[];
+    return new Set(Array.isArray(parsed) ? parsed : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function mergeWithPresets(existing: ContractorTemplate[]): ContractorTemplate[] {
+  const deleted = loadDeletedPresetIds();
+  const presetById = new Map(PRESET_CONTRACTOR_TEMPLATES.map((p) => [p.id, p]));
+  const merged = existing.map((tpl) => {
+    const preset = presetById.get(tpl.id);
+    if (!preset) return tpl;
+    const needsBlueprint = Boolean(preset.extractionRules.layoutBlueprint && !tpl.extractionRules.layoutBlueprint);
+    const needsClassification = Boolean(
+      preset.extractionRules.classificationProfile && !tpl.extractionRules.classificationProfile
+    );
+    const needsDocTypeUpgrade = tpl.documentType === 'INNY' && preset.documentType !== 'INNY';
+    const needsVirtualColsUpgrade =
+      preset.columns.some((c) => c.columnSource === 'VIRTUAL') &&
+      !tpl.columns.some((c) => c.columnSource === 'VIRTUAL');
+    const needsAuditSkillsUpgrade = Boolean(
+      preset.mathProfile?.auditSkillIds?.length && !tpl.mathProfile?.auditSkillIds?.length
+    );
+    if (
+      needsBlueprint ||
+      needsClassification ||
+      needsDocTypeUpgrade ||
+      needsVirtualColsUpgrade ||
+      needsAuditSkillsUpgrade
+    ) {
+      return {
+        ...tpl,
+        documentType: needsDocTypeUpgrade ? preset.documentType : tpl.documentType,
+        templateName: needsDocTypeUpgrade ? preset.templateName : tpl.templateName,
+        ...(needsVirtualColsUpgrade ? { columns: preset.columns } : {}),
+        ...(needsAuditSkillsUpgrade && tpl.mathProfile && preset.mathProfile
+          ? {
+              mathProfile: {
+                ...tpl.mathProfile,
+                auditSkillIds: preset.mathProfile.auditSkillIds,
+                usesCustomFallbackFormula: preset.mathProfile.usesCustomFallbackFormula ?? false,
+              },
+            }
+          : {}),
+        extractionRules: {
+          ...tpl.extractionRules,
+          ...(needsBlueprint ? { layoutBlueprint: preset.extractionRules.layoutBlueprint } : {}),
+          ...(needsClassification
+            ? { classificationProfile: preset.extractionRules.classificationProfile }
+            : {}),
+        },
+      };
+    }
+    return tpl;
+  });
+  const byId = new Map(merged.map((t) => [t.id, t]));
+  for (const preset of PRESET_CONTRACTOR_TEMPLATES) {
+    if (!byId.has(preset.id) && !deleted.has(preset.id)) {
+      merged.push(preset);
+    }
+  }
+  return merged;
+}
+
+function loadLocalTemplates(): ContractorTemplate[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_TEMPLATES_KEY);
+    if (!raw) return mergeWithPresets([]);
+    const parsed = JSON.parse(raw) as ContractorTemplate[];
+    return mergeWithPresets(Array.isArray(parsed) ? parsed : []);
+  } catch {
+    return mergeWithPresets([]);
+  }
+}
+
+function fileToBase64(file: File): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result ?? ''));
+    reader.onerror = () => reject(new Error('Nie udało się odczytać pliku.'));
+    reader.readAsDataURL(file);
+  });
+}
+
+function loadLocalSites(): ConstructionSite[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_SITES_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as ConstructionSite[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadLocalIncomingDocuments(): IncomingDocumentRecord[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_INCOMING_DOCS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as IncomingDocumentRecord[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadLocalCategoryMemory(): ProductCategoryMemoryEntry[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_CATEGORY_MEMORY_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as ProductCategoryMemoryEntry[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadLocalOperator(): OperatorProfile {
+  try {
+    const raw = localStorage.getItem(LOCAL_OPERATOR_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as OperatorProfile;
+      if (parsed && parsed.name && parsed.role) return parsed;
+    }
+  } catch {
+    // fallback below
+  }
+  return DEFAULT_OPERATORS[0];
+}
+
+function loadLocalVisualBookmarks(): VisualCommandBookmark[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_VISUAL_BOOKMARKS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as VisualCommandBookmark[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+function loadLocalEmployees(): EmployeeProfile[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_EMPLOYEES_KEY);
+    if (!raw) return DEFAULT_EMPLOYEES;
+    const parsed = JSON.parse(raw) as EmployeeProfile[];
+    if (Array.isArray(parsed) && parsed.length > 0) {
+      return parsed.map((emp) => ({
+        ...emp,
+        signatureReferences: Array.isArray(emp.signatureReferences) ? emp.signatureReferences : [],
+      }));
+    }
+    return DEFAULT_EMPLOYEES;
+  } catch {
+    return DEFAULT_EMPLOYEES;
+  }
+}
+
+function loadLocalWorkspaceFunctions(): WorkspaceFunction[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_WORKSPACE_FUNCTIONS_KEY);
+    if (!raw) return DEFAULT_WORKSPACE_FUNCTIONS;
+    const parsed = JSON.parse(raw) as WorkspaceFunction[];
+    if (!Array.isArray(parsed)) return DEFAULT_WORKSPACE_FUNCTIONS;
+    const byId = new Map(parsed.map((f) => [f.id, f]));
+    for (const def of DEFAULT_WORKSPACE_FUNCTIONS) {
+      if (!byId.has(def.id)) {
+        byId.set(def.id, def);
+      }
+    }
+    return Array.from(byId.values());
+  } catch {
+    return DEFAULT_WORKSPACE_FUNCTIONS;
+  }
+}
+
+function loadLocalOsSettings(): Record<string, UserOsSettings> {
+  try {
+    const raw = localStorage.getItem(LOCAL_QDLATY_OS_SETTINGS_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, UserOsSettings>;
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function loadLocalSignaturePolicy(): SignaturePolicyConfig {
+  try {
+    const raw = localStorage.getItem(LOCAL_QDLATY_SIGNATURE_POLICY_KEY);
+    if (!raw) return DEFAULT_SIGNATURE_POLICY;
+    const parsed = JSON.parse(raw) as Partial<SignaturePolicyConfig>;
+    return {
+      autoApproveThreshold:
+        typeof parsed.autoApproveThreshold === 'number'
+          ? parsed.autoApproveThreshold
+          : DEFAULT_SIGNATURE_POLICY.autoApproveThreshold,
+      reviewMinThreshold:
+        typeof parsed.reviewMinThreshold === 'number'
+          ? parsed.reviewMinThreshold
+          : DEFAULT_SIGNATURE_POLICY.reviewMinThreshold,
+      autoAddApprovedAsNewVersion:
+        typeof parsed.autoAddApprovedAsNewVersion === 'boolean'
+          ? parsed.autoAddApprovedAsNewVersion
+          : DEFAULT_SIGNATURE_POLICY.autoAddApprovedAsNewVersion,
+    };
+  } catch {
+    return DEFAULT_SIGNATURE_POLICY;
+  }
+}
+
+function FinTableWorkspace() {
+  const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspace>('upload');
+  const [activeTab, setActiveTab] = useState<ActiveTab>('analyzer');
+  const [activeDatabaseTab, setActiveDatabaseTab] = useState<DatabaseSubTab>('incoming');
+  const [openedFromWorkspace, setOpenedFromWorkspace] = useState<ActiveWorkspace | null>(null);
+  const [hasPendingDocumentEdits, setHasPendingDocumentEdits] = useState(false);
+  const [user, setUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+
+  const globalUploadRef = useRef<HTMLInputElement>(null);
+
+  // Saved Contractor Templates, Incoming Document Records (Module 2), Construction Sites, Employees, Category Memory, Visual Bookmarks & Audits
+  const [templates, setTemplates] = useState<ContractorTemplate[]>(loadLocalTemplates);
+  const [incomingDocuments, setIncomingDocuments] = useState<IncomingDocumentRecord[]>(
+    loadLocalIncomingDocuments
+  );
+  const [constructionSites, setConstructionSites] = useState<ConstructionSite[]>(loadLocalSites);
+  const [employees, setEmployees] = useState<EmployeeProfile[]>(loadLocalEmployees);
+  const [productCategoryMemory, setProductCategoryMemory] = useState<ProductCategoryMemoryEntry[]>(
+    loadLocalCategoryMemory
+  );
+  const [visualBookmarks, setVisualBookmarks] = useState<VisualCommandBookmark[]>(
+    loadLocalVisualBookmarks
+  );
+  const [workspaceFunctions, setWorkspaceFunctions] = useState<WorkspaceFunction[]>(
+    loadLocalWorkspaceFunctions
+  );
+  const [userOsSettingsMap, setUserOsSettingsMap] =
+    useState<Record<string, UserOsSettings>>(loadLocalOsSettings);
+  const [signaturePolicy, setSignaturePolicy] =
+    useState<SignaturePolicyConfig>(loadLocalSignaturePolicy);
+  const [activeOperator, setActiveOperator] = useState<OperatorProfile>(loadLocalOperator);
+  const [originalPreviewRequest, setOriginalPreviewRequest] =
+    useState<OriginalPreviewRequest | null>(null);
+  const [isClassifyingUncategorized, setIsClassifyingUncategorized] = useState(false);
+  const [audits, setAudits] = useState<DocumentAuditRecord[]>([]);
+
+  // Uploaded file state
+  const [uploadedPreviewUrl, setUploadedPreviewUrl] = useState<string | null>(null);
+  const [uploadedFileName, setUploadedFileName] = useState<string | null>(null);
+  const [uploadedMimeType, setUploadedMimeType] = useState<string | null>(null);
+  const [uploadedFileData, setUploadedFileData] = useState<{
+    base64: string;
+    mimeType: string;
+  } | null>(null);
+
+  const [documentState, setDocumentState] = useState<ExtractedFinancialDocument | null>(null);
+  const [strategy, setStrategy] = useState<'economical' | 'precise'>('economical');
+
+  // Agent execution state
+  const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [agentError, setAgentError] = useState<string | null>(null);
+  const [agentTrace, setAgentTrace] = useState<AgentTraceStep[]>([]);
+  const [pipelineState, setPipelineState] = useState<LivePipelineState | null>(null);
+  const [activeIncomingDocId, setActiveIncomingDocId] = useState<string | null>(null);
+  const [modelStrategyUsed, setModelStrategyUsed] = useState<string>(
+    'gemini-3.5-flash-lite + gemini-4-hydrogen'
+  );
+  const [totalDurationMs, setTotalDurationMs] = useState<number>(0);
+
+  // Save feedback state
+  const [isSavingTemplate, setIsSavingTemplate] = useState(false);
+  const [isSavingAudit, setIsSavingAudit] = useState(false);
+  const [confirmQuickClear, setConfirmQuickClear] = useState(false);
+  const [actionBanner, setActionBanner] = useState<string | null>(null);
+  const [selectedLineNo, setSelectedLineNo] = useState<number | null>(null);
+  const [replaySignal, setReplaySignal] = useState(0);
+  const [activeFiszka, setActiveFiszka] = useState<FiszkaId>('items');
+  const [isPanelExpanded, setIsPanelExpanded] = useState(false);
+  const [magnifierHighlight, setMagnifierHighlight] = useState<{
+    bbox: BoundingBox;
+    label: string;
+    found: boolean;
+  } | null>(null);
+
+  // Clean up object URLs on unmount/change
+  useEffect(() => {
+    return () => {
+      if (uploadedPreviewUrl && uploadedPreviewUrl.startsWith('blob:')) {
+        URL.revokeObjectURL(uploadedPreviewUrl);
+      }
+    };
+  }, [uploadedPreviewUrl]);
+
+  // Subscribe to Firebase Auth and load Firestore data when signed in
+  useEffect(() => {
+    const unsub = onAuthStateChanged(auth, async (nextUser) => {
+      setUser(nextUser);
+      setAuthReady(true);
+      if (nextUser) {
+        try {
+          const [cloudTemplates, cloudAudits] = await Promise.all([
+            fetchUserTemplates(nextUser.uid),
+            fetchUserAudits(nextUser.uid),
+          ]);
+          setTemplates(mergeWithPresets(cloudTemplates));
+          setAudits(cloudAudits);
+        } catch (err) {
+          console.error('Firestore load error:', err);
+        }
+      } else {
+        setTemplates(loadLocalTemplates());
+        setAudits([]);
+      }
+    });
+    return unsub;
+  }, []);
+
+  // Persist local templates when not signed in
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOCAL_INCOMING_DOCS_KEY, JSON.stringify(incomingDocuments.slice(0, 100)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [incomingDocuments]);
+
+  useEffect(() => {
+    if (!user) {
+      try {
+        localStorage.setItem(LOCAL_TEMPLATES_KEY, JSON.stringify(templates));
+      } catch {
+        // Ignore storage quota errors
+      }
+    }
+  }, [templates, user]);
+
+  // Persist construction sites dictionary locally
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOCAL_SITES_KEY, JSON.stringify(constructionSites));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [constructionSites]);
+
+  // Persist product category dictionary (Layer 1 O(1) memory) locally
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        LOCAL_CATEGORY_MEMORY_KEY,
+        JSON.stringify(productCategoryMemory.slice(0, 600))
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [productCategoryMemory]);
+
+  // Persist active operator profile locally
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOCAL_OPERATOR_KEY, JSON.stringify(activeOperator));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [activeOperator]);
+
+  // Persist user's Lupa AI visual command bookmarks locally
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOCAL_VISUAL_BOOKMARKS_KEY, JSON.stringify(visualBookmarks.slice(0, 100)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [visualBookmarks]);
+
+  // Persist employees & their SVG vector signatures locally
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOCAL_EMPLOYEES_KEY, JSON.stringify(employees.slice(0, 200)));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [employees]);
+
+  // Persist user's Command OS functions & per-user pinned widget preferences locally
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        LOCAL_WORKSPACE_FUNCTIONS_KEY,
+        JSON.stringify(workspaceFunctions.slice(0, 120))
+      );
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [workspaceFunctions]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOCAL_QDLATY_OS_SETTINGS_KEY, JSON.stringify(userOsSettingsMap));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [userOsSettingsMap]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOCAL_QDLATY_SIGNATURE_POLICY_KEY, JSON.stringify(signaturePolicy));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [signaturePolicy]);
+
+  const handleSaveVisualBookmark = useCallback(
+    (bookmark: VisualCommandBookmark, alsoAddTemplateRule?: CustomMetadataRule) => {
+      const normName = bookmark.name.trim().toLowerCase();
+      setVisualBookmarks((prev) => [
+        bookmark,
+        ...prev.filter((b) => {
+          if (b.id === bookmark.id) return false;
+          // Prevent duplicates for the same bookmark name on the same template/scope
+          const sameName = b.name.trim().toLowerCase() === normName;
+          const sameScope = b.scope === bookmark.scope;
+          const sameTemplate = (b.templateId || '') === (bookmark.templateId || '');
+          const sameDocType = (b.documentType || '') === (bookmark.documentType || '');
+          return !(sameName && sameScope && sameTemplate && sameDocType);
+        }),
+      ]);
+      if (alsoAddTemplateRule) {
+        const normNip = bookmark.contractorNip ? normalizeNip(bookmark.contractorNip) : '';
+        setTemplates((prev) =>
+          prev.map((tpl) => {
+            // Strict templateId match first so WZ rules never leak onto KSeF FV templates of the same supplier
+            const matchesTpl = bookmark.templateId
+              ? tpl.id === bookmark.templateId
+              : Boolean(
+                  normNip &&
+                    normalizeNip(tpl.contractorNip) === normNip &&
+                    (!bookmark.documentType || tpl.documentType === bookmark.documentType)
+                );
+            if (!matchesTpl) return tpl;
+            const existingRules = tpl.extractionRules.customMetadataRules ?? [];
+            const nextRules = [
+              ...existingRules.filter((r) => r.fieldKey !== alsoAddTemplateRule.fieldKey),
+              alsoAddTemplateRule,
+            ];
+            return {
+              ...tpl,
+              extractionRules: {
+                ...tpl.extractionRules,
+                customMetadataRules: nextRules,
+              },
+              updatedAt: new Date().toISOString(),
+            };
+          })
+        );
+      }
+    },
+    []
+  );
+
+  const handleUpdateVisualBookmarkRegions = useCallback(
+    (bookmarkId: string, regions: { label: string; bbox: BoundingBox }[]) => {
+      setVisualBookmarks((prev) =>
+        prev.map((bm) =>
+          bm.id === bookmarkId
+            ? {
+                ...bm,
+                defaultRegions: regions,
+                updatedAtIso: new Date().toISOString(),
+              }
+            : bm
+        )
+      );
+    },
+    []
+  );
+
+  const handleDeleteVisualBookmark = useCallback((bookmarkId: string) => {
+    setVisualBookmarks((prev) => prev.filter((bm) => bm.id !== bookmarkId));
+  }, []);
+
+  const handleAddEmployee = useCallback(
+    (empData: Omit<EmployeeProfile, 'id' | 'signatureReferences' | 'createdAtIso'>): EmployeeProfile => {
+      const created: EmployeeProfile = {
+        ...empData,
+        id: `emp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        signatureReferences: [],
+        createdAtIso: new Date().toISOString(),
+      };
+      setEmployees((prev) => [...prev, created]);
+      return created;
+    },
+    []
+  );
+
+  const handleUpdateEmployee = useCallback(
+    (
+      employeeId: string,
+      patch: Partial<
+        Pick<EmployeeProfile, 'name' | 'role' | 'phone' | 'email' | 'deviceLabel' | 'deviceId'>
+      >
+    ) => {
+      setEmployees((prev) =>
+        prev.map((emp) => (emp.id === employeeId ? { ...emp, ...patch } : emp))
+      );
+    },
+    []
+  );
+
+  const handleDeleteEmployee = useCallback((employeeId: string) => {
+    setEmployees((prev) => prev.filter((emp) => emp.id !== employeeId));
+  }, []);
+
+  const handleAddSignatureToEmployee = useCallback(
+    (employeeId: string, ref: EmployeeSignatureReference) => {
+      setEmployees((prev) =>
+        prev.map((emp) =>
+          emp.id === employeeId
+            ? {
+                ...emp,
+                signatureReferences: [ref, ...emp.signatureReferences],
+              }
+            : emp
+        )
+      );
+    },
+    []
+  );
+
+  const handleDeleteSignatureFromEmployee = useCallback(
+    (employeeId: string, signatureId: string) => {
+      setEmployees((prev) =>
+        prev.map((emp) =>
+          emp.id === employeeId
+            ? {
+                ...emp,
+                signatureReferences: emp.signatureReferences.filter((s) => s.id !== signatureId),
+              }
+            : emp
+        )
+      );
+    },
+    []
+  );
+
+  const handleVerifyPhysicalSignature = useCallback(
+    (documentId: string, verification: PhysicalSignatureVerification) => {
+      setIncomingDocuments((prev) =>
+        prev.map((rec) =>
+          rec.meta.documentId === documentId
+            ? upsertPhysicalSignatureOnRecord(rec, verification)
+            : rec
+        )
+      );
+      const statusLabel =
+        verification.status === 'OCZEKUJE_NA_ZATWIERDZENIE'
+          ? 'wysłano do kolejki Tak/Nie'
+          : verification.status === 'ODRZUCONO_PODPIS'
+            ? 'odrzucono podpis'
+            : 'zapisano w JSON';
+      setActionBanner(
+        `Podpis fizyczny (${verification.pracownikNazwa ?? 'Nieznany'}, score ${verification.score.toFixed(2)}): ${statusLabel}.`
+      );
+      setTimeout(() => setActionBanner(null), 4500);
+    },
+    []
+  );
+
+  // Active operator's QDŁATY OS desktop layout & granular permissions (persisted per user)
+  const activeUserOsSettings = useMemo(
+    () => resolveUserOsSettings(activeOperator, userOsSettingsMap),
+    [activeOperator, userOsSettingsMap]
+  );
+  const activePermissions = activeUserOsSettings.permissions;
+
+  const handleUpdateActiveWidgets = useCallback(
+    (nextWidgets: OsDesktopWidgetConfig[]) => {
+      setUserOsSettingsMap((prev) => {
+        const current = resolveUserOsSettings(activeOperator, prev);
+        return {
+          ...prev,
+          [activeOperator.id]: {
+            ...current,
+            widgets: nextWidgets,
+            updatedAtIso: new Date().toISOString(),
+          },
+        };
+      });
+    },
+    [activeOperator]
+  );
+
+  const handleResetActiveWidgets = useCallback(() => {
+    setUserOsSettingsMap((prev) => {
+      const current = resolveUserOsSettings(activeOperator, prev);
+      return {
+        ...prev,
+        [activeOperator.id]: {
+          ...current,
+          widgets: getDefaultOsWidgetsForRole(activeOperator.role),
+          updatedAtIso: new Date().toISOString(),
+        },
+      };
+    });
+    setActionBanner(`Przywrócono domyślny pulpit QDŁATY OS dla: ${activeOperator.name}.`);
+    setTimeout(() => setActionBanner(null), 4000);
+  }, [activeOperator]);
+
+  const handleUpdateOperatorPermissions = useCallback(
+    (operatorId: string, nextPermissions: OperatorPermissions) => {
+      if (!activePermissions.canManagePermissions) return;
+      const targetOp =
+        employees.find((e) => e.id === operatorId) ??
+        DEFAULT_OPERATORS.find((o) => o.id === operatorId) ??
+        activeOperator;
+      setUserOsSettingsMap((prev) => {
+        const current = resolveUserOsSettings(targetOp, prev);
+        return {
+          ...prev,
+          [operatorId]: {
+            ...current,
+            permissions: nextPermissions,
+            updatedAtIso: new Date().toISOString(),
+          },
+        };
+      });
+      setActionBanner(`Zapisano uprawnienia użytkownika ${targetOp.name}.`);
+      setTimeout(() => setActionBanner(null), 3500);
+    },
+    [activePermissions.canManagePermissions, employees, activeOperator]
+  );
+
+  const handleSaveWorkspaceFunction = useCallback((fn: WorkspaceFunction) => {
+    setWorkspaceFunctions((prev) =>
+      prev.some((f) => f.id === fn.id) ? prev.map((f) => (f.id === fn.id ? fn : f)) : [fn, ...prev]
+    );
+    setActionBanner(`Zapisano widok „${fn.name}” w QDŁATY OS.`);
+    setTimeout(() => setActionBanner(null), 4000);
+  }, []);
+
+  const handleDeleteWorkspaceFunction = useCallback((fnId: string) => {
+    setWorkspaceFunctions((prev) => prev.filter((f) => f.id !== fnId));
+    setActionBanner('Usunięto zakładkę z QDŁATY OS.');
+    setTimeout(() => setActionBanner(null), 3000);
+  }, []);
+
+  const handleApproveSignatureDecision = useCallback(
+    (hit: FunctionSignatureHit, assignedEmployeeId: string, alsoSaveAsNewVersion: boolean) => {
+      if (!activePermissions.canApproveSignatures) {
+        setAgentError('Twoje konto nie ma uprawnień do zatwierdzania podpisów fizycznych.');
+        return;
+      }
+      const emp = employees.find((e) => e.id === assignedEmployeeId);
+      if (!emp) return;
+
+      const prevVer = hit.verification;
+      const now = new Date().toISOString();
+      let savedVersionRef: EmployeeSignatureReference | null = null;
+      if (
+        alsoSaveAsNewVersion &&
+        prevVer.candidateSvgPath &&
+        prevVer.candidatePoints &&
+        prevVer.candidatePoints.length >= 16
+      ) {
+        savedVersionRef = buildNextEmployeeSignatureVersion({
+          employee: emp,
+          svgPath: prevVer.candidateSvgPath,
+          width: prevVer.candidateWidth ?? 220,
+          height: prevVer.candidateHeight ?? 90,
+          points: prevVer.candidatePoints,
+          documentNumber: hit.documentNumber,
+          approvedByName: activeOperator.name,
+          matchedFromScore: prevVer.score,
+        });
+        setEmployees((prev) =>
+          prev.map((e) =>
+            e.id === emp.id
+              ? {
+                  ...e,
+                  signatureReferences: [...e.signatureReferences, savedVersionRef!],
+                }
+              : e
+          )
+        );
+      }
+
+      const nextVerification: PhysicalSignatureVerification = {
+        ...prevVer,
+        status: 'DOPASOWANO_DO_PRACOWNIKA',
+        pracownikId: emp.id,
+        pracownikNazwa: emp.name,
+        ...(emp.phone ? { pracownikTelefon: emp.phone } : {}),
+        wzorzecId: savedVersionRef?.id ?? prevVer.wzorzecId ?? emp.signatureReferences[0]?.id,
+        wzorzecWersja:
+          savedVersionRef?.versionNumber ??
+          prevVer.wzorzecWersja ??
+          emp.signatureReferences[0]?.versionNumber ??
+          1,
+        wzorzecEtykieta:
+          savedVersionRef?.label ?? prevVer.wzorzecEtykieta ?? emp.signatureReferences[0]?.label,
+        zweryfikowanoIso: now,
+        zatwierdzilNazwa: activeOperator.name,
+        zatwierdzilRola: activeOperator.role,
+        zatwierdzonoIso: now,
+      };
+
+      setIncomingDocuments((prev) =>
+        prev.map((rec) =>
+          rec.meta.documentId === hit.documentId
+            ? upsertPhysicalSignatureOnRecord(rec, nextVerification)
+            : rec
+        )
+      );
+
+      setActionBanner(
+        savedVersionRef
+          ? `Zatwierdzono podpis ${emp.name} na ${hit.documentNumber} i dopisano wzorzec ${savedVersionRef.label} (oryginał v1 zachowany).`
+          : `Zatwierdzono fizyczny podpis ${emp.name} na dokumencie ${hit.documentNumber}.`
+      );
+      setTimeout(() => setActionBanner(null), 5000);
+    },
+    [activePermissions.canApproveSignatures, activeOperator, employees]
+  );
+
+  const handleRejectSignatureDecision = useCallback(
+    (hit: FunctionSignatureHit) => {
+      if (!activePermissions.canApproveSignatures) {
+        setAgentError('Twoje konto nie ma uprawnień do odrzucania podpisów fizycznych.');
+        return;
+      }
+      const now = new Date().toISOString();
+      const rejected: PhysicalSignatureVerification = {
+        ...hit.verification,
+        status: 'ODRZUCONO_PODPIS',
+        zweryfikowanoIso: now,
+        zatwierdzilNazwa: activeOperator.name,
+        zatwierdzilRola: activeOperator.role,
+        zatwierdzonoIso: now,
+      };
+      setIncomingDocuments((prev) =>
+        prev.map((rec) =>
+          rec.meta.documentId === hit.documentId
+            ? upsertPhysicalSignatureOnRecord(rec, rejected)
+            : rec
+        )
+      );
+      setActionBanner(`Odrzucono dopasowanie podpisu na dokumencie ${hit.documentNumber}.`);
+      setTimeout(() => setActionBanner(null), 4000);
+    },
+    [activePermissions.canApproveSignatures, activeOperator]
+  );
+
+  const handleImportJsonPack = useCallback(
+    (pack: QdlatyOsJsonPack) => {
+      if (pack.functions && pack.functions.length > 0) {
+        setWorkspaceFunctions((prev) => {
+          const byId = new Map(prev.map((f) => [f.id, f]));
+          for (const fn of pack.functions!) {
+            byId.set(fn.id, fn);
+          }
+          return Array.from(byId.values());
+        });
+      }
+      if (pack.visualBookmarks && pack.visualBookmarks.length > 0) {
+        setVisualBookmarks((prev) => {
+          const byId = new Map(prev.map((b) => [b.id, b]));
+          for (const bm of pack.visualBookmarks!) {
+            byId.set(bm.id, bm);
+          }
+          return Array.from(byId.values());
+        });
+      }
+      if (pack.desktopWidgets && pack.desktopWidgets.length > 0) {
+        handleUpdateActiveWidgets(pack.desktopWidgets);
+      }
+      if (pack.signaturePolicy) {
+        setSignaturePolicy(pack.signaturePolicy);
+      }
+      setActionBanner(`Wgrano paczkę QDŁATY OS „${pack.packName}” (${pack.functions?.length ?? 0} zakładek).`);
+      setTimeout(() => setActionBanner(null), 5000);
+    },
+    [handleUpdateActiveWidgets]
+  );
+
+  /**
+   * Reopens ANY saved document (from QDŁATY OS, Baza dokumentów, Spływające Dokumenty, or OriginalDocumentModal)
+   * back into the full split-view Kartka dokumentu + colorful Fiszki workspace.
+   */
+  const handleOpenDocumentInWorkspace = useCallback(
+    async (documentId: string, lineNo?: number | null) => {
+      const rec = incomingDocuments.find((r) => r.meta.documentId === documentId);
+      if (!rec) return;
+
+      const matchedTpl =
+        templates.find((t) => t.id === rec.meta.templateId) ??
+        findMatchingContractorTemplate(
+          templates,
+          rec.dostawca.nip,
+          rec.dokument.typ,
+          rec.dostawca.nazwa
+        );
+
+      const { document: rehydratedDoc } = rehydrateDocumentForWorkspace(
+        rec,
+        matchedTpl,
+        constructionSites
+      );
+
+      setOpenedFromWorkspace(activeWorkspace === 'upload' ? null : activeWorkspace);
+      setActiveIncomingDocId(rec.meta.documentId);
+      setDocumentState(rehydratedDoc);
+      setSelectedLineNo(lineNo ?? null);
+      setMagnifierHighlight(null);
+      setHasPendingDocumentEdits(false);
+      setActiveFiszka('items');
+      setAgentError(null);
+      setActiveWorkspace('upload');
+      setActiveTab('analyzer');
+
+      // Hydrate original scan/PDF from IndexedDB so Kartka dokumentu displays immediately on the left
+      const storedFile = await getDocumentOriginalFile(rec.meta.documentId);
+      if (storedFile && storedFile.dataUrl) {
+        setUploadedFileName(storedFile.fileName || rec.meta.originalFileName || rec.dokument.numer);
+        setUploadedMimeType(storedFile.mimeType || rec.meta.originalMimeType || 'image/png');
+        setUploadedPreviewUrl(storedFile.dataUrl);
+        setUploadedFileData({
+          base64: storedFile.dataUrl,
+          mimeType: storedFile.mimeType || rec.meta.originalMimeType || 'image/png',
+        });
+      } else {
+        setUploadedFileName(rec.meta.originalFileName || rec.dokument.numer);
+        setUploadedMimeType(rec.meta.originalMimeType || null);
+        setUploadedPreviewUrl(null);
+        setUploadedFileData(null);
+      }
+
+      setActionBanner(
+        `Otwarto dokument ${rec.dokument.numer} w widoku kartki i fiszek (${rehydratedDoc.lineItems.length} poz.).`
+      );
+      setTimeout(() => setActionBanner(null), 4000);
+    },
+    [incomingDocuments, templates, constructionSites, activeWorkspace]
+  );
+
+  const handleSendDocumentToAccounting = useCallback(
+    (documentId: string, reason: string) => {
+      if (!activePermissions.canSendToAccountingReview) return;
+      setIncomingDocuments((prev) =>
+        prev.map((rec) =>
+          rec.meta.documentId === documentId
+            ? requestAccountingCorrection(rec, activeOperator, reason)
+            : rec
+        )
+      );
+      const docNo =
+        incomingDocuments.find((r) => r.meta.documentId === documentId)?.dokument.numer ??
+        documentId;
+      setActionBanner(
+        `Dokument ${docNo} wysłano do weryfikacji i korekty w Księgowości.`
+      );
+      setTimeout(() => setActionBanner(null), 4500);
+    },
+    [activePermissions.canSendToAccountingReview, activeOperator, incomingDocuments]
+  );
+
+  const handleApproveCorrectionQuick = useCallback(
+    (documentId: string, note?: string) => {
+      if (!activePermissions.canApproveCorrections) {
+        setAgentError('Twoje konto nie ma uprawnień do zatwierdzania korekt księgowych.');
+        return;
+      }
+      const now = new Date().toISOString();
+      setIncomingDocuments((prev) =>
+        prev.map((rec) =>
+          rec.meta.documentId === documentId
+            ? {
+                ...rec,
+                obiegKorekty: {
+                  ...(rec.obiegKorekty ?? {}),
+                  status: 'ZATWIERDZONY_PO_KOREKCIE',
+                  approvedByName: activeOperator.name,
+                  approvedByRole: activeOperator.role,
+                  approvedAtIso: now,
+                  correctionNote: note?.trim() || 'Zatwierdzono korektę księgową.',
+                  history: [
+                    ...(rec.obiegKorekty?.history ?? []),
+                    {
+                      atIso: now,
+                      actorName: activeOperator.name,
+                      actorRole: activeOperator.role,
+                      action: 'ZATWIERDZONO_KOREKTE',
+                      note: note?.trim() || 'Zatwierdzono korektę księgową.',
+                      previousGross: rec.podsumowanie.razemBrutto,
+                      newGross: rec.podsumowanie.razemBrutto,
+                    },
+                  ],
+                },
+              }
+            : rec
+        )
+      );
+      setActionBanner(`Księgowość (${activeOperator.name}) zatwierdziła dokument w obiegu korekt.`);
+      setTimeout(() => setActionBanner(null), 4500);
+    },
+    [activePermissions.canApproveCorrections, activeOperator]
+  );
+
+  // Dynamic list of selectable operators: employees registry + site managers from Budowy i Aliasy + signed-in Google user
+  const availableOperators = useMemo<OperatorProfile[]>(() => {
+    const list: OperatorProfile[] = employees.map((emp) => ({
+      id: emp.id,
+      name: emp.name,
+      role: emp.role,
+      ...(emp.email ? { email: emp.email } : {}),
+      ...(emp.phone ? { phone: emp.phone } : {}),
+      ...(emp.deviceLabel ? { deviceLabel: emp.deviceLabel } : {}),
+    }));
+    const seenNames = new Set(list.map((o) => o.name.trim().toLowerCase()));
+    for (const site of constructionSites) {
+      const mgr = site.managerName?.trim();
+      if (mgr && !seenNames.has(mgr.toLowerCase())) {
+        seenNames.add(mgr.toLowerCase());
+        list.push({
+          id: `op_mgr_${site.id}`,
+          name: mgr,
+          role: 'KIEROWNIK',
+          ...(site.managerEmail ? { email: site.managerEmail } : {}),
+        });
+      }
+    }
+    if (user && (user.displayName || user.email)) {
+      const uName = user.displayName || user.email || 'Użytkownik Google';
+      if (!seenNames.has(uName.toLowerCase())) {
+        seenNames.add(uName.toLowerCase());
+        list.push({
+          id: `op_google_${user.uid}`,
+          name: uName,
+          role: 'KIEROWNIK',
+          ...(user.email ? { email: user.email } : {}),
+        });
+      }
+    }
+    if (!seenNames.has(activeOperator.name.trim().toLowerCase())) {
+      list.push(activeOperator);
+    }
+    return list;
+  }, [employees, constructionSites, user, activeOperator]);
+
+  // Aggregate business KPIs for the Baza dokumentów workspace toolbar
+  const databaseKpis = useMemo(
+    () => computeDatabaseKpis(incomingDocuments),
+    [incomingDocuments]
+  );
+
+  // Match existing contractor template strictly by NIP + documentType
+  const matchedExistingTemplate = useMemo(() => {
+    if (!documentState) return null;
+    return findMatchingContractorTemplate(
+      templates,
+      documentState.seller.nip,
+      documentState.documentType,
+      documentState.seller.name
+    );
+  }, [templates, documentState]);
+
+  // Real-time mathematical verification whenever documentState or active contractor template changes
+  const mathReport = useMemo(
+    () => (documentState ? verifyDocumentMath(documentState, matchedExistingTemplate) : null),
+    [documentState, matchedExistingTemplate]
+  );
+
+  // Synthesize contractor JSON pattern from current extracted table & math verification
+  const generatedTemplate = useMemo(
+    () =>
+      documentState
+        ? synthesizeContractorTemplate(documentState, matchedExistingTemplate, mathReport)
+        : null,
+    [documentState, matchedExistingTemplate, mathReport]
+  );
+
+  const focusRegion = useMemo(
+    () =>
+      getFiszkaFocusViewport(
+        activeFiszka,
+        documentState,
+        mathReport,
+        selectedLineNo,
+        magnifierHighlight
+      ),
+    [activeFiszka, documentState, mathReport, selectedLineNo, magnifierHighlight]
+  );
+
+  const handleSelectFiszka = useCallback((nextId: FiszkaId) => {
+    setActiveFiszka(nextId);
+    if (nextId !== 'magnifier') {
+      setMagnifierHighlight(null);
+    }
+    if (nextId === 'parties' || nextId === 'trace' || nextId === 'magnifier') {
+      setSelectedLineNo(null);
+    }
+  }, []);
+
+  const showBanner = useCallback((msg: string) => {
+    setActionBanner(msg);
+    setTimeout(() => setActionBanner(null), 4500);
+  }, []);
+
+  const runAgentOnFile = useCallback(
+    async (filePayload: { base64: string; mimeType: string }, fileNameOverride?: string | null) => {
+      const displayFileName = fileNameOverride ?? uploadedFileName;
+      setIsAnalyzing(true);
+      setAgentError(null);
+      setPipelineState(createInitialPipelineState(displayFileName));
+
+      try {
+        const res = await fetch('/api/agent/analyze-stream', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            imageBase64: filePayload.base64,
+            mimeType: filePayload.mimeType,
+            knownTemplates: templates,
+            constructionSites,
+            strategy,
+            uploadedBy: activeOperator,
+            productCategoryMemory,
+          }),
+        });
+
+        if (!res.ok) {
+          const errText = await res.text();
+          let errMsg = 'Agent AI zwrócił błąd podczas analizy dokumentu.';
+          try {
+            const parsedErr = JSON.parse(errText) as { error?: string };
+            if (parsedErr.error) errMsg = parsedErr.error;
+          } catch {
+            if (errText) errMsg = errText;
+          }
+          throw new Error(errMsg);
+        }
+
+        let streamedResult: AgentAnalysisResult | null = null;
+        const handleStreamLine = (line: string) => {
+          const trimmed = line.trim();
+          if (!trimmed) return;
+          const evt = JSON.parse(trimmed) as AgentStreamEvent;
+          if (evt.type === 'progress') {
+            setPipelineState((prev) =>
+              prev ? applyPipelineEvent(prev, evt) : applyPipelineEvent(createInitialPipelineState(displayFileName), evt)
+            );
+          } else if (evt.type === 'result') {
+            streamedResult = evt.data;
+          } else if (evt.type === 'error') {
+            throw new Error(evt.error || 'Agent AI zwrócił błąd podczas analizy dokumentu.');
+          }
+        };
+
+        if (res.body && typeof res.body.getReader === 'function') {
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = '';
+          while (true) {
+            const { value, done } = await reader.read();
+            if (value) {
+              buffer += decoder.decode(value, { stream: !done });
+              const lines = buffer.split('\n');
+              buffer = lines.pop() ?? '';
+              for (const line of lines) {
+                handleStreamLine(line);
+              }
+            }
+            if (done) {
+              if (buffer.trim()) {
+                handleStreamLine(buffer);
+              }
+              break;
+            }
+          }
+        } else {
+          const fullText = await res.text();
+          for (const line of fullText.split('\n')) {
+            handleStreamLine(line);
+          }
+        }
+
+        if (!streamedResult) {
+          throw new Error('Strumień analizy zakończył się bez wyniku końcowego.');
+        }
+        const data: AgentAnalysisResult = streamedResult;
+
+        setPipelineState((prev) =>
+          prev ? { ...prev, finishedAtMs: Date.now() } : prev
+        );
+        setDocumentState(data.document);
+        setAgentTrace(data.trace);
+        setModelStrategyUsed(data.modelStrategy);
+        setTotalDurationMs(data.totalDurationMs);
+        setSelectedLineNo(null);
+        setMagnifierHighlight(null);
+        setActiveFiszka(data.mathReport.isVerified ? 'items' : 'math');
+
+        if (data.incomingDocumentRecord) {
+          const savedAtIso = new Date().toISOString();
+          const resolvedOriginalFileName =
+            displayFileName || uploadedFileName || data.incomingDocumentRecord.dokument.numer;
+          const deviceOrigin = captureCurrentDeviceOrigin(activeOperator.deviceLabel);
+          const rec: IncomingDocumentRecord = {
+            ...data.incomingDocumentRecord,
+            meta: {
+              ...data.incomingDocumentRecord.meta,
+              originalFileName: resolvedOriginalFileName,
+              originalMimeType: filePayload.mimeType,
+              originalSavedAtIso: savedAtIso,
+              zrodloUrzadzenia: deviceOrigin,
+            },
+          };
+          setActiveIncomingDocId(rec.meta.documentId);
+          setIncomingDocuments((prev) =>
+            [rec, ...prev.filter((r) => r.meta.documentId !== rec.meta.documentId)].slice(0, 100)
+          );
+          // Persist original uploaded scan/PDF into IndexedDB for instant zoomable modal preview
+          void saveDocumentOriginalFile({
+            documentId: rec.meta.documentId,
+            dataUrl: filePayload.base64,
+            mimeType: filePayload.mimeType,
+            fileName: resolvedOriginalFileName,
+            savedAtIso,
+          });
+          // Learn high-confidence line item categories into Layer 1 O(1) memory
+          const learnedEntries: ProductCategoryMemoryEntry[] = [];
+          const nowIso = new Date().toISOString();
+          for (const li of data.document.lineItems) {
+            const cat = li.categoryAssignment;
+            if (!cat || cat.categoryId === '99.02' || cat.confidence < 0.85) continue;
+            const keys = buildProductMemoryKeys({
+              supplierNip: data.document.seller.nip,
+              code: li.codePkwiu,
+              productName: li.productName,
+            });
+            for (const key of keys) {
+              learnedEntries.push({
+                key,
+                supplierNip: normalizeNip(data.document.seller.nip) || undefined,
+                code: li.codePkwiu,
+                normalizedName: normalizeProductKey(li.productName),
+                sampleName: li.productName,
+                categoryId: cat.categoryId,
+                itemType: cat.itemType,
+                usageTag: cat.usageTag,
+                updatedAtIso: nowIso,
+              });
+            }
+          }
+          if (learnedEntries.length > 0) {
+            setProductCategoryMemory((prev) => {
+              const map = new Map(prev.map((e) => [e.key, e]));
+              for (const entry of learnedEntries) {
+                map.set(entry.key, entry);
+              }
+              return Array.from(map.values()).slice(0, 600);
+            });
+          }
+        }
+
+        let autoSavedMessage = '';
+        const newNip = normalizeNip(data.generatedTemplate?.contractorNip ?? '');
+        const hasValidTaxId =
+          newNip.length >= 6 &&
+          !/^(BRAK|BRAKNIP|NONE|NULL)$/i.test(newNip) &&
+          /\d{6,}/.test(newNip);
+        const newContractorName = (data.generatedTemplate?.contractorName ?? '').trim();
+        const looksLikeBogusSeller =
+          !newContractorName ||
+          /^(nieznany sprzedawca|brak|magazyn\b|budowa\b|komentarz\b)/i.test(newContractorName);
+
+        const matchedPrev = data.matchedExistingTemplateId
+          ? templates.find((t) => t.id === data.matchedExistingTemplateId)
+          : null;
+        const wasDraftAndUpdated =
+          Boolean(matchedPrev) &&
+          data.mathReport.isVerified &&
+          getTemplateLifecycleStatus(matchedPrev!) === 'DRAFT';
+
+        const shouldPersistGenerated =
+          data.mathReport.isVerified &&
+          Boolean(data.generatedTemplate) &&
+          hasValidTaxId &&
+          !looksLikeBogusSeller &&
+          (!data.matchedExistingTemplateId || Boolean(data.isNewVersionFromDrift) || wasDraftAndUpdated);
+
+        if (shouldPersistGenerated) {
+          const tplToSave = data.generatedTemplate;
+          const ver = getTemplateSchemaVersion(tplToSave);
+          const status = getTemplateLifecycleStatus(tplToSave);
+          const statusText = status === 'ACTIVE' ? 'ACTIVE' : 'DRAFT (oczekuje na zatwierdzenie)';
+          const isExistingCloud = Boolean(matchedPrev?.source === 'firestore' && !data.isNewVersionFromDrift);
+
+          if (user) {
+            try {
+              const saved = await saveTemplateToFirestore(user.uid, tplToSave, isExistingCloud);
+              setTemplates((prev) =>
+                prev.some((t) => t.id === saved.id)
+                  ? prev.map((t) => (t.id === saved.id ? saved : t))
+                  : [saved, ...prev]
+              );
+              autoSavedMessage = data.isNewVersionFromDrift
+                ? ` Wykryto zmianę kolumn — zapisano nową wersję wzorca v${ver} [${statusText}] w Firestore.`
+                : wasDraftAndUpdated && status === 'ACTIVE'
+                  ? ` Wzorzec ${saved.contractorName} v${ver} automatycznie awansował do ACTIVE (odblokowano szybką ścieżkę Flash).`
+                  : ` Zapisano wzorzec ${saved.contractorName} (${saved.documentType}) v${ver} [${statusText}] w Firestore.`;
+            } catch {
+              const localSaved: ContractorTemplate = { ...tplToSave, source: 'builtin' };
+              setTemplates((prev) =>
+                prev.some((t) => t.id === localSaved.id)
+                  ? prev.map((t) => (t.id === localSaved.id ? localSaved : t))
+                  : [localSaved, ...prev]
+              );
+              autoSavedMessage = ` Zapisano wzorzec ${localSaved.contractorName} (${localSaved.documentType}) v${ver} [${statusText}] lokalnie.`;
+            }
+          } else {
+            const localSaved: ContractorTemplate = { ...tplToSave, source: 'builtin' };
+            setTemplates((prev) =>
+              prev.some((t) => t.id === localSaved.id)
+                ? prev.map((t) => (t.id === localSaved.id ? localSaved : t))
+                : [localSaved, ...prev]
+            );
+            autoSavedMessage = data.isNewVersionFromDrift
+              ? ` Wykryto zmianę kolumn — utworzono nową wersję wzorca v${ver} [${statusText}].`
+              : wasDraftAndUpdated && status === 'ACTIVE'
+                ? ` Wzorzec ${localSaved.contractorName} v${ver} awansował do ACTIVE (odblokowano szybką ścieżkę Flash).`
+                : ` Zapisano wzorzec ${localSaved.contractorName} (${localSaved.documentType}) v${ver} [${statusText}].`;
+          }
+        }
+
+        showBanner(
+          (data.mathReport.isVerified
+            ? data.mathReport.hasRoundingAnnotation
+              ? 'Agent AI wyekstrahował dokument — SPÓJNY_MATEMATYCZNIE (różnice VAT wynikają z zaokrąglenia jednostkowego dostawcy).'
+              : 'Agent AI wyekstrahował dokument i potwierdził pełną zgodność matematyczną.'
+            : 'Agent AI wyekstrahował dokument i wykrył rozbieżności (BŁĄD_DO_WERYFIKACJI) — sprawdź szczegóły.') +
+            autoSavedMessage
+        );
+      } catch (err) {
+        setPipelineState((prev) =>
+          prev ? { ...prev, finishedAtMs: Date.now() } : prev
+        );
+        setAgentError(
+          err instanceof Error ? err.message : 'Nieoczekiwany błąd komunikacji z agentem AI.'
+        );
+      } finally {
+        setIsAnalyzing(false);
+      }
+    },
+    [
+      templates,
+      constructionSites,
+      strategy,
+      showBanner,
+      user,
+      uploadedFileName,
+      activeOperator,
+      productCategoryMemory,
+    ]
+  );
+
+  const handleUploadFile = useCallback(
+    async (file: File) => {
+      setAgentError(null);
+      setActiveWorkspace('upload');
+      setActiveTab('analyzer');
+
+      const resolvedMime =
+        file.type ||
+        (file.name.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'image/png');
+
+      const dataUrl = await fileToBase64(file);
+      const previewUrl =
+        resolvedMime === 'application/pdf' ? URL.createObjectURL(file) : dataUrl;
+
+      setUploadedFileName(file.name);
+      setUploadedMimeType(resolvedMime);
+      setUploadedPreviewUrl(previewUrl);
+      setUploadedFileData({
+        base64: dataUrl,
+        mimeType: resolvedMime,
+      });
+
+      await runAgentOnFile(
+        {
+          base64: dataUrl,
+          mimeType: resolvedMime,
+        },
+        file.name
+      );
+    },
+    [runAgentOnFile]
+  );
+
+  // Support Ctrl+V / Cmd+V screenshot or PDF paste anywhere in the workspace
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (
+        target &&
+        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA')
+      ) {
+        return;
+      }
+      const items = e.clipboardData?.items;
+      if (!items) return;
+      for (const item of Array.from(items)) {
+        if (item.kind === 'file') {
+          const file = item.getAsFile();
+          if (file) {
+            e.preventDefault();
+            const namedFile =
+              file.name && file.name !== 'image.png'
+                ? file
+                : new File([file], `zrzut_ekranu_${Date.now()}.png`, {
+                    type: file.type || 'image/png',
+                  });
+            handleUploadFile(namedFile);
+            return;
+          }
+        }
+      }
+    };
+    window.addEventListener('paste', onPaste);
+    return () => window.removeEventListener('paste', onPaste);
+  }, [handleUploadFile]);
+
+  const handleClearFile = () => {
+    setUploadedFileName(null);
+    setUploadedMimeType(null);
+    setUploadedPreviewUrl(null);
+    setUploadedFileData(null);
+    setDocumentState(null);
+    setAgentTrace([]);
+    setPipelineState(null);
+    setActiveIncomingDocId(null);
+    setAgentError(null);
+    setSelectedLineNo(null);
+    setMagnifierHighlight(null);
+  };
+
+  const handleSaveTemplate = async (templateToSave: ContractorTemplate) => {
+    setIsSavingTemplate(true);
+    setAgentError(null);
+    try {
+      const existingInCloud = templates.some(
+        (t) => t.id === templateToSave.id && t.source === 'firestore'
+      );
+      if (user) {
+        const saved = await saveTemplateToFirestore(user.uid, templateToSave, existingInCloud);
+        setTemplates((prev) => {
+          const idx = prev.findIndex((t) => t.id === saved.id);
+          if (idx >= 0) {
+            return prev.map((t, i) => (i === idx ? saved : t));
+          }
+          return [saved, ...prev];
+        });
+        showBanner(`Zapisano wzorzec JSON dla ${saved.contractorName} w bazie Firestore.`);
+      } else {
+        const localSaved: ContractorTemplate = { ...templateToSave, source: 'builtin' };
+        setTemplates((prev) => {
+          const idx = prev.findIndex((t) => t.id === localSaved.id);
+          if (idx >= 0) {
+            return prev.map((t, i) => (i === idx ? localSaved : t));
+          }
+          return [localSaved, ...prev];
+        });
+        showBanner(
+          `Zapisano wzorzec JSON dla ${localSaved.contractorName} lokalnie. Zaloguj się przez Google, aby zsynchronizować z Firestore.`
+        );
+      }
+    } catch (err) {
+      setAgentError(err instanceof Error ? err.message : 'Nie udało się zapisać wzorca.');
+    } finally {
+      setIsSavingTemplate(false);
+    }
+  };
+
+  const handleApproveTemplate = async (templateToApprove: ContractorTemplate) => {
+    setIsSavingTemplate(true);
+    setAgentError(null);
+    try {
+      const { approved, deprecatedOthers } = approveTemplateVersion(templateToApprove, templates);
+      const updatedMap = new Map<string, ContractorTemplate>([
+        [approved.id, approved],
+        ...deprecatedOthers.map((d): [string, ContractorTemplate] => [d.id, d]),
+      ]);
+
+      if (user) {
+        const persistedApproved = await saveTemplateToFirestore(
+          user.uid,
+          approved,
+          approved.source === 'firestore'
+        );
+        updatedMap.set(persistedApproved.id, persistedApproved);
+        for (const dep of deprecatedOthers) {
+          const persistedDep = await saveTemplateToFirestore(
+            user.uid,
+            dep,
+            dep.source === 'firestore'
+          );
+          updatedMap.set(persistedDep.id, persistedDep);
+        }
+      }
+
+      setTemplates((prev) =>
+        prev.map((t) => updatedMap.get(t.id) ?? t)
+      );
+      showBanner(
+        `Zatwierdzono wzorzec ${approved.contractorName} (${approved.documentType}) v${getTemplateSchemaVersion(approved)} jako ACTIVE — szybka ścieżka Flash jest odblokowana.`
+      );
+    } catch (err) {
+      setAgentError(err instanceof Error ? err.message : 'Nie udało się zatwierdzić wzorca.');
+    } finally {
+      setIsSavingTemplate(false);
+    }
+  };
+
+  const handleAddCustomRuleToTemplate = async (rule: CustomMetadataRule) => {
+    if (!generatedTemplate) return;
+    const prevRules = generatedTemplate.extractionRules.customMetadataRules ?? [];
+    const nextRules = [
+      ...prevRules.filter((r) => r.fieldKey !== rule.fieldKey),
+      rule,
+    ];
+    const updatedTemplate: ContractorTemplate = {
+      ...generatedTemplate,
+      extractionRules: {
+        ...generatedTemplate.extractionRules,
+        customMetadataRules: nextRules,
+      },
+    };
+    await handleSaveTemplate(updatedTemplate);
+    showBanner(
+      `Dopisano pole "${rule.fieldKey}" (${rule.label}) do wzorca ${updatedTemplate.contractorName} — kolejne skany odczyta już szybki flash-lite!`
+    );
+  };
+
+  const handleRemoveCustomRuleFromTemplate = async (fieldKey: string) => {
+    if (!generatedTemplate) return;
+    const prevRules = generatedTemplate.extractionRules.customMetadataRules ?? [];
+    const nextRules = prevRules.filter((r) => r.fieldKey !== fieldKey);
+    const updatedTemplate: ContractorTemplate = {
+      ...generatedTemplate,
+      extractionRules: {
+        ...generatedTemplate.extractionRules,
+        customMetadataRules: nextRules,
+      },
+    };
+    await handleSaveTemplate(updatedTemplate);
+    showBanner(`Usunięto regułę "${fieldKey}" ze wzorca.`);
+  };
+
+  const handleApplyClassification = async (profile: DocumentClassificationProfile) => {
+    if (documentState) {
+      setDocumentState({
+        ...documentState,
+        documentType: profile.documentType,
+        classification: profile,
+      });
+    }
+    if (generatedTemplate) {
+      const updatedTemplate: ContractorTemplate = {
+        ...generatedTemplate,
+        documentType: profile.documentType,
+        extractionRules: {
+          ...generatedTemplate.extractionRules,
+          classificationProfile: profile,
+        },
+      };
+      await handleSaveTemplate(updatedTemplate);
+      showBanner(`Zapisano klasyfikację "${profile.documentSubtype}" we wzorcu kontrahenta.`);
+    }
+  };
+
+  const reevaluateIncomingDocsAgainstSites = useCallback((sitesList: ConstructionSite[]) => {
+    setIncomingDocuments((prev) =>
+      prev.map((rec) => {
+        const siteId =
+          typeof rec.polaDodatkowe?.budowaId === 'string' ? rec.polaDodatkowe.budowaId : undefined;
+        const siteLabel = extractSiteLabel(rec);
+        const matchedSite =
+          sitesList.find(
+            (s) =>
+              (siteId && s.id === siteId) ||
+              (siteLabel !== 'Nieprzypisana budowa' &&
+                s.name.trim().toLowerCase() === siteLabel.trim().toLowerCase())
+          ) ?? null;
+
+        const { rowsWithAlerts, auditSummary } = evaluateSitePurchaseRules(
+          rec.tabelaPozycji,
+          matchedSite
+        );
+
+        let nextApproval = rec.obiegPodpisow;
+        if (
+          matchedSite &&
+          rec.obiegPodpisow &&
+          rec.obiegPodpisow.status !== 'PODPISANY_RECZNIE' &&
+          rec.obiegPodpisow.status !== 'ZAKWESTIONOWANY'
+        ) {
+          nextApproval = evaluateApprovalWorkflow({
+            operator: {
+              id: 'recheck',
+              name: rec.obiegPodpisow.wprowadzil.osoba,
+              role: (rec.obiegPodpisow.wprowadzil.rola as OperatorProfile['role']) || 'BIURO',
+              email: rec.obiegPodpisow.wprowadzil.email,
+            },
+            assignedSite: matchedSite,
+            timestampIso: rec.obiegPodpisow.wprowadzil.czasIso,
+          });
+        }
+
+        return {
+          ...rec,
+          tabelaPozycji: rowsWithAlerts,
+          kontrolaZasadBudowy: auditSummary,
+          ...(nextApproval ? { obiegPodpisow: nextApproval } : {}),
+        };
+      })
+    );
+  }, []);
+
+  const handleAddConstructionSite = (input: {
+    name: string;
+    addressHint?: string;
+    managerName?: string;
+    managerEmail?: string;
+    aliases: string[];
+  }) => {
+    const newSite: ConstructionSite = {
+      id: `site_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: input.name,
+      addressHint: input.addressHint,
+      managerName: input.managerName,
+      managerEmail: input.managerEmail,
+      aliases: Array.from(new Set(input.aliases.map((a) => a.trim()).filter(Boolean))),
+      purchaseRules: [],
+      createdAt: new Date().toISOString(),
+    };
+    const nextSites = [newSite, ...constructionSites];
+    setConstructionSites(nextSites);
+    reevaluateIncomingDocsAgainstSites(nextSites);
+    showBanner(`Dodano budowę „${newSite.name}” do słownika.`);
+  };
+
+  const handleUpdateConstructionSite = (
+    siteId: string,
+    patch: {
+      name?: string;
+      addressHint?: string;
+      managerName?: string;
+      managerEmail?: string;
+      purchaseRules?: SitePurchaseRule[];
+    }
+  ) => {
+    const nextSites = constructionSites.map((s) =>
+      s.id === siteId
+        ? {
+            ...s,
+            ...(patch.name !== undefined ? { name: patch.name } : {}),
+            ...(patch.addressHint !== undefined ? { addressHint: patch.addressHint } : {}),
+            ...(patch.managerName !== undefined ? { managerName: patch.managerName } : {}),
+            ...(patch.managerEmail !== undefined ? { managerEmail: patch.managerEmail } : {}),
+            ...(patch.purchaseRules !== undefined ? { purchaseRules: patch.purchaseRules } : {}),
+          }
+        : s
+    );
+    setConstructionSites(nextSites);
+    reevaluateIncomingDocsAgainstSites(nextSites);
+    showBanner('Zapisano zmiany na budowie i przeliczono reguły zakupowe (0 zł AI).');
+  };
+
+  const handleAddAliasToSite = (siteId: string, aliasText: string) => {
+    const clean = aliasText.trim();
+    if (!clean) return;
+    setConstructionSites((prev) =>
+      prev.map((s) => {
+        if (s.id !== siteId) return s;
+        const normClean = normalizeSiteText(clean);
+        const already =
+          normalizeSiteText(s.name) === normClean ||
+          s.aliases.some((a) => normalizeSiteText(a) === normClean);
+        if (already) return s;
+        return { ...s, aliases: [...s.aliases, clean] };
+      })
+    );
+  };
+
+  const handleRemoveAliasFromSite = (siteId: string, aliasText: string) => {
+    setConstructionSites((prev) =>
+      prev.map((s) =>
+        s.id === siteId
+          ? { ...s, aliases: s.aliases.filter((a) => a !== aliasText) }
+          : s
+      )
+    );
+  };
+
+  const handleDeleteConstructionSite = (siteId: string) => {
+    const nextSites = constructionSites.filter((s) => s.id !== siteId);
+    setConstructionSites(nextSites);
+    reevaluateIncomingDocsAgainstSites(nextSites);
+    showBanner('Usunięto budowę ze słownika.');
+  };
+
+  const handleUpdateDocumentApproval = useCallback(
+    (documentId: string, nextStatus: 'PODPISANY_RECZNIE' | 'ZAKWESTIONOWANY') => {
+      const nowIso = new Date().toISOString();
+      setIncomingDocuments((prev) =>
+        prev.map((rec) => {
+          if (rec.meta.documentId !== documentId) return rec;
+          const base = rec.obiegPodpisow ?? {
+            status: 'OCZEKUJE_NA_PODPIS' as const,
+            wprowadzil: {
+              osoba: activeOperator.name,
+              rola: activeOperator.role,
+              czasIso: rec.meta.processedAtIso,
+            },
+            powodStatusu: '',
+          };
+          return {
+            ...rec,
+            obiegPodpisow: {
+              ...base,
+              status: nextStatus,
+              podpisal: activeOperator.name,
+              podpisanoIso: nowIso,
+              powodStatusu:
+                nextStatus === 'PODPISANY_RECZNIE'
+                  ? `Podpisano ręcznie przez ${activeOperator.name} (${activeOperator.role}).`
+                  : `Zakwestionowano przez ${activeOperator.name} (${activeOperator.role}).`,
+            },
+          };
+        })
+      );
+      showBanner(
+        nextStatus === 'PODPISANY_RECZNIE'
+          ? `Dokument podpisany przez ${activeOperator.name}.`
+          : `Oznaczono dokument jako zakwestionowany.`
+      );
+    },
+    [activeOperator, showBanner]
+  );
+
+  const handleReassignLineCategory = useCallback(
+    (input: {
+      documentId: string;
+      lp: number;
+      productName: string;
+      supplierNip?: string;
+      code?: string;
+      nextCategoryId: string;
+      applyToAllMatching?: boolean;
+    }) => {
+      const targetNorm = normalizeProductKey(input.productName);
+      const nextDeptId = getDepartmentIdFromCategory(input.nextCategoryId);
+      const nowIso = new Date().toISOString();
+
+      setIncomingDocuments((prev) =>
+        prev.map((rec) => {
+          let changed = false;
+          const updatedRows = rec.tabelaPozycji.map((row) => {
+            const isExactRow = rec.meta.documentId === input.documentId && row.lp === input.lp;
+            const rowText = Object.values(row.zWydruku ?? {})
+              .filter((v): v is string => typeof v === 'string')
+              .some((v) => normalizeProductKey(v) === targetNorm);
+            if (isExactRow || (input.applyToAllMatching && targetNorm && rowText)) {
+              changed = true;
+              return {
+                ...row,
+                klasyfikacja: {
+                  ...(row.klasyfikacja ?? {
+                    itemType: input.nextCategoryId === '99.01' ? ('USLUGA' as const) : ('TOWAR' as const),
+                    confidence: 1,
+                    source: 'MANUAL' as const,
+                  }),
+                  categoryId: input.nextCategoryId,
+                  departmentId: nextDeptId,
+                  confidence: 1,
+                  source: 'MANUAL' as const,
+                },
+              };
+            }
+            return row;
+          });
+          if (!changed) return rec;
+          const siteLabel = extractSiteLabel(rec);
+          const siteObj =
+            constructionSites.find(
+              (s) => s.name.trim().toLowerCase() === siteLabel.trim().toLowerCase()
+            ) ?? null;
+          const { rowsWithAlerts, auditSummary } = evaluateSitePurchaseRules(updatedRows, siteObj);
+          return {
+            ...rec,
+            tabelaPozycji: rowsWithAlerts,
+            kontrolaZasadBudowy: auditSummary,
+          };
+        })
+      );
+
+      // Teach Layer 1 O(1) product memory immediately
+      const keys = buildProductMemoryKeys({
+        supplierNip: input.supplierNip,
+        code: input.code,
+        productName: input.productName,
+      });
+      setProductCategoryMemory((prev) => {
+        const map = new Map(prev.map((e) => [e.key, e]));
+        for (const key of keys) {
+          map.set(key, {
+            key,
+            supplierNip: normalizeNip(input.supplierNip || '') || undefined,
+            code: input.code,
+            normalizedName: targetNorm,
+            sampleName: input.productName,
+            categoryId: input.nextCategoryId,
+            itemType: input.nextCategoryId === '99.01' ? 'USLUGA' : 'TOWAR',
+            updatedAtIso: nowIso,
+          });
+        }
+        return Array.from(map.values()).slice(0, 600);
+      });
+
+      showBanner(
+        `Zmieniono kategorię „${input.productName}” na ${input.nextCategoryId} i zapamiętano w słowniku (0 zł AI w kolejnych skanach).`
+      );
+    },
+    [constructionSites, showBanner]
+  );
+
+  const handleClassifyUncategorized = useCallback(async () => {
+    const flat = flattenIncomingLineItems(incomingDocuments);
+    const pending = flat.filter((r) => !r.categoryId || r.categoryId === '99.02');
+    if (pending.length === 0) return;
+
+    setIsClassifyingUncategorized(true);
+    try {
+      const res = await fetch('/api/categories/classify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          items: pending.slice(0, 100).map((r) => ({
+            id: r.id,
+            productName: r.productName,
+            code: r.code,
+            unit: r.unit,
+          })),
+          productCategoryMemory,
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Błąd klasyfikacji pozycji.');
+      const assignments = (data.assignments ?? {}) as Record<
+        string,
+        IncomingDocumentRecord['tabelaPozycji'][number]['klasyfikacja']
+      >;
+
+      setIncomingDocuments((prev) =>
+        prev.map((rec) => {
+          let changed = false;
+          const nextRows = rec.tabelaPozycji.map((row) => {
+            const key = `${rec.meta.documentId}_lp_${row.lp}`;
+            const assigned = assignments[key];
+            if (!assigned) return row;
+            changed = true;
+            return { ...row, klasyfikacja: assigned };
+          });
+          if (!changed) return rec;
+          const siteLabel = extractSiteLabel(rec);
+          const siteObj =
+            constructionSites.find(
+              (s) => s.name.trim().toLowerCase() === siteLabel.trim().toLowerCase()
+            ) ?? null;
+          const { rowsWithAlerts, auditSummary } = evaluateSitePurchaseRules(nextRows, siteObj);
+          return {
+            ...rec,
+            tabelaPozycji: rowsWithAlerts,
+            kontrolaZasadBudowy: auditSummary,
+          };
+        })
+      );
+      showBanner(`Sklasyfikowano ${Object.keys(assignments).length} pozycji do drzewa 16+2 działów.`);
+    } catch (err) {
+      setAgentError(err instanceof Error ? err.message : 'Błąd klasyfikacji pozycji.');
+    } finally {
+      setIsClassifyingUncategorized(false);
+    }
+  }, [incomingDocuments, productCategoryMemory, constructionSites, showBanner]);
+
+  const syncSiteToIncomingDocument = useCallback(
+    (
+      doc: ExtractedFinancialDocument,
+      siteInfo: {
+        siteId: string;
+        siteName: string;
+        matchedVia: string;
+        rawText?: string;
+      } | null
+    ) => {
+      const targetDocNo = doc.documentNumber;
+      const targetNip = normalizeNip(doc.seller.nip);
+      const matchedSiteObj = siteInfo
+        ? constructionSites.find((s) => s.id === siteInfo.siteId) ?? null
+        : null;
+
+      setIncomingDocuments((prev) =>
+        prev.map((rec) => {
+          const isMatch = activeIncomingDocId
+            ? rec.meta.documentId === activeIncomingDocId
+            : rec.dokument.numer === targetDocNo &&
+              normalizeNip(rec.dostawca.nip) === targetNip;
+          if (!isMatch) return rec;
+          const nextExtra = { ...rec.polaDodatkowe };
+          if (siteInfo) {
+            nextExtra.przypisanaBudowa = siteInfo.siteName;
+            nextExtra.budowaId = siteInfo.siteId;
+            nextExtra.budowaDopasowanie = siteInfo.matchedVia;
+            if (siteInfo.rawText) {
+              nextExtra.budowaZDokumentu = siteInfo.rawText;
+            }
+          } else {
+            delete nextExtra.przypisanaBudowa;
+            delete nextExtra.budowaId;
+            delete nextExtra.budowaDopasowanie;
+          }
+          const { rowsWithAlerts, auditSummary } = evaluateSitePurchaseRules(
+            rec.tabelaPozycji,
+            matchedSiteObj
+          );
+          const nextApproval =
+            rec.obiegPodpisow?.status === 'PODPISANY_RECZNIE' ||
+            rec.obiegPodpisow?.status === 'ZAKWESTIONOWANY'
+              ? rec.obiegPodpisow
+              : evaluateApprovalWorkflow({
+                  operator: activeOperator,
+                  assignedSite: matchedSiteObj,
+                  timestampIso: rec.obiegPodpisow?.wprowadzil.czasIso ?? rec.meta.processedAtIso,
+                });
+          return {
+            ...rec,
+            tabelaPozycji: rowsWithAlerts,
+            kontrolaZasadBudowy: auditSummary,
+            obiegPodpisow: nextApproval,
+            polaDodatkowe: nextExtra,
+          };
+        })
+      );
+    },
+    [activeIncomingDocId, constructionSites, activeOperator]
+  );
+
+  const handleConfirmSiteMatch = async (siteId: string, addAlias: boolean) => {
+    if (!documentState?.siteMatch) return;
+    const site = constructionSites.find((s) => s.id === siteId);
+    if (!site) return;
+    const rawAlias = documentState.siteMatch.rawText.trim();
+    if (addAlias && rawAlias) {
+      handleAddAliasToSite(site.id, rawAlias);
+    }
+    if (documentState.siteMatch.suggestedRule && generatedTemplate) {
+      const rule = documentState.siteMatch.suggestedRule;
+      const existingRules = generatedTemplate.extractionRules.customMetadataRules ?? [];
+      if (!existingRules.some((r) => r.fieldKey === rule.fieldKey)) {
+        await handleAddCustomRuleToTemplate(rule);
+      }
+    }
+    const matchedVia = addAlias ? 'ALIAS' : documentState.siteMatch.matchedVia;
+    setDocumentState({
+      ...documentState,
+      siteMatch: {
+        ...documentState.siteMatch,
+        matchedSiteId: site.id,
+        matchedSiteName: site.name,
+        matchedVia,
+        status: 'CONFIRMED',
+      },
+    });
+    syncSiteToIncomingDocument(documentState, {
+      siteId: site.id,
+      siteName: site.name,
+      matchedVia,
+      rawText: rawAlias,
+    });
+    showBanner(
+      addAlias && rawAlias
+        ? `Przypisano budowę „${site.name}” i dodano alias „${rawAlias}” (kolejne skany rozpoznają ją automatycznie).`
+        : `Przypisano budowę „${site.name}”.`
+    );
+  };
+
+  const handleCreateSiteFromClue = async (siteName: string, aliasText: string) => {
+    const cleanName = siteName.trim();
+    const cleanAlias = aliasText.trim();
+    if (!cleanName) return;
+    const sameAsName = normalizeSiteText(cleanName) === normalizeSiteText(cleanAlias);
+    const newSite: ConstructionSite = {
+      id: `site_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      name: cleanName,
+      aliases: cleanAlias && !sameAsName ? [cleanAlias] : [],
+      createdAt: new Date().toISOString(),
+    };
+    setConstructionSites((prev) => [newSite, ...prev]);
+
+    if (documentState?.siteMatch?.suggestedRule && generatedTemplate) {
+      const rule = documentState.siteMatch.suggestedRule;
+      const existingRules = generatedTemplate.extractionRules.customMetadataRules ?? [];
+      if (!existingRules.some((r) => r.fieldKey === rule.fieldKey)) {
+        await handleAddCustomRuleToTemplate(rule);
+      }
+    }
+
+    if (documentState?.siteMatch) {
+      const matchedVia = sameAsName ? 'EXACT_NAME' : 'ALIAS';
+      setDocumentState({
+        ...documentState,
+        siteMatch: {
+          ...documentState.siteMatch,
+          matchedSiteId: newSite.id,
+          matchedSiteName: newSite.name,
+          matchedVia,
+          status: 'CONFIRMED',
+        },
+      });
+      syncSiteToIncomingDocument(documentState, {
+        siteId: newSite.id,
+        siteName: newSite.name,
+        matchedVia,
+        rawText: cleanAlias || documentState.siteMatch.rawText,
+      });
+    }
+    showBanner(
+      newSite.aliases.length > 0
+        ? `Utworzono budowę „${newSite.name}” z aliasem „${cleanAlias}”.`
+        : `Utworzono budowę „${newSite.name}”.`
+    );
+  };
+
+  const handleRejectSiteMatch = () => {
+    if (!documentState?.siteMatch) return;
+    setDocumentState({
+      ...documentState,
+      siteMatch: {
+        ...documentState.siteMatch,
+        status: 'REJECTED',
+      },
+    });
+    syncSiteToIncomingDocument(documentState, null);
+  };
+
+  const handleDeleteTemplate = async (templateId: string) => {
+    const target = templates.find((t) => t.id === templateId);
+    if (user && target?.source === 'firestore') {
+      await deleteTemplateFromFirestore(templateId);
+    }
+    if (PRESET_CONTRACTOR_TEMPLATES.some((p) => p.id === templateId)) {
+      try {
+        const deleted = loadDeletedPresetIds();
+        deleted.add(templateId);
+        localStorage.setItem(DELETED_PRESETS_KEY, JSON.stringify(Array.from(deleted)));
+      } catch {
+        // ignore storage errors
+      }
+    }
+    setTemplates((prev) => prev.filter((t) => t.id !== templateId));
+    showBanner('Usunięto wzorzec kontrahenta.');
+  };
+
+  const handleClearAllTemplates = async () => {
+    setIsSavingTemplate(true);
+    setAgentError(null);
+    try {
+      if (user) {
+        const cloudTemplates = templates.filter((t) => t.source === 'firestore');
+        await Promise.all(cloudTemplates.map((t) => deleteTemplateFromFirestore(t.id)));
+      }
+      try {
+        const deleted = loadDeletedPresetIds();
+        for (const p of PRESET_CONTRACTOR_TEMPLATES) {
+          deleted.add(p.id);
+        }
+        localStorage.setItem(DELETED_PRESETS_KEY, JSON.stringify(Array.from(deleted)));
+        localStorage.setItem(LOCAL_TEMPLATES_KEY, JSON.stringify([]));
+      } catch {
+        // ignore storage errors
+      }
+      setTemplates([]);
+      setConfirmQuickClear(false);
+      showBanner(
+        'Wyczyszczono wszystkie wzorce kontrahentów. Kolejny skan uruchomi pełne „pierwsze uderzenie” (klasyfikacja, mapa czytania i wzory od zera).'
+      );
+    } catch (err) {
+      setAgentError(
+        err instanceof Error ? err.message : 'Nie udało się wyczyścić wszystkich wzorców.'
+      );
+    } finally {
+      setIsSavingTemplate(false);
+    }
+  };
+
+  const handleRestorePresets = () => {
+    try {
+      localStorage.removeItem(DELETED_PRESETS_KEY);
+    } catch {
+      // ignore storage errors
+    }
+    setTemplates((prev) => mergeWithPresets(prev));
+    showBanner('Przywrócono domyślny wzorzec bazowy.');
+  };
+
+  const handleSaveAudit = async () => {
+    if (!documentState || !mathReport || !generatedTemplate) return;
+    if (!user) {
+      showBanner('Zaloguj się przez Google, aby zapisać audyt dokumentu w bazie Firestore.');
+      return;
+    }
+    setIsSavingAudit(true);
+    try {
+      const saved = await saveDocumentAuditToFirestore(
+        user.uid,
+        documentState,
+        mathReport,
+        generatedTemplate.id
+      );
+      setAudits((prev) => [saved, ...prev]);
+      showBanner(`Zapisano audyt dokumentu ${saved.documentNumber} w Firestore.`);
+    } catch (err) {
+      setAgentError(err instanceof Error ? err.message : 'Błąd zapisu audytu.');
+    } finally {
+      setIsSavingAudit(false);
+    }
+  };
+
+  const handleGoogleSignIn = async () => {
+    try {
+      await signInWithPopup(auth, googleProvider);
+    } catch (err) {
+      setAgentError(
+        err instanceof Error ? err.message : 'Nie udało się zalogować przez Google.'
+      );
+    }
+  };
+
+  return (
+    <div
+      className={
+        activeWorkspace === 'os'
+          ? 'h-screen overflow-hidden bg-[#F8FAFC] text-slate-900 flex flex-col'
+          : 'min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col'
+      }
+    >
+      <input
+        ref={globalUploadRef}
+        type="file"
+        accept="application/pdf,image/png,image/jpeg,image/webp,image/*"
+        aria-label="Wgraj dokument finansowy"
+        className="hidden"
+        onChange={(e) => {
+          const file = e.target.files?.[0];
+          if (file) handleUploadFile(file);
+          e.target.value = '';
+        }}
+      />
+
+      {/* Top Bar Contract: 3 exact zones (Brand — Primary Workspace Switch — Primary CTA) */}
+      <header className="bg-white border-b border-slate-200 px-4 sm:px-6 py-3 flex items-center justify-between gap-4 md:gap-8">
+        <a
+          href="#top"
+          onClick={(e) => {
+            e.preventDefault();
+            setActiveWorkspace('upload');
+            setActiveTab('analyzer');
+          }}
+          className="text-lg font-bold tracking-tight text-slate-900 whitespace-nowrap shrink-0"
+        >
+          FinTable AI
+        </a>
+
+        <nav
+          aria-label="Główny wybór modułu"
+          className="flex items-center gap-1.5 bg-slate-100 p-1 rounded-lg"
+        >
+          <button
+            type="button"
+            onClick={() => setActiveWorkspace('upload')}
+            className={`px-3.5 sm:px-4 py-1.5 rounded-md text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              activeWorkspace === 'upload'
+                ? 'bg-white text-blue-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Wgraj dokument
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveWorkspace('database')}
+            className={`px-3.5 sm:px-4 py-1.5 rounded-md text-xs sm:text-sm font-semibold transition-colors whitespace-nowrap shrink-0 ${
+              activeWorkspace === 'database'
+                ? 'bg-white text-blue-700 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Baza dokumentów ({incomingDocuments.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveWorkspace('os')}
+            title="Otwórz inteligentny pulpit QDŁATY OS (okna, widgety, AI i podpisy)"
+            className={`group relative inline-flex items-center gap-2 px-3.5 sm:px-4 py-1.5 rounded-md text-xs sm:text-sm font-bold tracking-tight transition-all whitespace-nowrap shrink-0 border ${
+              activeWorkspace === 'os'
+                ? 'bg-slate-950 text-white border-indigo-400/70 shadow-sm ring-2 ring-indigo-500/25'
+                : 'bg-slate-900 text-slate-100 border-slate-700 hover:bg-indigo-950 hover:border-indigo-400/60 shadow-xs'
+            }`}
+          >
+            <svg
+              width="16"
+              height="16"
+              viewBox="0 0 20 20"
+              fill="none"
+              aria-hidden="true"
+              className="shrink-0"
+            >
+              <rect
+                x="1.5"
+                y="2.5"
+                width="17"
+                height="15"
+                rx="3"
+                className={
+                  activeWorkspace === 'os'
+                    ? 'stroke-indigo-300 fill-indigo-950/80'
+                    : 'stroke-indigo-400 fill-slate-800/90'
+                }
+                strokeWidth="1.5"
+              />
+              <rect x="4" y="5" width="7" height="5" rx="1" className="fill-indigo-400" />
+              <rect x="4" y="11.5" width="7" height="3.5" rx="1" className="fill-sky-400/90" />
+              <rect x="12.5" y="5" width="3.5" height="10" rx="1" className="fill-emerald-400/90" />
+            </svg>
+            <span className="tracking-wide">QDŁATY</span>
+            <span
+              className={`font-mono text-[10px] font-bold px-1 py-0.5 rounded leading-none ${
+                activeWorkspace === 'os'
+                  ? 'bg-indigo-500 text-white'
+                  : 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/30'
+              }`}
+            >
+              OS
+            </span>
+          </button>
+        </nav>
+
+        <div className="shrink-0">
+          {activeWorkspace === 'upload' && uploadedFileData ? (
+            <button
+              type="button"
+              disabled={isAnalyzing}
+              onClick={() => {
+                setActiveWorkspace('upload');
+                setActiveTab('analyzer');
+                runAgentOnFile(uploadedFileData);
+              }}
+              className="inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-md hover:bg-blue-800 disabled:opacity-60 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Bot className="w-4 h-4" />
+              {isAnalyzing ? 'Agent pracuje...' : 'Analizuj ponownie'}
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                setActiveWorkspace('upload');
+                setActiveTab('analyzer');
+                globalUploadRef.current?.click();
+              }}
+              className="inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
+            >
+              <Upload className="w-4 h-4" />
+              Wgraj PDF / skan
+            </button>
+          )}
+        </div>
+      </header>
+
+      {/* Contextual Workspace Sub-Tabs Bar (hidden in unified QDŁATY OS desktop) */}
+      {activeWorkspace !== 'os' && (
+        <nav
+          aria-label={
+            activeWorkspace === 'upload'
+              ? 'Zakładki strefy Wgraj dokument'
+              : 'Zakładki strefy Baza dokumentów'
+          }
+          className="bg-white border-b border-slate-200 px-4 sm:px-6 flex items-center gap-6 text-xs sm:text-sm font-medium text-slate-600 overflow-x-auto"
+        >
+          {activeWorkspace === 'upload' ? (
+            <>
+              <button
+                type="button"
+                onClick={() => setActiveTab('analyzer')}
+                className={`py-2.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  activeTab === 'analyzer'
+                    ? 'border-blue-700 text-slate-900 font-semibold'
+                    : 'border-transparent hover:text-slate-900'
+                }`}
+              >
+                Analizator Dokumentu
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('templates')}
+                className={`py-2.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  activeTab === 'templates'
+                    ? 'border-blue-700 text-slate-900 font-semibold'
+                    : 'border-transparent hover:text-slate-900'
+                }`}
+              >
+                Wzorce Kontrahentów ({templates.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('sites')}
+                className={`py-2.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  activeTab === 'sites'
+                    ? 'border-blue-700 text-slate-900 font-semibold'
+                    : 'border-transparent hover:text-slate-900'
+                }`}
+              >
+                Budowy i Aliasy ({constructionSites.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('employees')}
+                className={`py-2.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  activeTab === 'employees'
+                    ? 'border-blue-700 text-slate-900 font-semibold'
+                    : 'border-transparent hover:text-slate-900'
+                }`}
+              >
+                Pracownicy i Podpisy ({employees.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab('math-skills')}
+                className={`py-2.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  activeTab === 'math-skills'
+                    ? 'border-blue-700 text-slate-900 font-semibold'
+                    : 'border-transparent hover:text-slate-900'
+                }`}
+              >
+                Matematyka i Skille
+              </button>
+            </>
+          ) : (
+            <>
+              <button
+                type="button"
+                onClick={() => setActiveDatabaseTab('incoming')}
+                className={`py-2.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  activeDatabaseTab === 'incoming'
+                    ? 'border-blue-700 text-slate-900 font-semibold'
+                    : 'border-transparent hover:text-slate-900'
+                }`}
+              >
+                Spływające Dokumenty ({incomingDocuments.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveDatabaseTab('ledger')}
+                className={`py-2.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  activeDatabaseTab === 'ledger'
+                    ? 'border-blue-700 text-slate-900 font-semibold'
+                    : 'border-transparent hover:text-slate-900'
+                }`}
+              >
+                Rejestr i Rozliczenia
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveDatabaseTab('costs')}
+                className={`py-2.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  activeDatabaseTab === 'costs'
+                    ? 'border-blue-700 text-slate-900 font-semibold'
+                    : 'border-transparent hover:text-slate-900'
+                }`}
+              >
+                Koszty i Kontrahenci
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveDatabaseTab('catalog')}
+                className={`py-2.5 border-b-2 transition-colors whitespace-nowrap shrink-0 ${
+                  activeDatabaseTab === 'catalog'
+                    ? 'border-blue-700 text-slate-900 font-semibold'
+                    : 'border-transparent hover:text-slate-900'
+                }`}
+              >
+                Katalog Pozycji i Cen
+              </button>
+            </>
+          )}
+        </nav>
+      )}
+
+      {/* Main Content Container */}
+      <main
+        className={
+          activeWorkspace === 'os'
+            ? 'flex-1 w-full min-h-0 overflow-hidden'
+            : 'flex-1 w-full max-w-[1760px] mx-auto px-3 sm:px-5 py-4 space-y-4'
+        }
+      >
+        {/* Contextual Workspace Toolbar (hidden in QDŁATY OS which has its own OS header) */}
+        {activeWorkspace !== 'os' && (
+          <div className="bg-white border border-slate-200 rounded-lg px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+          {activeWorkspace === 'upload' ? (
+            <div className="flex flex-wrap items-center gap-2 sm:gap-3 max-w-full">
+              <span className="font-medium text-slate-700">Aktywne modele agenta:</span>
+              <div className="flex flex-wrap items-center gap-1 bg-slate-100 p-0.5 rounded-md max-w-full">
+                <button
+                  type="button"
+                  onClick={() => setStrategy('economical')}
+                  className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                    strategy === 'economical'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Ekonomiczna (3.5-flash-lite + 4-hydrogen)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setStrategy('precise')}
+                  className={`px-2.5 py-1 rounded text-xs font-medium transition-colors whitespace-nowrap ${
+                    strategy === 'precise'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Precyzyjna (4-hydrogen Medium)
+                </button>
+              </div>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
+              <span className="font-semibold text-slate-900">Baza dokumentów</span>
+              <span aria-hidden="true" className="text-slate-300">·</span>
+              <span className="font-mono tabular-nums">{databaseKpis.documentCount} dok.</span>
+              <span aria-hidden="true" className="text-slate-300">·</span>
+              <span className="font-mono tabular-nums">
+                Netto {fmtMoney(databaseKpis.totalNet)} PLN
+              </span>
+              <span aria-hidden="true" className="text-slate-300">·</span>
+              <span className="font-mono tabular-nums font-semibold text-blue-700">
+                Brutto {fmtMoney(databaseKpis.totalGross)} PLN
+              </span>
+              <span aria-hidden="true" className="text-slate-300">·</span>
+              <span className="tabular-nums">
+                Spójne 100%: {databaseKpis.verifiedCount}/{databaseKpis.documentCount}
+              </span>
+            </div>
+          )}
+
+          <div className="flex flex-wrap items-center gap-2 sm:gap-3">
+            {/* Active Operator Selector (for multi-user auto-sign vs pending approval workflow) */}
+            <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+              <span className="font-medium text-slate-700 whitespace-nowrap">Wprowadza:</span>
+              <select
+                aria-label="Aktywny operator wprowadzający dokumenty"
+                value={activeOperator.id}
+                onChange={(e) => {
+                  const found = availableOperators.find((o) => o.id === e.target.value);
+                  if (found) setActiveOperator(found);
+                }}
+                className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-900 focus:border-blue-600 focus:outline-none"
+              >
+                {availableOperators.map((op) => (
+                  <option key={op.id} value={op.id}>
+                    {op.name} ({op.role})
+                  </option>
+                ))}
+              </select>
+            </label>
+
+            {activeWorkspace === 'upload' &&
+              templates.length > 0 &&
+              (confirmQuickClear ? (
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={isSavingTemplate}
+                    onClick={handleClearAllTemplates}
+                    className="px-2.5 py-1.5 text-xs font-semibold text-white bg-red-700 rounded-md hover:bg-red-800 disabled:opacity-50 transition-colors whitespace-nowrap"
+                  >
+                    Potwierdź wyczyszczenie ({templates.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmQuickClear(false)}
+                    className="px-2 py-1.5 text-xs font-medium text-slate-600 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors"
+                  >
+                    Anuluj
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmQuickClear(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-red-700 bg-red-50 border border-red-200 rounded-md hover:bg-red-100 transition-colors whitespace-nowrap"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Wyczyść wzorce ({templates.length})
+                </button>
+              ))}
+
+            {activeWorkspace === 'upload' && activeTab === 'analyzer' && documentState && (
+              <button
+                type="button"
+                disabled={isSavingAudit}
+                onClick={handleSaveAudit}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap"
+              >
+                <Sparkles className="w-3.5 h-3.5 text-blue-700" />
+                {isSavingAudit ? 'Zapisywanie...' : 'Zapisz audyt w historii'}
+              </button>
+            )}
+
+            {authReady &&
+              (user ? (
+                <div className="flex items-center gap-2 text-slate-700">
+                  <Cloud className="w-3.5 h-3.5 text-emerald-700" />
+                  <span className="truncate max-w-[180px]">{user.email}</span>
+                  <button
+                    type="button"
+                    onClick={() => signOut(auth)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 border border-slate-200 rounded-md"
+                  >
+                    <LogOut className="w-3.5 h-3.5" />
+                    Wyloguj
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={handleGoogleSignIn}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap"
+                >
+                  <LogIn className="w-3.5 h-3.5" />
+                  Zaloguj Google (Sync Firestore)
+                </button>
+              ))}
+          </div>
+        </div>
+        )}
+
+        {/* Quick return bar when a saved document was opened from QDŁATY OS or Baza dokumentów */}
+        {activeWorkspace === 'upload' &&
+          activeTab === 'analyzer' &&
+          openedFromWorkspace &&
+          documentState && (
+            <div className="bg-white border border-slate-200 rounded-lg px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex items-center gap-2 text-slate-700">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveWorkspace(openedFromWorkspace);
+                    setOpenedFromWorkspace(null);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md"
+                >
+                  <ArrowLeft className="w-3.5 h-3.5" />
+                  Wróć do {openedFromWorkspace === 'os' ? 'QDŁATY OS' : 'Bazy dokumentów'}
+                </button>
+                <span className="text-slate-400">·</span>
+                <span>
+                  Otwarty dokument z bazy: <strong className="text-slate-900">{documentState.documentNumber}</strong>
+                </span>
+              </div>
+              <span className="text-[11px] text-slate-500">
+                Rola: <strong className="text-slate-700">{activeOperator.name}</strong>
+              </span>
+            </div>
+          )}
+
+        {/* Action Banner / Errors */}
+        {actionBanner && (
+          <div
+            role="status"
+            className="bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-2.5 text-xs text-emerald-900 flex items-center gap-2"
+          >
+            <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+            <span>{actionBanner}</span>
+          </div>
+        )}
+
+        {agentError && (
+          <div
+            role="alert"
+            className="bg-red-50 border border-red-200 rounded-lg px-4 py-3 text-xs text-red-900"
+          >
+            <strong>Komunikat agenta:</strong> {agentError}
+          </div>
+        )}
+
+        {/* Active Workspace: Wgraj dokument — Analizator */}
+        {activeWorkspace === 'upload' && activeTab === 'analyzer' && (
+          <div
+            className={
+              isPanelExpanded
+                ? 'grid grid-cols-1 gap-4 items-start'
+                : 'grid grid-cols-1 xl:grid-cols-[minmax(400px,41%)_minmax(0,1fr)] gap-3 items-start'
+            }
+          >
+            {/* Left column: Always-visible Paper Sheet ("Kartka dokumentu") */}
+            <div className={isPanelExpanded ? 'w-full' : 'xl:sticky xl:top-3 space-y-4'}>
+              <DocumentViewer
+                uploadedFileName={uploadedFileName}
+                uploadedMimeType={uploadedMimeType}
+                uploadedPreviewUrl={uploadedPreviewUrl}
+                document={documentState}
+                mathReport={mathReport}
+                isAnalyzing={isAnalyzing}
+                selectedLineNo={selectedLineNo}
+                replaySignal={replaySignal}
+                magnifierHighlight={magnifierHighlight}
+                focusRegion={focusRegion}
+                onSelectLine={(lineNo) => {
+                  setMagnifierHighlight(null);
+                  setSelectedLineNo(lineNo);
+                  if (lineNo !== null && activeFiszka !== 'items' && activeFiszka !== 'math') {
+                    setActiveFiszka('items');
+                  }
+                }}
+                onUploadFile={(file) => {
+                  setMagnifierHighlight(null);
+                  handleUploadFile(file);
+                }}
+                onClearFile={handleClearFile}
+                onReanalyze={() => {
+                  setMagnifierHighlight(null);
+                  if (uploadedFileData) runAgentOnFile(uploadedFileData);
+                }}
+                onOpenModalLoupe={() => {
+                  if (!uploadedFileData && !uploadedPreviewUrl) return;
+                  const docId =
+                    activeIncomingDocId ||
+                    (documentState?.documentNumber
+                      ? `live_${documentState.documentNumber}`
+                      : 'live_preview');
+                  setOriginalPreviewRequest({
+                    documentId: docId,
+                    documentNumber:
+                      documentState?.documentNumber || uploadedFileName || 'Bieżący skan',
+                    supplierName: documentState?.seller?.name,
+                    supplierNip: documentState?.seller?.nip,
+                    templateId: matchedExistingTemplate?.id || generatedTemplate?.id,
+                    fallbackDataUrl: uploadedFileData?.base64 ?? uploadedPreviewUrl ?? null,
+                    fallbackMimeType: uploadedFileData?.mimeType ?? uploadedMimeType ?? undefined,
+                    initialLoupeOpen: true,
+                  });
+                }}
+              />
+            </div>
+
+            {/* Right column: Live Pipeline Flowchart during processing OR Colored Fiszki Sticky Tabs */}
+            <div className={isPanelExpanded ? 'w-full' : 'min-w-0 w-full'}>
+              {isAnalyzing ? (
+                <LivePipelineFlowchart
+                  pipeline={pipelineState ?? createInitialPipelineState(uploadedFileName)}
+                  isLive
+                />
+              ) : documentState && mathReport && generatedTemplate ? (
+                <FiszkaWorkspace
+                  activeFiszka={activeFiszka}
+                  onSelectFiszka={handleSelectFiszka}
+                  isExpanded={isPanelExpanded}
+                  onToggleExpand={() => setIsPanelExpanded((v) => !v)}
+                  document={documentState}
+                  mathReport={mathReport}
+                  template={generatedTemplate}
+                  savedTemplates={templates}
+                  matchedExistingId={matchedExistingTemplate?.id ?? null}
+                  filePayload={uploadedFileData}
+                  selectedLineNo={selectedLineNo}
+                  agentTrace={agentTrace}
+                  pipelineState={pipelineState}
+                  modelStrategyUsed={modelStrategyUsed}
+                  totalDurationMs={totalDurationMs}
+                  isSavingTemplate={isSavingTemplate}
+                  isSignedIn={Boolean(user)}
+                  onSelectLine={setSelectedLineNo}
+                  onUpdateDocument={(updated) => {
+                    setDocumentState(updated);
+                    if (activeIncomingDocId) setHasPendingDocumentEdits(true);
+                  }}
+                  canEditAmounts={activePermissions.canEditAmounts}
+                  canApproveCorrections={activePermissions.canApproveCorrections}
+                  canSendToAccountingReview={activePermissions.canSendToAccountingReview}
+                  activeOperator={activeOperator}
+                  activeRecord={
+                    activeIncomingDocId
+                      ? incomingDocuments.find((r) => r.meta.documentId === activeIncomingDocId) ??
+                        null
+                      : null
+                  }
+                  hasPendingEdits={hasPendingDocumentEdits}
+                  onSendToAccountingReview={
+                    activeIncomingDocId
+                      ? (reason) => handleSendDocumentToAccounting(activeIncomingDocId, reason)
+                      : undefined
+                  }
+                  onSaveAndApproveCorrection={
+                    activeIncomingDocId && documentState && mathReport && generatedTemplate
+                      ? (note) => {
+                          if (!activePermissions.canApproveCorrections) return;
+                          const targetRec = incomingDocuments.find(
+                            (r) => r.meta.documentId === activeIncomingDocId
+                          );
+                          if (!targetRec) return;
+                          const assignedSite = documentState.siteMatch?.matchedSiteId
+                            ? constructionSites.find(
+                                (s) => s.id === documentState.siteMatch?.matchedSiteId
+                              ) ?? null
+                            : null;
+                          const corrected = applyCorrectionToIncomingRecord({
+                            record: targetRec,
+                            updatedDocument: documentState,
+                            mathReport,
+                            template: generatedTemplate,
+                            actor: activeOperator,
+                            note,
+                            assignedSite,
+                          });
+                          setIncomingDocuments((prev) =>
+                            prev.map((r) =>
+                              r.meta.documentId === activeIncomingDocId ? corrected : r
+                            )
+                          );
+                          setHasPendingDocumentEdits(false);
+                          showBanner(
+                            `Księgowość (${activeOperator.name}) zapisała i zatwierdziła korektę dokumentu ${corrected.dokument.numer}.`
+                          );
+                        }
+                      : undefined
+                  }
+                  onReplayAudit={() => {
+                    setSelectedLineNo(null);
+                    setReplaySignal((s) => s + 1);
+                  }}
+                  onSaveTemplate={handleSaveTemplate}
+                  onHighlightRegion={(highlight) => {
+                    setMagnifierHighlight(highlight);
+                    if (highlight) setActiveFiszka('magnifier');
+                  }}
+                  onAddCustomRuleToTemplate={handleAddCustomRuleToTemplate}
+                  onRemoveCustomRuleFromTemplate={handleRemoveCustomRuleFromTemplate}
+                  onApplyClassification={handleApplyClassification}
+                  constructionSites={constructionSites}
+                  onConfirmSiteMatch={handleConfirmSiteMatch}
+                  onCreateSiteFromClue={handleCreateSiteFromClue}
+                  onRejectSiteMatch={handleRejectSiteMatch}
+                  onOpenSitesManager={() => setActiveTab('sites')}
+                  visualBookmarks={visualBookmarks}
+                  onOpenFullLoupeModal={() => {
+                    const docId =
+                      activeIncomingDocId ||
+                      (documentState?.documentNumber
+                        ? `live_${documentState.documentNumber}`
+                        : 'live_preview');
+                    setOriginalPreviewRequest({
+                      documentId: docId,
+                      documentNumber:
+                        documentState?.documentNumber || uploadedFileName || 'Bieżący skan',
+                      supplierName: documentState?.seller?.name,
+                      supplierNip: documentState?.seller?.nip,
+                      templateId: matchedExistingTemplate?.id || generatedTemplate?.id,
+                      fallbackDataUrl: uploadedFileData?.base64 ?? uploadedPreviewUrl ?? null,
+                      fallbackMimeType: uploadedFileData?.mimeType ?? uploadedMimeType ?? undefined,
+                      initialLoupeOpen: true,
+                    });
+                  }}
+                />
+              ) : (
+                <div className="space-y-4">
+                  <section
+                    aria-label="Oczekiwanie na dokument"
+                    className="bg-white border border-slate-200 rounded-lg p-8 text-center space-y-4"
+                  >
+                    <FileSearch className="w-9 h-9 text-slate-400 mx-auto" />
+                    <div className="max-w-lg mx-auto space-y-1.5">
+                      <h2 className="text-sm font-semibold text-slate-900">
+                        Wgraj PDF, skan lub zrzut ekranu, aby otworzyć fiszki robocze
+                      </h2>
+                      <p className="text-xs text-slate-600 leading-relaxed">
+                        Po wgraniu dokumentu kartka pozostaje zawsze widoczna po lewej stronie, a kolorowe fiszki z boku otwierają we wspólnym panelu odpowiednią sekcję i automatycznie przybliżają właściwy fragment:
+                      </p>
+                    </div>
+                    <div className="max-w-xl mx-auto grid grid-cols-1 sm:grid-cols-2 gap-3 text-left text-xs pt-2">
+                      <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
+                        <div className="font-semibold text-blue-800">Pozycje (niebieska fiszka)</div>
+                        <div className="text-slate-600 mt-0.5">
+                          Edytowalna wirtualna tabela z przeliczaniem big.js na żywo i zoomem na tabelę lub wybrany wiersz.
+                        </div>
+                      </div>
+                      <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
+                        <div className="font-semibold text-emerald-800">Matematyka (zielona fiszka)</div>
+                        <div className="text-slate-600 mt-0.5">
+                          Schemat liczenia i dowód równań w big.js z automatycznym zbliżeniem na sumy finansowe.
+                        </div>
+                      </div>
+                      <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
+                        <div className="font-semibold text-amber-800">Kontrahenci (bursztynowa fiszka)</div>
+                        <div className="text-slate-600 mt-0.5">
+                          Dane sprzedawcy i nabywcy, wzorzec JSON oraz zoom na górną strefę dokumentu.
+                        </div>
+                      </div>
+                      <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
+                        <div className="font-semibold text-violet-800">Lupa AI (fioletowa fiszka)</div>
+                        <div className="text-slate-600 mt-0.5">
+                          Pytania o podpisy, pieczątki i program ERP z natychmiastowym przybliżeniem detalu na skanie.
+                        </div>
+                      </div>
+                    </div>
+                  </section>
+
+                  {agentTrace.length > 0 && (
+                    <AgentTracePanel
+                      trace={agentTrace}
+                      modelStrategy={modelStrategyUsed}
+                      totalDurationMs={totalDurationMs}
+                    />
+                  )}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {activeWorkspace === 'upload' && activeTab === 'templates' && (
+          <TemplatesLibraryView
+            templates={templates}
+            audits={audits}
+            isSignedIn={Boolean(user)}
+            isSaving={isSavingTemplate}
+            onSaveTemplate={handleSaveTemplate}
+            onApproveTemplate={handleApproveTemplate}
+            onDeleteTemplate={handleDeleteTemplate}
+            onClearAllTemplates={handleClearAllTemplates}
+            onRestorePresets={handleRestorePresets}
+            onApplyTemplateToEditor={(tpl) => {
+              setActiveWorkspace('upload');
+              setActiveTab('analyzer');
+              showBanner(
+                `Wzorzec ${tpl.contractorName} (NIP: ${tpl.contractorNip}) gotowy — wgraj teraz dokument tego kontrahenta.`
+              );
+            }}
+          />
+        )}
+
+        {activeWorkspace === 'upload' && activeTab === 'sites' && (
+          <ConstructionSitesView
+            sites={constructionSites}
+            onAddSite={handleAddConstructionSite}
+            onUpdateSite={handleUpdateConstructionSite}
+            onAddAlias={handleAddAliasToSite}
+            onRemoveAlias={handleRemoveAliasFromSite}
+            onDeleteSite={handleDeleteConstructionSite}
+          />
+        )}
+
+        {activeWorkspace === 'upload' && activeTab === 'employees' && (
+          <EmployeesSignaturesView
+            employees={employees}
+            onAddEmployee={handleAddEmployee}
+            onUpdateEmployee={handleUpdateEmployee}
+            onDeleteEmployee={handleDeleteEmployee}
+            onAddSignatureToEmployee={handleAddSignatureToEmployee}
+            onDeleteSignatureFromEmployee={handleDeleteSignatureFromEmployee}
+          />
+        )}
+
+        {activeWorkspace === 'upload' && activeTab === 'math-skills' && <MathAndSkillsView />}
+
+        {/* Active Workspace: Baza dokumentów (4 business tabs including Spływające Dokumenty) */}
+        {activeWorkspace === 'database' && (
+          <DocumentsDatabaseWorkspace
+            activeSubTab={activeDatabaseTab}
+            onSelectSubTab={setActiveDatabaseTab}
+            records={incomingDocuments}
+            constructionSites={constructionSites}
+            onDeleteRecord={(docId) => {
+              setIncomingDocuments((prev) => prev.filter((r) => r.meta.documentId !== docId));
+              void deleteDocumentOriginalFile(docId);
+            }}
+            onClearAllRecords={() => {
+              setIncomingDocuments([]);
+              void clearAllDocumentOriginalFiles();
+              showBanner('Wyczyszczono bazę spływających dokumentów.');
+            }}
+            onRequestUpload={() => {
+              setActiveWorkspace('upload');
+              setActiveTab('analyzer');
+              globalUploadRef.current?.click();
+            }}
+            onUpdateApproval={handleUpdateDocumentApproval}
+            onReassignLineCategory={handleReassignLineCategory}
+            onClassifyUncategorized={handleClassifyUncategorized}
+            isClassifyingUncategorized={isClassifyingUncategorized}
+            onOpenOriginal={(req) =>
+              setOriginalPreviewRequest({
+                ...req,
+                fallbackDataUrl:
+                  req.documentId === activeIncomingDocId ? uploadedFileData?.base64 ?? null : null,
+                fallbackMimeType:
+                  req.documentId === activeIncomingDocId ? uploadedFileData?.mimeType : undefined,
+              })
+            }
+            onOpenInWorkspace={(docId, lineNo) => {
+              void handleOpenDocumentInWorkspace(docId, lineNo);
+            }}
+          />
+        )}
+
+        {/* Active Workspace: QDŁATY OS — Scan-Style Split Cockpit, Drag/Resize Windows & AI Router */}
+        {activeWorkspace === 'os' && (
+          <QdlatyOsWorkspace
+            records={incomingDocuments}
+            constructionSites={constructionSites}
+            employees={employees}
+            operators={availableOperators}
+            activeOperator={activeOperator}
+            onChangeActiveOperator={(operatorId) => {
+              const found = availableOperators.find((op) => op.id === operatorId);
+              if (found) setActiveOperator(found);
+            }}
+            activeSettings={activeUserOsSettings}
+            allUserSettings={userOsSettingsMap}
+            onUpdateActiveWidgets={handleUpdateActiveWidgets}
+            onResetActiveWidgets={handleResetActiveWidgets}
+            onUpdateUserPermissions={handleUpdateOperatorPermissions}
+            signaturePolicy={signaturePolicy}
+            onUpdateSignaturePolicy={setSignaturePolicy}
+            workspaceFunctions={workspaceFunctions}
+            visualBookmarks={visualBookmarks}
+            onSaveWorkspaceFunction={handleSaveWorkspaceFunction}
+            onDeleteWorkspaceFunction={handleDeleteWorkspaceFunction}
+            onImportJsonPack={handleImportJsonPack}
+            onOpenDocumentInWorkspace={(docId, lineNo) => {
+              void handleOpenDocumentInWorkspace(docId, lineNo);
+            }}
+            onOpenOriginalModal={(rec) =>
+              setOriginalPreviewRequest({
+                documentId: rec.meta.documentId,
+                documentNumber: rec.dokument.numer,
+                supplierName: rec.dostawca.nazwa,
+                supplierNip: rec.dostawca.nip,
+                templateId: rec.meta.templateId,
+                fallbackDataUrl:
+                  rec.meta.documentId === activeIncomingDocId
+                    ? uploadedFileData?.base64 ?? null
+                    : null,
+                fallbackMimeType:
+                  rec.meta.documentId === activeIncomingDocId
+                    ? uploadedFileData?.mimeType
+                    : undefined,
+                initialLoupeOpen: true,
+              })
+            }
+            onSignDocument={(docId) => handleUpdateDocumentApproval(docId, 'PODPISANY_RECZNIE')}
+            onSendToAccountingReview={handleSendDocumentToAccounting}
+            onApproveCorrection={handleApproveCorrectionQuick}
+            onApproveSignatureDecision={handleApproveSignatureDecision}
+            onRejectSignatureDecision={handleRejectSignatureDecision}
+            onTriggerUpload={() => {
+              setActiveWorkspace('upload');
+              setActiveTab('analyzer');
+              setTimeout(() => globalUploadRef.current?.click(), 50);
+            }}
+            onQuickAddEmployee={handleAddEmployee}
+            onNavigateDatabase={() => setActiveWorkspace('database')}
+          />
+        )}
+      </main>
+
+      {/* Fast zoomable original document preview modal + Lupa AI Command OS & Function Bookmarks */}
+      {(() => {
+        const previewRecord = originalPreviewRequest
+          ? incomingDocuments.find((r) => r.meta.documentId === originalPreviewRequest.documentId) ??
+            null
+          : null;
+        const previewNip =
+          originalPreviewRequest?.supplierNip || previewRecord?.dostawca?.nip || '';
+        const normPreviewNip = previewNip ? normalizeNip(previewNip) : '';
+        const previewTemplate = originalPreviewRequest
+          ? templates.find(
+              (t) =>
+                (originalPreviewRequest.templateId && t.id === originalPreviewRequest.templateId) ||
+                (previewRecord?.meta.templateId && t.id === previewRecord.meta.templateId)
+            ) ??
+            (normPreviewNip
+              ? templates.find(
+                  (t) =>
+                    normalizeNip(t.contractorNip) === normPreviewNip &&
+                    (!previewRecord?.dokument?.typ || t.documentType === previewRecord.dokument.typ)
+                )
+              : undefined) ??
+            (originalPreviewRequest.documentId === activeIncomingDocId ||
+            originalPreviewRequest.documentId.startsWith('live_')
+              ? generatedTemplate
+              : null)
+          : null;
+
+        return (
+          <OriginalDocumentModal
+            request={originalPreviewRequest}
+            onClose={() => setOriginalPreviewRequest(null)}
+            record={previewRecord}
+            template={previewTemplate}
+            bookmarks={visualBookmarks}
+            onSaveBookmark={handleSaveVisualBookmark}
+            onUpdateBookmarkRegions={handleUpdateVisualBookmarkRegions}
+            onDeleteBookmark={handleDeleteVisualBookmark}
+            employees={employees}
+            onAddEmployee={handleAddEmployee}
+            onAddSignatureToEmployee={handleAddSignatureToEmployee}
+            onVerifyPhysicalSignature={handleVerifyPhysicalSignature}
+            onOpenInWorkspace={(docId) => {
+              void handleOpenDocumentInWorkspace(docId);
+            }}
+            signaturePolicy={signaturePolicy}
+            canApproveSignatures={activePermissions.canApproveSignatures}
+            activeOperatorName={activeOperator.name}
+            onScanAttached={(info) => {
+              setIncomingDocuments((prev) =>
+                prev.map((rec) =>
+                  rec.meta.documentId === info.documentId
+                    ? {
+                        ...rec,
+                        meta: {
+                          ...rec.meta,
+                          originalFileName: info.fileName,
+                          originalMimeType: info.mimeType,
+                          originalSavedAtIso: info.savedAtIso,
+                        },
+                      }
+                    : rec
+                )
+              );
+              showBanner(`Podpięto oryginalny skan „${info.fileName}” i zapisano jego nazwę w JSON dokumentu.`);
+            }}
+          />
+        );
+      })()}
+    </div>
+  );
+}
+
+export default function App() {
+  return (
+    <ErrorBoundary>
+      <FinTableWorkspace />
+    </ErrorBoundary>
+  );
+}

@@ -1,0 +1,6 @@
+{
+  "summary":  "Zaktualizowany plan dokumentu propozycji rozbudowy (propozycja_rozbudowy.md) z wyraźnym rozgraniczeniem, gdzie uruchamiane jest AI, a gdzie wyłącznie darmowy, deterministyczny kod JS: wzory i reguły tworzy WYŁĄCZNIE raz Moduł 1 (duży model AI), natomiast Moduł 2 (Spływające Dokumenty) jest w 100% bez-AI — to jeden uniwersalny, deterministyczny składacz JS, który automatycznie używa wzorów zapisanych wcześniej w Module 1.",
+  "updatedAt":  "2026-12-12T14:45:59.714736341Z",
+  "requestFeedback":  true,
+  "userFacing":  true
+}

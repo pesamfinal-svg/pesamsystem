@@ -1,0 +1,1053 @@
+export type DocumentType =
+  | 'FAKTURA_VAT'
+  | 'FAKTURA_ZALICZKOWA'
+  | 'WZ'
+  | 'PARAGON'
+  | 'KOREKTA'
+  | 'RACHUNEK'
+  | 'PROFORMA'
+  | 'INNY';
+
+export type MathMode = 'NETTO_DRIVEN' | 'BRUTTO_DRIVEN' | 'QUANTITY_ONLY';
+
+export type VatAggregationMode = 'PER_BUCKET' | 'PER_LINE' | 'EXEMPT';
+
+export type LinePricingBasis =
+  | 'NET_UNIT_TO_NET_AND_VAT'
+  | 'GROSS_UNIT_TO_GROSS_AND_NET'
+  | 'GROSS_TOTAL_REVERSE_VAT'
+  | 'QUANTITY_ONLY';
+
+export type MathAuditSkillId =
+  | 'LINE_NET_QTY_X_PRICE'
+  | 'LINE_NET_DISCOUNT_ON_UNIT_PRICE'
+  | 'LINE_NET_HIDDEN_4DP_UNIT_PRICE'
+  | 'LINE_GROSS_QTY_X_PRICE'
+  | 'LINE_GROSS_HIDDEN_4DP_UNIT_PRICE'
+  | 'LINE_IDENTITY_NET_PLUS_VAT_EQ_GROSS'
+  | 'LINE_VAT_STRICT_NET_X_RATE'
+  | 'LINE_VAT_ROUNDED_UNIT_GROSS_PAIR'
+  | 'LINE_REVERSE_NET_FROM_GROSS'
+  | 'LINE_QUANTITY_NONZERO_AND_NAMED'
+  | 'BUCKET_VAT_STRICT_PER_RATE'
+  | 'DOC_SUM_NET_EQ_TOTAL_NET'
+  | 'DOC_SUM_VAT_EQ_TOTAL_VAT'
+  | 'DOC_SUM_GROSS_EQ_TOTAL_GROSS'
+  | 'DOC_IDENTITY_TOTAL_NET_PLUS_VAT_EQ_GROSS';
+
+export interface MathAuditSkillDef {
+  id: MathAuditSkillId;
+  name: string;
+  scope: 'LINE' | 'BUCKET' | 'DOCUMENT';
+  category: 'HARD_INVARIANT' | 'PRICING' | 'VAT_AND_ROUNDING' | 'QUANTITY';
+  formula: string;
+  toleranceRule: string;
+  whenToUse: string;
+}
+
+export interface MathFormulaRule {
+  targetField: string;
+  sourceHeader?: string;
+  expression: string;
+  verbalExplanation: string;
+}
+
+export interface ContractorMathProfile {
+  proposedByModel: string;
+  pricingBasis: LinePricingBasis;
+  vatAggregationMode: VatAggregationMode;
+  roundingPolicy: 'HALF_UP_2DP' | 'GROSS_UNIT_ROUNDING_ALLOWED';
+  scaledVatTolerancePerUnit: number;
+  auditSkillIds?: MathAuditSkillId[];
+  usesCustomFallbackFormula?: boolean;
+  hardInvariants: string[];
+  lineFormulas: MathFormulaRule[];
+  summaryFormulas: MathFormulaRule[];
+  aiRationale: string;
+}
+
+export type BoundingBox = [number, number, number, number]; // [ymin, xmin, ymax, xmax] normalized 0..1000
+
+export interface FormulaRowEvaluation {
+  lineNo?: number;
+  label: string;
+  evaluatedValue: number;
+  actualValue: number;
+  delta: number;
+  matched: boolean;
+}
+
+export interface FormulaComparisonItem {
+  targetField: string;
+  expression: string;
+  matchedJsChecksCount: number;
+  passedJsChecksCount: number;
+  infoJsChecksCount: number;
+  errorJsChecksCount: number;
+  status: 'MATCHED_PASS' | 'MATCHED_INFO_ROUNDING' | 'MISMATCH_ERROR' | 'UNMAPPED';
+  evaluatedSample?: string;
+  documentSample?: string;
+  formulaDelta?: number;
+  formulaMatchesDocument?: boolean;
+  rowBreakdown?: FormulaRowEvaluation[];
+  templateExpression?: string;
+  templateComparisonStatus?: 'MATCH' | 'DIFF' | 'NO_BASELINE';
+}
+
+export type CanonicalColumnField =
+  | 'lineNo'
+  | 'productName'
+  | 'codePkwiu'
+  | 'quantity'
+  | 'unit'
+  | 'vatRate'
+  | 'unitNetPrice'
+  | 'unitGrossPrice'
+  | 'discountPercent'
+  | 'netValue'
+  | 'vatValue'
+  | 'grossValue'
+  | 'custom';
+
+export interface VirtualColumnMapping {
+  sourceHeader: string;
+  canonicalField: CanonicalColumnField;
+  dataType: 'integer' | 'string' | 'decimal' | 'percent' | 'currency';
+  required: boolean;
+  verbalRule: string;
+  columnSource?: 'PRINTED' | 'VIRTUAL';
+  formulaExpression?: string;
+}
+
+export interface LayoutBlueprint {
+  tableStartAnchor: string;
+  tableEndAnchor: string;
+  rowReadingOrder: string;
+  summaryReadingGuide: string;
+  tableRegionHint?: BoundingBox;
+  summaryRegionHint?: BoundingBox;
+}
+
+export interface CustomMetadataRule {
+  fieldKey: string;
+  label: string;
+  dataType: 'boolean' | 'string' | 'number' | 'date';
+  verbalInstruction: string;
+  regionHint?: BoundingBox;
+}
+
+export interface DocumentClassificationProfile {
+  documentType: DocumentType;
+  documentSubtype: string;
+  confidence: number;
+  evidencePhrases: string[];
+  detectedErpSoftware?: string;
+  accountingMeaning: string;
+  titleBbox?: BoundingBox;
+  webSources?: { title: string; uri: string }[];
+}
+
+export type TemplateLifecycleStatus = 'DRAFT' | 'ACTIVE' | 'DEPRECATED';
+
+export interface DocumentTypeSignature {
+  documentType: DocumentType;
+  titlePatterns: string[];
+  numberPrefixes: string[];
+  booleanFeatures: {
+    hasVatRateColumn: boolean;
+    hasGrossColumns: boolean;
+    hasVatSummaryTable: boolean;
+  };
+}
+
+export interface TemplateVersioningMetadata {
+  schemaVersion: number;
+  lifecycleStatus: TemplateLifecycleStatus;
+  approvedByHuman: boolean;
+  verifiedDocumentCount: number;
+  headerFingerprint: string;
+  documentSignature: DocumentTypeSignature;
+  createdAtIso?: string;
+  replacedByVersion?: number;
+}
+
+export interface ExtractionRules {
+  headerKeywords: string[];
+  unitMultipliers: Record<string, number>;
+  priceBasisPerUnit: 'PER_STATED_UNIT' | 'PER_BASE_PIECE';
+  discountHandling: 'LINE_PERCENT' | 'GLOBAL_PERCENT' | 'NONE';
+  currencyDefault: string;
+  summaryKeywords: string[];
+  layoutBlueprint?: LayoutBlueprint;
+  customMetadataRules?: CustomMetadataRule[];
+  classificationProfile?: DocumentClassificationProfile;
+  versioning?: TemplateVersioningMetadata;
+}
+
+export interface ContractorTemplate {
+  id: string;
+  ownerId?: string;
+  contractorNip: string;
+  contractorName: string;
+  documentType: DocumentType;
+  templateName: string;
+  verbalDescription: string;
+  mathMode: MathMode;
+  vatAggregationMode: VatAggregationMode;
+  columns: VirtualColumnMapping[];
+  extractionRules: ExtractionRules;
+  mathProfile?: ContractorMathProfile;
+  sampleCount: number;
+  source?: 'firestore' | 'builtin';
+  createdAt?: string;
+  updatedAt?: string;
+}
+
+export interface PartyInfo {
+  name: string;
+  nip: string;
+  address: string;
+  phone?: string;
+}
+
+export type ItemKind = 'TOWAR' | 'USLUGA' | 'TRANSPORT';
+
+export type CategoryMatchSource =
+  | 'CATALOG_EXACT'
+  | 'DETERMINISTIC_RULE'
+  | 'EMBEDDING'
+  | 'AI_FLASH_LITE'
+  | 'MANUAL'
+  | 'FALLBACK_REVIEW';
+
+export interface ProposedSubcategorySuggestion {
+  parentDepartmentId: string;
+  suggestedName: string;
+  reason: string;
+}
+
+export interface LineItemCategoryAssignment {
+  categoryId: string;
+  departmentId: string;
+  itemType: ItemKind;
+  usageTag?: string;
+  alternativeCategoryId?: string;
+  confidence: number;
+  source: CategoryMatchSource;
+  proposedSubcategory?: ProposedSubcategorySuggestion;
+}
+
+export interface ProductCategoryMemoryEntry {
+  key: string;
+  supplierNip?: string;
+  code?: string;
+  normalizedName: string;
+  sampleName: string;
+  categoryId: string;
+  itemType: ItemKind;
+  usageTag?: string;
+  updatedAtIso: string;
+}
+
+export interface SitePurchaseRule {
+  id: string;
+  naturalText: string;
+  action: 'FORBID' | 'WARN';
+  targetCategoryIds: string[];
+  keywords: string[];
+  reason: string;
+  severity: 'WARNING' | 'BLOCK';
+  active: boolean;
+  createdAtIso: string;
+}
+
+export interface SiteRuleViolation {
+  ruleId: string;
+  lineLp: number;
+  productName: string;
+  categoryId: string;
+  severity: 'WARNING' | 'BLOCK';
+  reason: string;
+  naturalRuleText: string;
+  matchedBy: 'CATEGORY_AND_KEYWORD' | 'CATEGORY' | 'KEYWORD';
+}
+
+export interface SiteRuleAuditSummary {
+  maNaruszenia: boolean;
+  liczbaOstrzezen: number;
+  liczbaBlokad: number;
+  naruszenia: SiteRuleViolation[];
+}
+
+export type OperatorRole = 'SZEF' | 'KIEROWNIK' | 'BIURO' | 'ZAOPATRZENIE' | 'PRACOWNIK';
+
+export interface EmployeeSignatureReference {
+  id: string;
+  label: string;
+  width: number;
+  height: number;
+  svgPath: string;
+  points: [number, number][];
+  sourceDocumentNumber?: string;
+  /** Sequential version number per employee: 1 = Oryginał bazowy, 2+ = zatwierdzone warianty */
+  versionNumber?: number;
+  isOriginal?: boolean;
+  approvedByName?: string;
+  approvedAtIso?: string;
+  matchedFromScore?: number;
+  createdAtIso: string;
+}
+
+export interface EmployeeProfile {
+  id: string;
+  name: string;
+  role: OperatorRole;
+  phone?: string;
+  email?: string;
+  deviceLabel?: string;
+  deviceId?: string;
+  signatureReferences: EmployeeSignatureReference[];
+  createdAtIso: string;
+}
+
+export interface OperatorProfile {
+  id: string;
+  name: string;
+  role: OperatorRole;
+  email?: string;
+  phone?: string;
+  deviceLabel?: string;
+}
+
+export interface DeviceOriginInfo {
+  deviceId: string;
+  deviceLabel: string;
+  deviceType: 'DESKTOP' | 'MOBILE' | 'TABLET';
+  platform: string;
+  browser: string;
+  screenResolution?: string;
+  language?: string;
+  timezone?: string;
+  capturedAtIso: string;
+}
+
+export interface SignaturePolicyConfig {
+  /** Minimum score (0..1) for automatic signature acceptance (default 0.90) */
+  autoApproveThreshold: number;
+  /** Minimum score (0..1) to enter the human Tak/Nie signature approval queue (default 0.72) */
+  reviewMinThreshold: number;
+  /** When an authorized reviewer clicks "Tak", also append the signature as a new employee reference version */
+  autoAddApprovedAsNewVersion: boolean;
+}
+
+export interface PhysicalSignatureVerification {
+  status:
+    | 'DOPASOWANO_DO_PRACOWNIKA'
+    | 'OCZEKUJE_NA_ZATWIERDZENIE'
+    | 'ODRZUCONO_PODPIS'
+    | 'NIEZNANY_PODPIS';
+  pracownikId?: string;
+  pracownikNazwa?: string;
+  pracownikTelefon?: string;
+  wzorzecId?: string;
+  wzorzecWersja?: number;
+  wzorzecEtykieta?: string;
+  score: number;
+  skala: number;
+  obrotStopnie: number;
+  bladSredniPx: number;
+  bladProcentRozmiaru: number;
+  wycinekEtykieta: string;
+  wycinekBbox?: BoundingBox;
+  zweryfikowanoIso: string;
+  zatwierdzilNazwa?: string;
+  zatwierdzilRola?: OperatorRole;
+  zatwierdzonoIso?: string;
+  /** SVG comparison overlay (black candidate + red aligned reference) for Tak/Nie review */
+  overlaySvg?: string;
+  /** Candidate vector payload so approving from QDŁATY OS can save v2/v3 reference directly */
+  candidateSvgPath?: string;
+  candidateWidth?: number;
+  candidateHeight?: number;
+  candidatePoints?: [number, number][];
+}
+
+export type DocumentApprovalStatus =
+  | 'PODPISANY_AUTOMATYCZNIE'
+  | 'PODPISANY_RECZNIE'
+  | 'OCZEKUJE_NA_PODPIS'
+  | 'ZAKWESTIONOWANY';
+
+export interface DocumentApprovalWorkflow {
+  status: DocumentApprovalStatus;
+  wprowadzil: {
+    osoba: string;
+    rola: string;
+    email?: string;
+    czasIso: string;
+  };
+  przypisanyKierownikBudowy?: string;
+  podpisal?: string;
+  podpisanoIso?: string;
+  powodStatusu: string;
+  komentarz?: string;
+}
+
+export interface FinancialLineItem {
+  lineNo: number;
+  productName: string;
+  codePkwiu?: string;
+  quantity: number;
+  unit: string;
+  vatRateLabel: string;
+  vatRateDecimal: number;
+  unitNetPrice?: number;
+  unitGrossPrice?: number;
+  discountPercent?: number;
+  netValue?: number;
+  vatValue?: number;
+  grossValue?: number;
+  customFields?: Record<string, string | number>;
+  virtualValues?: Partial<Record<CanonicalColumnField, string | number>>;
+  bbox?: BoundingBox;
+  categoryAssignment?: LineItemCategoryAssignment;
+}
+
+export interface VatBucketSummary {
+  vatRateLabel: string;
+  vatRateDecimal: number;
+  netTotal: number;
+  vatTotal: number;
+  grossTotal: number;
+}
+
+export interface DocumentSummaryTotals {
+  totalNet?: number;
+  totalVat?: number;
+  totalGross?: number;
+  globalDiscountAmount?: number;
+  vatBuckets: VatBucketSummary[];
+}
+
+export interface ConstructionSite {
+  id: string;
+  name: string;
+  aliases: string[];
+  addressHint?: string;
+  managerName?: string;
+  managerEmail?: string;
+  purchaseRules?: SitePurchaseRule[];
+  createdAt?: string;
+}
+
+export interface SiteCandidateSuggestion {
+  siteId: string;
+  siteName: string;
+  score: number;
+}
+
+export interface SiteMatchResult {
+  rawText: string;
+  sourceLabel: string;
+  bbox?: BoundingBox;
+  alternativeLocations?: { rawText: string; sourceLabel: string; bbox?: BoundingBox }[];
+  ruleKey?: string;
+  suggestedRule?: CustomMetadataRule;
+  matchedSiteId?: string;
+  matchedSiteName?: string;
+  matchedVia: 'EXACT_NAME' | 'ALIAS' | 'EMBEDDING' | 'SEMANTIC_AMBIGUOUS' | 'UNMATCHED';
+  similarityScore?: number;
+  status: 'AUTO_MATCHED' | 'NEEDS_CONFIRMATION' | 'CONFIRMED' | 'REJECTED';
+  aiReason?: string;
+  candidateSites?: SiteCandidateSuggestion[];
+}
+
+export interface ExtractedFinancialDocument {
+  documentType: DocumentType;
+  documentNumber: string;
+  issueDate: string;
+  deliveryDate?: string;
+  currency: string;
+  seller: PartyInfo;
+  buyer: PartyInfo;
+  mathMode: MathMode;
+  vatAggregationMode: VatAggregationMode;
+  rawHeaders: string[];
+  lineItems: FinancialLineItem[];
+  summary: DocumentSummaryTotals;
+  proposedMathProfile?: ContractorMathProfile;
+  proposedColumns?: VirtualColumnMapping[];
+  proposedLayoutBlueprint?: LayoutBlueprint;
+  proposedCustomMetadataRules?: CustomMetadataRule[];
+  classification?: DocumentClassificationProfile;
+  customMetadata?: Record<string, string | number | boolean | null>;
+  siteMatch?: SiteMatchResult;
+  tableBbox?: BoundingBox;
+  summaryBbox?: BoundingBox;
+}
+
+export interface MagnifierResult {
+  query: string;
+  answer: string;
+  found: boolean;
+  extractedValue: string | number | boolean | null;
+  confidence: number;
+  evidenceQuote: string;
+  bbox?: BoundingBox;
+  modelUsed: string;
+  usedWebSearch: boolean;
+  durationMs: number;
+  webSources?: { title: string; uri: string }[];
+  documentForensics?: DocumentClassificationProfile;
+  suggestedJsonRule?: CustomMetadataRule;
+}
+
+export interface VisualCropRegion {
+  id: string;
+  label: string;
+  bbox: BoundingBox;
+  quote?: string;
+  confidence?: number;
+  source: 'SCHEMA_CUT' | 'VISION_FLASH_LITE' | 'MANUAL';
+}
+
+export interface VisualCommandBookmark {
+  id: string;
+  name: string;
+  summary: string;
+  commandTriggers: string[];
+  searchPrompt: string;
+  defaultRegions: { label: string; bbox: BoundingBox }[];
+  scope: 'SUPPLIER' | 'GLOBAL';
+  contractorNip?: string;
+  contractorName?: string;
+  templateId?: string;
+  documentType?: DocumentType;
+  customRule?: CustomMetadataRule;
+  createdAtIso: string;
+  updatedAtIso?: string;
+}
+
+export interface VisualSchemaCandidate {
+  id: string;
+  kind: 'BOOKMARK' | 'TEMPLATE_CUSTOM_RULE' | 'SCHEMA_ZONE';
+  name: string;
+  description: string;
+  commandTriggers: string[];
+  searchPrompt: string;
+  regions: { label: string; bbox: BoundingBox }[];
+  bookmarkId?: string;
+  scope?: 'SUPPLIER' | 'GLOBAL';
+}
+
+export type ModalLoupeActionRoute = 'CUT_FROM_SCHEMA' | 'VISION_SCAN_FLASH_LITE';
+
+export interface SuggestedVisualBookmark {
+  name: string;
+  summary: string;
+  commandTriggers: string[];
+  searchPrompt: string;
+  customRule?: CustomMetadataRule;
+}
+
+export interface ModalLoupeInspectionResult {
+  route: ModalLoupeActionRoute;
+  decisionModel: string;
+  decisionConfidence: number;
+  decisionRationale: string;
+  visionModelUsed?: string;
+  matchedCandidateId?: string;
+  matchedBookmarkId?: string;
+  answer: string;
+  found: boolean;
+  regions: VisualCropRegion[];
+  durationMs: number;
+  suggestedBookmark?: SuggestedVisualBookmark;
+}
+
+export type MathCheckSeverity = 'PASS' | 'INFO' | 'ERROR';
+
+export type MathDocumentStatus = 'SPÓJNY_MATEMATYCZNIE' | 'BŁĄD_DO_WERYFIKACJI';
+
+export interface MathCheckDetail {
+  id: string;
+  skillId?: MathAuditSkillId;
+  scope: 'LINE' | 'BUCKET' | 'DOCUMENT';
+  lineNo?: number;
+  targetField?: string;
+  label: string;
+  formula: string;
+  expected: string;
+  actual: string;
+  delta: number;
+  passed: boolean;
+  severity?: MathCheckSeverity;
+  reasonCode?: string;
+  diagnosticNote?: string;
+}
+
+export interface MathVerificationReport {
+  isVerified: boolean;
+  documentStatus: MathDocumentStatus;
+  hasRoundingAnnotation: boolean;
+  roundingInfoCount: number;
+  confidenceScore: number;
+  mathModeDetected: MathMode;
+  vatAggregationDetected: VatAggregationMode;
+  activeAuditSkills?: MathAuditSkillId[];
+  checks: MathCheckDetail[];
+  computedTotalNet: number;
+  computedTotalVat: number;
+  computedTotalGross: number;
+  deltaNet: number;
+  deltaVat: number;
+  deltaGross: number;
+  summaryMessage: string;
+}
+
+export interface AgentTraceStep {
+  stepNo: number;
+  skillName: string;
+  toolName: string;
+  modelUsed: string;
+  durationMs: number;
+  inputSummary: string;
+  outputSummary: string;
+  status: 'success' | 'warning' | 'error';
+}
+
+export type PipelineNodeId =
+  | 'incoming_doc'
+  | 'module0_router'
+  | 'fast_path_flash'
+  | 'module1_heavy'
+  | 'frozen_audit'
+  | 'module2_json';
+
+export type PipelineNodeStatus = 'idle' | 'active' | 'done' | 'warning' | 'skipped' | 'error';
+
+export interface PipelineProgressEvent {
+  type: 'progress';
+  nodeId: PipelineNodeId;
+  status: PipelineNodeStatus;
+  detail: string;
+  engine?: string;
+  branchTaken?: 'fast_path' | 'module1_heavy';
+  circuitBreakerEscalated?: boolean;
+  durationMs?: number;
+  timestampMs: number;
+}
+
+export type AgentStreamEvent =
+  | PipelineProgressEvent
+  | { type: 'result'; data: AgentAnalysisResult }
+  | { type: 'error'; error: string };
+
+export type RoutingPath =
+  | 'FAST_PATH'
+  | 'ESCALATED_AFTER_CIRCUIT_BREAKER'
+  | 'FIRST_SCAN_HEAVY';
+
+export interface RouterDiagnostics {
+  nipMatched: boolean;
+  matchedNip: string | null;
+  supplierSource: 'NIP_EXACT' | 'NAME_FALLBACK' | 'UNMATCHED';
+  docTypeStatus: 'MATCHED' | 'AMBIGUOUS' | 'UNMATCHED';
+  docTypeMatchedVia?: 'PREFIX_OCR' | 'SUPPLIER_SIGNATURE' | 'GLOBAL_DICTIONARY';
+  matchedPattern?: string;
+  titleEditDistance?: number;
+  headerFingerprintMatched: boolean;
+  driftReason?: string;
+  circuitBreakerTriggered?: boolean;
+}
+
+export interface IncomingDocumentLineRow {
+  lp: number;
+  zWydruku: Record<string, string | number | null>;
+  wirtualneWyliczone: Record<string, string | number | null>;
+  bbox?: BoundingBox;
+  klasyfikacja?: LineItemCategoryAssignment;
+  alertyZasad?: SiteRuleViolation[];
+}
+
+export interface IncomingDocumentRecord {
+  meta: {
+    documentId: string;
+    processedAtIso: string;
+    templateId: string;
+    templateName: string;
+    templateVersion: number;
+    templateLifecycleStatus: TemplateLifecycleStatus;
+    routingPath: RoutingPath;
+    modelStrategy: string;
+    matcherDiagnostics: RouterDiagnostics;
+    originalFileName?: string;
+    originalMimeType?: string;
+    originalSavedAtIso?: string;
+    zrodloUrzadzenia?: DeviceOriginInfo;
+  };
+  dostawca: {
+    nazwa: string;
+    nip: string;
+    adres?: string;
+  };
+  nabywca: {
+    nazwa: string;
+    nip: string;
+    adres?: string;
+  };
+  dokument: {
+    typ: DocumentType;
+    numer: string;
+    dataWystawienia: string;
+    dataDostawy?: string;
+    waluta: string;
+  };
+  tabelaPozycji: IncomingDocumentLineRow[];
+  podsumowanie: {
+    razemNetto: number | null;
+    razemVat: number | null;
+    razemBrutto: number | null;
+    koszykiVat: {
+      stawka: string;
+      netto: number;
+      vat: number;
+      brutto: number;
+    }[];
+  };
+  audytMatematyczny: {
+    status: MathDocumentStatus;
+    zdaneTesty: number;
+    wszystkieTesty: number;
+    uzyteSkille: MathAuditSkillId[];
+    podsumowanie: string;
+  };
+  obiegPodpisow?: DocumentApprovalWorkflow;
+  obiegKorekty?: DocumentCorrectionWorkflow;
+  weryfikacjaPodpisuFizycznego?: PhysicalSignatureVerification;
+  /** Structured list of all physical signature cutouts / matches captured on this document */
+  fizycznePodpisy?: PhysicalSignatureVerification[];
+  kontrolaZasadBudowy?: SiteRuleAuditSummary;
+  polaDodatkowe: Record<string, string | number | boolean | null>;
+}
+
+export interface AgentAnalysisResult {
+  document: ExtractedFinancialDocument;
+  mathReport: MathVerificationReport;
+  generatedTemplate: ContractorTemplate;
+  matchedExistingTemplateId: string | null;
+  trace: AgentTraceStep[];
+  modelStrategy: string;
+  totalDurationMs: number;
+  usedFallback?: boolean;
+  routingPath?: RoutingPath;
+  routerDiagnostics?: RouterDiagnostics;
+  incomingDocumentRecord?: IncomingDocumentRecord;
+  isNewVersionFromDrift?: boolean;
+}
+
+export interface DocumentAuditRecord {
+  id: string;
+  ownerId: string;
+  documentNumber: string;
+  documentType: DocumentType;
+  contractorNip: string;
+  contractorName: string;
+  templateId: string;
+  mathVerified: boolean;
+  mathSummary: string;
+  totalNet: number;
+  totalVat: number;
+  totalGross: number;
+  currency: string;
+  lineItemCount: number;
+  createdAt?: string;
+}
+
+export type WorkspaceFunctionKind =
+  | 'SEARCH_ITEMS'
+  | 'SEARCH_DOCUMENTS'
+  | 'SEARCH_SIGNATURES'
+  | 'SITE_SUMMARY'
+  | 'SUPPLIER_SUMMARY'
+  | 'CATEGORY_SUMMARY'
+  | 'SYSTEM_ACTION';
+
+export type WorkspaceSystemActionType =
+  | 'UPLOAD_DOCUMENT'
+  | 'ADD_EMPLOYEE'
+  | 'OPEN_SCAN'
+  | 'OPEN_EMPLOYEES'
+  | 'OPEN_SITES'
+  | 'OPEN_DATABASE'
+  | 'CONFIGURE_SIGNATURE_POLICY'
+  | 'EXPORT_JSON_PACK';
+
+export type OsUiBlockType =
+  | 'KPI_STRIP'
+  | 'DATA_TABLE'
+  | 'CHART_BAR'
+  | 'CHART_RANKING'
+  | 'CHART_PIE'
+  | 'CHART_LINE'
+  | 'DECISION_QUEUE'
+  | 'CHOICE_PICKER'
+  | 'CUTOUT_GALLERY'
+  | 'ACTION_BAR';
+
+export interface OsUiBlockSpec {
+  id: string;
+  type: OsUiBlockType;
+  title?: string;
+  subtitle?: string;
+  metricField?: 'gross' | 'net' | 'count' | 'score';
+  yesLabel?: string;
+  noLabel?: string;
+  choiceOptions?: { value: string; label: string }[];
+  actionType?: WorkspaceSystemActionType;
+}
+
+export interface WorkspaceFunctionSpec {
+  kind: WorkspaceFunctionKind;
+  /** Keywords to match product names, document numbers, notes, etc. */
+  keywords?: string[];
+  docTypes?: DocumentType[];
+  siteQuery?: string;
+  supplierQuery?: string;
+  categoryPrefix?: string;
+  approvalStatus?: 'ALL' | 'UNSIGNED' | 'SIGNED' | 'QUESTIONED';
+  physicalSignatureStatus?:
+    | 'ALL'
+    | 'VERIFIED'
+    | 'UNVERIFIED'
+    | 'PENDING_APPROVAL'
+    | 'REJECTED';
+  /** Signer / employee name or fragment for physical signature search (e.g. "Wacek") */
+  signerQuery?: string;
+  minSignatureScore?: number;
+  maxSignatureScore?: number;
+  onlyWithAlerts?: boolean;
+  onlyMathErrors?: boolean;
+  minGross?: number;
+  maxGross?: number;
+  limit?: number;
+  /** Preferred visual presentation chosen by the user or AI */
+  preferredView?:
+    | 'TABLE'
+    | 'CHART_RANKING'
+    | 'CHART_BAR'
+    | 'CHART_PIE'
+    | 'CHART_LINE'
+    | 'DECISION_QUEUE'
+    | 'CUTOUT_GALLERY';
+  /** Declarative atomic UI blocks composed from the QDŁATY OS Capability Manual */
+  uiBlocks?: OsUiBlockSpec[];
+  /** For SYSTEM_ACTION functions */
+  actionType?: WorkspaceSystemActionType;
+  actionPayload?: {
+    employeeName?: string;
+    employeeRole?: OperatorRole;
+    employeePhone?: string;
+    employeeDevice?: string;
+    documentQuery?: string;
+    autoApproveThreshold?: number;
+    reviewMinThreshold?: number;
+  };
+}
+
+export interface WorkspaceFunction {
+  id: string;
+  name: string;
+  summary: string;
+  sourcePrompt: string;
+  commandTriggers: string[];
+  spec: WorkspaceFunctionSpec;
+  /** 'SHARED' or specific operatorId */
+  scope: 'SHARED' | 'PERSONAL';
+  ownerOperatorId?: string;
+  /** Operator IDs that pinned this function as a live widget on their personal cockpit */
+  pinnedByOperatorIds: string[];
+  /** Optional roles that see this widget by default before customizing */
+  defaultForRoles?: OperatorRole[];
+  createdAtIso: string;
+  createdByModel?: string;
+}
+
+export interface OsClarificationOption {
+  id: string;
+  label: string;
+  description?: string;
+  refinedPrompt: string;
+  preferredView?: WorkspaceFunctionSpec['preferredView'];
+}
+
+export interface OsChatTurn {
+  role: 'user' | 'ai';
+  text: string;
+  /** Compact summary of the active/built function from that turn so follow-ups preserve full context */
+  fnContext?: string;
+}
+
+export interface OsRouterBuildResponse {
+  status: 'REUSE_EXISTING' | 'READY' | 'NEEDS_CLARIFICATION' | 'UNSUPPORTED_CAPABILITY';
+  matchedFunctionId?: string;
+  fn?: WorkspaceFunction;
+  clarificationQuestion?: string;
+  clarificationOptions?: OsClarificationOption[];
+  unsupportedReason?: string;
+  missingCapabilities?: string[];
+  closestAlternativeFn?: WorkspaceFunction;
+  routerNote?: string;
+  /** Transparent step-by-step explanation of HOW the OS executes the request */
+  executionPlan?: string[];
+  usedTools?: string[];
+  usedUiBlocks?: OsUiBlockType[];
+  usedJsonFields?: string[];
+}
+
+export interface FunctionItemHit {
+  documentId: string;
+  documentNumber: string;
+  documentType: DocumentType;
+  issueDate: string;
+  supplierName: string;
+  siteLabel: string;
+  lineLp: number;
+  productName: string;
+  quantity: number | null;
+  unit: string;
+  netValue: number | null;
+  grossValue: number | null;
+  categoryLabel?: string;
+  bbox?: BoundingBox;
+}
+
+export interface FunctionSummaryRow {
+  label: string;
+  sublabel?: string;
+  docCount: number;
+  unsignedCount: number;
+  alertCount: number;
+  totalNet: number;
+  totalGross: number;
+}
+
+export interface FunctionSignatureHit {
+  documentId: string;
+  documentNumber: string;
+  documentType: DocumentType;
+  issueDate: string;
+  supplierName: string;
+  siteLabel: string;
+  totalGross: number | null;
+  verification: PhysicalSignatureVerification;
+}
+
+export interface WorkspaceFunctionExecutionResult {
+  fn: WorkspaceFunction;
+  executedAtIso: string;
+  durationMs: number;
+  headline: string;
+  totalNet: number;
+  totalGross: number;
+  items?: FunctionItemHit[];
+  documents?: IncomingDocumentRecord[];
+  summaryRows?: FunctionSummaryRow[];
+  signatureHits?: FunctionSignatureHit[];
+  actionNotice?: string;
+}
+
+export interface OperatorPermissions {
+  canUploadDocuments: boolean;
+  canSignDocuments: boolean;
+  canApproveSignatures: boolean;
+  canEditAmounts: boolean;
+  canApproveCorrections: boolean;
+  canSendToAccountingReview: boolean;
+  canManageTemplates: boolean;
+  canDeleteDocuments: boolean;
+  canManagePermissions: boolean;
+}
+
+export type DocumentCorrectionStatus =
+  | 'BRAK'
+  | 'DO_WERYFIKACJI_KSIEGOWEJ'
+  | 'ZATWIERDZONY_PO_KOREKCIE';
+
+export interface DocumentCorrectionHistoryEntry {
+  atIso: string;
+  actorName: string;
+  actorRole: OperatorRole;
+  action: 'WYSLANO_DO_KOREKTY' | 'ZATWIERDZONO_KOREKTE' | 'EDYCJA_KWOT';
+  note?: string;
+  previousGross?: number | null;
+  newGross?: number | null;
+}
+
+export interface DocumentCorrectionWorkflow {
+  status: DocumentCorrectionStatus;
+  requestedByName?: string;
+  requestedByRole?: OperatorRole;
+  requestedAtIso?: string;
+  requestReason?: string;
+  approvedByName?: string;
+  approvedByRole?: OperatorRole;
+  approvedAtIso?: string;
+  correctionNote?: string;
+  history?: DocumentCorrectionHistoryEntry[];
+}
+
+export type OsDesktopWidgetKind =
+  | 'INCOMING_FEED'
+  | 'APPROVAL_CORRECTIONS'
+  | 'SIGNATURE_APPROVALS'
+  | 'SITE_COSTS'
+  | 'SUPPLIER_COSTS'
+  | 'ITEM_CATALOG'
+  | 'RULE_ALERTS'
+  | 'CUSTOM_FUNCTION';
+
+export type OsWidgetSortField = 'date' | 'gross' | 'net' | 'supplier' | 'docNo' | 'name';
+
+export interface OsWidgetGridRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+export interface OsDesktopWidgetConfig {
+  id: string;
+  kind: OsDesktopWidgetKind;
+  title: string;
+  colSpan: 1 | 2;
+  sortBy: OsWidgetSortField;
+  sortDir: 'asc' | 'desc';
+  filterText?: string;
+  docTypeFilter?: 'ALL' | DocumentType;
+  customFunctionId?: string;
+  /** Persisted react-grid-layout coordinates (12-column OS desktop grid) */
+  gridRect?: OsWidgetGridRect;
+}
+
+export interface UserOsSettings {
+  operatorId: string;
+  widgets: OsDesktopWidgetConfig[];
+  permissions: OperatorPermissions;
+  signaturePolicy?: SignaturePolicyConfig;
+  updatedAtIso: string;
+}
+
+export interface QdlatyOsJsonPack {
+  packFormat: 'QDLATY_OS_PACK_V1';
+  packName: string;
+  exportedAtIso: string;
+  exportedBy?: string;
+  functions: WorkspaceFunction[];
+  visualBookmarks?: VisualCommandBookmark[];
+  desktopWidgets?: OsDesktopWidgetConfig[];
+  signaturePolicy?: SignaturePolicyConfig;
+}
+
+
+
