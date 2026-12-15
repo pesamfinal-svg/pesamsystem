@@ -13,7 +13,7 @@ import DocumentMessageModal, {
   type DocumentMessageItem,
   type MessageCollectionType,
   type MessageDocType,
-} from '@/components/biuro/DocumentMessageModal';
+} from '@/components/shared/DocumentMessageModal';
 
 interface ManagerPendingSummary {
   uid: string;
@@ -105,7 +105,7 @@ export default function CentrumAkceptacjiPage() {
     setErrorMsg(null);
     try {
       const token = await firebaseUser.getIdToken();
-      const res = await fetch('/api/biuro/acceptances', {
+      const res = await fetch('/api/acceptances', {
         headers: { Authorization: `Bearer ${token}` },
         cache: 'no-store',
       });
@@ -164,7 +164,7 @@ export default function CentrumAkceptacjiPage() {
     setBusyDocKey(key);
     try {
       const token = await firebaseUser.getIdToken();
-      const res = await fetch('/api/biuro/acceptances', {
+      const res = await fetch('/api/acceptances', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

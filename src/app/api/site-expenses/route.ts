@@ -4,8 +4,8 @@
 
 import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
-import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
-import { recordBlackboxEvent } from '@/lib/biuro/blackbox-ledger';
+import type { SiteExpenseRecord } from '@/types/shared/siteExpense.types';
+import { recordBlackboxEvent } from '@/lib/shared/blackbox-ledger';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';

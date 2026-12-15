@@ -6,8 +6,8 @@
 import { NextResponse } from 'next/server';
 import { GoogleGenAI, Type } from '@google/genai';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
-import { matchSiteFromHint } from '@/lib/biuro/site-matcher';
-import { getTodayWarsaw, resolveRelativePolishDate } from '@/lib/biuro/date-utils';
+import { matchSiteFromHint } from '@/lib/shared/site-matcher';
+import { getTodayWarsaw, resolveRelativePolishDate } from '@/lib/shared/date-utils';
 import {
   buildEquipmentCatalogPromptContext,
   loadEquipmentCatalog,

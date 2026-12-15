@@ -32,7 +32,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
         if (!firebaseUser) return;
         try {
             const token = await firebaseUser.getIdToken();
-            const res = await fetch("/api/biuro/acceptances?countOnly=1", {
+            const res = await fetch("/api/acceptances?countOnly=1", {
                 headers: { Authorization: `Bearer ${token}` },
                 cache: "no-store",
             });

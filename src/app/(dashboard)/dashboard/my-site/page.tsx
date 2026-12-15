@@ -7,7 +7,7 @@ import { db } from "@/lib/firebase/config";
 import { useAuth } from "@/lib/auth/AuthContext";
 import { hasPermission } from "@/lib/auth/permissions";
 import { useRouter, useSearchParams } from "next/navigation";
-import { summarizeSiteExpenses } from "@/lib/biuro/site-cost-ledger";
+import { summarizeSiteExpenses } from "@/lib/shared/site-cost-ledger";
 
 // --- INTERFEJSY ---
 interface InventoryItem {

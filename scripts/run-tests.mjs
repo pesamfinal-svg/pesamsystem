@@ -11,11 +11,7 @@ const outDir = path.join(root, '.tmp-tests');
 fs.rmSync(outDir, { recursive: true, force: true });
 
 const testEntries = [
-  'src/tests/biuro-reconciliation.test.ts',
-  'src/tests/biuro-v2-graph-reconciliation.test.ts',
   'src/lib/plac/ksef-no-paper.test.ts',
-  'src/lib/biuro/invoice-constellation.test.ts',
-  'src/lib/biuro/order-compliance.test.ts',
 ];
 
 const tempTsConfigPath = path.join(root, '.tmp-tsconfig.tests.json');

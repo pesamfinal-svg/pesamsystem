@@ -145,7 +145,7 @@ export function DriverHistoryModal({
     try {
       if (editingSub.source_collection === 'driver_wz_notes') {
         const parsedItems = parseQuickItemInput(editItemsText);
-        const res = await fetch('/api/biuro/driver-note', {
+        const res = await fetch('/api/plac/driver-note', {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -164,7 +164,7 @@ export function DriverHistoryModal({
           throw new Error(json.error || 'Nie udało się zapisać zmian meldunku.');
         }
       } else if (editingSub.source_collection === 'biuro_recovery_queue') {
-        const res = await fetch('/api/biuro/recovery-queue', {
+        const res = await fetch('/api/plac/recovery-queue', {
           method: 'PATCH',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
@@ -202,7 +202,7 @@ export function DriverHistoryModal({
     setDeletingId(sub.source_id);
     setErrorMsg(null);
     try {
-      const res = await fetch(`/api/biuro/driver-note?id=${encodeURIComponent(sub.source_id)}`, {
+      const res = await fetch(`/api/plac/driver-note?id=${encodeURIComponent(sub.source_id)}`, {
         method: 'DELETE',
       });
       const json = (await res.json()) as { success?: boolean; error?: string };

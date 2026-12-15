@@ -8,7 +8,7 @@
 
 import { NextResponse } from 'next/server';
 import { adminDb, adminStorage } from '@/lib/firebase/admin';
-import { uploadHdOriginalToGoogleDrive } from '@/lib/biuro/google-drive-storage';
+import { uploadHdOriginalToGoogleDrive } from '@/lib/shared/google-drive-storage';
 import { mergeImagesToPdfBuffer } from '@/lib/pdf/pdf-page-splitter';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 
@@ -89,29 +89,29 @@ export async function POST(req: Request) {
       resumable: false,
     });
 
-    // 3. Powiąż z dokumentem WZ w Firestore (jeśli znamy reconciliationId lub numer WZ)
+    // 3. Powiąż z dokumentem w Firestore (documentAudits z Fintable lub archiwalne reconciled_deliveries)
     if (reconciliationId) {
-      const ref = adminDb.collection('reconciled_deliveries').doc(reconciliationId);
-      const snap = await ref.get();
-      if (snap.exists) {
-        await ref.set(
-          {
-            metadata: {
-              source_file: {
-                storage_path: storagePath,
-                file_name: fileName,
-                mime_type: uploadMime,
-                uploaded_at: new Date().toISOString(),
-                hd_quality_status: 'ORIGINAL_HD',
-                hd_requested: false,
-                ...(driveFileId ? { drive_file_id: driveFileId } : {}),
-                ...(driveWebViewLink ? { drive_web_view_link: driveWebViewLink } : {}),
-                ...(submittedByUid ? { submitted_by_uid: submittedByUid } : {}),
-              },
-            },
-          },
-          { merge: true }
-        );
+      const hdSourceFile = {
+        storage_path: storagePath,
+        file_name: fileName,
+        mime_type: uploadMime,
+        uploaded_at: new Date().toISOString(),
+        hd_quality_status: 'ORIGINAL_HD',
+        hd_requested: false,
+        ...(driveFileId ? { drive_file_id: driveFileId } : {}),
+        ...(driveWebViewLink ? { drive_web_view_link: driveWebViewLink } : {}),
+        ...(submittedByUid ? { submitted_by_uid: submittedByUid } : {}),
+      };
+      const auditRef = adminDb.collection('documentAudits').doc(reconciliationId);
+      const auditSnap = await auditRef.get();
+      if (auditSnap.exists) {
+        await auditRef.set({ source_file: hdSourceFile }, { merge: true });
+      } else {
+        const ref = adminDb.collection('reconciled_deliveries').doc(reconciliationId);
+        const snap = await ref.get();
+        if (snap.exists) {
+          await ref.set({ metadata: { source_file: hdSourceFile } }, { merge: true });
+        }
       }
     }
 

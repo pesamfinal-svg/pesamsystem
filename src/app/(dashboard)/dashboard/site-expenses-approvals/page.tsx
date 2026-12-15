@@ -5,8 +5,8 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { useRouter } from 'next/navigation';
 import { useAuth } from '@/lib/auth/AuthContext';
 import { hasPermission } from '@/lib/auth/permissions';
-import BiuroOriginalViewer, { type OriginalViewerTarget } from '@/components/biuro/BiuroOriginalViewer';
-import type { SiteExpenseRecord } from '@/types/biuro/siteExpense.types';
+import BiuroOriginalViewer, { type OriginalViewerTarget } from '@/components/shared/BiuroOriginalViewer';
+import type { SiteExpenseRecord } from '@/types/shared/siteExpense.types';
 
 const CATEGORIES = ['NAPRAWA', 'MATERIAL', 'PALIWO', 'NARZĘDZIA', 'INNE'] as const;
 

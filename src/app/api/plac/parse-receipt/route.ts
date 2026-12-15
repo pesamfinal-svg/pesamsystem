@@ -9,10 +9,10 @@ import { createHash } from 'crypto';
 import { GoogleGenAI, Type } from '@google/genai';
 import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { generateContentWithRetry } from '@/lib/ai/gemini-retry';
-import { createPendingSiteExpense, parsePolishCurrencyAmount } from '@/lib/biuro/site-expense-sync';
-import type { SiteExpenseSourceFile } from '@/types/biuro/siteExpense.types';
-import { calendarDaysDiff, getTodayWarsaw, resolveRelativePolishDate, toWarsawDateKey } from '@/lib/biuro/date-utils';
-import { evaluatePostCloseImpact } from '@/lib/biuro/month-closing';
+import { createPendingSiteExpense, parsePolishCurrencyAmount } from '@/lib/shared/site-expense-sync';
+import type { SiteExpenseSourceFile } from '@/types/shared/siteExpense.types';
+import { calendarDaysDiff, getTodayWarsaw, resolveRelativePolishDate, toWarsawDateKey } from '@/lib/shared/date-utils';
+import { evaluatePostCloseImpact } from '@/lib/shared/month-closing';
 
 const ai = new GoogleGenAI({
   vertexai: true,

@@ -7,9 +7,9 @@
 
 import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
-import { getTodayWarsaw } from '@/lib/biuro/date-utils';
-import type { ReconciledDelivery, KSeFMatchResult } from '@/types/biuro/reconciledDelivery.types';
-import type { RecoveryQueueItem } from '@/types/biuro/recoveryQueue.types';
+import { getTodayWarsaw } from '@/lib/shared/date-utils';
+import type { ReconciledDelivery, KSeFMatchResult } from '@/types/shared/reconciledDelivery.types';
+import type { RecoveryQueueItem } from '@/types/shared/recoveryQueue.types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -82,17 +82,65 @@ export async function GET(req: Request) {
             );
         };
 
-        const [queueSnap, delSnap, expSnap, invSnap, notesSnap] = await Promise.all([
+        const [queueSnap, delSnap, expSnap, invSnap, notesSnap, auditsSnap] = await Promise.all([
             adminDb.collection('biuro_recovery_queue').orderBy('created_at', 'desc').limit(100).get().catch(() => null),
             adminDb.collection('reconciled_deliveries').orderBy('metadata.created_at', 'desc').limit(100).get().catch(() => null),
             adminDb.collection('site_expenses').orderBy('createdAt', 'desc').limit(100).get().catch(() => null),
             adminDb.collection('reconciled_invoices').limit(100).get().catch(() => null),
             adminDb.collection('driver_wz_notes').orderBy('created_at_iso', 'desc').limit(100).get().catch(() => null),
+            adminDb.collection('documentAudits').orderBy('created_at_iso', 'desc').limit(100).get().catch(() => null),
         ]);
 
         const items: DriverTodaySubmission[] = [];
         const seenKeys = new Set<string>();
         const matchedInvoiceNumbers = new Set<string>();
+
+        // 0. Dokumenty z FinTable AI (documentAudits)
+        if (auditsSnap) {
+            for (const doc of auditsSnap.docs) {
+                const a = doc.data() as Record<string, unknown>;
+                const createdIso = String(a.created_at_iso || '');
+                const eventDate = a.eventDate ? String(a.eventDate) : null;
+                if (!isInRequestedRange(createdIso, eventDate)) continue;
+                if (a.sourceOrigin !== 'DRIVER_APP') continue;
+                if (!matchesDriver(a.submittedByUid as string | null, a.driverName as string | null, uid, driverName)) continue;
+
+                const docNumber = a.documentNumber ? String(a.documentNumber) : null;
+                const docKind: DriverTodaySubmission['doc_kind'] =
+                    a.documentType === 'WZ' ? 'WZ' : 'FAKTURA_BEZ_WZ';
+                const statusBadge: DriverTodaySubmission['status_badge'] =
+                    a.approvalStatus === 'REJECTED_BIURO'
+                        ? 'REJECTED_BIURO'
+                        : a.approvalStatus === 'WAITING_BIURO'
+                          ? 'WAITING_BIURO'
+                          : 'BOOKED';
+
+                if (docNumber) {
+                    seenKeys.add(`${docKind}_${docNumber.toUpperCase()}`);
+                }
+                items.push({
+                    id: `FT_${doc.id}`,
+                    source_collection: 'biuro_recovery_queue',
+                    source_id: doc.id,
+                    doc_kind: docKind,
+                    doc_number: docNumber,
+                    vendor_name: a.contractorName ? String(a.contractorName) : null,
+                    site_id: a.siteId ? String(a.siteId) : null,
+                    site_name: a.siteName ? String(a.siteName) : 'Do przypisania',
+                    event_date: eventDate || createdIso.slice(0, 10) || null,
+                    status_badge: statusBadge,
+                    status_label:
+                        statusBadge === 'BOOKED'
+                            ? 'Zaksięgowane (FinTable AI)'
+                            : statusBadge === 'REJECTED_BIURO'
+                              ? 'Odrzucone w Biurze'
+                              : 'Czeka w Biurze',
+                    reason_hint: statusBadge === 'WAITING_BIURO' ? 'Weryfikacja matematyczna/NIP' : null,
+                    editable: statusBadge === 'WAITING_BIURO',
+                    created_at: createdIso,
+                });
+            }
+        }
 
         // 1. Oczekujące lub zakończone w kolejce Biura ("🚨 Sprawdź")
         if (queueSnap) {

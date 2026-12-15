@@ -20,8 +20,8 @@ import {
   type OfflineMeldunekMode,
   type PendingMeldunek,
 } from '@/lib/db/plac-offline-db';
-import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
-import type { RecoveryVendorCheck } from '@/types/biuro/recoveryQueue.types';
+import type { CanonicalIngestPayload } from '@/types/shared/canonicalDocument';
+import type { RecoveryVendorCheck } from '@/types/shared/recoveryQueue.types';
 import type { DriverTodaySubmission } from '@/app/api/plac/my-today/route';
 
 import {
@@ -227,7 +227,7 @@ export default function PlacMeldunekPage() {
     }
 
     try {
-      const resNotes = await fetch('/api/biuro/driver-note');
+      const resNotes = await fetch('/api/plac/driver-note');
       const jsonNotes = (await resNotes.json()) as { success?: boolean; data?: DriverNoteItem[] };
       if (jsonNotes.success && Array.isArray(jsonNotes.data)) {
         setRecentNotes(jsonNotes.data.slice(0, 8));
@@ -277,7 +277,7 @@ export default function PlacMeldunekPage() {
           fd.append('driverAudioTranscript', item.driver_note_comment);
         }
 
-        const res = await fetchWithQuickRetry('/api/biuro/process-document', {
+        const res = await fetchWithQuickRetry('/api/plac/ingest', {
           method: 'POST',
           body: fd,
         });
@@ -345,7 +345,7 @@ export default function PlacMeldunekPage() {
         noteFd.append('purpose_note', item.driver_note_comment);
       }
 
-      const resNote = await fetchWithQuickRetry('/api/biuro/driver-note', {
+      const resNote = await fetchWithQuickRetry('/api/plac/driver-note', {
         method: 'POST',
         body: noteFd,
       });
@@ -666,7 +666,7 @@ export default function PlacMeldunekPage() {
         .filter(Boolean)
         .join(' • ');
 
-      const res = await fetchWithQuickRetry('/api/biuro/driver-note', {
+      const res = await fetchWithQuickRetry('/api/plac/driver-note', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -764,7 +764,7 @@ export default function PlacMeldunekPage() {
       if (wzRef.trim()) fd.append('explicitWzRef', wzRef.trim());
 
       const res = await fetchWithQuickRetry(
-        '/api/biuro/process-document',
+        '/api/plac/ingest',
         {
           method: 'POST',
           body: fd,
@@ -890,7 +890,7 @@ export default function PlacMeldunekPage() {
       }
 
       const res = await fetchWithQuickRetry(
-        '/api/biuro/process-document',
+        '/api/plac/ingest',
         {
           method: 'POST',
           body: fd,

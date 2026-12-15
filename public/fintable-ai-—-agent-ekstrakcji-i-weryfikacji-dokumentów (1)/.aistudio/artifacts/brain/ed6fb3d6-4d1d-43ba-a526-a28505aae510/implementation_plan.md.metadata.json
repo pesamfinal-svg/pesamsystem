@@ -1,6 +1,0 @@
-{
-  "summary":  "Plan wdrożenia dla 4 powiązanych ulepszeń: (1) naprawa rozbieżności score 0.44 vs 1.00 w galerii podpisów, (2) Agent GET z kontrolą dostępu i ścisłym filtrowaniem po kontraktach JSON, (3) pełnodokumentowy skaner podpisów 0 zł AI przechodzący po całym skanie bez ręcznego otwierania Lupy, oraz (4) szyfrowany kanał REST API (AES-256-GCM + generator kluczy parowania urządzeń, idempotencja offline, szybki tor Flash z potwierdzeniem kierownika vs ciężki tor z akceptacją wzoru przez księgowość) wraz z gotową specyfikacją handoff dla nowego czatu aplikacji Android.",
-  "updatedAt":  "2026-12-13T11:00:25.406104801Z",
-  "requestFeedback":  true,
-  "userFacing":  true
-}

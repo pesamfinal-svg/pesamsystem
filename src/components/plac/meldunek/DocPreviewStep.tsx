@@ -1,8 +1,8 @@
 'use client';
 
 import React, { useState } from 'react';
-import type { CanonicalIngestPayload } from '@/types/biuro/canonicalDocument';
-import type { RecoveryVendorCheck } from '@/types/biuro/recoveryQueue.types';
+import type { CanonicalIngestPayload } from '@/types/shared/canonicalDocument';
+import type { RecoveryVendorCheck } from '@/types/shared/recoveryQueue.types';
 import { BottomCta } from './WizardShell';
 import type { RecordingContext } from './types';
 

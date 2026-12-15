@@ -1,6 +1,0 @@
-{
-  "name": "FinTable AI — Agent Ekstrakcji i Weryfikacji Dokumentów",
-  "description": "Wieloagentowy system AI z narzędziami do ekstrakcji tabel kosztowych z dokumentów finansowych, generowania słownych wzorców JSON dla kontrahentów oraz ścisłej weryfikacji matematycznej.",
-  "requestFramePermissions": [],
-  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
-}
