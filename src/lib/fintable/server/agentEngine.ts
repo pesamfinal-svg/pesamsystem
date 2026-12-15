@@ -176,6 +176,23 @@ function createDecisionsGeminiClient(): GoogleGenAI {
   return getVertexAiClient();
 }
 
+function normalizeVertexContents(
+  contents: Parameters<GoogleGenAI['models']['generateContent']>[0]['contents']
+): Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'] {
+  if (Array.isArray(contents)) {
+    return contents.map((item) => {
+      if (item && typeof item === 'object' && 'parts' in item && !('role' in item && item.role)) {
+        return { role: 'user', ...item };
+      }
+      return item;
+    }) as Parameters<GoogleGenAI['models']['generateContent']>[0]['contents'];
+  }
+  if (contents && typeof contents === 'object' && 'parts' in contents && !('role' in contents && contents.role)) {
+    return { role: 'user', ...contents };
+  }
+  return contents;
+}
+
 async function generateWithRetry(
   ai: GoogleGenAI,
   params: Parameters<GoogleGenAI['models']['generateContent']>[0],
@@ -202,6 +219,7 @@ async function generateWithRetry(
     try {
       const response = await ai.models.generateContent({
         ...params,
+        contents: normalizeVertexContents(params.contents),
         model: modelToUse,
         config: configToUse,
       });
@@ -247,6 +265,7 @@ async function generateJsonWithRetry(
     try {
       const response = await ai.models.generateContent({
         ...params,
+        contents: normalizeVertexContents(params.contents),
         model: modelToUse,
         config: configToUse,
       });
