@@ -1,0 +1,424 @@
+package com.example.data.sync
+
+import android.content.Context
+import androidx.work.CoroutineWorker
+import androidx.work.WorkerParameters
+import com.example.PesamApplication
+import com.example.data.remote.DriverNoteRequest
+import com.example.data.remote.ParseAudioResidualsRequest
+import com.example.domain.MeldunekMode
+import com.example.domain.SyncStatus
+import com.squareup.moshi.Types
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.MultipartBody
+import okhttp3.RequestBody.Companion.asRequestBody
+import okhttp3.RequestBody.Companion.toRequestBody
+import java.io.File
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+import java.util.TimeZone
+
+private fun String.toTextBody() = toRequestBody("text/plain".toMediaType())
+
+private fun parsePathsList(json: String, moshi: com.squareup.moshi.Moshi): List<String> {
+    return try {
+        val type = Types.newParameterizedType(List::class.java, String::class.java)
+        val adapter = moshi.adapter<List<String>>(type)
+        adapter.fromJson(json).orEmpty()
+    } catch (_: Exception) {
+        emptyList()
+    }
+}
+
+/**
+ * Fast-track worker: sends compressed OCR images/audio to Next.js API + records driver-note.
+ */
+class MeldunekSyncWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val container = (applicationContext as PesamApplication).container
+        val dao = container.database.pendingMeldunekDao()
+        val api = container.apiService
+        val moshi = container.moshi
+        val items = dao.getAllOnce()
+        if (items.isEmpty()) return Result.success()
+
+        var anyRetry = false
+        for (item in items) {
+            dao.updateStatus(item.id, SyncStatus.SYNCING, item.attempts + 1, null)
+            try {
+                val paths = parsePathsList(item.compressedImagePathsJson, moshi)
+                val photoParts = paths.mapNotNull { path ->
+                    val file = File(path)
+                    if (file.exists()) {
+                        MultipartBody.Part.createFormData(
+                            "files",
+                            file.name,
+                            file.asRequestBody("image/jpeg".toMediaType())
+                        )
+                    } else null
+                }
+
+                val driverName = container.firebaseGateway.currentUserDisplayName()
+                val driverUid = container.firebaseGateway.currentUserUid().orEmpty()
+
+                val success = when (item.mode) {
+                    MeldunekMode.WZ_PHOTO.apiCode, MeldunekMode.INVOICE_PHOTO.apiCode -> {
+                        val docType = if (item.mode == MeldunekMode.WZ_PHOTO.apiCode) "WZ" else "FAKTURA"
+                        val submissionMode = item.driverSubmissionMode.ifBlank {
+                            if (item.mode == MeldunekMode.INVOICE_PHOTO.apiCode) "DIRECT_NO_WZ" else "WZ"
+                        }
+                        val preParsedBody = item.preParsedPayloadsJson.takeIf { it.isNotBlank() }?.toTextBody()
+                        val res = api.ingestDocument(
+                            explicitSiteId = item.siteId.toTextBody(),
+                            explicitSiteName = item.siteName.toTextBody(),
+                            explicitDocType = docType.toTextBody(),
+                            driverSubmissionMode = submissionMode.toTextBody(),
+                            explicitEventDate = item.eventDate.toTextBody(),
+                            previewOnly = "false".toTextBody(),
+                            driverConfirmedPhoto = "true".toTextBody(),
+                            driverName = driverName.toTextBody(),
+                            driverNoteComment = item.driverNoteComment.ifBlank { item.rawText }.toTextBody(),
+                            vendorHint = item.vendorHint.toTextBody(),
+                            explicitWzRef = item.wzRef.toTextBody(),
+                            submittedByUid = driverUid.takeIf { it.isNotBlank() }?.toTextBody(),
+                            preParsedPayloads = preParsedBody,
+                            files = photoParts
+                        )
+                        if (res.isSuccessful) {
+                            true
+                        } else {
+                            dao.updateStatus(
+                                item.id,
+                                SyncStatus.ERROR,
+                                item.attempts + 1,
+                                "HTTP ${res.code()}: ${res.message()}"
+                            )
+                            false
+                        }
+                    }
+                    MeldunekMode.PARAGON_PHOTO.apiCode, MeldunekMode.PARAGON_VOICE.apiCode -> {
+                        val preParsedBody = item.preParsedPayloadsJson.takeIf { it.isNotBlank() }?.toTextBody()
+                        val firstPhotoFile = paths.firstOrNull()?.let { File(it) }?.takeIf { it.exists() }
+                        val imagePart = firstPhotoFile?.let {
+                            MultipartBody.Part.createFormData(
+                                "image",
+                                it.name,
+                                it.asRequestBody("image/jpeg".toMediaType())
+                            )
+                        }
+                        val audioPart = item.audioFilePath?.let { path ->
+                            val file = File(path)
+                            if (file.exists()) {
+                                MultipartBody.Part.createFormData(
+                                    "audio",
+                                    file.name,
+                                    file.asRequestBody("audio/mp4".toMediaType())
+                                )
+                            } else null
+                        }
+                        val noteText = listOfNotNull(
+                            item.rawText.takeIf { it.isNotBlank() },
+                            item.driverNoteComment.takeIf { it.isNotBlank() },
+                            item.vendorHint.takeIf { it.isNotBlank() },
+                            item.paragonCategory.takeIf { it.isNotBlank() }
+                        ).joinToString(" • ")
+
+                        val res = api.parseReceipt(
+                            siteId = item.siteId.toTextBody(),
+                            siteName = item.siteName.toTextBody(),
+                            eventDate = item.eventDate.toTextBody(),
+                            driverName = driverName.toTextBody(),
+                            previewOnly = "false".toTextBody(),
+                            preParsed = preParsedBody,
+                            driverNoteComment = item.driverNoteComment.ifBlank { item.rawText }.takeIf { it.isNotBlank() }?.toTextBody(),
+                            text = noteText.takeIf { it.isNotBlank() }?.toTextBody(),
+                            image = imagePart,
+                            audio = audioPart
+                        )
+                        if (res.isSuccessful) {
+                            true
+                        } else {
+                            dao.updateStatus(
+                                item.id,
+                                SyncStatus.ERROR,
+                                item.attempts + 1,
+                                "HTTP ${res.code()}: ${res.message()}"
+                            )
+                            false
+                        }
+                    }
+                    else -> {
+                        val audioPart = item.audioFilePath?.let { path ->
+                            val file = File(path)
+                            if (file.exists()) {
+                                MultipartBody.Part.createFormData(
+                                    "audio",
+                                    file.name,
+                                    file.asRequestBody("audio/mp4".toMediaType())
+                                )
+                            } else null
+                        }
+                        try {
+                            api.driverWizardParse(
+                                step = "FULL".toTextBody(),
+                                siteId = item.siteId.toTextBody(),
+                                text = item.rawText.toTextBody(),
+                                audio = audioPart
+                            )
+                        } catch (_: Exception) {
+                        }
+                        val rawNoteText = item.rawText.ifBlank { item.driverNoteComment }
+                            .ifBlank { "Meldunek (${item.mode}) - ${item.siteName}" }
+                        val purchaseMode = if (item.mode == MeldunekMode.KSEF_VOICE.apiCode) "DIRECT_KSEF" else "WZ_DELIVERY"
+                        val noteRes = api.saveDriverNote(
+                            DriverNoteRequest(
+                                rawText = rawNoteText,
+                                driverName = driverName,
+                                siteId = item.siteId.takeIf { it.isNotBlank() },
+                                siteName = item.siteName.takeIf { it.isNotBlank() },
+                                vendorHint = item.vendorHint.takeIf { it.isNotBlank() },
+                                purchaseMode = purchaseMode,
+                                wzRef = item.wzRef.ifBlank { if (purchaseMode == "DIRECT_KSEF") "DIRECT_KSEF" else "WZ_GŁOSOWE" },
+                                eventDate = item.eventDate,
+                                purposeNote = item.driverNoteComment.takeIf { it.isNotBlank() },
+                                isRepairExpense = item.isRepairExpense,
+                                repairAssetId = item.equipmentId.takeIf { it.isNotBlank() },
+                                repairAssetLabel = item.equipmentName.takeIf { it.isNotBlank() }
+                            )
+                        )
+                        if (noteRes.isSuccessful) {
+                            true
+                        } else {
+                            dao.updateStatus(
+                                item.id,
+                                SyncStatus.ERROR,
+                                item.attempts + 1,
+                                "HTTP ${noteRes.code()}: ${noteRes.message()}"
+                            )
+                            false
+                        }
+                    }
+                }
+
+                if (success) {
+                    dao.deleteById(item.id)
+                    paths.forEach { File(it).delete() }
+                    item.audioFilePath?.let { File(it).delete() }
+                } else {
+                    anyRetry = true
+                }
+            } catch (e: Exception) {
+                dao.updateStatus(item.id, SyncStatus.ERROR, item.attempts + 1, e.localizedMessage ?: "Błąd sieci")
+                anyRetry = true
+            }
+        }
+        return if (anyRetry) Result.retry() else Result.success()
+    }
+}
+
+/**
+ * Full 100% HD Archive worker with strict confirmation rule:
+ * local Room record and files are DELETED ONLY when POST /api/plac/upload-hd-original
+ * returns HTTP 2xx AND confirmed_saved == true.
+ */
+class HdOriginalUploadWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val container = (applicationContext as PesamApplication).container
+        val dao = container.database.pendingHdUploadDao()
+        val repo = container.repository
+        val api = container.apiService
+        val moshi = container.moshi
+        val items = dao.getAllOnce()
+        if (items.isEmpty()) return Result.success()
+
+        var anyRetry = false
+        for (item in items) {
+            dao.updateStatus(item.id, SyncStatus.SYNCING, item.attempts + 1, null)
+            try {
+                val paths = parsePathsList(item.hdFilePathsJson, moshi)
+                val parts = paths.mapNotNull { path ->
+                    val file = File(path)
+                    if (file.exists()) {
+                        MultipartBody.Part.createFormData(
+                            "files",
+                            file.name,
+                            file.asRequestBody("image/jpeg".toMediaType())
+                        )
+                    } else null
+                }
+
+                val response = api.uploadHdOriginal(
+                    docType = item.docType.toTextBody(),
+                    docNumber = item.docNumber.toTextBody(),
+                    reconciliationId = item.reconciliationId.toTextBody(),
+                    eventDate = item.eventDate.toTextBody(),
+                    files = parts
+                )
+
+                val confirmed = response.body()?.confirmedSaved == true
+                val deleted = repo.handleHdUploadOutcome(
+                    entityId = item.id,
+                    httpSuccessful = response.isSuccessful,
+                    confirmedSaved = confirmed,
+                    errorMessage = if (!response.isSuccessful) {
+                        "HTTP ${response.code()}: ${response.message()}"
+                    } else if (!confirmed) {
+                        "Serwer nie potwierdził zapisu (confirmed_saved != true)"
+                    } else null
+                )
+                if (!deleted) anyRetry = true
+            } catch (e: Exception) {
+                repo.handleHdUploadOutcome(
+                    entityId = item.id,
+                    httpSuccessful = false,
+                    confirmedSaved = false,
+                    errorMessage = e.localizedMessage ?: "Brak połączenia"
+                )
+                anyRetry = true
+            }
+        }
+        return if (anyRetry) Result.retry() else Result.success()
+    }
+}
+
+/**
+ * Residual photo upload worker: uploads photo to Firebase Storage and updates Firestore inventory.
+ */
+class ResidualPhotoSyncWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val container = (applicationContext as PesamApplication).container
+        val dao = container.database.pendingPlacPhotoDao()
+        val firebase = container.firebaseGateway
+        val items = dao.getAllOnce()
+        if (items.isEmpty()) return Result.success()
+        if (!firebase.isFirebaseConfigured()) return Result.retry()
+
+        var anyRetry = false
+        for (item in items) {
+            dao.updateStatus(item.id, SyncStatus.SYNCING, item.attempts + 1, null)
+            try {
+                val file = File(item.photoFilePath)
+                if (!file.exists()) {
+                    dao.deleteById(item.id)
+                    continue
+                }
+                val downloadUrl = firebase.uploadFileToStorage("inventory/residuals_${item.id}.jpg", file)
+                    ?: throw IllegalStateException("Upload do Firebase Storage nie powiódł się.")
+
+                if (item.isNewItem) {
+                    val mapAdapter = container.moshi.adapter<Map<String, Any>>(
+                        Types.newParameterizedType(Map::class.java, String::class.java, Any::class.java)
+                    )
+                    val data = (mapAdapter.fromJson(item.newItemDataJson) ?: emptyMap()).toMutableMap()
+                    data["imageUrl"] = downloadUrl
+                    data["isResidual"] = true
+                    firebase.saveResidualItem(data)
+                } else {
+                    firebase.updateInventoryItem(
+                        itemId = item.itemId,
+                        updates = mapOf("photoUrl" to downloadUrl),
+                        historyNote = "Dodano zdjęcie resztki"
+                    )
+                }
+                dao.deleteById(item.id)
+                file.delete()
+            } catch (e: Exception) {
+                dao.updateStatus(item.id, SyncStatus.ERROR, item.attempts + 1, e.localizedMessage ?: "Błąd uploadu")
+                anyRetry = true
+            }
+        }
+        return if (anyRetry) Result.retry() else Result.success()
+    }
+}
+
+/**
+ * Protocol audio upload worker: uploads .m4a to Firebase Storage (protocol_audio_drafts/...),
+ * triggers AI residual parsing, and writes draft to Firestore driver_drafts.
+ */
+class ProtocolAudioSyncWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val container = (applicationContext as PesamApplication).container
+        val dao = container.database.offlineRecordingDao()
+        val firebase = container.firebaseGateway
+        val api = container.apiService
+        val items = dao.getAllOnce()
+        if (items.isEmpty()) return Result.success()
+        if (!firebase.isFirebaseConfigured()) return Result.retry()
+
+        var anyRetry = false
+        for (item in items) {
+            dao.updateStatus(item.id, SyncStatus.SYNCING, item.attempts + 1, null)
+            try {
+                val file = File(item.audioFilePath)
+                if (!file.exists()) {
+                    dao.deleteById(item.id)
+                    continue
+                }
+                val audioUrl = firebase.uploadFileToStorage("protocol_audio_drafts/${item.id}.m4a", file)
+                    ?: throw IllegalStateException("Upload audio nie powiódł się.")
+
+                var parsedSummary = ""
+                var parsedResiduals: List<Map<String, Any?>> = emptyList()
+                try {
+                    val res = api.parseAudioResiduals(
+                        ParseAudioResidualsRequest(audioUrl = audioUrl, mimeType = "audio/mp4")
+                    )
+                    parsedSummary = res.body()?.transcription.orEmpty()
+                    parsedResiduals = res.body()?.residuals.orEmpty()
+                } catch (_: Exception) {
+                }
+
+                val nowUtc = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSS'Z'", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                }.format(Date())
+                val todayStr = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
+
+                firebase.saveDriverDraft(
+                    mapOf(
+                        "type" to "ZWROT",
+                        "status" to "SZKIC_KIEROWCY",
+                        "documentSource" to "KIEROWCA",
+                        "sourceId" to item.siteId,
+                        "sourceName" to item.siteName,
+                        "destinationId" to "MAGAZYN",
+                        "destinationName" to "MAGAZYN GŁÓWNY",
+                        "driverUid" to (firebase.currentUserUid() ?: ""),
+                        "driverName" to firebase.currentUserDisplayName(),
+                        "createdAt" to nowUtc,
+                        "documentDate" to todayStr,
+                        "audioNoteUrl" to audioUrl,
+                        "audioNoteUrls" to listOf(audioUrl),
+                        "durationSec" to item.durationSec,
+                        "voiceTranscription" to parsedSummary,
+                        "residuals" to parsedResiduals,
+                        "photos" to emptyList<String>(),
+                        "items" to emptyList<Map<String, Any>>()
+                    )
+                )
+                dao.deleteById(item.id)
+                file.delete()
+            } catch (e: Exception) {
+                dao.updateStatus(item.id, SyncStatus.ERROR, item.attempts + 1, e.localizedMessage ?: "Błąd synchronizacji audio")
+                anyRetry = true
+            }
+        }
+        return if (anyRetry) Result.retry() else Result.success()
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "PESAM PLAC",
+  "description": "Natywna aplikacja terenowa kierowców i magazynierów PESAM PLAC z obsługą offline, CameraX, OCR, archiwum HD oraz asystentem głosowym AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

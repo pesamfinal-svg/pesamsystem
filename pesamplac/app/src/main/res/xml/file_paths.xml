@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths xmlns:android="http://schemas.android.com/apk/res/android">
+    <files-path name="hd_originals" path="hd_originals/" />
+    <files-path name="ocr_compressed" path="ocr_compressed/" />
+    <files-path name="audio_recordings" path="audio_recordings/" />
+    <files-path name="residual_photos" path="residual_photos/" />
+    <files-path name="tarnow_videos" path="tarnow_videos/" />
+    <cache-path name="shared_cache" path="/" />
+</paths>

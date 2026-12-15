@@ -1,0 +1,35 @@
+<resources>
+    <string name="app_name">PESAM PLAC</string>
+    <string name="status_online">Online</string>
+    <string name="status_offline">Offline</string>
+    <string name="sync_queue_title">Kolejka synchronizacji</string>
+    <string name="btn_back">Wstecz</string>
+    <string name="btn_next">Dalej</string>
+    <string name="btn_cancel">Anuluj</string>
+    <string name="btn_save">Zapisz</string>
+    <string name="btn_retry">Ponów</string>
+    <string name="btn_sync_now">Synchronizuj teraz</string>
+    <string name="module_meldunek">Meldunek Zakupu</string>
+    <string name="module_zamowienia">Zamówienia Dzisiejsze</string>
+    <string name="module_protokol">Wypisz Protokół</string>
+    <string name="module_zwrot_bez">Zgłoś Zwrot Bez Protokołu</string>
+    <string name="module_resztki">Resztki i Odpady</string>
+    <string name="module_inwentaryzacja">Inwentaryzacja</string>
+    <string name="module_tarnow">Archiwum Tarnów</string>
+    <string name="voice_assistant_title">Asystent Głosowy</string>
+    <string name="login_title">PESAM PLAC</string>
+    <string name="login_subtitle">Panel terenowy kierowcy i magazyniera</string>
+    <string name="login_email_label">Adres e-mail</string>
+    <string name="login_password_label">Hasło</string>
+    <string name="login_submit">Zaloguj się</string>
+    <string name="login_local_preview">Wejdź w tryb lokalny (offline)</string>
+    <string name="settings_title">Konfiguracja połączenia</string>
+    <string name="notification_channel_sync_name">Synchronizacja PESAM PLAC</string>
+    <string name="notification_channel_sync_desc">Powiadomienia o wysyłce meldunków i archiwum HD w tle</string>
+    <string name="cd_app_logo">Logo PESAM PLAC</string>
+    <string name="cd_voice_hub">Otwórz asystenta głosowego</string>
+    <string name="cd_sync_queue">Otwórz kolejkę synchronizacji</string>
+    <string name="cd_settings">Ustawienia aplikacji</string>
+    <string name="cd_camera_capture">Zrób zdjęcie</string>
+    <string name="cd_close">Zamknij</string>
+</resources>

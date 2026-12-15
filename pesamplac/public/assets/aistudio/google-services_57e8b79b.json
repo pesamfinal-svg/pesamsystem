@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "311399925834",
+    "project_id": "pesam-system-81165",
+    "storage_bucket": "pesam-system-81165.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:311399925834:android:d8f6035a7677bb7d33beb3",
+        "android_client_info": {
+          "package_name": "pl.pesam.plac"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "311399925834-geouv76i9lia6dbbhs97a321o0g7fpnr.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyB-QCa9RSbuv7riAfqyJX6847hdWreF144"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "311399925834-geouv76i9lia6dbbhs97a321o0g7fpnr.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
