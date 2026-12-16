@@ -1,0 +1,257 @@
+package pl.pesam.plac.data.media
+
+import android.content.Context
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import androidx.exifinterface.media.ExifInterface
+import pl.pesam.plac.domain.PhotoPage
+import pl.pesam.plac.domain.ServerCameraConfig
+import java.io.File
+import java.io.FileOutputStream
+import java.util.UUID
+import kotlin.math.max
+import kotlin.math.roundToInt
+
+enum class CompressionPreset(val defaultMaxEdgePx: Int, val defaultJpegQuality: Int) {
+    DOCUMENT(2400, 85),
+    RECEIPT(1800, 84)
+}
+
+data class PhotoQualityReport(
+    val blurScore: Double,
+    val brightness: Double,
+    val isBlurry: Boolean,
+    val isDark: Boolean,
+    val isOverexposed: Boolean
+)
+
+/**
+ * Handles dual-tier image capture processing:
+ * 1) Keeps untouched 100% HD original JPEG in `filesDir/hd_originals/` for archive upload.
+ * 2) Produces perspective-flattened, contrast-enhanced compressed JPEG in `filesDir/ocr_compressed/`
+ *    for fast Fintable AI extraction.
+ */
+object ImageProcessor {
+
+    fun decodeWithExifRotation(file: File, maxDecodeEdge: Int = 4096): Bitmap {
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeFile(file.absolutePath, bounds)
+
+        var sampleSize = 1
+        val maxDim = max(bounds.outWidth, bounds.outHeight)
+        while (maxDim / sampleSize > maxDecodeEdge) {
+            sampleSize *= 2
+        }
+
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val raw = BitmapFactory.decodeFile(file.absolutePath, opts)
+            ?: throw IllegalStateException("Nie udało się odczytać pliku obrazu: ${file.name}")
+
+        val orientation = try {
+            ExifInterface(file.absolutePath).getAttributeInt(
+                ExifInterface.TAG_ORIENTATION,
+                ExifInterface.ORIENTATION_NORMAL
+            )
+        } catch (_: Exception) {
+            ExifInterface.ORIENTATION_NORMAL
+        }
+
+        val degrees = when (orientation) {
+            ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+            ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+            ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+            else -> 0f
+        }
+        if (degrees == 0f) return raw
+
+        val matrix = Matrix().apply { postRotate(degrees) }
+        val rotated = Bitmap.createBitmap(raw, 0, 0, raw.width, raw.height, matrix, true)
+        if (rotated != raw) raw.recycle()
+        return rotated
+    }
+
+    fun assessQuality(bitmap: Bitmap, cfg: ServerCameraConfig = ServerCameraConfig()): PhotoQualityReport {
+        val w = 240
+        val h = ((bitmap.height.toFloat() / bitmap.width.coerceAtLeast(1)) * w).roundToInt().coerceAtLeast(24)
+        val thumb = Bitmap.createScaledBitmap(bitmap, w, h, true)
+        val pixels = IntArray(w * h)
+        thumb.getPixels(pixels, 0, w, 0, 0, w, h)
+        if (thumb != bitmap) thumb.recycle()
+
+        val luma = DoubleArray(w * h)
+        var sumLuma = 0.0
+        for (i in pixels.indices) {
+            val c = pixels[i]
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            val y = 0.299 * r + 0.587 * g + 0.114 * b
+            luma[i] = y
+            sumLuma += y
+        }
+        val meanBrightness = sumLuma / luma.size
+
+        var lapSum = 0.0
+        var lapSqSum = 0.0
+        var lapCount = 0
+        for (y in 1 until h - 1) {
+            for (x in 1 until w - 1) {
+                val idx = y * w + x
+                val lap = 4.0 * luma[idx] - luma[idx - 1] - luma[idx + 1] - luma[idx - w] - luma[idx + w]
+                lapSum += lap
+                lapSqSum += lap * lap
+                lapCount++
+            }
+        }
+        val lapMean = if (lapCount > 0) lapSum / lapCount else 0.0
+        val lapVar = if (lapCount > 0) (lapSqSum / lapCount) - (lapMean * lapMean) else 0.0
+
+        return PhotoQualityReport(
+            blurScore = lapVar,
+            brightness = meanBrightness,
+            isBlurry = lapVar < cfg.blurThreshold,
+            isDark = meanBrightness < cfg.darkThreshold,
+            isOverexposed = meanBrightness > cfg.overexposedThreshold
+        )
+    }
+
+    fun processCapturedFile(
+        context: Context,
+        hdOriginalFile: File,
+        preset: CompressionPreset,
+        pageIndex: Int,
+        cameraConfig: ServerCameraConfig = ServerCameraConfig()
+    ): PhotoPage {
+        val source = decodeWithExifRotation(hdOriginalFile)
+        val detectedQuad = if (cameraConfig.autoCropBackground) {
+            DocumentFlattener.detectDocumentQuad(source)
+        } else {
+            DocumentQuad.FULL_FRAME
+        }
+        val result = processBitmapInternal(
+            context = context,
+            sourceBitmap = source,
+            hdOriginalFile = hdOriginalFile,
+            preset = preset,
+            pageIndex = pageIndex,
+            quad = detectedQuad,
+            flatten = cameraConfig.autoFlattenDocument,
+            enhancePaper = cameraConfig.enhanceContrast,
+            cameraConfig = cameraConfig
+        )
+        source.recycle()
+        return result
+    }
+
+    fun processFileWithQuad(
+        context: Context,
+        hdOriginalFile: File,
+        preset: CompressionPreset,
+        pageIndex: Int,
+        quad: DocumentQuad,
+        flatten: Boolean,
+        enhancePaper: Boolean,
+        cameraConfig: ServerCameraConfig = ServerCameraConfig()
+    ): PhotoPage {
+        val source = decodeWithExifRotation(hdOriginalFile)
+        val result = processBitmapInternal(
+            context = context,
+            sourceBitmap = source,
+            hdOriginalFile = hdOriginalFile,
+            preset = preset,
+            pageIndex = pageIndex,
+            quad = quad,
+            flatten = flatten,
+            enhancePaper = enhancePaper,
+            cameraConfig = cameraConfig
+        )
+        source.recycle()
+        return result
+    }
+
+    private fun processBitmapInternal(
+        context: Context,
+        sourceBitmap: Bitmap,
+        hdOriginalFile: File,
+        preset: CompressionPreset,
+        pageIndex: Int,
+        quad: DocumentQuad,
+        flatten: Boolean,
+        enhancePaper: Boolean,
+        cameraConfig: ServerCameraConfig
+    ): PhotoPage {
+        val maxEdge = if (preset == CompressionPreset.DOCUMENT) {
+            cameraConfig.documentMaxEdgePx
+        } else {
+            cameraConfig.receiptMaxEdgePx
+        }
+        val jpegQuality = if (preset == CompressionPreset.DOCUMENT) {
+            cameraConfig.documentJpegQuality
+        } else {
+            cameraConfig.receiptJpegQuality
+        }
+
+        val hdDir = File(context.filesDir, "hd_originals").apply { mkdirs() }
+        val permanentHd = File(hdDir, "HD_${UUID.randomUUID()}.jpg")
+        if (hdOriginalFile.absolutePath != permanentHd.absolutePath) {
+            hdOriginalFile.copyTo(permanentHd, overwrite = true)
+        }
+
+        val quality = assessQuality(sourceBitmap, cameraConfig)
+
+        val flattened = if (flatten && !quad.isFullFrame()) {
+            DocumentFlattener.flattenPerspective(sourceBitmap, quad, maxEdge)
+        } else {
+            scaleDownToMaxEdge(sourceBitmap, maxEdge)
+        }
+
+        val finalBitmap = if (enhancePaper) {
+            DocumentFlattener.enhanceDocumentContrast(flattened).also {
+                if (flattened != sourceBitmap) flattened.recycle()
+            }
+        } else {
+            flattened
+        }
+
+        val ocrDir = File(context.filesDir, "ocr_compressed").apply { mkdirs() }
+        val compressedFile = File(ocrDir, "OCR_${pageIndex}_${UUID.randomUUID()}.jpg")
+        FileOutputStream(compressedFile).use { fos ->
+            finalBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(50, 96), fos)
+        }
+        if (finalBitmap != sourceBitmap) finalBitmap.recycle()
+
+        return PhotoPage(
+            pageIndex = pageIndex,
+            compressedPath = compressedFile.absolutePath,
+            hdOriginalPath = permanentHd.absolutePath,
+            blurScore = quality.blurScore,
+            brightness = quality.brightness,
+            isBlurry = quality.isBlurry,
+            isDark = quality.isDark,
+            isOverexposed = quality.isOverexposed
+        )
+    }
+
+    fun compressResidualPhoto(context: Context, sourceFile: File, maxEdgePx: Int = 1400, quality: Int = 82): File {
+        val bmp = decodeWithExifRotation(sourceFile, maxDecodeEdge = 2400)
+        val scaled = scaleDownToMaxEdge(bmp, maxEdgePx)
+        val outDir = File(context.filesDir, "residual_photos").apply { mkdirs() }
+        val outFile = File(outDir, "RES_${UUID.randomUUID()}.jpg")
+        FileOutputStream(outFile).use { fos ->
+            scaled.compress(Bitmap.CompressFormat.JPEG, quality, fos)
+        }
+        if (scaled != bmp) scaled.recycle()
+        bmp.recycle()
+        return outFile
+    }
+
+    private fun scaleDownToMaxEdge(bmp: Bitmap, maxEdge: Int): Bitmap {
+        val longest = max(bmp.width, bmp.height)
+        if (longest <= maxEdge) return bmp
+        val ratio = maxEdge.toFloat() / longest.toFloat()
+        val w = (bmp.width * ratio).roundToInt().coerceAtLeast(1)
+        val h = (bmp.height * ratio).roundToInt().coerceAtLeast(1)
+        return Bitmap.createScaledBitmap(bmp, w, h, true)
+    }
+}
