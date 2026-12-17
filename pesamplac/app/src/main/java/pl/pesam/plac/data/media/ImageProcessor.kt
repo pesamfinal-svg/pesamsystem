@@ -19,8 +19,8 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 enum class CompressionPreset(val defaultMaxEdgePx: Int, val defaultJpegQuality: Int) {
-    DOCUMENT(1800, 80),
-    RECEIPT(1600, 78)
+    DOCUMENT(2000, 86),
+    RECEIPT(1600, 80)
 }
 
 data class PhotoQualityReport(
@@ -121,8 +121,8 @@ object ImageProcessor {
         )
     }
 
-    private const val AI_TARGET_MAX_BYTES = 280 * 1024 // ~200-300 KB sweet spot for Gemini Vision OCR
-    private const val AI_HARD_CAP_BYTES = 310 * 1024
+    private const val AI_TARGET_MAX_BYTES = 380 * 1024 // ~300-400 KB crisp quality for Gemini Vision OCR
+    private const val AI_HARD_CAP_BYTES = 420 * 1024
 
     fun userHdArchiveDir(context: Context, userId: String?): File {
         val safeUid = (userId ?: "anonymous")

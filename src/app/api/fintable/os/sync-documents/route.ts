@@ -238,15 +238,36 @@ export async function GET(req: Request) {
     const byId = new Map<string, IncomingDocumentRecord>();
     const seenDocKey = new Set<string>();
 
-    // 1. Primary FinTable synced JSON documents
+    // 1. Primary FinTable synced JSON documents (deduplicated by typ::nip::numer, preferring verified/non-zero)
+    const keyToDocId = new Map<string, string>();
     if (ftDocsSnap) {
       for (const d of ftDocsSnap.docs) {
         const rec = d.data() as IncomingDocumentRecord;
         if (!rec?.meta?.documentId || !rec?.dokument?.numer) continue;
-        byId.set(rec.meta.documentId, rec);
-        seenDocKey.add(
-          `${rec.dokument.typ}::${normalizeNip(rec.dostawca?.nip || '')}::${rec.dokument.numer.trim().toUpperCase()}`
-        );
+        const docKey = `${rec.dokument.typ}::${normalizeNip(rec.dostawca?.nip || '')}::${rec.dokument.numer.trim().toUpperCase()}`;
+        const existingId = keyToDocId.get(docKey);
+        if (existingId) {
+          const existing = byId.get(existingId);
+          const existingScore =
+            (existing?.audytMatematyczny?.status === 'SPÓJNY_MATEMATYCZNIE' ? 10 : 0) +
+            (Number(existing?.podsumowanie?.razemBrutto || 0) > 0 ? 5 : 0);
+          const newScore =
+            (rec.audytMatematyczny?.status === 'SPÓJNY_MATEMATYCZNIE' ? 10 : 0) +
+            (Number(rec.podsumowanie?.razemBrutto || 0) > 0 ? 5 : 0);
+          if (
+            newScore > existingScore ||
+            (newScore === existingScore &&
+              (rec.meta.processedAtIso || '').localeCompare(existing?.meta?.processedAtIso || '') > 0)
+          ) {
+            byId.delete(existingId);
+            byId.set(rec.meta.documentId, rec);
+            keyToDocId.set(docKey, rec.meta.documentId);
+          }
+        } else {
+          byId.set(rec.meta.documentId, rec);
+          keyToDocId.set(docKey, rec.meta.documentId);
+          seenDocKey.add(docKey);
+        }
       }
     }
 

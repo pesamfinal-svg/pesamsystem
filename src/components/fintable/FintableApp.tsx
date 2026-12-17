@@ -379,6 +379,11 @@ function loadLocalSettlementSchemas(): SettlementSchema[] {
 function FinTableWorkspace() {
   const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspace>('upload');
   const [showAndroidApkModal, setShowAndroidApkModal] = useState(false);
+  const reanalyzeCarryoverRef = useRef<{
+    replaceDocId: string;
+    obiegPodpisow?: IncomingDocumentRecord['obiegPodpisow'];
+    polaDodatkowe?: IncomingDocumentRecord['polaDodatkowe'];
+  } | null>(null);
   const [activeTab, setActiveTab] = useState<ActiveTab>('analyzer');
   const [activeDatabaseTab, setActiveDatabaseTab] = useState<DatabaseSubTab>('incoming');
   const [openedFromWorkspace, setOpenedFromWorkspace] = useState<ActiveWorkspace | null>(null);
@@ -1416,20 +1421,61 @@ function FinTableWorkspace() {
           const resolvedOriginalFileName =
             displayFileName || uploadedFileName || data.incomingDocumentRecord.dokument.numer;
           const deviceOrigin = captureCurrentDeviceOrigin(activeOperator.deviceLabel);
+          const carryover = reanalyzeCarryoverRef.current;
+          reanalyzeCarryoverRef.current = null;
+
+          const baseRec = data.incomingDocumentRecord;
+          const preservedObieg =
+            carryover?.obiegPodpisow &&
+            (carryover.obiegPodpisow.status === 'PODPISANY_AUTOMATYCZNIE' ||
+              carryover.obiegPodpisow.status === 'PODPISANY_RECZNIE')
+              ? carryover.obiegPodpisow
+              : baseRec.obiegPodpisow;
+
           const rec: IncomingDocumentRecord = {
-            ...data.incomingDocumentRecord,
+            ...baseRec,
             meta: {
-              ...data.incomingDocumentRecord.meta,
+              ...baseRec.meta,
+              documentId: carryover?.replaceDocId || baseRec.meta.documentId,
               originalFileName: resolvedOriginalFileName,
               originalMimeType: filePayload.mimeType,
               originalSavedAtIso: savedAtIso,
               zrodloUrzadzenia: deviceOrigin,
             },
+            ...(preservedObieg ? { obiegPodpisow: preservedObieg } : {}),
+            polaDodatkowe: {
+              ...(carryover?.polaDodatkowe || {}),
+              ...(baseRec.polaDodatkowe || {}),
+              needsSchemaBuilding: false,
+              biuroNeedsConfirmation: false,
+              aiProcessingStatus: 'READY',
+            },
           };
           setActiveIncomingDocId(rec.meta.documentId);
+          const recDedupKey = `${rec.dokument.typ}::${normalizeNip(rec.dostawca?.nip || '')}::${(rec.dokument.numer || '').trim().toUpperCase()}`;
           setIncomingDocuments((prev) =>
-            [rec, ...prev.filter((r) => r.meta.documentId !== rec.meta.documentId)].slice(0, 100)
+            [
+              rec,
+              ...prev.filter((r) => {
+                if (r.meta.documentId === rec.meta.documentId) return false;
+                const rKey = `${r.dokument.typ}::${normalizeNip(r.dostawca?.nip || '')}::${(r.dokument.numer || '').trim().toUpperCase()}`;
+                return rKey !== recDedupKey;
+              }),
+            ].slice(0, 100)
           );
+          // Zapisz zaktualizowany dokument również w Firestore (nadpisując roboczy wpis 0,00 PLN)
+          void (async () => {
+            const token = await getFintableAuthToken();
+            if (!token) return;
+            await fetch('/api/fintable/os/sync-documents', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${token}`,
+              },
+              body: JSON.stringify({ action: 'UPSERT_DOCUMENT', document: rec }),
+            }).catch(() => {});
+          })();
           // Persist original uploaded scan/PDF into IndexedDB for instant zoomable modal preview
           void saveDocumentOriginalFile({
             documentId: rec.meta.documentId,
@@ -3204,8 +3250,15 @@ function FinTableWorkspace() {
                     reader.readAsDataURL(blob);
                   });
                   const fileName = rec.meta.originalFileName || `${rec.dokument.numer}.jpg`;
-                  setUploadedFileData({ base64: dataUrl, mimeType });
+                  reanalyzeCarryoverRef.current = {
+                    replaceDocId: rec.meta.documentId,
+                    obiegPodpisow: rec.obiegPodpisow,
+                    polaDodatkowe: rec.polaDodatkowe,
+                  };
                   setUploadedFileName(fileName);
+                  setUploadedMimeType(mimeType);
+                  setUploadedPreviewUrl(dataUrl);
+                  setUploadedFileData({ base64: dataUrl, mimeType });
                   setActiveWorkspace('upload');
                   setActiveTab('analyzer');
                   void runAgentOnFile({ base64: dataUrl, mimeType }, fileName);
