@@ -13,7 +13,9 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
@@ -76,39 +78,35 @@ fun DocumentCropReviewDialog(
     onConfirm: (quad: DocumentQuad, flatten: Boolean, enhancePaper: Boolean) -> Unit
 ) {
     var previewBitmap by remember { mutableStateOf<Bitmap?>(null) }
-    var quad by remember { mutableStateOf(DocumentQuad()) }
     var quality by remember { mutableStateOf<PhotoQualityReport?>(null) }
-    var flattenEnabled by remember { mutableStateOf(cameraConfig.autoFlattenDocument) }
-    var enhanceEnabled by remember { mutableStateOf(cameraConfig.enhanceContrast) }
 
     LaunchedEffect(photoFile) {
         withContext(Dispatchers.IO) {
             val bmp = ImageProcessor.decodeWithExifRotation(photoFile, maxDecodeEdge = 1600)
-            val detected = if (cameraConfig.autoCropBackground) {
-                DocumentFlattener.detectDocumentQuad(bmp)
-            } else {
-                DocumentQuad.FULL_FRAME
-            }
             val qual = ImageProcessor.assessQuality(bmp, cameraConfig)
             previewBitmap = bmp
-            quad = detected
             quality = qual
         }
     }
 
     Dialog(
         onDismissRequest = onRetake,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
+        properties = DialogProperties(
+            usePlatformDefaultWidth = false,
+            decorFitsSystemWindows = false
+        )
     ) {
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .background(Slate950)
-                .padding(14.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp)
+                .statusBarsPadding()
+                .navigationBarsPadding()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             Text(
-                text = "Wykadruj dokument (przeciągnij rogi)",
+                text = "Sprawdź ostrość zdjęcia",
                 style = MaterialTheme.typography.titleMedium,
                 color = Slate50
             )
@@ -143,136 +141,46 @@ fun DocumentCropReviewDialog(
             ) {
                 val bmp = previewBitmap
                 if (bmp != null) {
-                    var boxSize by remember { mutableStateOf(IntSize(1, 1)) }
-                    var activeHandle by remember { mutableStateOf<Int?>(null) }
-
-                    Box(
+                    Image(
+                        bitmap = bmp.asImageBitmap(),
+                        contentDescription = "Podgląd zdjęcia",
+                        contentScale = ContentScale.Fit,
                         modifier = Modifier
                             .fillMaxSize()
-                            .onSizeChanged { boxSize = it }
-                            .pointerInput(Unit) {
-                                detectDragGestures(
-                                    onDragStart = { offset ->
-                                        val w = boxSize.width.toFloat().coerceAtLeast(1f)
-                                        val h = boxSize.height.toFloat().coerceAtLeast(1f)
-                                        val corners = listOf(
-                                            Offset(quad.topLeft.x * w, quad.topLeft.y * h),
-                                            Offset(quad.topRight.x * w, quad.topRight.y * h),
-                                            Offset(quad.bottomRight.x * w, quad.bottomRight.y * h),
-                                            Offset(quad.bottomLeft.x * w, quad.bottomLeft.y * h)
-                                        )
-                                        val nearest = corners.withIndex().minByOrNull { (_, c) ->
-                                            hypot((c.x - offset.x).toDouble(), (c.y - offset.y).toDouble())
-                                        }
-                                        activeHandle = if (nearest != null &&
-                                            hypot(
-                                                (nearest.value.x - offset.x).toDouble(),
-                                                (nearest.value.y - offset.y).toDouble()
-                                            ) < 110.0
-                                        ) nearest.index else null
-                                    },
-                                    onDragEnd = { activeHandle = null },
-                                    onDragCancel = { activeHandle = null },
-                                    onDrag = { change, dragAmount ->
-                                        change.consume()
-                                        val idx = activeHandle ?: return@detectDragGestures
-                                        val w = boxSize.width.toFloat().coerceAtLeast(1f)
-                                        val h = boxSize.height.toFloat().coerceAtLeast(1f)
-                                        val dx = dragAmount.x / w
-                                        val dy = dragAmount.y / h
-                                        quad = when (idx) {
-                                            0 -> quad.copy(topLeft = PointNorm(quad.topLeft.x + dx, quad.topLeft.y + dy))
-                                            1 -> quad.copy(topRight = PointNorm(quad.topRight.x + dx, quad.topRight.y + dy))
-                                            2 -> quad.copy(bottomRight = PointNorm(quad.bottomRight.x + dx, quad.bottomRight.y + dy))
-                                            else -> quad.copy(bottomLeft = PointNorm(quad.bottomLeft.x + dx, quad.bottomLeft.y + dy))
-                                        }.clamped()
-                                    }
-                                )
-                            }
-                    ) {
-                        Image(
-                            bitmap = bmp.asImageBitmap(),
-                            contentDescription = "Podgląd zdjęcia",
-                            contentScale = ContentScale.FillBounds,
-                            modifier = Modifier.fillMaxSize()
-                        )
-                        Canvas(modifier = Modifier.fillMaxSize()) {
-                            val w = size.width
-                            val h = size.height
-                            val p0 = Offset(quad.topLeft.x * w, quad.topLeft.y * h)
-                            val p1 = Offset(quad.topRight.x * w, quad.topRight.y * h)
-                            val p2 = Offset(quad.bottomRight.x * w, quad.bottomRight.y * h)
-                            val p3 = Offset(quad.bottomLeft.x * w, quad.bottomLeft.y * h)
-
-                            val path = Path().apply {
-                                moveTo(p0.x, p0.y)
-                                lineTo(p1.x, p1.y)
-                                lineTo(p2.x, p2.y)
-                                lineTo(p3.x, p3.y)
-                                close()
-                            }
-                            drawPath(path, color = AccentMeldunek, style = Stroke(width = 5f))
-                            listOf(p0, p1, p2, p3).forEach { pt ->
-                                drawCircle(color = AccentMeldunek, radius = 20f, center = pt)
-                                drawCircle(color = Slate950, radius = 10f, center = pt)
-                            }
-                        }
-                    }
+                            .padding(6.dp)
+                    )
                 } else {
                     Text("Wczytywanie podglądu...", color = Slate300)
                 }
             }
 
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                FilterChip(
-                    selected = flattenEnabled,
-                    onClick = { flattenEnabled = !flattenEnabled },
-                    label = { Text("Prostuj perspektywę") },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = AccentMeldunek,
-                        selectedLabelColor = Slate950,
-                        containerColor = Slate800,
-                        labelColor = Slate100
-                    )
-                )
-                FilterChip(
-                    selected = enhanceEnabled,
-                    onClick = { enhanceEnabled = !enhanceEnabled },
-                    label = { Text("Popraw kontrast") },
-                    colors = FilterChipDefaults.filterChipColors(
-                        selectedContainerColor = AccentMeldunek,
-                        selectedLabelColor = Slate950,
-                        containerColor = Slate800,
-                        labelColor = Slate100
-                    )
-                )
-            }
-
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(bottom = 6.dp),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 OutlinedButton(
                     onClick = onRetake,
                     modifier = Modifier
                         .weight(1f)
-                        .height(50.dp),
+                        .height(54.dp),
                     shape = RoundedCornerShape(14.dp)
                 ) {
                     Text("Powtórz", color = Slate100)
                 }
                 Button(
-                    onClick = { onConfirm(quad, flattenEnabled, enhanceEnabled) },
+                    onClick = { onConfirm(DocumentQuad.FULL_FRAME, false, false) },
                     modifier = Modifier
                         .weight(1.4f)
-                        .height(50.dp),
+                        .height(54.dp),
                     shape = RoundedCornerShape(14.dp),
                     colors = ButtonDefaults.buttonColors(
                         containerColor = AccentMeldunek,
                         contentColor = Slate950
                     )
                 ) {
-                    Text("Zatwierdź stronę")
+                    Text("✅ Użyj zdjęcia")
                 }
             }
         }
