@@ -1,5 +1,5 @@
 import crypto from 'node:crypto';
-import { NextResponse } from 'next/server';
+import { after, NextResponse } from 'next/server';
 import { FieldValue } from 'firebase-admin/firestore';
 import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
@@ -490,7 +490,7 @@ async function persistDocuments(opts: {
       kierowca: uploader.fullName,
       sourceAuditId: auditId,
       needsSchemaBuilding: isDeferredSchema,
-      aiProcessingStatus: isDeferredSchema ? 'PENDING_SCHEMA_BIURO' : 'READY',
+      aiProcessingStatus: isDeferredSchema ? 'PROCESSING_BACKGROUND' : 'READY',
       ...(storageInfo?.storagePath ? { storagePath: storageInfo.storagePath } : {}),
       ...(driverNoteComment ? { driverNoteComment } : {}),
     };
@@ -677,6 +677,9 @@ export async function POST(req: Request) {
     let payloads: CanonicalIngestPayload[] = [];
     const extractedDocs: ExtractedFinancialDocument[] = [];
     const agentResults: AgentAnalysisResult[] = [];
+    const fileBuffersForBackground: Array<{ base64: string; mimeType: string }> = [];
+    let cachedSites: ConstructionSite[] = [];
+    let cachedTemplates: ContractorTemplate[] = [];
     let anyDeferredSchema = false;
 
     if (preParsedPayloadsRaw) {
@@ -698,11 +701,14 @@ export async function POST(req: Request) {
         loadActiveSites(),
         loadKnownTemplates(),
       ]);
+      cachedSites = sites;
+      cachedTemplates = knownTemplates;
 
       for (const file of files) {
         const buffer = Buffer.from(await file.arrayBuffer());
         const base64 = buffer.toString('base64');
         const mimeType = file.type || 'image/jpeg';
+        fileBuffersForBackground.push({ base64, mimeType });
 
         const agentRes = await runFinancialDocumentAgent({
           imageBase64: base64,
@@ -755,6 +761,191 @@ export async function POST(req: Request) {
           driverSubmissionMode,
           driverNoteComment,
           driverAudioTranscript,
+        });
+
+        // Uruchom pełną analizę FinTable (budowanie schematu + wyliczenie wszystkich pozycji i kwot)
+        // automatycznie w tle po wysłaniu odpowiedzi na telefon (zero czekania na budowie!).
+        after(async () => {
+          for (let idx = 0; idx < fileBuffersForBackground.length; idx++) {
+            const targetFtId = persisted.createdDocIds[idx];
+            const targetAuditId = persisted.createdAuditIds[idx];
+            const fb = fileBuffersForBackground[idx];
+            if (!targetFtId || !fb) continue;
+
+            try {
+              const fullRes = await runFinancialDocumentAgent({
+                imageBase64: fb.base64,
+                mimeType: fb.mimeType,
+                knownTemplates: cachedTemplates,
+                constructionSites: cachedSites,
+                strategy: 'economical',
+                uploadedBy: uploader.operatorProfile,
+                fastPathOnly: false,
+              });
+
+              const doneIso = new Date().toISOString();
+              const existingSnap = await adminDb
+                .collection('fintable_documents')
+                .doc(targetFtId)
+                .get()
+                .catch(() => null);
+              const existingData = existingSnap?.exists
+                ? (existingSnap.data() as Record<string, unknown>)
+                : null;
+              const existingObieg = existingData?.obiegPodpisow as
+                | IncomingDocumentRecord['obiegPodpisow']
+                | undefined;
+              const existingPola = (existingData?.polaDodatkowe || {}) as Record<
+                string,
+                string | number | boolean | null
+              >;
+
+              const fullRecord = buildIncomingDocumentRecord({
+                document: fullRes.document,
+                mathReport: fullRes.mathReport,
+                template: fullRes.generatedTemplate,
+                routingPath: fullRes.routingPath ?? 'FIRST_SCAN_HEAVY',
+                modelStrategy: fullRes.modelStrategy,
+                routerDiagnostics: fullRes.routerDiagnostics ?? {
+                  nipMatched: Boolean(fullRes.document.seller.nip),
+                  matchedNip: fullRes.document.seller.nip || null,
+                  supplierSource: fullRes.document.seller.nip ? 'NIP_EXACT' : 'NAME_FALLBACK',
+                  docTypeStatus: 'MATCHED',
+                  headerFingerprintMatched: false,
+                },
+                processedAtIso: doneIso,
+                uploadedBy: uploader.operatorProfile,
+                assignedSite: explicitSiteId
+                  ? {
+                      id: explicitSiteId,
+                      name: explicitSiteName || explicitSiteId,
+                      aliases: [],
+                      ...(uploader.assignedSiteManagerName
+                        ? { managerName: uploader.assignedSiteManagerName }
+                        : {}),
+                    }
+                  : null,
+              });
+
+              fullRecord.meta.documentId = targetFtId;
+              if (storageInfo) {
+                fullRecord.meta.originalFileName = storageInfo.fileName;
+                fullRecord.meta.originalMimeType = storageInfo.mimeType;
+              }
+              if (existingObieg) {
+                fullRecord.obiegPodpisow = existingObieg;
+              }
+              fullRecord.polaDodatkowe = {
+                ...fullRecord.polaDodatkowe,
+                ...existingPola,
+                needsSchemaBuilding: false,
+                biuroNeedsConfirmation: true,
+                aiProcessingStatus: 'NEEDS_BIURO_CONFIRMATION',
+                backgroundCompletedAtIso: doneIso,
+              };
+
+              await adminDb
+                .collection('fintable_documents')
+                .doc(targetFtId)
+                .set(
+                  stripUndefinedDeep({
+                    ...fullRecord,
+                    updated_at: doneIso,
+                  }),
+                  { merge: true }
+                );
+
+              if (targetAuditId) {
+                await adminDb
+                  .collection('documentAudits')
+                  .doc(targetAuditId)
+                  .set(
+                    stripUndefinedDeep({
+                      documentNumber: fullRes.document.documentNumber || targetFtId,
+                      contractorNip: normalizeNip(fullRes.document.seller.nip || '').slice(0, 20),
+                      contractorName: (fullRes.document.seller.name || 'Nieznany').slice(0, 200),
+                      templateId: fullRes.generatedTemplate.id || 'plac_auto_schema',
+                      mathVerified: fullRes.mathReport.isVerified,
+                      mathSummary: fullRes.mathReport.summaryMessage.slice(0, 600),
+                      totalNet: fullRes.mathReport.computedTotalNet || fullRes.document.summary.totalNet,
+                      totalVat: fullRes.mathReport.computedTotalVat || fullRes.document.summary.totalVat,
+                      totalGross: fullRes.mathReport.computedTotalGross || fullRes.document.summary.totalGross,
+                      lineItemCount: fullRes.document.lineItems.length,
+                      needsSchemaBuilding: false,
+                      biuroNeedsConfirmation: true,
+                      approvalStatus: 'WAITING_BIURO',
+                      items: fullRes.document.lineItems.map((it, li) => ({
+                        lp: it.lineNo || li + 1,
+                        raw_name: it.productName,
+                        quantity: it.quantity,
+                        raw_unit: it.unit || 'szt',
+                        unit_price_net: it.unitNetPrice ?? null,
+                        total_net: it.netValue ?? null,
+                        vat_rate: it.vatRateDecimal ?? null,
+                      })),
+                      updated_at_iso: doneIso,
+                    }),
+                    { merge: true }
+                  );
+              }
+
+              // Zapisz wygenerowany roboczy wzorzec (DRAFT) w contractorTemplates dla Biura
+              const tpl = fullRes.generatedTemplate;
+              const tplNip = normalizeNip(tpl?.contractorNip || fullRes.document.seller.nip || '');
+              if (tpl && tplNip.length === 10 && tpl.columns.length > 0) {
+                const safeTplId = sanitizeDocId(tpl.id || `tpl_${tplNip}_${tpl.documentType}`);
+                const existingTpl = await adminDb
+                  .collection('contractorTemplates')
+                  .doc(safeTplId)
+                  .get()
+                  .catch(() => null);
+                if (!existingTpl?.exists) {
+                  await adminDb
+                    .collection('contractorTemplates')
+                    .doc(safeTplId)
+                    .set(
+                      stripUndefinedDeep({
+                        ownerId: uploader.uid || 'system',
+                        contractorNip: tplNip,
+                        contractorName: (tpl.contractorName || fullRes.document.seller.name || '').slice(0, 200),
+                        documentType:
+                          tpl.documentType === 'FAKTURA_ZALICZKOWA' ? 'FAKTURA_VAT' : tpl.documentType,
+                        templateName: (tpl.templateName || `${fullRes.document.seller.name} (${tpl.documentType})`).slice(0, 160),
+                        verbalDescription: (tpl.verbalDescription || '').slice(0, 2000),
+                        mathMode: tpl.mathMode,
+                        vatAggregationMode: tpl.vatAggregationMode,
+                        columns: tpl.columns.slice(0, 24),
+                        extractionRules: {
+                          ...tpl.extractionRules,
+                          ...(tpl.mathProfile ? { mathProfile: tpl.mathProfile } : {}),
+                        },
+                        sampleCount: 1,
+                        createdAt: FieldValue.serverTimestamp(),
+                        updatedAt: FieldValue.serverTimestamp(),
+                      }),
+                      { merge: true }
+                    )
+                    .catch(() => {});
+                }
+              }
+            } catch (bgErr) {
+              console.error('[plac/ingest background analysis] Error:', bgErr);
+              await adminDb
+                .collection('fintable_documents')
+                .doc(targetFtId)
+                .set(
+                  {
+                    polaDodatkowe: {
+                      aiProcessingStatus: 'BACKGROUND_ERROR',
+                      needsSchemaBuilding: true,
+                      biuroNeedsConfirmation: true,
+                    },
+                  },
+                  { merge: true }
+                )
+                .catch(() => {});
+            }
+          }
         });
 
         return NextResponse.json({

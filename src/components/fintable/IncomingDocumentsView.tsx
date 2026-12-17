@@ -26,6 +26,7 @@ interface IncomingDocumentsViewProps {
   onUpdateApproval?: (documentId: string, nextStatus: 'PODPISANY_RECZNIE' | 'ZAKWESTIONOWANY') => void;
   onOpenOriginal?: (req: OriginalPreviewRequest) => void;
   onOpenInWorkspace?: (documentId: string, lineNo?: number | null) => void;
+  onAnalyzeInFintable?: (record: IncomingDocumentRecord) => void;
 }
 
 type StatusFilter = 'ALL' | 'VERIFIED' | 'ERROR';
@@ -114,6 +115,7 @@ export function IncomingDocumentsView({
   onUpdateApproval,
   onOpenOriginal,
   onOpenInWorkspace,
+  onAnalyzeInFintable,
 }: IncomingDocumentsViewProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [statusFilter, setStatusFilter] = useState<StatusFilter>('ALL');
@@ -451,6 +453,29 @@ export function IncomingDocumentsView({
                       Surowy JSON
                     </button>
                   </div>
+
+                  {onAnalyzeInFintable &&
+                    typeof activeRecord.polaDodatkowe?.storagePath === 'string' &&
+                    activeRecord.polaDodatkowe.storagePath.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => onAnalyzeInFintable(activeRecord)}
+                        className={`inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-bold rounded-md transition-colors cursor-pointer ${
+                          activeRecord.polaDodatkowe?.needsSchemaBuilding ||
+                          activeRecord.audytMatematyczny.status !== 'SPÓJNY_MATEMATYCZNIE'
+                            ? 'text-white bg-indigo-600 hover:bg-indigo-700 shadow-xs'
+                            : 'text-indigo-700 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100'
+                        }`}
+                        title="Załaduj zdjęcie tego dokumentu do Analizatora FinTable i zbuduj pełny schemat + kwoty"
+                      >
+                        <span>🧠</span>
+                        <span>
+                          {activeRecord.polaDodatkowe?.needsSchemaBuilding
+                            ? 'Zbuduj schemat w FinTable'
+                            : 'Przeanalizuj w FinTable'}
+                        </span>
+                      </button>
+                    )}
 
                   {onOpenInWorkspace && (
                     <button

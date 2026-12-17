@@ -618,17 +618,25 @@ function FinTableWorkspace() {
       };
       if (!res.ok || !json.success) return;
 
-      if (Array.isArray(json.documents) && json.documents.length > 0) {
+      if (Array.isArray(json.documents)) {
         setIncomingDocuments((prev) => {
-          const map = new Map(prev.map((d) => [d.meta.documentId, d]));
-          for (const remoteDoc of json.documents!) {
-            if (!map.has(remoteDoc.meta.documentId)) {
-              map.set(remoteDoc.meta.documentId, remoteDoc);
+          const remoteIds = new Set(json.documents!.map((d) => d.meta.documentId));
+          const map = new Map<string, IncomingDocumentRecord>();
+          // Zachowaj lokalne niezesynchronizowane jeszcze dokumenty (nie zaczynające się od del_/audit_)
+          for (const localDoc of prev) {
+            const lid = localDoc.meta.documentId;
+            if (!lid.startsWith('del_') && !lid.startsWith('audit_') && !remoteIds.has(lid)) {
+              map.set(lid, localDoc);
             }
+          }
+          for (const remoteDoc of json.documents!) {
+            map.set(remoteDoc.meta.documentId, remoteDoc);
           }
           return Array.from(map.values())
             .sort((a, b) =>
-              (b.dokument.dataWystawienia || '').localeCompare(a.dokument.dataWystawienia || '')
+              (b.meta?.processedAtIso || b.dokument.dataWystawienia || '').localeCompare(
+                a.meta?.processedAtIso || a.dokument.dataWystawienia || ''
+              )
             )
             .slice(0, 250);
         });
@@ -3112,11 +3120,39 @@ function FinTableWorkspace() {
             onDeleteRecord={(docId) => {
               setIncomingDocuments((prev) => prev.filter((r) => r.meta.documentId !== docId));
               void deleteDocumentOriginalFile(docId);
+              void (async () => {
+                const token = await getFintableAuthToken();
+                if (!token) return;
+                await fetch('/api/fintable/os/sync-documents', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                  },
+                  body: JSON.stringify({ action: 'DELETE_DOCUMENT', documentId: docId }),
+                }).catch(() => {});
+                window.dispatchEvent(new Event('pesam-acceptances-updated'));
+              })();
             }}
             onClearAllRecords={() => {
+              const idsToDelete = incomingDocuments.map((r) => r.meta.documentId);
               setIncomingDocuments([]);
               void clearAllDocumentOriginalFiles();
-              showBanner('Wyczyszczono bazę spływających dokumentów.');
+              showBanner('Usuwanie dokumentów z bazy Firestore...');
+              void (async () => {
+                const token = await getFintableAuthToken();
+                if (!token) return;
+                await fetch('/api/fintable/os/sync-documents', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                  },
+                  body: JSON.stringify({ action: 'DELETE_DOCUMENTS_BULK', documentIds: idsToDelete }),
+                }).catch(() => {});
+                window.dispatchEvent(new Event('pesam-acceptances-updated'));
+                showBanner(`Usunięto trwale ${idsToDelete.length} dokumentów z bazy Firestore.`);
+              })();
             }}
             onRequestUpload={() => {
               setActiveWorkspace('upload');
@@ -3138,6 +3174,49 @@ function FinTableWorkspace() {
             }
             onOpenInWorkspace={(docId, lineNo) => {
               void handleOpenDocumentInWorkspace(docId, lineNo);
+            }}
+            onAnalyzeInFintable={(rec) => {
+              const storagePath =
+                typeof rec.polaDodatkowe?.storagePath === 'string'
+                  ? rec.polaDodatkowe.storagePath
+                  : '';
+              if (!storagePath) {
+                showBanner('Ten rekord nie ma zapisanego zdjęcia w Firebase Storage.');
+                return;
+              }
+              void (async () => {
+                try {
+                  showBanner(`Ładowanie skanu ${rec.dokument.numer} do Analizatora FinTable...`);
+                  const token = await getFintableAuthToken();
+                  const res = await fetch(
+                    `/api/shared/document-preview?path=${encodeURIComponent(storagePath)}`,
+                    token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+                  );
+                  if (!res.ok) {
+                    throw new Error('Nie udało się pobrać zdjęcia ze Storage.');
+                  }
+                  const blob = await res.blob();
+                  const mimeType = blob.type || rec.meta.originalMimeType || 'image/jpeg';
+                  const dataUrl = await new Promise<string>((resolve, reject) => {
+                    const reader = new FileReader();
+                    reader.onload = () => resolve(String(reader.result || ''));
+                    reader.onerror = () => reject(new Error('Błąd odczytu pliku obrazu.'));
+                    reader.readAsDataURL(blob);
+                  });
+                  const fileName = rec.meta.originalFileName || `${rec.dokument.numer}.jpg`;
+                  setUploadedFileData({ base64: dataUrl, mimeType });
+                  setUploadedFileName(fileName);
+                  setActiveWorkspace('upload');
+                  setActiveTab('analyzer');
+                  void runAgentOnFile({ base64: dataUrl, mimeType }, fileName);
+                } catch (err) {
+                  showBanner(
+                    err instanceof Error
+                      ? err.message
+                      : 'Nie udało się uruchomić analizy w FinTable.'
+                  );
+                }
+              })();
             }}
           />
         )}

@@ -51,6 +51,7 @@ export interface AcceptanceDocItem {
     at?: string;
   } | null;
   needsSchemaBuilding?: boolean;
+  biuroNeedsConfirmation?: boolean;
   autoSigned?: boolean;
   isBilled?: boolean;
   items: Array<{
@@ -453,6 +454,8 @@ function mapFintableDocToItem(
 
   const storagePath = typeof pola.storagePath === 'string' ? pola.storagePath : null;
   const needsSchemaBuilding = Boolean(pola.needsSchemaBuilding);
+  const biuroNeedsConfirmation =
+    Boolean(pola.biuroNeedsConfirmation) || pola.aiProcessingStatus === 'NEEDS_BIURO_CONFIRMATION';
   const driverComment =
     typeof pola.driverNoteComment === 'string' && pola.driverNoteComment.trim()
       ? pola.driverNoteComment.trim()
@@ -529,6 +532,7 @@ function mapFintableDocToItem(
         ? { name: kierowca, role: pola.zrodloTerenowe === 'DRIVER_APP' ? 'KIEROWCA' : 'BIURO' }
         : null,
     needsSchemaBuilding,
+    biuroNeedsConfirmation,
     autoSigned: isAutoSigned,
     isBilled,
     items,
@@ -539,9 +543,12 @@ function mapFintableDocToItem(
           mime_type: raw.meta?.originalMimeType || 'image/jpeg',
         }
       : null,
-    biuroVerified: !needsSchemaBuilding && raw.audytMatematyczny?.status === 'SPÓJNY_MATEMATYCZNIE',
+    biuroVerified:
+      !needsSchemaBuilding &&
+      !biuroNeedsConfirmation &&
+      raw.audytMatematyczny?.status === 'SPÓJNY_MATEMATYCZNIE',
     biuroVerifiedBy: null,
-    awaitingBiuro: needsSchemaBuilding,
+    awaitingBiuro: needsSchemaBuilding || biuroNeedsConfirmation,
     managerSignature,
     dispute: raw.manager_dispute || null,
   };
@@ -665,12 +672,14 @@ export async function GET(req: Request) {
       });
 
     const openDisputesCount = disputes.filter((d) => d.dispute?.status === 'OPEN').length;
+    const biuroConfirmDocs = allDocs.filter((d) => Boolean(d.biuroNeedsConfirmation));
+    const biuroConfirmCount = biuroConfirmDocs.length;
 
     const badgeCount =
       actor.managedSiteIds.length > 0
-        ? managerPendingCount + (actor.isBiuroOrBoss ? openDisputesCount : 0)
+        ? managerPendingCount + (actor.isBiuroOrBoss ? openDisputesCount + biuroConfirmCount : 0)
         : actor.isBiuroOrBoss
-        ? openDisputesCount
+        ? openDisputesCount + biuroConfirmCount
         : 0;
 
     if (countOnly) {
@@ -680,6 +689,7 @@ export async function GET(req: Request) {
           badgeCount,
           managerPendingCount,
           openDisputesCount,
+          biuroConfirmCount,
           isBiuroOrBoss: actor.isBiuroOrBoss,
           hasManagedSites: actor.managedSiteIds.length > 0,
         },
@@ -705,6 +715,7 @@ export async function GET(req: Request) {
         }>;
       }>;
       disputes: AcceptanceDocItem[];
+      needsBiuroConfirmation: AcceptanceDocItem[];
       unassignedSitePendingCount: number;
     } | null = null;
 
@@ -761,6 +772,7 @@ export async function GET(req: Request) {
       biuroView = {
         pendingByManager,
         disputes,
+        needsBiuroConfirmation: biuroConfirmDocs,
         unassignedSitePendingCount,
       };
     }
@@ -778,6 +790,7 @@ export async function GET(req: Request) {
           badgeCount,
           managerPendingCount,
           openDisputesCount,
+          biuroConfirmCount,
         },
         managerQueue,
         recentlySigned,
@@ -802,7 +815,7 @@ export async function POST(req: Request) {
 
   try {
     const body = (await req.json()) as {
-      action?: 'SIGN' | 'DISPUTE' | 'REPLY_DISPUTE';
+      action?: 'SIGN' | 'DISPUTE' | 'REPLY_DISPUTE' | 'CONFIRM_BIURO';
       collectionType?: AcceptanceCollectionType;
       docId?: string;
       comment?: string;
@@ -815,7 +828,7 @@ export async function POST(req: Request) {
 
     if (
       !action ||
-      !['SIGN', 'DISPUTE', 'REPLY_DISPUTE'].includes(action) ||
+      !['SIGN', 'DISPUTE', 'REPLY_DISPUTE', 'CONFIRM_BIURO'].includes(action) ||
       !collectionType ||
       !['WZ', 'PARAGON', 'INVOICE', 'RECOVERY_QUEUE', 'FINTABLE_DOC'].includes(collectionType) ||
       !docId ||
@@ -875,6 +888,39 @@ export async function POST(req: Request) {
 
     const nowIso = new Date().toISOString();
     const existingDispute = (docData.manager_dispute as ManagerDisputeInfo | null | undefined) || null;
+
+    if (action === 'CONFIRM_BIURO') {
+      if (!actor.isBiuroOrBoss) {
+        return NextResponse.json(
+          { success: false, error: 'Tylko Biuro / Szef może potwierdzić wyliczenia.' },
+          { status: 403, headers: NO_STORE_HEADERS }
+        );
+      }
+      const existingPola = (docData.polaDodatkowe as Record<string, unknown> | undefined) || {};
+      await docRef.set(
+        {
+          biuro_verified: {
+            is_verified: true,
+            verified_by: actor.fullName,
+            verified_by_uid: actor.uid,
+            verified_at: nowIso,
+          },
+          ...(collectionType === 'FINTABLE_DOC'
+            ? {
+                polaDodatkowe: {
+                  ...existingPola,
+                  biuroNeedsConfirmation: false,
+                  needsSchemaBuilding: false,
+                  aiProcessingStatus: 'READY',
+                },
+              }
+            : {}),
+          updated_at: nowIso,
+        },
+        { merge: true }
+      );
+      return NextResponse.json({ success: true }, { headers: NO_STORE_HEADERS });
+    }
 
     if (action === 'SIGN') {
       const updates: Record<string, unknown> = {

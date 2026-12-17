@@ -44,6 +44,7 @@ interface AcceptancesPayload {
     badgeCount: number;
     managerPendingCount: number;
     openDisputesCount: number;
+    biuroConfirmCount?: number;
   };
   managerQueue: {
     wz: DocumentMessageItem[];
@@ -55,12 +56,13 @@ interface AcceptancesPayload {
   biuroView: {
     pendingByManager: ManagerPendingSummary[];
     disputes: DocumentMessageItem[];
+    needsBiuroConfirmation?: DocumentMessageItem[];
     unassignedSitePendingCount: number;
   } | null;
 }
 
 type InboxFilterKey = 'ALL' | MessageDocType;
-type BiuroTabKey = 'PENDING_MANAGERS' | 'DISPUTES';
+type BiuroTabKey = 'BIURO_CONFIRM' | 'PENDING_MANAGERS' | 'DISPUTES';
 
 interface WzCleanupCandidate {
   collectionType: 'WZ' | 'RECOVERY_QUEUE' | 'DOCUMENT_AUDIT' | 'FINTABLE_DOC';
@@ -182,7 +184,7 @@ export default function CentrumAkceptacjiPage() {
   }, [toast]);
 
   const sendAction = async (payload: {
-    action: 'SIGN' | 'DISPUTE' | 'REPLY_DISPUTE';
+    action: 'SIGN' | 'DISPUTE' | 'REPLY_DISPUTE' | 'CONFIRM_BIURO';
     collectionType: MessageCollectionType;
     docId: string;
     comment?: string;
@@ -216,6 +218,21 @@ export default function CentrumAkceptacjiPage() {
       return false;
     } finally {
       setBusyDocKey(null);
+    }
+  };
+
+  const handleConfirmBiuroCalc = async (doc: DocumentMessageItem) => {
+    const ok = await sendAction({
+      action: 'CONFIRM_BIURO',
+      collectionType: doc.collectionType,
+      docId: doc.docId,
+    });
+    if (ok) {
+      setActiveModalDoc(null);
+      setToast({
+        kind: 'success',
+        text: `Potwierdzono wyliczenia Biura dla ${doc.docNumber} (${doc.amountNet.toFixed(2)} zł netto).`,
+      });
     }
   };
 
@@ -573,7 +590,7 @@ export default function CentrumAkceptacjiPage() {
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                🏢 Biuro / Szef ({data?.counts.openDisputesCount || 0} uwag)
+                🏢 Biuro / Szef ({(data?.counts.openDisputesCount || 0) + (data?.counts.biuroConfirmCount || 0)})
               </button>
             </div>
           )}
@@ -897,6 +914,28 @@ export default function CentrumAkceptacjiPage() {
           <div className="flex flex-wrap items-center gap-2">
             <button
               type="button"
+              onClick={() => setBiuroTab('BIURO_CONFIRM')}
+              className={`px-4 py-2.5 rounded-xl text-xs font-bold border transition cursor-pointer flex items-center gap-2 ${
+                biuroTab === 'BIURO_CONFIRM'
+                  ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                  : 'bg-white text-slate-700 border-slate-200 hover:border-indigo-300'
+              }`}
+            >
+              <span>🔔 Do potwierdzenia wyliczeń</span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-black ${
+                  biuroTab === 'BIURO_CONFIRM'
+                    ? 'bg-white/20 text-white'
+                    : (data?.counts.biuroConfirmCount || 0) > 0
+                      ? 'bg-indigo-100 text-indigo-800'
+                      : 'bg-slate-100 text-slate-500'
+                }`}
+              >
+                {data?.counts.biuroConfirmCount || 0}
+              </span>
+            </button>
+            <button
+              type="button"
               onClick={() => setBiuroTab('PENDING_MANAGERS')}
               className={`px-4 py-2.5 rounded-xl text-xs font-bold border transition cursor-pointer ${
                 biuroTab === 'PENDING_MANAGERS'
@@ -927,7 +966,84 @@ export default function CentrumAkceptacjiPage() {
             </button>
           </div>
 
-          {biuroTab === 'PENDING_MANAGERS' ? (
+          {biuroTab === 'BIURO_CONFIRM' ? (
+            <div className="space-y-3">
+              {(data?.biuroView?.needsBiuroConfirmation || []).length === 0 ? (
+                <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center space-y-2">
+                  <div className="text-4xl">✅</div>
+                  <div className="text-sm font-bold text-slate-800">
+                    Wszystkie automatyczne wyliczenia z terenu są już potwierdzone!
+                  </div>
+                </div>
+              ) : (
+                <div className="bg-white rounded-2xl border border-indigo-200 shadow-xs divide-y divide-slate-100 overflow-hidden">
+                  {(data?.biuroView?.needsBiuroConfirmation || []).map((doc) => {
+                    const meta = getDocMeta(doc.docType);
+                    const key = getDocKey(doc);
+                    return (
+                      <div
+                        key={`confirm-${key}`}
+                        className="p-4 hover:bg-indigo-50/40 transition flex flex-wrap items-center justify-between gap-4"
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setActiveModalDoc(doc)}
+                          className="flex-1 text-left min-w-0 cursor-pointer group"
+                        >
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span>{meta.icon}</span>
+                            <span className="font-mono text-sm font-black text-slate-900 group-hover:text-indigo-700">
+                              {doc.docNumber}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-800 text-[11px] font-bold">
+                              📍 {doc.siteName}
+                            </span>
+                            {doc.managerSignature?.is_signed && (
+                              <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                                ✅ Podpisany przez kierownika
+                              </span>
+                            )}
+                            <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-900 text-[10px] font-bold">
+                              🤖 Przeliczono automatycznie w tle
+                            </span>
+                          </div>
+                          <div className="text-xs text-slate-600 mt-1 truncate">
+                            <b>{doc.vendorName}</b> · {doc.date} · {doc.items.length} poz. ·{' '}
+                            <span className="font-mono font-black text-slate-900">
+                              {doc.amountNet.toFixed(2)} zł netto
+                            </span>
+                            {doc.amountGross != null && (
+                              <span className="font-mono text-emerald-700 font-bold">
+                                {' '}({doc.amountGross.toFixed(2)} zł brutto)
+                              </span>
+                            )}
+                          </div>
+                        </button>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          <button
+                            type="button"
+                            onClick={() => setActiveModalDoc(doc)}
+                            className="px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold cursor-pointer"
+                          >
+                            Podgląd
+                          </button>
+                          <button
+                            type="button"
+                            disabled={busyDocKey === key}
+                            onClick={() => void handleConfirmBiuroCalc(doc)}
+                            className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                          >
+                            {busyDocKey === key ? '⏳...' : '✅ Potwierdź wyliczenia'}
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : biuroTab === 'PENDING_MANAGERS' ? (
             <div className="space-y-3">
               {(data?.biuroView?.unassignedSitePendingCount || 0) > 0 && (
                 <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 font-semibold">

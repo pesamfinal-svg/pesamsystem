@@ -70,6 +70,7 @@ interface DocumentsDatabaseWorkspaceProps {
   isClassifyingUncategorized?: boolean;
   onOpenOriginal: (req: OriginalPreviewRequest) => void;
   onOpenInWorkspace?: (documentId: string, lineNo?: number | null) => void;
+  onAnalyzeInFintable?: (record: IncomingDocumentRecord) => void;
 }
 
 type SortKey = 'date' | 'gross' | 'net' | 'supplier' | 'docNo';
@@ -179,6 +180,7 @@ export function DocumentsDatabaseWorkspace({
   isClassifyingUncategorized = false,
   onOpenOriginal,
   onOpenInWorkspace,
+  onAnalyzeInFintable,
 }: DocumentsDatabaseWorkspaceProps) {
   const [deepLinkedDocId, setDeepLinkedDocId] = useState<string | null>(null);
 
@@ -422,6 +424,7 @@ export function DocumentsDatabaseWorkspace({
         onUpdateApproval={onUpdateApproval}
         onOpenOriginal={onOpenOriginal}
         onOpenInWorkspace={onOpenInWorkspace}
+        onAnalyzeInFintable={onAnalyzeInFintable}
       />
     );
   }

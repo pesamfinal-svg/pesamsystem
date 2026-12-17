@@ -9,7 +9,7 @@
 //   przy jednoczesnym zachowaniu lekkich miniaturek ~200 KB i pełnej historii WZ na serwerze).
 
 import { NextResponse } from 'next/server';
-import { adminDb } from '@/lib/firebase/admin';
+import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { normalizeNip } from '@/lib/fintable/mathEngine';
 import type {
@@ -288,7 +288,9 @@ export async function GET(req: Request) {
     }
 
     const documents = Array.from(byId.values()).sort((a, b) =>
-      (b.dokument.dataWystawienia || '').localeCompare(a.dokument.dataWystawienia || '')
+      (b.meta?.processedAtIso || b.dokument.dataWystawienia || '').localeCompare(
+        a.meta?.processedAtIso || a.dokument.dataWystawienia || ''
+      )
     );
 
     return NextResponse.json(
@@ -315,12 +317,100 @@ export async function POST(req: Request) {
 
   try {
     const body = (await req.json()) as {
-      action?: 'UPSERT_DOCUMENT' | 'UPSERT_SCHEMA' | 'DELETE_SCHEMA' | 'APPROVE_SETTLEMENT';
+      action?:
+        | 'UPSERT_DOCUMENT'
+        | 'DELETE_DOCUMENT'
+        | 'DELETE_DOCUMENTS_BULK'
+        | 'UPSERT_SCHEMA'
+        | 'DELETE_SCHEMA'
+        | 'APPROVE_SETTLEMENT';
       document?: IncomingDocumentRecord;
+      documentId?: string;
+      documentIds?: string[];
       schema?: SettlementSchema;
       schemaId?: string;
       settledDocuments?: IncomingDocumentRecord[];
     };
+
+    const deleteSingleDocumentById = async (rawId: string): Promise<boolean> => {
+      const id = String(rawId || '').trim();
+      if (!id || id.includes('/') || id.includes('..')) return false;
+      const bucketName = process.env.STORAGE_BUCKET || 'pesam-system-81165.firebasestorage.app';
+      const tryDeleteStorage = async (storagePath: unknown) => {
+        if (
+          typeof storagePath === 'string' &&
+          storagePath.startsWith('biuro_originals/') &&
+          !storagePath.includes('..')
+        ) {
+          await adminStorage
+            .bucket(bucketName)
+            .file(storagePath)
+            .delete({ ignoreNotFound: true })
+            .catch(() => {});
+        }
+      };
+
+      if (id.startsWith('del_')) {
+        const legacyId = id.slice(4);
+        const snap = await adminDb.collection('reconciled_deliveries').doc(legacyId).get().catch(() => null);
+        if (snap?.exists) {
+          const data = snap.data() as { metadata?: { source_file?: { storage_path?: string } } };
+          await tryDeleteStorage(data?.metadata?.source_file?.storage_path);
+        }
+        await adminDb.collection('reconciled_deliveries').doc(legacyId).delete().catch(() => {});
+        return true;
+      }
+
+      if (id.startsWith('audit_')) {
+        const auditId = id.slice(6);
+        const snap = await adminDb.collection('documentAudits').doc(auditId).get().catch(() => null);
+        if (snap?.exists) {
+          const data = snap.data() as Record<string, unknown>;
+          const sf = data.source_file as { storage_path?: string } | undefined;
+          await tryDeleteStorage(sf?.storage_path);
+          if (typeof data.fintableDocId === 'string' && data.fintableDocId) {
+            await adminDb.collection('fintable_documents').doc(data.fintableDocId).delete().catch(() => {});
+          }
+        }
+        await adminDb.collection('documentAudits').doc(auditId).delete().catch(() => {});
+        return true;
+      }
+
+      const safeId = sanitizeId(id);
+      const snap = await adminDb.collection('fintable_documents').doc(safeId).get().catch(() => null);
+      if (snap?.exists) {
+        const data = snap.data() as Record<string, unknown>;
+        const pola = data.polaDodatkowe as
+          | { sourceAuditId?: string; sourceDeliveryId?: string; storagePath?: string }
+          | undefined;
+        await tryDeleteStorage(pola?.storagePath);
+        if (typeof pola?.sourceAuditId === 'string' && pola.sourceAuditId) {
+          await adminDb.collection('documentAudits').doc(pola.sourceAuditId).delete().catch(() => {});
+        }
+        if (typeof pola?.sourceDeliveryId === 'string' && pola.sourceDeliveryId) {
+          await adminDb
+            .collection('reconciled_deliveries')
+            .doc(pola.sourceDeliveryId)
+            .delete()
+            .catch(() => {});
+        }
+      }
+      await adminDb.collection('fintable_documents').doc(safeId).delete().catch(() => {});
+      return true;
+    };
+
+    if (body.action === 'DELETE_DOCUMENT' && body.documentId) {
+      await deleteSingleDocumentById(body.documentId);
+      return NextResponse.json({ success: true, deletedCount: 1 }, { headers: NO_STORE_HEADERS });
+    }
+
+    if (body.action === 'DELETE_DOCUMENTS_BULK' && Array.isArray(body.documentIds)) {
+      let deletedCount = 0;
+      for (const id of body.documentIds.slice(0, 300)) {
+        if (await deleteSingleDocumentById(id)) deletedCount++;
+      }
+      return NextResponse.json({ success: true, deletedCount }, { headers: NO_STORE_HEADERS });
+    }
 
     if (body.action === 'UPSERT_DOCUMENT' && body.document?.meta?.documentId) {
       const safeId = sanitizeId(body.document.meta.documentId);
