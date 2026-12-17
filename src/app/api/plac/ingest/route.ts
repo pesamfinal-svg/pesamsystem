@@ -366,43 +366,92 @@ async function persistDocuments(opts: {
     const docNum = p.document.number || `DOC-${Date.now()}-${i + 1}`;
     extractedNumbers.push(docNum);
 
-    const syntheticDoc: ExtractedFinancialDocument = extractedDocs[i] || {
-      documentNumber: docNum,
-      documentType: p.document.type === 'WZ' ? 'WZ' : 'FAKTURA_VAT',
-      issueDate: p.document.issue_date || explicitEventDate || getTodayWarsaw(),
-      currency: p.totals.currency || 'PLN',
-      mathMode: 'NETTO_DRIVEN',
-      vatAggregationMode: 'PER_BUCKET',
-      rawHeaders: [],
-      seller: {
-        name: p.document.seller?.name || 'Nieznany dostawca',
-        nip: p.document.seller?.nip || '',
-        address: '',
-      },
-      buyer: {
-        name: p.document.buyer?.name || 'PESAM',
-        nip: p.document.buyer?.nip || '',
-        address: '',
-      },
-      lineItems: p.items.map((it, idx) => ({
-        lineNo: it.lp || idx + 1,
-        productName: it.raw_name,
-        unit: it.raw_unit || 'szt',
-        quantity: Number(it.quantity ?? 0),
-        unitNetPrice: it.unit_price_net ?? 0,
-        netValue: it.total_net ?? 0,
-        vatRateLabel: it.vat_rate != null ? `${it.vat_rate}%` : '23%',
-        vatRateDecimal: it.vat_rate ?? 23,
-        vatValue: 0,
-        grossValue: 0,
-      })),
-      summary: {
-        totalNet: p.totals.total_net,
-        totalVat: p.totals.total_vat,
-        totalGross: p.totals.total_gross,
-        vatBuckets: [],
-      },
-    };
+    const docTypeResolved: ExtractedFinancialDocument['documentType'] =
+      p.document.type === 'WZ' ? 'WZ' : 'FAKTURA_VAT';
+
+    const syntheticDoc: ExtractedFinancialDocument =
+      extractedDocs[i] ||
+      (() => {
+        const round2 = (n: number) => Math.round((n + Number.EPSILON) * 100) / 100;
+        const lineItems = p.items.map((it, idx) => {
+          const qty = Number(it.quantity ?? 0);
+          const unitNet = Number(it.unit_price_net ?? 0);
+          const netValue =
+            it.total_net != null ? round2(Number(it.total_net)) : round2(qty * unitNet);
+          const rawVat = it.vat_rate;
+          const vatRateDecimal =
+            rawVat != null && Number.isFinite(Number(rawVat))
+              ? Number(rawVat) > 1
+                ? Number(rawVat) / 100
+                : Number(rawVat)
+              : 0.23;
+          const vatPct = Math.round(vatRateDecimal * 100);
+          const vatRateLabel = `${vatPct}%`;
+          const vatValue = round2(netValue * vatRateDecimal);
+          const grossValue = round2(netValue + vatValue);
+          return {
+            lineNo: it.lp || idx + 1,
+            productName: it.raw_name,
+            unit: it.raw_unit || 'szt',
+            quantity: qty,
+            unitNetPrice: unitNet,
+            netValue,
+            vatRateLabel,
+            vatRateDecimal,
+            vatValue,
+            grossValue,
+          };
+        });
+
+        const bucketMap = new Map<
+          string,
+          { vatRateLabel: string; vatRateDecimal: number; netTotal: number; vatTotal: number; grossTotal: number }
+        >();
+        for (const li of lineItems) {
+          const prev = bucketMap.get(li.vatRateLabel) || {
+            vatRateLabel: li.vatRateLabel,
+            vatRateDecimal: li.vatRateDecimal,
+            netTotal: 0,
+            vatTotal: 0,
+            grossTotal: 0,
+          };
+          prev.netTotal = round2(prev.netTotal + li.netValue);
+          prev.vatTotal = round2(prev.vatTotal + li.vatValue);
+          prev.grossTotal = round2(prev.grossTotal + li.grossValue);
+          bucketMap.set(li.vatRateLabel, prev);
+        }
+        const vatBuckets = Array.from(bucketMap.values());
+        const computedNet = round2(vatBuckets.reduce((s, b) => s + b.netTotal, 0));
+        const computedVat = round2(vatBuckets.reduce((s, b) => s + b.vatTotal, 0));
+        const computedGross = round2(vatBuckets.reduce((s, b) => s + b.grossTotal, 0));
+
+        return {
+          documentNumber: docNum,
+          documentType: docTypeResolved,
+          issueDate: p.document.issue_date || explicitEventDate || getTodayWarsaw(),
+          currency: p.totals.currency || 'PLN',
+          mathMode: 'NETTO_DRIVEN',
+          vatAggregationMode: 'PER_BUCKET',
+          rawHeaders: [],
+          seller: {
+            name: p.document.seller?.name || 'Nieznany dostawca',
+            nip: p.document.seller?.nip || '',
+            address: '',
+          },
+          buyer: {
+            name: p.document.buyer?.name || 'PESAM',
+            nip: p.document.buyer?.nip || '',
+            address: '',
+          },
+          lineItems,
+          summary: {
+            totalNet: p.totals.total_net || computedNet,
+            totalVat: p.totals.total_vat || computedVat,
+            totalGross: p.totals.total_gross || computedGross,
+            vatBuckets,
+          },
+        };
+      })();
 
     const mathReport = agentRes?.mathReport || verifyDocumentMath(syntheticDoc);
     const needsBiuroReview = isDeferredSchema || !mathReport.isVerified || !p.document.seller?.nip;
@@ -411,7 +460,23 @@ async function persistDocuments(opts: {
     const auditId = `aud_plac_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
     createdAuditIds.push(auditId);
 
-    const template = agentRes?.generatedTemplate || synthesizeContractorTemplate(syntheticDoc, null);
+    let matchedStoredTemplate: ContractorTemplate | null = null;
+    if (!agentRes?.generatedTemplate) {
+      const sellerNipNorm = normalizeNip(syntheticDoc.seller.nip || '');
+      if (sellerNipNorm.length === 10) {
+        const storedTemplates = await loadKnownTemplates();
+        matchedStoredTemplate =
+          storedTemplates.find(
+            (t) =>
+              normalizeNip(t.contractorNip) === sellerNipNorm &&
+              t.documentType === syntheticDoc.documentType
+          ) || null;
+      }
+    }
+    const template =
+      agentRes?.generatedTemplate ||
+      matchedStoredTemplate ||
+      synthesizeContractorTemplate(syntheticDoc, null);
     const assignedSite: ConstructionSite | null = explicitSiteId
       ? {
           id: explicitSiteId,
@@ -693,6 +758,87 @@ export async function POST(req: Request) {
       }
     }
 
+    // Jeśli telefon przysłał preParsedPayloads po podglądzie (DOC_PREVIEW), odzyskaj 100% oryginalny
+    // wynik FinTable (document, mathReport, generatedTemplate, vatBuckets, kolumny wirtualne) z plac_preview_cache,
+    // aby nie zgadywać VAT/trybu liczenia i zachować dokładnie ten sam wynik co "Wgraj dokument" na stronie!
+    if (!previewOnly && payloads.length > 0) {
+      for (let i = 0; i < payloads.length; i++) {
+        const p = payloads[i];
+        const ingestId = typeof p?.meta?.ingest_id === 'string' ? p.meta.ingest_id.trim() : '';
+        const normDocNo = String(p?.document?.number || explicitWzRef || '')
+          .trim()
+          .toUpperCase();
+        let cachedData: Record<string, unknown> | null = null;
+        let cachedDocIdToDelete: string | null = null;
+
+        if (ingestId) {
+          const safeCacheId = sanitizeDocId(ingestId);
+          const snap = await adminDb
+            .collection('plac_preview_cache')
+            .doc(safeCacheId)
+            .get()
+            .catch(() => null);
+          if (snap?.exists) {
+            cachedData = snap.data() as Record<string, unknown>;
+            cachedDocIdToDelete = safeCacheId;
+          }
+        }
+
+        if (!cachedData && normDocNo) {
+          const qSnap = await adminDb
+            .collection('plac_preview_cache')
+            .where('docNumberNormalized', '==', normDocNo)
+            .limit(5)
+            .get()
+            .catch(() => null);
+          if (qSnap && !qSnap.empty) {
+            const sorted = qSnap.docs
+              .map((d) => ({ id: d.id, data: d.data() as Record<string, unknown> }))
+              .sort((a, b) =>
+                String(b.data.createdAtIso || '').localeCompare(String(a.data.createdAtIso || ''))
+              );
+            const best =
+              sorted.find((x) => !uploader.uid || x.data.submittedByUid === uploader.uid) ||
+              sorted[0];
+            if (best) {
+              cachedData = best.data;
+              cachedDocIdToDelete = best.id;
+            }
+          }
+        }
+
+        if (cachedData?.document && cachedData?.mathReport && cachedData?.generatedTemplate) {
+          const restoredDoc = cachedData.document as ExtractedFinancialDocument;
+          // Zachowaj ewentualną ręczną korektę numeru dokumentu wpisaną przez użytkownika na telefonie
+          if (p.document?.number && p.document.number.trim()) {
+            restoredDoc.documentNumber = p.document.number.trim();
+          }
+          extractedDocs[i] = restoredDoc;
+          agentResults[i] = {
+            document: restoredDoc,
+            mathReport: cachedData.mathReport as AgentAnalysisResult['mathReport'],
+            generatedTemplate: cachedData.generatedTemplate as ContractorTemplate,
+            matchedExistingTemplateId:
+              (cachedData.matchedExistingTemplateId as string | null) ?? null,
+            trace: [],
+            modelStrategy: String(cachedData.modelStrategy || 'plac-fast-path'),
+            totalDurationMs: 0,
+            routingPath:
+              (cachedData.routingPath as AgentAnalysisResult['routingPath']) || 'FAST_PATH',
+            routerDiagnostics:
+              cachedData.routerDiagnostics as AgentAnalysisResult['routerDiagnostics'],
+          };
+          if (cachedDocIdToDelete) {
+            void adminDb
+              .collection('plac_preview_cache')
+              .doc(cachedDocIdToDelete)
+              .delete()
+              .catch(() => {});
+          }
+        }
+      }
+    }
+
     if (payloads.length === 0) {
       if (files.length === 0) {
         return NextResponse.json({ error: 'Brak plików do analizy.' }, { status: 400 });
@@ -966,7 +1112,36 @@ export async function POST(req: Request) {
         });
       }
 
-      // Known schema -> Fast-Path succeeded in Flash (~3-5s), show quick DOC_PREVIEW to confirm amounts!
+      // Known schema -> Fast-Path succeeded in Flash (~3-5s), cache full FinTable result
+      // so final confirmation (previewOnly=false) persists the EXACT FinTable document/math/template!
+      for (let i = 0; i < payloads.length; i++) {
+        const p = payloads[i];
+        const aRes = agentResults[i];
+        if (!p || !aRes) continue;
+        const safeCacheId = sanitizeDocId(p.meta.ingest_id);
+        const normDocNo = String(aRes.document.documentNumber || p.document.number || '')
+          .trim()
+          .toUpperCase();
+        await adminDb
+          .collection('plac_preview_cache')
+          .doc(safeCacheId)
+          .set(
+            stripUndefinedDeep({
+              submittedByUid: uploader.uid || null,
+              docNumberNormalized: normDocNo,
+              document: aRes.document,
+              mathReport: aRes.mathReport,
+              generatedTemplate: aRes.generatedTemplate,
+              matchedExistingTemplateId: aRes.matchedExistingTemplateId ?? null,
+              routingPath: aRes.routingPath ?? 'FAST_PATH',
+              modelStrategy: aRes.modelStrategy,
+              routerDiagnostics: aRes.routerDiagnostics,
+              createdAtIso: new Date().toISOString(),
+            })
+          )
+          .catch(() => {});
+      }
+
       return NextResponse.json({
         success: true,
         deferred_to_biuro_schema: false,
