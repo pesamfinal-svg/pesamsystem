@@ -1650,8 +1650,24 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
     skeleton.documentType = routing.resolvedDocType;
   }
 
-  const matchedTemplate = routing.matchedTemplate;
+  let matchedTemplate = routing.matchedTemplate;
   const driftedFromTemplate = routing.driftedFromTemplate;
+  if (input.fastPathOnly && !matchedTemplate) {
+    // On mobile phone photos, tolerate minor Stage-1 OCR header drift or DRAFT status
+    // whenever a template for the exact same (contractorNip + documentType) already exists!
+    const exactNipDocFallback =
+      driftedFromTemplate ??
+      (skeleton.seller.nip.length === 10
+        ? input.knownTemplates.find(
+            (t) =>
+              normalizeNip(t.contractorNip) === skeleton.seller.nip &&
+              t.documentType === skeleton.documentType
+          ) ?? null
+        : null);
+    if (exactNipDocFallback) {
+      matchedTemplate = exactNipDocFallback;
+    }
+  }
   const otherTypesForSameNip =
     !matchedTemplate && !driftedFromTemplate && skeleton.seller.nip.length >= 6
       ? input.knownTemplates.filter((t) => normalizeNip(t.contractorNip) === skeleton.seller.nip)
@@ -1676,9 +1692,15 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
   }
 
   // Only ACTIVE templates with matching headerFingerprint unlock the fast Flash-Lite path!
-  const { model: stage2Model, isLiteTemplateFastPath } = routing.allowFastPath
-    ? selectStage2Model(strategy, matchedTemplate)
-    : { model: 'gemini-4-hydrogen' as const, isLiteTemplateFastPath: false };
+  // Exception: when fastPathOnly=true (mobile app /plac/ingest), any matched NIP+docType template
+  // (including DRAFT or minor phone-photo header drift) unlocks Flash-Lite so the user gets instant amounts!
+  const mobileTemplateFastPath = Boolean(input.fastPathOnly && matchedTemplate);
+  const { model: stage2Model, isLiteTemplateFastPath } =
+    routing.allowFastPath || mobileTemplateFastPath
+      ? mobileTemplateFastPath
+        ? { model: 'gemini-3.5-flash-lite' as const, isLiteTemplateFastPath: true }
+        : selectStage2Model(strategy, matchedTemplate)
+      : { model: 'gemini-4-hydrogen' as const, isLiteTemplateFastPath: false };
 
   const customRuleCount = matchedTemplate?.extractionRules.customMetadataRules?.length ?? 0;
 
