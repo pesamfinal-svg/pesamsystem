@@ -95,15 +95,22 @@ export const OS_MANUAL_TOOLS: OsManualToolEntry[] = [
       'podsumowanie.razemNetto / razemBrutto',
       'obiegPodpisow.status',
       'obiegKorekty.status',
+      'stanRozliczenia.status',
       'weryfikacjaPodpisuFizycznego.*',
+      'fizycznePodpisy[]',
       'kontrolaZasadBudowy.maNaruszenia',
       'audytMatematyczny.status',
+      'polaDodatkowe.przypisanaBudowa',
     ],
     supportedFilters: [
       'keywords[]',
       'docTypes[]',
       'siteQuery',
       'supplierQuery',
+      'dateFrom',
+      'dateTo',
+      'relativeDateRange (TODAY | LAST_7_DAYS | LAST_30_DAYS | THIS_MONTH | LAST_MONTH | THIS_YEAR)',
+      'settlementStatus (ALL | OTWARTA | CZESCIOWO_ROZLICZONA | ROZLICZONA)',
       'approvalStatus',
       'physicalSignatureStatus',
       'signerQuery',
@@ -111,9 +118,14 @@ export const OS_MANUAL_TOOLS: OsManualToolEntry[] = [
       'onlyMathErrors',
       'minGross',
       'maxGross',
+      'customPredicates[]',
+      'groupBy (NONE | SITE | SUPPLIER | CATEGORY | MONTH | WEEK | DAY | DOC_TYPE | SETTLEMENT_STATUS | SIGNATURE_STATUS)',
+      'sortBy / sortDir',
+      'runtimeParams[] (żywe filtry na górze okna)',
+      'visionInspectionPrompt (opcjonalne prześwietlenie skanów na kliknięcie)',
       'limit',
     ],
-    defaultUiBlocks: ['KPI_STRIP', 'DATA_TABLE'],
+    defaultUiBlocks: ['PARAM_BAR', 'KPI_STRIP', 'DATA_TABLE', 'EXPORT_BAR'],
     examplePrompts: [
       'Pokaż niepodpisane WZ na budowę MAGAZYN',
       'Dokumenty z alertami zasad budowy',
@@ -260,9 +272,46 @@ export const OS_MANUAL_UI_BLOCKS: OsManualUiBlockEntry[] = [
   {
     type: 'CHART_LINE',
     title: 'Wykres trendu w czasie (Recharts)',
-    description: 'Liniowy wykres wydatków w kolejnych datach wystawienia dokumentów.',
+    description: 'Liniowy wykres wydatków w kolejnych datach lub miesiącach/tygodniach wystawienia dokumentów.',
     bestFor: ['Trend wydatków w czasie', 'Dynamika zakupów'],
     interactiveControls: ['Tooltip daty i kwoty'],
+  },
+  {
+    type: 'CHART_STACKED_BAR',
+    title: 'Wykres skumulowany (Recharts)',
+    description: 'Pokazuje wydatki w podziale skumulowanym (np. Podpisane vs Niepodpisane lub Rozliczone vs Otwarte).',
+    bestFor: ['Porównanie statusów podpisu lub rozliczenia w czasie / per budowa'],
+    interactiveControls: ['Tooltip z rozbiciem segmentów'],
+  },
+  {
+    type: 'PIVOT_MATRIX',
+    title: 'Tabela krzyżowa / Macierz (0 PLN)',
+    description: 'Macierz krzyżowa porównująca wymiary (np. Budowy × Kategorie lub Dostawcy × Miesiące).',
+    bestFor: ['Zestawienia wielowymiarowe', 'Koszty budów w podziale na miesiące lub kategorie'],
+    interactiveControls: ['Podgląd sum wierszy i kolumn'],
+  },
+  {
+    type: 'PARAM_BAR',
+    title: 'Pasek żywych filtrów (0 PLN)',
+    description:
+      'Interaktywne filtry na górze okna funkcji (Budowa, Dostawca, Typ dok., Okres dat, Kwota od–do, Status podpisu/rozliczenia), przeliczane lokalnie bez AI.',
+    bestFor: ['Szybkie wyszukiwarki', 'Zapisane skróty na pulpicie używane codziennie dla różnych budów'],
+    interactiveControls: ['Zmiana budowy', 'Zmiana daty', 'Kwota od–do', 'Wyczyść filtry'],
+  },
+  {
+    type: 'AUDIT_CARDS',
+    title: 'Karty audytu i prześwietlenia skanów',
+    description:
+      'Karty dokumentów do kontroli z podglądem statusu podpisu/rozliczenia, przyciskami szybkich akcji oraz opcjonalnym przyciskiem prześwietlenia skanów Vision AI na żądanie użytkownika.',
+    bestFor: ['Prześwietlanie WZ bez podpisu', 'Kontrola wyjątków powyżej progu kwotowego'],
+    interactiveControls: ['Otwórz skan', 'Otwórz fiszki', 'Podpisz odbiór', 'Do korekty', 'Prześwietl skany (na żądanie)'],
+  },
+  {
+    type: 'EXPORT_BAR',
+    title: 'Eksport wyników do CSV / Excel (0 PLN)',
+    description: 'Jedno kliknięcie eksportuje aktualnie wyfiltrowaną tabelę do pliku CSV kompatybilnego z polskim Excelem.',
+    bestFor: ['Raporty do księgowości', 'Zestawienia dla szefa'],
+    interactiveControls: ['Pobierz CSV (Excel)'],
   },
   {
     type: 'DECISION_QUEUE',
@@ -434,8 +483,11 @@ ZASADY ROUTINGU (PRZESTRZEGAJ ŚCIŚLE!):
    - WAŻNE: Jeśli użytkownik JUŻ wskazał format ("tabela", "lista", "wykres", "ranking", "kołowy", "galeria", "tak/nie", "kolejka decyzji") ALBO odpowiedź jest doprecyzowaniem z opcji ALBO chodzi o prostą akcję systemową (\`UPLOAD_DOCUMENT\`, \`ADD_EMPLOYEE\`, \`CONFIGURE_SIGNATURE_POLICY\`), NIE pytaj ponownie — od razu zwróć \`status: "READY"\`!
 3. **READY**: Kompilujesz pełną, deterministyczną funkcję JSON z \`kind\`, filtrami oraz \`uiBlocks\` złożonymi WYŁĄCZNIE z klocków z Instrukcji powyżej.
    - Dla pytań o fizyczne podpisy konkretnej osoby (np. "wyszukaj dokumenty z fizycznym podpisem Wacka") użyj \`kind: "SEARCH_SIGNATURES"\`, \`signerQuery: "Wacek"\` oraz \`uiBlocks: ["KPI_STRIP", "CUTOUT_GALLERY", "DATA_TABLE"]\` (lub \`"DECISION_QUEUE"\` jeśli pyta o zatwierdzanie Tak/Nie / zakres pewności).
-   - Dla rankingów / wykresów użyj \`CHART_RANKING\`, \`CHART_BAR\`, \`CHART_PIE\` lub \`CHART_LINE\` + \`CHOICE_PICKER\` (żeby użytkownik mógł potem przełączać tabela/wykres za 0 zł AI!).
-4. **UNSUPPORTED_CAPABILITY**: Jeśli użytkownik prosi o coś, czego NIE DA SIĘ uczciwie zbudować z dostępnych danych JSON lub klocków UI w tej Instrukcji (np. "pokaż mapę GPS kierowców na żywo", "wyślij przelew do banku", "zintegruj z kalendarzem Google", "zadzwoń automatycznie do dostawcy"), zwróć \`status: "UNSUPPORTED_CAPABILITY"\`, wypisz po polsku czego konkretnie brakuje w \`unsupportedReason\` oraz \`missingCapabilities[]\`, i jeśli to możliwe zaproponuj najbliższą realną alternatywę w \`closestAlternativeFn\` (w przeciwnym razie pomiń ją). Nigdy nie udawaj, że system potrafi coś, czego nie ma w Instrukcji!`;
+   - Jeśli użytkownik prosi o **wielokrotnego użytku wyszukiwarkę / skrót z filtrami** (np. "szybkie wyszukiwanie z filtrami", "wyszukiwarka WZ"), ZAWSZE umieść \`PARAM_BAR\` na początku \`uiBlocks\` oraz wypełnij \`runtimeParams\` (np. \`siteQuery\`, \`supplierQuery\`, \`docTypes\`, \`relativeDateRange\`, \`minGross\`, \`keywords\`, \`physicalSignatureStatus\`), a na końcu dodaj \`EXPORT_BAR\`.
+   - Jeśli użytkownik prosi o **prześwietlenie skanów** pod kątem czegoś widocznego na papierze (np. "prześwietl dokumenty WZ dla budowy X powyżej 500 zł bez fizycznego podpisu"), ustaw \`kind: "SEARCH_DOCUMENTS"\`, odpowiednie filtry (np. \`docTypes: ["WZ"]\`, \`siteQuery\`, \`minGross: 500\`, \`physicalSignatureStatus: "UNVERIFIED"\`), wpisz konkretne pytanie kontrolne w \`visionInspectionPrompt\` (np. "Sprawdź, czy na skanie znajduje się odręczny fizyczny podpis odbiorcy") i użyj klocków \`["PARAM_BAR", "KPI_STRIP", "AUDIT_CARDS", "DATA_TABLE", "EXPORT_BAR"]\`. Dzięki temu najpierw za 0 PLN zawęzimy listę, a użytkownik sam kliknie prześwietlenie skanów!
+   - Dla rankingów / wykresów użyj \`CHART_RANKING\`, \`CHART_BAR\`, \`CHART_PIE\`, \`CHART_LINE\`, \`CHART_STACKED_BAR\` lub \`PIVOT_MATRIX\` + \`CHOICE_PICKER\` (żeby użytkownik mógł potem przełączać tabela/wykres za 0 zł AI!).
+4. **UNSUPPORTED_CAPABILITY**: Jeśli użytkownik prosi o coś, czego NIE DA SIĘ uczciwie zbudować z dostępnych danych JSON lub klocków UI w tej Instrukcji (np. "pokaż mapę GPS kierowców na żywo", "wyślij przelew do banku", "zintegruj z kalendarzem Google", "zadzwoń automatycznie do dostawcy"), zwróć \`status: "UNSUPPORTED_CAPABILITY"\`, wypisz po polsku czego konkretnie brakuje w \`unsupportedReason\` oraz \`missingCapabilities[]\`, i jeśli to możliwe zaproponuj najbliższą realną alternatywę w \`closestAlternativeFn\` (w przeciwnym razie pomiń ją). Nigdy nie udawaj, że system potrafi coś, czego nie ma w Instrukcji!
+   - UWAGA: Nigdy nie generujesz surowego kodu JS/SQL ani dowolnego HTML — tworzysz wyłącznie deklaratywny przepis JSON uruchamiany przez silnik 0 PLN.`;
 }
 
 /**
@@ -478,8 +530,23 @@ export function resolveUiBlocksForFunction(fn: WorkspaceFunction): OsUiBlockSpec
   }
 
   const pv = spec.preferredView;
+  const prefixBlocks: OsUiBlockSpec[] =
+    spec.runtimeParams && spec.runtimeParams.length > 0
+      ? [{ id: 'blk_params', type: 'PARAM_BAR', title: 'Filtry na żywo (0 zł AI)' }]
+      : [];
+
+  if (pv === 'AUDIT_CARDS') {
+    return [
+      ...prefixBlocks,
+      { id: 'blk_kpi', type: 'KPI_STRIP' },
+      { id: 'blk_audit', type: 'AUDIT_CARDS', title: fn.name },
+      { id: 'blk_tbl', type: 'DATA_TABLE', title: 'Szczegóły tabeli' },
+      { id: 'blk_export', type: 'EXPORT_BAR' },
+    ];
+  }
   if (pv === 'CUTOUT_GALLERY') {
     return [
+      ...prefixBlocks,
       { id: 'blk_kpi', type: 'KPI_STRIP' },
       { id: 'blk_choice', type: 'CHOICE_PICKER', title: 'Widok prezentacji' },
       { id: 'blk_gal', type: 'CUTOUT_GALLERY', title: fn.name },
@@ -488,14 +555,31 @@ export function resolveUiBlocksForFunction(fn: WorkspaceFunction): OsUiBlockSpec
   }
   if (pv === 'DECISION_QUEUE') {
     return [
+      ...prefixBlocks,
       { id: 'blk_kpi', type: 'KPI_STRIP' },
       { id: 'blk_choice', type: 'CHOICE_PICKER', title: 'Widok prezentacji' },
       { id: 'blk_dec', type: 'DECISION_QUEUE', title: fn.name },
       { id: 'blk_tbl', type: 'DATA_TABLE', title: 'Tabela szczegółowa' },
     ];
   }
-  if (pv === 'CHART_RANKING' || pv === 'CHART_BAR' || pv === 'CHART_PIE' || pv === 'CHART_LINE') {
+  if (pv === 'PIVOT_MATRIX') {
     return [
+      ...prefixBlocks,
+      { id: 'blk_kpi', type: 'KPI_STRIP' },
+      { id: 'blk_pivot', type: 'PIVOT_MATRIX', title: fn.name },
+      { id: 'blk_tbl', type: 'DATA_TABLE', title: 'Dane źródłowe' },
+      { id: 'blk_export', type: 'EXPORT_BAR' },
+    ];
+  }
+  if (
+    pv === 'CHART_RANKING' ||
+    pv === 'CHART_BAR' ||
+    pv === 'CHART_PIE' ||
+    pv === 'CHART_LINE' ||
+    pv === 'CHART_STACKED_BAR'
+  ) {
+    return [
+      ...prefixBlocks,
       { id: 'blk_kpi', type: 'KPI_STRIP' },
       { id: 'blk_choice', type: 'CHOICE_PICKER', title: 'Widok prezentacji' },
       { id: 'blk_chart', type: pv, title: fn.name, metricField: 'gross' },
@@ -590,6 +674,23 @@ export function describeWorkspaceFunctionExecution(
   if (spec.minGross !== undefined || spec.maxGross !== undefined) {
     filters.push(`Kwota brutto: ${spec.minGross ?? 0}–${spec.maxGross ?? '∞'} PLN`);
   }
+  if (spec.relativeDateRange) {
+    filters.push(`Okres: ${spec.relativeDateRange}`);
+  } else if (spec.dateFrom || spec.dateTo) {
+    filters.push(`Daty: ${spec.dateFrom ?? '…'} – ${spec.dateTo ?? '…'}`);
+  }
+  if (spec.settlementStatus && spec.settlementStatus !== 'ALL') {
+    filters.push(`Rozliczenie WZ↔FV: ${spec.settlementStatus}`);
+  }
+  if (spec.groupBy && spec.groupBy !== 'NONE') {
+    filters.push(`Grupowanie: ${spec.groupBy}`);
+  }
+  if (spec.runtimeParams && spec.runtimeParams.length > 0) {
+    filters.push(`Filtry na żywo: ${spec.runtimeParams.map((p) => p.label).join(', ')}`);
+  }
+  if (spec.visionInspectionPrompt) {
+    filters.push('Opcja prześwietlenia skanów Vision (na żądanie)');
+  }
   if (spec.kind === 'SYSTEM_ACTION' && spec.actionType) {
     filters.push(`Akcja systemowa: ${spec.actionType}`);
   }
@@ -652,11 +753,21 @@ export function parseQdlatyOsJsonPack(rawJson: string): QdlatyOsJsonPack {
         spec: f.spec as WorkspaceFunctionSpec,
         scope: f.scope === 'PERSONAL' ? 'PERSONAL' : 'SHARED',
         ownerOperatorId: typeof f.ownerOperatorId === 'string' ? f.ownerOperatorId : undefined,
+        ownerOperatorName:
+          typeof f.ownerOperatorName === 'string' ? f.ownerOperatorName : undefined,
+        sharedWithUids: Array.isArray(f.sharedWithUids)
+          ? f.sharedWithUids.map((x) => String(x))
+          : undefined,
+        sharedWithRoles: Array.isArray(f.sharedWithRoles)
+          ? (f.sharedWithRoles.map((x) => String(x)) as WorkspaceFunction['sharedWithRoles'])
+          : undefined,
         pinnedByOperatorIds: Array.isArray(f.pinnedByOperatorIds)
           ? f.pinnedByOperatorIds.map((x) => String(x))
           : [],
         createdAtIso:
           typeof f.createdAtIso === 'string' ? f.createdAtIso : new Date().toISOString(),
+        updatedAtIso:
+          typeof f.updatedAtIso === 'string' ? f.updatedAtIso : undefined,
         createdByModel:
           typeof f.createdByModel === 'string' ? f.createdByModel : 'Paczka JSON',
       });

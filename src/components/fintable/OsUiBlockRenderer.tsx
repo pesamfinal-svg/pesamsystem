@@ -5,6 +5,7 @@ import {
   BarChart,
   CartesianGrid,
   Cell,
+  Legend,
   Line,
   LineChart,
   Pie,
@@ -35,16 +36,23 @@ import {
   ArrowUpDown,
   BarChart3,
   Check,
+  Download,
   Eye,
   FileSpreadsheet,
+  Filter,
   Fingerprint,
   LayoutGrid,
   LineChart as LineChartIcon,
+  Loader2,
   PieChart as PieChartIcon,
+  RotateCcw,
+  ScanSearch,
   Search,
+  Send,
   Table2,
   X,
 } from 'lucide-react';
+import { getDocumentOriginalFile, saveDocumentOriginalFile } from '@/lib/fintable/documentImageStore';
 import { resolveUiBlocksForFunction } from '@/lib/fintable/osCapabilityManual';
 import type {
   EmployeeProfile,
@@ -53,11 +61,22 @@ import type {
   OperatorPermissions,
   OsUiBlockSpec,
   OsUiBlockType,
+  RelativeDateRange,
   SignaturePolicyConfig,
   WorkspaceFunctionExecutionResult,
+  WorkspaceFunctionParamDef,
+  WorkspaceParamKey,
   WorkspaceSystemActionType,
 } from '@/lib/fintable/types';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
+
+interface BatchInspectFinding {
+  documentId: string;
+  matched: boolean;
+  answer: string;
+  confidence: number;
+  error?: string;
+}
 
 interface OsUiBlockRendererProps {
   result: WorkspaceFunctionExecutionResult;
@@ -65,6 +84,10 @@ interface OsUiBlockRendererProps {
   permissions: OperatorPermissions;
   signaturePolicy: SignaturePolicyConfig;
   compact?: boolean;
+  knownSites?: string[];
+  knownSuppliers?: string[];
+  paramValues?: Partial<Record<WorkspaceParamKey, unknown>>;
+  onChangeParamValues?: (next: Partial<Record<WorkspaceParamKey, unknown>>) => void;
   onOpenOriginalModal: (record: IncomingDocumentRecord) => void;
   onOpenDocumentInWorkspace: (documentId: string, lineNo?: number | null) => void;
   onApproveSignatureDecision?: (
@@ -73,7 +96,10 @@ interface OsUiBlockRendererProps {
     alsoSaveAsNewVersion: boolean
   ) => void;
   onRejectSignatureDecision?: (hit: FunctionSignatureHit) => void;
+  onSignDocument?: (documentId: string) => void;
+  onSendToAccountingReview?: (documentId: string, reason: string) => void;
   onRunSystemAction?: (actionType: WorkspaceSystemActionType) => void;
+  getAuthToken?: () => Promise<string | null>;
   allRecords: IncomingDocumentRecord[];
 }
 
@@ -465,34 +491,136 @@ const OsTanStackTable: React.FC<{
   );
 };
 
+function csvEscape(val: unknown): string {
+  const s = String(val ?? '').replace(/\r?\n/g, ' ');
+  if (/[;"\n,]/.test(s)) {
+    return `"${s.replace(/"/g, '""')}"`;
+  }
+  return s;
+}
+
+function downloadCsvReport(result: WorkspaceFunctionExecutionResult) {
+  let headers: string[] = [];
+  let rows: string[][] = [];
+
+  if (result.items && result.items.length > 0) {
+    headers = ['Dokument', 'Typ', 'Data', 'Dostawca', 'Budowa', 'Pozycja', 'Ilość', 'Jm', 'Netto PLN', 'Brutto PLN'];
+    rows = result.items.map((i) => [
+      i.documentNumber,
+      i.documentType,
+      i.issueDate,
+      i.supplierName,
+      i.siteLabel,
+      i.productName,
+      String(i.quantity ?? ''),
+      i.unit,
+      String(i.netValue ?? ''),
+      String(i.grossValue ?? ''),
+    ]);
+  } else if (result.summaryRows && result.summaryRows.length > 0) {
+    headers = ['Grupa', 'Podtytuł', 'Liczba dok.', 'Bez podpisu', 'Alerty', 'Netto PLN', 'Brutto PLN'];
+    rows = result.summaryRows.map((r) => [
+      r.label,
+      r.sublabel ?? '',
+      String(r.docCount),
+      String(r.unsignedCount),
+      String(r.alertCount),
+      String(r.totalNet),
+      String(r.totalGross),
+    ]);
+  } else if (result.signatureHits && result.signatureHits.length > 0) {
+    headers = ['Dokument', 'Typ', 'Data', 'Dostawca', 'Budowa', 'Pracownik', 'Pewność', 'Status', 'Brutto PLN'];
+    rows = result.signatureHits.map((h) => [
+      h.documentNumber,
+      h.documentType,
+      h.issueDate,
+      h.supplierName,
+      h.siteLabel,
+      h.verification.pracownikNazwa ?? '',
+      h.verification.score.toFixed(2),
+      h.verification.status,
+      String(h.totalGross ?? ''),
+    ]);
+  } else {
+    headers = ['Dokument', 'Typ', 'Data', 'Dostawca', 'NIP', 'Budowa', 'Obieg podpisów', 'Rozliczenie', 'Netto PLN', 'Brutto PLN'];
+    rows = (result.documents ?? []).map((d) => [
+      d.dokument.numer,
+      d.dokument.typ,
+      d.dokument.dataWystawienia || d.meta.processedAtIso.slice(0, 10),
+      d.dostawca.nazwa,
+      d.dostawca.nip,
+      extractSiteLabel(d),
+      d.obiegPodpisow?.status ?? 'OCZEKUJE_NA_PODPIS',
+      d.stanRozliczenia?.status ?? 'OTWARTA',
+      String(d.podsumowanie.razemNetto ?? ''),
+      String(d.podsumowanie.razemBrutto ?? ''),
+    ]);
+  }
+
+  const csv = '\uFEFF' + [headers, ...rows].map((r) => r.map(csvEscape).join(';')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  const slug = result.fn.name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/gi, '_')
+    .replace(/^_+|_+$/g, '')
+    .slice(0, 40);
+  a.href = url;
+  a.download = `${slug || 'qdlaty_raport'}_${new Date().toISOString().slice(0, 10)}.csv`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+const DEFAULT_PARAM_DEFS: WorkspaceFunctionParamDef[] = [
+  { key: 'siteQuery', label: 'Budowa', control: 'SITE_SELECT' },
+  { key: 'docTypes', label: 'Typ dokumentu', control: 'DOC_TYPE_MULTI' },
+  { key: 'relativeDateRange', label: 'Okres', control: 'DATE_PRESET' },
+  { key: 'minGross', label: 'Kwota brutto od (PLN)', control: 'NUMBER_PLN' },
+  { key: 'keywords', label: 'Szukaj frazy', control: 'TEXT' },
+];
+
 export const OsUiBlockRenderer: React.FC<OsUiBlockRendererProps> = ({
   result,
   employees,
   permissions,
   signaturePolicy,
   compact = false,
+  knownSites = [],
+  knownSuppliers = [],
+  paramValues,
+  onChangeParamValues,
   onOpenOriginalModal,
   onOpenDocumentInWorkspace,
   onApproveSignatureDecision,
   onRejectSignatureDecision,
+  onSignDocument,
+  onSendToAccountingReview,
   onRunSystemAction,
+  getAuthToken,
   allRecords,
 }) => {
   const defaultBlocks = useMemo(() => resolveUiBlocksForFunction(result.fn), [result.fn]);
 
   // Interactive CHOICE_PICKER state lets the user flip Table <-> Ranking Chart <-> Bar <-> Pie <-> Gallery at 0 PLN AI
   const initialMode = useMemo<OsUiBlockType>(() => {
-    const primary = defaultBlocks.find((b) => b.type !== 'KPI_STRIP' && b.type !== 'CHOICE_PICKER');
+    const nonMeta = new Set<OsUiBlockType>(['KPI_STRIP', 'CHOICE_PICKER', 'PARAM_BAR', 'EXPORT_BAR']);
+    const primary = defaultBlocks.find((b) => !nonMeta.has(b.type));
     return primary?.type ?? 'DATA_TABLE';
   }, [defaultBlocks]);
 
   const [activePresentation, setActivePresentation] = useState<OsUiBlockType>(initialMode);
   const [selectedEmpByHit, setSelectedEmpByHit] = useState<Record<string, string>>({});
   const [saveAsVersionByHit, setSaveAsVersionByHit] = useState<Record<string, boolean>>({});
+  const [batchFindingsByDocId, setBatchFindingsByDocId] = useState<Record<string, BatchInspectFinding>>({});
+  const [isRunningBatchInspect, setIsRunningBatchInspect] = useState(false);
+  const [batchInspectError, setBatchInspectError] = useState<string | null>(null);
 
   // Always sync presentation mode when a new AI function or view is activated
   useEffect(() => {
     setActivePresentation(initialMode);
+    setBatchFindingsByDocId({});
+    setBatchInspectError(null);
   }, [result.fn.id, initialMode]);
 
   const chartData = useMemo(() => buildChartDataFromResult(result), [result]);
@@ -504,6 +632,21 @@ export const OsUiBlockRenderer: React.FC<OsUiBlockRendererProps> = ({
 
   const hasSignatures = (result.signatureHits?.length ?? 0) > 0;
   const hasDocuments = (result.documents?.length ?? 0) > 0;
+  const hasStacked = (result.stackedSeries?.length ?? 0) > 0;
+  const hasPivot =
+    Boolean(result.pivotMatrix && result.pivotMatrix.rowHeaders.length > 0 && result.pivotMatrix.colHeaders.length > 0);
+  const hasParamBar =
+    !compact &&
+    Boolean(onChangeParamValues) &&
+    (defaultBlocks.some((b) => b.type === 'PARAM_BAR') ||
+      (result.fn.spec.runtimeParams?.length ?? 0) > 0);
+  const hasExportBar =
+    !compact &&
+    (defaultBlocks.some((b) => b.type === 'EXPORT_BAR') ||
+      hasDocuments ||
+      (result.items?.length ?? 0) > 0 ||
+      (result.summaryRows?.length ?? 0) > 0);
+
   const chartMetricKey =
     result.fn.spec.kind === 'SEARCH_SIGNATURES' && chartData.every((d) => d.gross === 0)
       ? 'count'
@@ -511,6 +654,15 @@ export const OsUiBlockRenderer: React.FC<OsUiBlockRendererProps> = ({
 
   const availableModes: { type: OsUiBlockType; label: string; icon: React.ReactNode }[] = [
     { type: 'DATA_TABLE', label: 'Tabela', icon: <Table2 className="w-3.5 h-3.5" /> },
+    ...(hasDocuments
+      ? [
+          {
+            type: 'AUDIT_CARDS' as OsUiBlockType,
+            label: 'Karty audytu',
+            icon: <ScanSearch className="w-3.5 h-3.5" />,
+          },
+        ]
+      : []),
     ...(hasSignatures || hasDocuments
       ? [
           {
@@ -533,6 +685,24 @@ export const OsUiBlockRenderer: React.FC<OsUiBlockRendererProps> = ({
     { type: 'CHART_BAR', label: 'Słupki', icon: <BarChart3 className="w-3.5 h-3.5" /> },
     { type: 'CHART_PIE', label: 'Udziały', icon: <PieChartIcon className="w-3.5 h-3.5" /> },
     { type: 'CHART_LINE', label: 'Trend', icon: <LineChartIcon className="w-3.5 h-3.5" /> },
+    ...(hasStacked
+      ? [
+          {
+            type: 'CHART_STACKED_BAR' as OsUiBlockType,
+            label: 'Skumulowany',
+            icon: <BarChart3 className="w-3.5 h-3.5" />,
+          },
+        ]
+      : []),
+    ...(hasPivot
+      ? [
+          {
+            type: 'PIVOT_MATRIX' as OsUiBlockType,
+            label: 'Macierz',
+            icon: <Table2 className="w-3.5 h-3.5" />,
+          },
+        ]
+      : []),
   ];
 
   const renderChart = (type: OsUiBlockType) => {
@@ -640,6 +810,32 @@ export const OsUiBlockRenderer: React.FC<OsUiBlockRendererProps> = ({
                 dot={{ r: 3 }}
               />
             </LineChart>
+          </ResponsiveContainer>
+        </div>
+      );
+    }
+
+    if (type === 'CHART_STACKED_BAR') {
+      const series = result.stackedSeries ?? [];
+      if (series.length === 0) {
+        return (
+          <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-4 py-8 text-center text-xs text-slate-500">
+            Brak danych do wykresu skumulowanego.
+          </div>
+        );
+      }
+      return (
+        <div style={{ width: '100%', height }} className="bg-white rounded-lg border border-slate-200 p-3">
+          <ResponsiveContainer width="100%" height="100%">
+            <BarChart data={series} margin={{ top: 8, right: 20, left: 6, bottom: 8 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" vertical={false} />
+              <XAxis dataKey="label" tick={{ fontSize: 11, fill: '#64748b' }} />
+              <YAxis tick={{ fontSize: 11, fill: '#64748b' }} />
+              <Tooltip formatter={(val: unknown) => formatPln(Number(val))} />
+              <Legend wrapperStyle={{ fontSize: '11px' }} />
+              <Bar dataKey="signedGross" stackId="sig" name="Podpisane (PLN)" fill="#059669" />
+              <Bar dataKey="unsignedGross" stackId="sig" name="Bez podpisu (PLN)" fill="#d97706" radius={[4, 4, 0, 0]} />
+            </BarChart>
           </ResponsiveContainer>
         </div>
       );
@@ -1017,6 +1213,557 @@ export const OsUiBlockRenderer: React.FC<OsUiBlockRendererProps> = ({
     );
   };
 
+  const handleRunBatchInspect = async () => {
+    const docs = (result.documents ?? []).slice(0, 20);
+    const prompt =
+      result.fn.spec.visionInspectionPrompt ||
+      'Sprawdź dokładnie, czy na tym dokumencie znajduje się odręczny podpis fizyczny odbiorcy.';
+    if (docs.length === 0) return;
+
+    setIsRunningBatchInspect(true);
+    setBatchInspectError(null);
+    try {
+      const token = getAuthToken ? await getAuthToken() : null;
+      const loadedItems: Array<{
+        documentId: string;
+        documentNumber: string;
+        documentType: string;
+        supplierName: string;
+        supplierNip: string;
+        imageBase64: string;
+        mimeType: string;
+      }> = [];
+
+      for (const doc of docs) {
+        let stored = await getDocumentOriginalFile(doc.meta.documentId);
+        if (!stored) {
+          const driveId =
+            typeof doc.polaDodatkowe?.driveFileId === 'string'
+              ? doc.polaDodatkowe.driveFileId
+              : '';
+          const storagePath =
+            typeof doc.polaDodatkowe?.storagePath === 'string'
+              ? doc.polaDodatkowe.storagePath
+              : '';
+          const url = driveId
+            ? `/api/shared/document-preview?driveFileId=${encodeURIComponent(driveId)}`
+            : storagePath
+              ? `/api/shared/document-preview?path=${encodeURIComponent(storagePath)}`
+              : '';
+          if (url) {
+            try {
+              const res = await fetch(
+                url,
+                token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+              );
+              if (res.ok) {
+                const blob = await res.blob();
+                const mimeType = blob.type || doc.meta.originalMimeType || 'image/jpeg';
+                const dataUrl = await new Promise<string>((resolve, reject) => {
+                  const reader = new FileReader();
+                  reader.onload = () => resolve(String(reader.result ?? ''));
+                  reader.onerror = () => reject(new Error('Błąd odczytu pliku'));
+                  reader.readAsDataURL(blob);
+                });
+                if (dataUrl) {
+                  stored = {
+                    documentId: doc.meta.documentId,
+                    dataUrl,
+                    mimeType,
+                    fileName: doc.meta.originalFileName || doc.dokument.numer,
+                    savedAtIso: new Date().toISOString(),
+                  };
+                  void saveDocumentOriginalFile(stored);
+                }
+              }
+            } catch {
+              // ignore per-doc fetch failure
+            }
+          }
+        }
+        if (stored?.dataUrl) {
+          const base64 = stored.dataUrl.includes(',')
+            ? stored.dataUrl.split(',')[1]
+            : stored.dataUrl;
+          loadedItems.push({
+            documentId: doc.meta.documentId,
+            documentNumber: doc.dokument.numer,
+            documentType: doc.dokument.typ,
+            supplierName: doc.dostawca.nazwa,
+            supplierNip: doc.dostawca.nip,
+            imageBase64: base64,
+            mimeType: stored.mimeType || 'image/jpeg',
+          });
+        }
+      }
+
+      if (loadedItems.length === 0) {
+        setBatchInspectError(
+          'Żaden z wyfiltrowanych dokumentów nie ma jeszcze podpiętego skanu (JPG/PNG/PDF). Otwórz kartę dokumentu i podepnij skan.'
+        );
+        return;
+      }
+
+      const res = await fetch('/api/fintable/os/inspect-batch', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ prompt, items: loadedItems }),
+      });
+      const json = (await res.json()) as {
+        success?: boolean;
+        error?: string;
+        results?: BatchInspectFinding[];
+      };
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Błąd prześwietlania skanów.');
+      }
+
+      const nextMap: Record<string, BatchInspectFinding> = {};
+      for (const r of json.results ?? []) {
+        nextMap[r.documentId] = r;
+      }
+      setBatchFindingsByDocId(nextMap);
+    } catch (err) {
+      setBatchInspectError(
+        err instanceof Error ? err.message : 'Nie udało się prześwietlić skanów.'
+      );
+    } finally {
+      setIsRunningBatchInspect(false);
+    }
+  };
+
+  const renderParamBar = () => {
+    if (!hasParamBar || !onChangeParamValues) return null;
+    const paramDefs =
+      result.fn.spec.runtimeParams && result.fn.spec.runtimeParams.length > 0
+        ? result.fn.spec.runtimeParams
+        : DEFAULT_PARAM_DEFS;
+    const current = paramValues ?? {};
+
+    const updateKey = (key: WorkspaceParamKey, val: unknown) => {
+      onChangeParamValues({ ...current, [key]: val });
+    };
+
+    return (
+      <div className="rounded-lg border border-slate-200 bg-slate-50/90 p-2.5 space-y-2">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-700">
+            <Filter className="w-3.5 h-3.5 text-blue-700" />
+            <span>Filtry na żywo</span>
+            <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-mono text-[10px]">
+              0 zł AI
+            </span>
+          </div>
+          {Object.keys(current).length > 0 && (
+            <button
+              type="button"
+              onClick={() => onChangeParamValues({})}
+              className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600 hover:text-slate-900"
+            >
+              <RotateCcw className="w-3 h-3" />
+              Resetuj filtry
+            </button>
+          )}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-5 gap-2">
+          {paramDefs.map((p) => {
+            const val = current[p.key] ?? (result.fn.spec as unknown as Record<string, unknown>)[p.key];
+            if (p.control === 'SITE_SELECT') {
+              return (
+                <label key={p.key} className="block space-y-0.5">
+                  <span className="text-[10px] font-semibold text-slate-500">{p.label}</span>
+                  <select
+                    value={String(val ?? '')}
+                    onChange={(e) => updateKey(p.key, e.target.value)}
+                    className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900"
+                  >
+                    <option value="">Wszystkie budowy</option>
+                    {knownSites.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              );
+            }
+            if (p.control === 'SUPPLIER_SELECT') {
+              return (
+                <label key={p.key} className="block space-y-0.5">
+                  <span className="text-[10px] font-semibold text-slate-500">{p.label}</span>
+                  <select
+                    value={String(val ?? '')}
+                    onChange={(e) => updateKey(p.key, e.target.value)}
+                    className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900"
+                  >
+                    <option value="">Wszyscy dostawcy</option>
+                    {knownSuppliers.map((s) => (
+                      <option key={s} value={s}>
+                        {s}
+                      </option>
+                    ))}
+                  </select>
+                </label>
+              );
+            }
+            if (p.control === 'DOC_TYPE_MULTI') {
+              const curDoc = Array.isArray(val) ? String(val[0] ?? '') : String(val ?? '');
+              return (
+                <label key={p.key} className="block space-y-0.5">
+                  <span className="text-[10px] font-semibold text-slate-500">{p.label}</span>
+                  <select
+                    value={curDoc}
+                    onChange={(e) =>
+                      updateKey(p.key, e.target.value ? [e.target.value] : [])
+                    }
+                    className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900"
+                  >
+                    <option value="">Wszystkie typy</option>
+                    <option value="WZ">WZ</option>
+                    <option value="FAKTURA_VAT">Faktura VAT</option>
+                    <option value="PARAGON">Paragon</option>
+                    <option value="KOREKTA">Korekta</option>
+                  </select>
+                </label>
+              );
+            }
+            if (p.control === 'DATE_PRESET') {
+              return (
+                <label key={p.key} className="block space-y-0.5">
+                  <span className="text-[10px] font-semibold text-slate-500">{p.label}</span>
+                  <select
+                    value={String(val ?? 'ALL')}
+                    onChange={(e) => updateKey(p.key, e.target.value as RelativeDateRange | 'ALL')}
+                    className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900"
+                  >
+                    <option value="ALL">Cały okres</option>
+                    <option value="TODAY">Dziś</option>
+                    <option value="LAST_7_DAYS">Ostatnie 7 dni</option>
+                    <option value="LAST_30_DAYS">Ostatnie 30 dni</option>
+                    <option value="THIS_MONTH">Ten miesiąc</option>
+                    <option value="LAST_MONTH">Poprzedni miesiąc</option>
+                    <option value="THIS_YEAR">Ten rok</option>
+                  </select>
+                </label>
+              );
+            }
+            if (p.control === 'STATUS_SELECT') {
+              return (
+                <label key={p.key} className="block space-y-0.5">
+                  <span className="text-[10px] font-semibold text-slate-500">{p.label}</span>
+                  <select
+                    value={String(val ?? 'ALL')}
+                    onChange={(e) => updateKey(p.key, e.target.value)}
+                    className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900"
+                  >
+                    <option value="ALL">Wszystkie</option>
+                    {p.key === 'settlementStatus' ? (
+                      <>
+                        <option value="OTWARTA">Otwarta</option>
+                        <option value="CZESCIOWO_ROZLICZONA">Częściowo rozliczona</option>
+                        <option value="ROZLICZONA">Rozliczona</option>
+                      </>
+                    ) : p.key === 'physicalSignatureStatus' ? (
+                      <>
+                        <option value="UNVERIFIED">Bez zweryfikowanego podpisu</option>
+                        <option value="VERIFIED">Zweryfikowany podpis</option>
+                        <option value="PENDING_APPROVAL">Do decyzji Tak/Nie</option>
+                      </>
+                    ) : (
+                      <>
+                        <option value="UNSIGNED">Oczekuje na podpis</option>
+                        <option value="SIGNED">Podpisany</option>
+                        <option value="QUESTIONED">Zakwestionowany</option>
+                      </>
+                    )}
+                  </select>
+                </label>
+              );
+            }
+            if (p.control === 'NUMBER_PLN') {
+              return (
+                <label key={p.key} className="block space-y-0.5">
+                  <span className="text-[10px] font-semibold text-slate-500">{p.label}</span>
+                  <input
+                    type="number"
+                    min={0}
+                    step={50}
+                    value={val === undefined || val === null ? '' : String(val)}
+                    placeholder="np. 500"
+                    onChange={(e) => updateKey(p.key, e.target.value)}
+                    className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900 font-mono"
+                  />
+                </label>
+              );
+            }
+            const textVal = Array.isArray(val) ? val.join(', ') : String(val ?? '');
+            return (
+              <label key={p.key} className="block space-y-0.5">
+                <span className="text-[10px] font-semibold text-slate-500">{p.label}</span>
+                <input
+                  type={p.control === 'DATE_RANGE' ? 'date' : 'text'}
+                  value={textVal}
+                  placeholder="Wpisz frazę…"
+                  onChange={(e) => updateKey(p.key, e.target.value)}
+                  className="w-full rounded-md border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900"
+                />
+              </label>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
+  const renderPivotMatrix = () => {
+    const pm = result.pivotMatrix;
+    if (!pm || pm.rowHeaders.length === 0 || pm.colHeaders.length === 0) {
+      return (
+        <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-4 py-8 text-center text-xs text-slate-500">
+          Brak danych do macierzy krzyżowej.
+        </div>
+      );
+    }
+    return (
+      <div className="overflow-x-auto rounded-lg border border-slate-200 bg-white">
+        <table className="w-full text-xs border-collapse">
+          <thead className="bg-slate-50 border-b border-slate-200">
+            <tr>
+              <th className="px-3 py-2 text-left font-semibold text-slate-700">Budowa \ Okres</th>
+              {pm.colHeaders.map((c) => (
+                <th key={c} className="px-3 py-2 text-right font-semibold text-slate-700 whitespace-nowrap">
+                  {c}
+                </th>
+              ))}
+              <th className="px-3 py-2 text-right font-bold text-slate-900">Suma</th>
+            </tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {pm.rowHeaders.map((r) => {
+              const rowTotal = pm.colHeaders.reduce((s, c) => s + (pm.cells[r]?.[c] ?? 0), 0);
+              return (
+                <tr key={r} className="hover:bg-slate-50">
+                  <td className="px-3 py-2 font-medium text-slate-900 whitespace-nowrap">{r}</td>
+                  {pm.colHeaders.map((c) => {
+                    const v = pm.cells[r]?.[c] ?? 0;
+                    return (
+                      <td
+                        key={c}
+                        className={`px-3 py-2 text-right font-mono tabular-nums whitespace-nowrap ${
+                          v > 0 ? 'text-slate-900 bg-blue-50/30' : 'text-slate-300'
+                        }`}
+                      >
+                        {v > 0 ? formatPln(v) : '—'}
+                      </td>
+                    );
+                  })}
+                  <td className="px-3 py-2 text-right font-mono tabular-nums font-semibold text-blue-700 whitespace-nowrap">
+                    {formatPln(rowTotal)}
+                  </td>
+                </tr>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    );
+  };
+
+  const renderAuditCards = () => {
+    const docs = result.documents ?? [];
+    if (docs.length === 0) {
+      return (
+        <div className="rounded-lg border border-dashed border-slate-200 bg-slate-50 px-4 py-6 text-center text-xs text-slate-500">
+          {result.headline || 'Brak dokumentów spełniających kryteria audytu.'}
+        </div>
+      );
+    }
+
+    const inspectCount = Math.min(docs.length, 20);
+    const hasVisionPrompt = Boolean(result.fn.spec.visionInspectionPrompt);
+
+    return (
+      <div className="space-y-3">
+        {/* Opt-in On-Demand Scan Inspection Banner — NEVER runs automatically */}
+        <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3">
+          <div className="min-w-0 space-y-0.5">
+            <div className="text-xs font-semibold text-indigo-950 flex items-center gap-1.5">
+              <ScanSearch className="w-4 h-4 text-indigo-700 shrink-0" />
+              <span>
+                {hasVisionPrompt
+                  ? `Inspekcja skanów na życzenie: „${result.fn.spec.visionInspectionPrompt}”`
+                  : 'Sprawdzenie skanów przez Vision AI (wyłącznie na Twoje kliknięcie)'}
+              </span>
+            </div>
+            <div className="text-[11px] text-indigo-800">
+              Wyfiltrowano za 0 zł: <strong>{docs.length}</strong> dok.
+              {docs.length > 20 ? ' (prześwietli pierwszych 20 szt. — limit bezpieczeństwa).' : '.'}{' '}
+              Nic nie uruchamia się automatycznie.
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={isRunningBatchInspect}
+            onClick={() => void handleRunBatchInspect()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white text-xs font-semibold whitespace-nowrap shrink-0"
+          >
+            {isRunningBatchInspect ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                Prześwietlanie ({inspectCount} dok.)…
+              </>
+            ) : (
+              <>
+                <ScanSearch className="w-3.5 h-3.5" />
+                Prześwietl {inspectCount} skanów (Vision AI)
+              </>
+            )}
+          </button>
+        </div>
+
+        {batchInspectError && (
+          <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-900">
+            {batchInspectError}
+          </div>
+        )}
+
+        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+          {docs.slice(0, compact ? 6 : 30).map((doc) => {
+            const site = extractSiteLabel(doc);
+            const sigCount =
+              (doc.fizycznePodpisy?.length ?? 0) +
+              (doc.weryfikacjaPodpisuFizycznego && !(doc.fizycznePodpisy?.length ?? 0) ? 1 : 0);
+            const finding = batchFindingsByDocId[doc.meta.documentId];
+            const isSigned =
+              doc.obiegPodpisow?.status === 'PODPISANY_AUTOMATYCZNIE' ||
+              doc.obiegPodpisow?.status === 'PODPISANY_RECZNIE';
+            return (
+              <div
+                key={doc.meta.documentId}
+                className="rounded-lg border border-slate-200 bg-white p-3 space-y-2 flex flex-col justify-between"
+              >
+                <div className="flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="text-xs font-bold text-slate-900 truncate">
+                      {doc.dokument.numer}{' '}
+                      <span className="font-normal text-slate-500">({doc.dokument.typ})</span>
+                    </div>
+                    <div className="text-[11px] text-slate-600 truncate">
+                      {doc.dostawca.nazwa} · {doc.dokument.dataWystawienia || doc.meta.processedAtIso.slice(0, 10)}
+                    </div>
+                    <div className="text-[11px] text-slate-500 truncate">Budowa: {site}</div>
+                  </div>
+                  <div className="text-right shrink-0">
+                    <div className="text-xs font-mono font-bold text-slate-900 tabular-nums">
+                      {formatPln(doc.podsumowanie.razemBrutto)}
+                    </div>
+                    <div className="text-[10px] text-slate-500">
+                      Netto {formatPln(doc.podsumowanie.razemNetto)}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                  <span
+                    className={`px-1.5 py-0.5 rounded font-semibold ${
+                      isSigned
+                        ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                        : 'bg-amber-50 text-amber-800 border border-amber-200'
+                    }`}
+                  >
+                    {isSigned ? 'Podpisany w obiegu' : 'Oczekuje na podpis'}
+                  </span>
+                  <span
+                    className={`px-1.5 py-0.5 rounded font-semibold ${
+                      sigCount > 0
+                        ? 'bg-blue-50 text-blue-800 border border-blue-200'
+                        : 'bg-slate-100 text-slate-600'
+                    }`}
+                  >
+                    {sigCount > 0 ? `Wycinków podpisu: ${sigCount}` : 'Brak wycinka podpisu'}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 font-medium">
+                    Rozliczenie: {doc.stanRozliczenia?.status ?? 'OTWARTA'}
+                  </span>
+                </div>
+
+                {finding && (
+                  <div
+                    className={`rounded-md border px-2.5 py-2 text-[11px] ${
+                      finding.error
+                        ? 'border-red-200 bg-red-50 text-red-900'
+                        : finding.matched
+                          ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                          : 'border-amber-200 bg-amber-50 text-amber-950'
+                    }`}
+                  >
+                    <div className="font-semibold">
+                      Wynik Vision AI ({finding.confidence}%):{' '}
+                      {finding.matched ? 'Wykryto / Tak' : 'Brak / Nie wykryto'}
+                    </div>
+                    <div className="mt-0.5">{finding.answer}</div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-1.5 pt-2 border-t border-slate-100">
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => onOpenOriginalModal(doc)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-slate-100 hover:bg-slate-200 text-[11px] font-semibold text-slate-800"
+                    >
+                      <Eye className="w-3 h-3" />
+                      Skan
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onOpenDocumentInWorkspace(doc.meta.documentId)}
+                      className="inline-flex items-center gap-1 px-2 py-1 rounded bg-blue-50 hover:bg-blue-100 text-[11px] font-semibold text-blue-700"
+                    >
+                      <FileSpreadsheet className="w-3 h-3" />
+                      Fiszki
+                    </button>
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    {!isSigned && permissions.canSignDocuments && onSignDocument && (
+                      <button
+                        type="button"
+                        onClick={() => onSignDocument(doc.meta.documentId)}
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded bg-emerald-700 hover:bg-emerald-800 text-[11px] font-semibold text-white"
+                      >
+                        <Check className="w-3 h-3" />
+                        Podpisz
+                      </button>
+                    )}
+                    {permissions.canSendToAccountingReview && onSendToAccountingReview && (
+                      <button
+                        type="button"
+                        onClick={() =>
+                          onSendToAccountingReview(
+                            doc.meta.documentId,
+                            result.fn.spec.visionInspectionPrompt || 'Wysłano z audytu QDŁATY OS'
+                          )
+                        }
+                        className="inline-flex items-center gap-1 px-2 py-1 rounded border border-amber-300 bg-amber-50 hover:bg-amber-100 text-[11px] font-semibold text-amber-900"
+                      >
+                        <Send className="w-3 h-3" />
+                        Korekta
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  };
+
   const countValue =
     result.items?.length ??
     result.signatureHits?.length ??
@@ -1052,24 +1799,41 @@ export const OsUiBlockRenderer: React.FC<OsUiBlockRendererProps> = ({
         </div>
       </div>
 
+      {/* PARAM_BAR — 0 PLN live runtime filters */}
+      {renderParamBar()}
+
       {/* CHOICE_PICKER — interactive view switcher (0 PLN AI) */}
       {result.fn.spec.kind !== 'SYSTEM_ACTION' && (
-        <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
-          {availableModes.map((m) => (
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
+            {availableModes.map((m) => (
+              <button
+                key={m.type}
+                type="button"
+                onClick={() => setActivePresentation(m.type)}
+                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
+                  activePresentation === m.type
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                {m.icon}
+                {m.label}
+              </button>
+            ))}
+          </div>
+
+          {hasExportBar && (
             <button
-              key={m.type}
               type="button"
-              onClick={() => setActivePresentation(m.type)}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md text-[11px] font-semibold transition-colors whitespace-nowrap ${
-                activePresentation === m.type
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
+              onClick={() => downloadCsvReport(result)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md border border-slate-200 bg-white hover:bg-slate-50 text-[11px] font-semibold text-slate-700 whitespace-nowrap"
+              title="Eksportuj aktualne wyniki do pliku CSV (Excel)"
             >
-              {m.icon}
-              {m.label}
+              <Download className="w-3.5 h-3.5 text-emerald-700" />
+              Eksport CSV (0 zł)
             </button>
-          ))}
+          )}
         </div>
       )}
 
@@ -1087,6 +1851,10 @@ export const OsUiBlockRenderer: React.FC<OsUiBlockRendererProps> = ({
             </button>
           )}
         </div>
+      ) : activePresentation === 'AUDIT_CARDS' ? (
+        renderAuditCards()
+      ) : activePresentation === 'PIVOT_MATRIX' ? (
+        renderPivotMatrix()
       ) : activePresentation === 'DECISION_QUEUE' ? (
         renderDecisionQueue(defaultBlocks.find((b) => b.type === 'DECISION_QUEUE'))
       ) : activePresentation === 'CUTOUT_GALLERY' ? (
@@ -1094,7 +1862,8 @@ export const OsUiBlockRenderer: React.FC<OsUiBlockRendererProps> = ({
       ) : activePresentation === 'CHART_RANKING' ||
         activePresentation === 'CHART_BAR' ||
         activePresentation === 'CHART_PIE' ||
-        activePresentation === 'CHART_LINE' ? (
+        activePresentation === 'CHART_LINE' ||
+        activePresentation === 'CHART_STACKED_BAR' ? (
         <div className="space-y-3">
           {renderChart(activePresentation)}
           {!compact && (

@@ -90,15 +90,95 @@ export const PERMISSION_DESCRIPTORS: PermissionMeta[] = [
   },
 ];
 
+export function isSystemAppKind(kind: OsDesktopWidgetKind): boolean {
+  return kind.startsWith('APP_');
+}
+
 export const BUILTIN_WIDGET_CATALOG: {
   kind: Exclude<OsDesktopWidgetKind, 'CUSTOM_FUNCTION'>;
+  category: 'APP' | 'WIDGET';
+  defaultTileMode: 'ICON' | 'EXPANDED';
   defaultTitle: string;
   description: string;
   defaultColSpan: 1 | 2;
   defaultSortBy: OsWidgetSortField;
 }[] = [
   {
+    kind: 'APP_UPLOAD',
+    category: 'APP',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Wgraj dokument',
+    description: 'Analizator PDF i skanów z kartką dokumentu oraz kolorowymi fiszkami.',
+    defaultColSpan: 1,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'APP_DATABASE',
+    category: 'APP',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Baza dokumentów',
+    description: 'Spływające dokumenty, rejestr, rozliczenia, koszty i katalog pozycji.',
+    defaultColSpan: 1,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'APP_SETTLEMENTS',
+    category: 'APP',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Rozliczenia budów',
+    description: 'Parowanie dokumentów WZ z fakturami VAT, rabaty i otwarte pozycje.',
+    defaultColSpan: 1,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'APP_EMPLOYEES',
+    category: 'APP',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Pracownicy i Podpisy',
+    description: 'Kartoteka pracowników, wzory podpisów SVG (v1, v2…) i akceptacje.',
+    defaultColSpan: 1,
+    defaultSortBy: 'name',
+  },
+  {
+    kind: 'APP_SITES',
+    category: 'APP',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Budowy i Aliasy',
+    description: 'Lista inwestycji, aliasy dopasowania oraz zasady zakupowe szefa.',
+    defaultColSpan: 1,
+    defaultSortBy: 'name',
+  },
+  {
+    kind: 'APP_TEMPLATES',
+    category: 'APP',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Wzorce Kontrahentów',
+    description: 'Szablony OCR dostawców, reguły matematyczne i mapowanie kolumn.',
+    defaultColSpan: 1,
+    defaultSortBy: 'name',
+  },
+  {
+    kind: 'APP_MATH_SKILLS',
+    category: 'APP',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Matematyka i Skille',
+    description: 'Zamrożone reguły audytu matematycznego big.js i weryfikacja VAT.',
+    defaultColSpan: 1,
+    defaultSortBy: 'name',
+  },
+  {
+    kind: 'APP_ANDROID_APK',
+    category: 'APP',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Aplikacja Android (APK)',
+    description: 'Pobierz aktualną wersję PESAM PLAC (.apk) lub wgraj nowe wydanie.',
+    defaultColSpan: 1,
+    defaultSortBy: 'date',
+  },
+  {
     kind: 'INCOMING_FEED',
+    category: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
     defaultTitle: 'Spływające dokumenty',
     description: 'Pełna lista WZ i faktur z sortowaniem, skanem i otwieraniem fiszek.',
     defaultColSpan: 2,
@@ -106,6 +186,8 @@ export const BUILTIN_WIDGET_CATALOG: {
   },
   {
     kind: 'SIGNATURE_APPROVALS',
+    category: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
     defaultTitle: 'Weryfikacja podpisów fizycznych (Tak / Nie)',
     description:
       'Kolejka podpisów odręcznych wymagających decyzji i dopisywania kolejnych wersji wzorca (v2, v3…).',
@@ -114,6 +196,8 @@ export const BUILTIN_WIDGET_CATALOG: {
   },
   {
     kind: 'APPROVAL_CORRECTIONS',
+    category: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
     defaultTitle: 'Obieg podpisów i korekt księgowych',
     description: 'Dokumenty wysłane do weryfikacji księgowej oraz WZ czekające na podpis.',
     defaultColSpan: 1,
@@ -121,6 +205,8 @@ export const BUILTIN_WIDGET_CATALOG: {
   },
   {
     kind: 'SITE_COSTS',
+    category: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
     defaultTitle: 'Koszty według budów',
     description: 'Zestawienie netto/brutto, wykres rankingowy oraz alerty dla każdej inwestycji.',
     defaultColSpan: 1,
@@ -128,6 +214,8 @@ export const BUILTIN_WIDGET_CATALOG: {
   },
   {
     kind: 'SUPPLIER_COSTS',
+    category: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
     defaultTitle: 'Wydatki u dostawców',
     description: 'Podsumowanie zakupów i wykres porównawczy w hurtowniach.',
     defaultColSpan: 1,
@@ -135,6 +223,8 @@ export const BUILTIN_WIDGET_CATALOG: {
   },
   {
     kind: 'ITEM_CATALOG',
+    category: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
     defaultTitle: 'Katalog pozycji i cen',
     description: 'Wyszukiwarka materiałów, kodów GTIN i cen jednostkowych ze wszystkich dokumentów.',
     defaultColSpan: 2,
@@ -142,6 +232,8 @@ export const BUILTIN_WIDGET_CATALOG: {
   },
   {
     kind: 'RULE_ALERTS',
+    category: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
     defaultTitle: 'Alerty zasad budowy',
     description: 'Pozycje naruszające wytyczne zakupowe przypisane do budów.',
     defaultColSpan: 1,
@@ -203,10 +295,34 @@ export function getDefaultPermissionsForRole(role: OperatorRole): OperatorPermis
   }
 }
 
+function makeAppShortcutWidget(
+  id: string,
+  kind: Exclude<OsDesktopWidgetKind, 'CUSTOM_FUNCTION'>
+): OsDesktopWidgetConfig {
+  const meta = BUILTIN_WIDGET_CATALOG.find((c) => c.kind === kind);
+  return {
+    id,
+    kind,
+    title: meta?.defaultTitle ?? kind,
+    colSpan: 1,
+    sortBy: meta?.defaultSortBy ?? 'date',
+    sortDir: 'desc',
+    tileMode: 'ICON',
+  };
+}
+
 export function getDefaultOsWidgetsForRole(role: OperatorRole): OsDesktopWidgetConfig[] {
   switch (role) {
     case 'SZEF':
       return [
+        makeAppShortcutWidget('app_szef_upload', 'APP_UPLOAD'),
+        makeAppShortcutWidget('app_szef_db', 'APP_DATABASE'),
+        makeAppShortcutWidget('app_szef_settlements', 'APP_SETTLEMENTS'),
+        makeAppShortcutWidget('app_szef_employees', 'APP_EMPLOYEES'),
+        makeAppShortcutWidget('app_szef_sites', 'APP_SITES'),
+        makeAppShortcutWidget('app_szef_templates', 'APP_TEMPLATES'),
+        makeAppShortcutWidget('app_szef_math', 'APP_MATH_SKILLS'),
+        makeAppShortcutWidget('app_szef_apk', 'APP_ANDROID_APK'),
         {
           id: 'w_szef_sites',
           kind: 'SITE_COSTS',
@@ -214,14 +330,7 @@ export function getDefaultOsWidgetsForRole(role: OperatorRole): OsDesktopWidgetC
           colSpan: 1,
           sortBy: 'gross',
           sortDir: 'desc',
-        },
-        {
-          id: 'w_szef_alerts',
-          kind: 'RULE_ALERTS',
-          title: 'Alerty zasad budowy',
-          colSpan: 1,
-          sortBy: 'date',
-          sortDir: 'desc',
+          tileMode: 'EXPANDED',
         },
         {
           id: 'w_szef_approvals',
@@ -230,42 +339,26 @@ export function getDefaultOsWidgetsForRole(role: OperatorRole): OsDesktopWidgetC
           colSpan: 1,
           sortBy: 'date',
           sortDir: 'desc',
-        },
-        {
-          id: 'w_szef_suppliers',
-          kind: 'SUPPLIER_COSTS',
-          title: 'Wydatki u dostawców',
-          colSpan: 1,
-          sortBy: 'gross',
-          sortDir: 'desc',
-        },
-        {
-          id: 'w_szef_feed',
-          kind: 'INCOMING_FEED',
-          title: 'Spływające dokumenty',
-          colSpan: 2,
-          sortBy: 'date',
-          sortDir: 'desc',
+          tileMode: 'EXPANDED',
         },
       ];
 
     case 'BIURO':
       return [
+        makeAppShortcutWidget('app_biuro_upload', 'APP_UPLOAD'),
+        makeAppShortcutWidget('app_biuro_db', 'APP_DATABASE'),
+        makeAppShortcutWidget('app_biuro_settlements', 'APP_SETTLEMENTS'),
+        makeAppShortcutWidget('app_biuro_templates', 'APP_TEMPLATES'),
+        makeAppShortcutWidget('app_biuro_employees', 'APP_EMPLOYEES'),
+        makeAppShortcutWidget('app_biuro_sites', 'APP_SITES'),
         {
           id: 'w_biuro_corrections',
           kind: 'APPROVAL_CORRECTIONS',
           title: 'Kolejka korekt księgowych i podpisów',
-          colSpan: 2,
+          colSpan: 1,
           sortBy: 'date',
           sortDir: 'desc',
-        },
-        {
-          id: 'w_biuro_feed',
-          kind: 'INCOMING_FEED',
-          title: 'Spływające dokumenty (WZ i FV)',
-          colSpan: 2,
-          sortBy: 'date',
-          sortDir: 'desc',
+          tileMode: 'EXPANDED',
         },
         {
           id: 'w_biuro_suppliers',
@@ -274,19 +367,16 @@ export function getDefaultOsWidgetsForRole(role: OperatorRole): OsDesktopWidgetC
           colSpan: 1,
           sortBy: 'gross',
           sortDir: 'desc',
-        },
-        {
-          id: 'w_biuro_sites',
-          kind: 'SITE_COSTS',
-          title: 'Koszty według budów',
-          colSpan: 1,
-          sortBy: 'gross',
-          sortDir: 'desc',
+          tileMode: 'EXPANDED',
         },
       ];
 
     case 'KIEROWNIK':
       return [
+        makeAppShortcutWidget('app_kier_upload', 'APP_UPLOAD'),
+        makeAppShortcutWidget('app_kier_db', 'APP_DATABASE'),
+        makeAppShortcutWidget('app_kier_employees', 'APP_EMPLOYEES'),
+        makeAppShortcutWidget('app_kier_apk', 'APP_ANDROID_APK'),
         {
           id: 'w_kier_approvals',
           kind: 'APPROVAL_CORRECTIONS',
@@ -294,44 +384,16 @@ export function getDefaultOsWidgetsForRole(role: OperatorRole): OsDesktopWidgetC
           colSpan: 2,
           sortBy: 'date',
           sortDir: 'desc',
-        },
-        {
-          id: 'w_kier_feed',
-          kind: 'INCOMING_FEED',
-          title: 'Dostawy na budowę',
-          colSpan: 2,
-          sortBy: 'date',
-          sortDir: 'desc',
-        },
-        {
-          id: 'w_kier_items',
-          kind: 'ITEM_CATALOG',
-          title: 'Katalog pozycji i materiałów',
-          colSpan: 2,
-          sortBy: 'date',
-          sortDir: 'desc',
+          tileMode: 'EXPANDED',
         },
       ];
 
     case 'ZAOPATRZENIE':
     default:
       return [
-        {
-          id: 'w_zaop_feed',
-          kind: 'INCOMING_FEED',
-          title: 'Spływające dokumenty',
-          colSpan: 2,
-          sortBy: 'date',
-          sortDir: 'desc',
-        },
-        {
-          id: 'w_zaop_items',
-          kind: 'ITEM_CATALOG',
-          title: 'Katalog pozycji i cen',
-          colSpan: 2,
-          sortBy: 'gross',
-          sortDir: 'desc',
-        },
+        makeAppShortcutWidget('app_zaop_upload', 'APP_UPLOAD'),
+        makeAppShortcutWidget('app_zaop_db', 'APP_DATABASE'),
+        makeAppShortcutWidget('app_zaop_apk', 'APP_ANDROID_APK'),
         {
           id: 'w_zaop_suppliers',
           kind: 'SUPPLIER_COSTS',
@@ -339,14 +401,7 @@ export function getDefaultOsWidgetsForRole(role: OperatorRole): OsDesktopWidgetC
           colSpan: 1,
           sortBy: 'gross',
           sortDir: 'desc',
-        },
-        {
-          id: 'w_zaop_sites',
-          kind: 'SITE_COSTS',
-          title: 'Koszty według budów',
-          colSpan: 1,
-          sortBy: 'gross',
-          sortDir: 'desc',
+          tileMode: 'EXPANDED',
         },
       ];
   }
@@ -422,6 +477,61 @@ export function toggleWidgetColSpan(
   return widgets.map((w) =>
     w.id === widgetId ? { ...w, colSpan: w.colSpan === 2 ? 1 : 2 } : w
   );
+}
+
+export function toggleWidgetTileMode(
+  widgets: OsDesktopWidgetConfig[],
+  widgetId: string
+): OsDesktopWidgetConfig[] {
+  return widgets.map((w) => {
+    if (w.id !== widgetId) return w;
+    const currentMode: 'ICON' | 'EXPANDED' =
+      w.tileMode ?? (isSystemAppKind(w.kind) ? 'ICON' : 'EXPANDED');
+    const nextMode: 'ICON' | 'EXPANDED' = currentMode === 'ICON' ? 'EXPANDED' : 'ICON';
+    const nextRect: OsWidgetGridRect | undefined = w.gridRect
+      ? {
+          ...w.gridRect,
+          w: nextMode === 'ICON' ? 3 : 6,
+          h: nextMode === 'ICON' ? 3 : 6,
+        }
+      : undefined;
+    return {
+      ...w,
+      tileMode: nextMode,
+      colSpan: nextMode === 'ICON' ? 1 : w.colSpan,
+      ...(nextRect ? { gridRect: nextRect } : {}),
+    };
+  });
+}
+
+export function setWidgetPresenceOnDesktop(
+  widgets: OsDesktopWidgetConfig[],
+  kind: Exclude<OsDesktopWidgetKind, 'CUSTOM_FUNCTION'>,
+  enabled: boolean
+): OsDesktopWidgetConfig[] {
+  const exists = widgets.some((w) => w.kind === kind);
+  if (enabled) {
+    if (exists) return widgets;
+    const meta = BUILTIN_WIDGET_CATALOG.find((c) => c.kind === kind);
+    const nextWidget: OsDesktopWidgetConfig = {
+      id: `w_${kind.toLowerCase()}_${Date.now().toString(36)}`,
+      kind,
+      title: meta?.defaultTitle ?? kind,
+      colSpan: meta?.defaultColSpan ?? 1,
+      sortBy: meta?.defaultSortBy ?? 'date',
+      sortDir: 'desc',
+      tileMode: meta?.defaultTileMode ?? (isSystemAppKind(kind) ? 'ICON' : 'EXPANDED'),
+    };
+    const nextList = isSystemAppKind(kind) ? [nextWidget, ...widgets] : [...widgets, nextWidget];
+    return ensureWidgetGridRects(
+      nextList.map((w) => {
+        const { gridRect: _drop, ...rest } = w;
+        return rest;
+      })
+    );
+  }
+  if (!exists) return widgets;
+  return widgets.filter((w) => w.kind !== kind);
 }
 
 export function sortIncomingRecords(
@@ -1156,17 +1266,19 @@ export function ensureWidgetGridRects(
     if (w.gridRect) {
       return { ...w, gridRect: w.gridRect };
     }
-    const widthCols = w.colSpan === 2 ? 12 : 6;
-    const heightRows =
-      w.kind === 'INCOMING_FEED' || w.kind === 'ITEM_CATALOG'
-        ? 9
+    const isIcon = w.tileMode === 'ICON' || (isSystemAppKind(w.kind) && w.tileMode !== 'EXPANDED');
+    const widthCols = isIcon ? 3 : w.colSpan === 2 ? 12 : 6;
+    const heightRows = isIcon
+      ? 3
+      : w.kind === 'INCOMING_FEED' || w.kind === 'ITEM_CATALOG'
+        ? 8
         : w.kind === 'CUSTOM_FUNCTION'
-          ? 8
-          : 7;
+          ? 7
+          : 6;
 
     if (cursorX + widthCols > 12) {
       cursorX = 0;
-      cursorY += rowMaxH || 7;
+      cursorY += rowMaxH || heightRows;
       rowMaxH = 0;
     }
 

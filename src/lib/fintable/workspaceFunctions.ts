@@ -9,9 +9,15 @@ import type {
   IncomingDocumentRecord,
   OperatorRole,
   PhysicalSignatureVerification,
+  RelativeDateRange,
+  SafeFieldPredicate,
+  SafePredicateField,
   WorkspaceFunction,
   WorkspaceFunctionExecutionResult,
   WorkspaceFunctionSpec,
+  WorkspaceParamKey,
+  WorkspacePivotMatrix,
+  WorkspaceStackedSeriesPoint,
 } from './types';
 
 function normalizePolish(text: string): string {
@@ -101,13 +107,357 @@ function matchesSignerName(haystack: string, query: string): boolean {
   });
 }
 
+function formatYmd(d: Date): string {
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  return `${y}-${m}-${day}`;
+}
+
+export function resolveRelativeDateBounds(
+  preset: RelativeDateRange,
+  now: Date = new Date()
+): { from: string; to: string } {
+  const today = new Date(now.getFullYear(), now.getMonth(), now.getDate());
+  const to = formatYmd(today);
+  switch (preset) {
+    case 'TODAY':
+      return { from: to, to };
+    case 'LAST_7_DAYS': {
+      const start = new Date(today);
+      start.setDate(start.getDate() - 6);
+      return { from: formatYmd(start), to };
+    }
+    case 'LAST_30_DAYS': {
+      const start = new Date(today);
+      start.setDate(start.getDate() - 29);
+      return { from: formatYmd(start), to };
+    }
+    case 'THIS_MONTH': {
+      const start = new Date(today.getFullYear(), today.getMonth(), 1);
+      return { from: formatYmd(start), to };
+    }
+    case 'LAST_MONTH': {
+      const start = new Date(today.getFullYear(), today.getMonth() - 1, 1);
+      const end = new Date(today.getFullYear(), today.getMonth(), 0);
+      return { from: formatYmd(start), to: formatYmd(end) };
+    }
+    case 'THIS_YEAR': {
+      const start = new Date(today.getFullYear(), 0, 1);
+      return { from: formatYmd(start), to };
+    }
+  }
+}
+
+export function applyRuntimeParamOverrides(
+  spec: WorkspaceFunctionSpec,
+  overrides?: Partial<Record<WorkspaceParamKey, unknown>>
+): WorkspaceFunctionSpec {
+  if (!overrides || Object.keys(overrides).length === 0) return spec;
+  const next: WorkspaceFunctionSpec = { ...spec };
+
+  if ('siteQuery' in overrides) {
+    const val = String(overrides.siteQuery ?? '').trim();
+    next.siteQuery = val || undefined;
+  }
+  if ('supplierQuery' in overrides) {
+    const val = String(overrides.supplierQuery ?? '').trim();
+    next.supplierQuery = val || undefined;
+  }
+  if ('docTypes' in overrides) {
+    const raw = overrides.docTypes;
+    if (Array.isArray(raw)) {
+      const list = raw.map((x) => String(x).trim()).filter(Boolean) as DocumentType[];
+      next.docTypes = list.length > 0 ? list : undefined;
+    } else if (typeof raw === 'string') {
+      next.docTypes = raw.trim() && raw !== 'ALL' ? [raw.trim() as DocumentType] : undefined;
+    }
+  }
+  if ('relativeDateRange' in overrides) {
+    const val = String(overrides.relativeDateRange ?? '').trim();
+    next.relativeDateRange = val && val !== 'ALL' ? (val as RelativeDateRange) : undefined;
+  }
+  if ('dateFrom' in overrides) {
+    const val = String(overrides.dateFrom ?? '').trim();
+    next.dateFrom = val || undefined;
+  }
+  if ('dateTo' in overrides) {
+    const val = String(overrides.dateTo ?? '').trim();
+    next.dateTo = val || undefined;
+  }
+  if ('minGross' in overrides) {
+    const raw = overrides.minGross;
+    if (raw === '' || raw === null || raw === undefined) {
+      next.minGross = undefined;
+    } else {
+      const n = Number(String(raw).replace(',', '.'));
+      next.minGross = Number.isFinite(n) ? n : undefined;
+    }
+  }
+  if ('maxGross' in overrides) {
+    const raw = overrides.maxGross;
+    if (raw === '' || raw === null || raw === undefined) {
+      next.maxGross = undefined;
+    } else {
+      const n = Number(String(raw).replace(',', '.'));
+      next.maxGross = Number.isFinite(n) ? n : undefined;
+    }
+  }
+  if ('keywords' in overrides) {
+    const raw = overrides.keywords;
+    if (Array.isArray(raw)) {
+      const list = raw.map((x) => String(x).trim()).filter(Boolean);
+      next.keywords = list.length > 0 ? list : undefined;
+    } else if (typeof raw === 'string') {
+      const list = raw
+        .split(',')
+        .map((x) => x.trim())
+        .filter(Boolean);
+      next.keywords = list.length > 0 ? list : undefined;
+    }
+  }
+  if ('approvalStatus' in overrides) {
+    const val = String(overrides.approvalStatus ?? '').trim();
+    next.approvalStatus = (val || 'ALL') as WorkspaceFunctionSpec['approvalStatus'];
+  }
+  if ('physicalSignatureStatus' in overrides) {
+    const val = String(overrides.physicalSignatureStatus ?? '').trim();
+    next.physicalSignatureStatus = (val || 'ALL') as WorkspaceFunctionSpec['physicalSignatureStatus'];
+  }
+  if ('settlementStatus' in overrides) {
+    const val = String(overrides.settlementStatus ?? '').trim();
+    next.settlementStatus = (val || 'ALL') as WorkspaceFunctionSpec['settlementStatus'];
+  }
+
+  return next;
+}
+
+function readSafePredicateField(
+  rec: IncomingDocumentRecord,
+  field: SafePredicateField
+): string | number | null {
+  switch (field) {
+    case 'dokument.typ':
+      return rec.dokument.typ;
+    case 'dokument.numer':
+      return rec.dokument.numer;
+    case 'dokument.dataWystawienia':
+      return rec.dokument.dataWystawienia || rec.meta.processedAtIso.slice(0, 10);
+    case 'dostawca.nazwa':
+      return rec.dostawca.nazwa;
+    case 'dostawca.nip':
+      return rec.dostawca.nip;
+    case 'podsumowanie.razemNetto':
+      return rec.podsumowanie.razemNetto ?? null;
+    case 'podsumowanie.razemBrutto':
+      return rec.podsumowanie.razemBrutto ?? null;
+    case 'obiegPodpisow.status':
+      return rec.obiegPodpisow?.status ?? 'OCZEKUJE_NA_PODPIS';
+    case 'obiegKorekty.status':
+      return rec.obiegKorekty?.status ?? 'BRAK';
+    case 'stanRozliczenia.status':
+      return rec.stanRozliczenia?.status ?? 'OTWARTA';
+    case 'audytMatematyczny.status':
+      return rec.audytMatematyczny.status;
+    case 'polaDodatkowe.przypisanaBudowa':
+      return extractSiteLabel(rec);
+  }
+}
+
+function evaluateSafePredicate(
+  rec: IncomingDocumentRecord,
+  pred: SafeFieldPredicate
+): boolean {
+  const actual = readSafePredicateField(rec, pred.field);
+  if (pred.op === 'IS_EMPTY') {
+    return actual === null || actual === undefined || String(actual).trim() === '';
+  }
+  if (pred.op === 'IS_NOT_EMPTY') {
+    return actual !== null && actual !== undefined && String(actual).trim() !== '';
+  }
+  const target = pred.value;
+  if (target === undefined) return true;
+
+  if (pred.op === 'GT' || pred.op === 'GTE' || pred.op === 'LT' || pred.op === 'LTE') {
+    const aNum = toNumberOrNull(actual);
+    const tNum = toNumberOrNull(target);
+    if (aNum === null || tNum === null) {
+      const aStr = String(actual ?? '');
+      const tStr = String(target);
+      if (pred.op === 'GT') return aStr > tStr;
+      if (pred.op === 'GTE') return aStr >= tStr;
+      if (pred.op === 'LT') return aStr < tStr;
+      return aStr <= tStr;
+    }
+    if (pred.op === 'GT') return aNum > tNum;
+    if (pred.op === 'GTE') return aNum >= tNum;
+    if (pred.op === 'LT') return aNum < tNum;
+    return aNum <= tNum;
+  }
+
+  const aNorm = normalizePolish(String(actual ?? ''));
+  const tNorm = normalizePolish(String(target));
+  if (pred.op === 'EQ') return aNorm === tNorm;
+  if (pred.op === 'NEQ') return aNorm !== tNorm;
+  if (pred.op === 'CONTAINS') return matchesKeywordFlex(String(actual ?? ''), String(target));
+  return true;
+}
+
+function getRecordIssueDate(rec: IncomingDocumentRecord): string {
+  const raw = (rec.dokument.dataWystawienia || rec.meta.processedAtIso || '').trim();
+  const m = raw.match(/^(\d{4}-\d{2}-\d{2})/);
+  return m ? m[1] : raw.slice(0, 10);
+}
+
+function getIsoWeekKey(ymd: string): string {
+  const m = ymd.match(/^(\d{4})-(\d{2})-(\d{2})$/);
+  if (!m) return ymd || 'Brak daty';
+  const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
+  const dayNum = d.getUTCDay() || 7;
+  d.setUTCDate(d.getUTCDate() + 4 - dayNum);
+  const yearStart = new Date(Date.UTC(d.getUTCFullYear(), 0, 1));
+  const weekNo = Math.ceil(((d.getTime() - yearStart.getTime()) / 86400000 + 1) / 7);
+  return `${d.getUTCFullYear()}-T${String(weekNo).padStart(2, '0')}`;
+}
+
+function resolveGroupKey(
+  rec: IncomingDocumentRecord,
+  groupBy: NonNullable<WorkspaceFunctionSpec['groupBy']>
+): { key: string; sublabel?: string } {
+  const dateStr = getRecordIssueDate(rec);
+  switch (groupBy) {
+    case 'SITE':
+      return { key: extractSiteLabel(rec) };
+    case 'SUPPLIER':
+      return {
+        key: rec.dostawca.nazwa || 'Nieznany dostawca',
+        sublabel: rec.dostawca.nip ? `NIP ${rec.dostawca.nip}` : undefined,
+      };
+    case 'MONTH':
+      return { key: dateStr.length >= 7 ? dateStr.slice(0, 7) : 'Brak daty' };
+    case 'WEEK':
+      return { key: getIsoWeekKey(dateStr) };
+    case 'DAY':
+      return { key: dateStr || 'Brak daty' };
+    case 'DOC_TYPE':
+      return { key: rec.dokument.typ };
+    case 'SETTLEMENT_STATUS':
+      return { key: rec.stanRozliczenia?.status ?? 'OTWARTA' };
+    case 'SIGNATURE_STATUS': {
+      const sigs = getAllDocumentSignatures(rec);
+      if (sigs.some((s) => s.status === 'DOPASOWANO_DO_PRACOWNIKA')) {
+        return { key: 'Zweryfikowany fizyczny' };
+      }
+      if (sigs.some((s) => s.status === 'OCZEKUJE_NA_ZATWIERDZENIE')) {
+        return { key: 'Do zatwierdzenia Tak/Nie' };
+      }
+      if (isDocumentSigned(rec)) {
+        return { key: 'Podpisany w obiegu' };
+      }
+      return { key: 'Bez podpisu' };
+    }
+    case 'CATEGORY': {
+      const firstCat = rec.tabelaPozycji.find((r) => r.klasyfikacja?.categoryId)?.klasyfikacja
+        ?.categoryId;
+      return {
+        key: firstCat ? formatCategoryFullLabel(firstCat) : 'Bez kategorii',
+        sublabel: firstCat,
+      };
+    }
+    case 'NONE':
+    default:
+      return { key: extractSiteLabel(rec) };
+  }
+}
+
+function buildStackedSeriesFromDocs(
+  records: IncomingDocumentRecord[],
+  groupBy: WorkspaceFunctionSpec['groupBy'] = 'SITE'
+): WorkspaceStackedSeriesPoint[] {
+  const effectiveGroup = groupBy && groupBy !== 'NONE' ? groupBy : 'SITE';
+  const map = new Map<string, WorkspaceStackedSeriesPoint>();
+  for (const rec of records) {
+    const { key } = resolveGroupKey(rec, effectiveGroup);
+    const cur = map.get(key) ?? {
+      label: key,
+      signedGross: 0,
+      unsignedGross: 0,
+      settledGross: 0,
+      openGross: 0,
+      count: 0,
+    };
+    const gross = rec.podsumowanie.razemBrutto ?? 0;
+    const sigs = getAllDocumentSignatures(rec);
+    const hasVerifiedSig =
+      isDocumentSigned(rec) || sigs.some((s) => s.status === 'DOPASOWANO_DO_PRACOWNIKA');
+    if (hasVerifiedSig) cur.signedGross += gross;
+    else cur.unsignedGross += gross;
+
+    const settled = rec.stanRozliczenia?.status === 'ROZLICZONA';
+    if (settled) cur.settledGross += gross;
+    else cur.openGross += gross;
+
+    cur.count += 1;
+    map.set(key, cur);
+  }
+  const list = Array.from(map.values()).map((pt) => ({
+    ...pt,
+    signedGross: Number(pt.signedGross.toFixed(2)),
+    unsignedGross: Number(pt.unsignedGross.toFixed(2)),
+    settledGross: Number(pt.settledGross.toFixed(2)),
+    openGross: Number(pt.openGross.toFixed(2)),
+  }));
+  if (effectiveGroup === 'MONTH' || effectiveGroup === 'WEEK' || effectiveGroup === 'DAY') {
+    return list.sort((a, b) => a.label.localeCompare(b.label));
+  }
+  return list.sort((a, b) => b.signedGross + b.unsignedGross - (a.signedGross + a.unsignedGross));
+}
+
+function buildPivotMatrixFromDocs(records: IncomingDocumentRecord[]): WorkspacePivotMatrix {
+  const cells: Record<string, Record<string, number>> = {};
+  const rowTotals = new Map<string, number>();
+  const colSet = new Set<string>();
+
+  for (const rec of records) {
+    const rowKey = extractSiteLabel(rec);
+    const monthKey = getRecordIssueDate(rec).slice(0, 7) || 'Brak daty';
+    colSet.add(monthKey);
+    const gross = rec.podsumowanie.razemBrutto ?? 0;
+    if (!cells[rowKey]) cells[rowKey] = {};
+    cells[rowKey][monthKey] = Number(((cells[rowKey][monthKey] ?? 0) + gross).toFixed(2));
+    rowTotals.set(rowKey, (rowTotals.get(rowKey) ?? 0) + gross);
+  }
+
+  const rowHeaders = Array.from(rowTotals.entries())
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 15)
+    .map(([k]) => k);
+  const colHeaders = Array.from(colSet).sort((a, b) => a.localeCompare(b));
+  return { rowHeaders, colHeaders, cells };
+}
+
 function filterDocumentsBySpec(
   records: IncomingDocumentRecord[],
   spec: WorkspaceFunctionSpec
 ): IncomingDocumentRecord[] {
+  const dateBounds = spec.relativeDateRange
+    ? resolveRelativeDateBounds(spec.relativeDateRange)
+    : null;
+  const effectiveFrom = spec.dateFrom || dateBounds?.from;
+  const effectiveTo = spec.dateTo || dateBounds?.to;
+
   return records.filter((rec) => {
     if (spec.docTypes && spec.docTypes.length > 0 && !spec.docTypes.includes(rec.dokument.typ)) {
       return false;
+    }
+    if (effectiveFrom || effectiveTo) {
+      const issueDate = getRecordIssueDate(rec);
+      if (effectiveFrom && (!issueDate || issueDate < effectiveFrom)) return false;
+      if (effectiveTo && (!issueDate || issueDate > effectiveTo)) return false;
+    }
+    if (spec.settlementStatus && spec.settlementStatus !== 'ALL') {
+      const st = rec.stanRozliczenia?.status ?? 'OTWARTA';
+      if (st !== spec.settlementStatus) return false;
     }
     if (spec.supplierQuery) {
       const supText = `${rec.dostawca.nazwa} ${rec.dostawca.nip}`;
@@ -165,6 +515,12 @@ function filterDocumentsBySpec(
     const gross = rec.podsumowanie.razemBrutto ?? 0;
     if (spec.minGross !== undefined && gross < spec.minGross) return false;
     if (spec.maxGross !== undefined && gross > spec.maxGross) return false;
+
+    if (spec.customPredicates && spec.customPredicates.length > 0) {
+      for (const pred of spec.customPredicates) {
+        if (!evaluateSafePredicate(rec, pred)) return false;
+      }
+    }
 
     if (spec.kind === 'SEARCH_DOCUMENTS' && spec.keywords && spec.keywords.length > 0) {
       const docHaystack = [
@@ -518,9 +874,66 @@ export function executeWorkspaceFunction(
   }
 
   // Default: SEARCH_DOCUMENTS
-  const matchedDocs = filterDocumentsBySpec(records, spec).slice(0, limit);
+  const allMatchedDocs = filterDocumentsBySpec(records, spec);
+  const sortFactor = spec.sortDir === 'asc' ? 1 : -1;
+  const sortedDocs = [...allMatchedDocs].sort((a, b) => {
+    switch (spec.sortBy) {
+      case 'gross':
+        return ((a.podsumowanie.razemBrutto ?? 0) - (b.podsumowanie.razemBrutto ?? 0)) * sortFactor;
+      case 'net':
+        return ((a.podsumowanie.razemNetto ?? 0) - (b.podsumowanie.razemNetto ?? 0)) * sortFactor;
+      case 'label':
+        return a.dokument.numer.localeCompare(b.dokument.numer, 'pl') * sortFactor;
+      case 'date':
+      default:
+        return getRecordIssueDate(a).localeCompare(getRecordIssueDate(b)) * sortFactor;
+    }
+  });
+  const matchedDocs = sortedDocs.slice(0, limit);
   const totalNet = matchedDocs.reduce((s, d) => s + (d.podsumowanie.razemNetto ?? 0), 0);
   const totalGross = matchedDocs.reduce((s, d) => s + (d.podsumowanie.razemBrutto ?? 0), 0);
+
+  const wantsStacked =
+    spec.preferredView === 'CHART_STACKED_BAR' ||
+    Boolean(spec.uiBlocks?.some((b) => b.type === 'CHART_STACKED_BAR'));
+  const wantsPivot =
+    spec.preferredView === 'PIVOT_MATRIX' ||
+    Boolean(spec.uiBlocks?.some((b) => b.type === 'PIVOT_MATRIX'));
+
+  let summaryRows: FunctionSummaryRow[] | undefined;
+  if (spec.groupBy && spec.groupBy !== 'NONE') {
+    const byGroup = new Map<string, FunctionSummaryRow>();
+    for (const rec of allMatchedDocs) {
+      const { key, sublabel } = resolveGroupKey(rec, spec.groupBy);
+      const cur = byGroup.get(key) ?? {
+        label: key,
+        sublabel,
+        docCount: 0,
+        unsignedCount: 0,
+        alertCount: 0,
+        totalNet: 0,
+        totalGross: 0,
+      };
+      cur.docCount += 1;
+      if (!isDocumentSigned(rec)) cur.unsignedCount += 1;
+      if (rec.kontrolaZasadBudowy?.maNaruszenia) {
+        cur.alertCount += rec.kontrolaZasadBudowy.naruszenia.length;
+      }
+      cur.totalNet += rec.podsumowanie.razemNetto ?? 0;
+      cur.totalGross += rec.podsumowanie.razemBrutto ?? 0;
+      byGroup.set(key, cur);
+    }
+    const isTimeAxis =
+      spec.groupBy === 'MONTH' || spec.groupBy === 'WEEK' || spec.groupBy === 'DAY';
+    summaryRows = Array.from(byGroup.values())
+      .map((r) => ({
+        ...r,
+        totalNet: Number(r.totalNet.toFixed(2)),
+        totalGross: Number(r.totalGross.toFixed(2)),
+      }))
+      .sort((a, b) => (isTimeAxis ? a.label.localeCompare(b.label) : b.totalGross - a.totalGross))
+      .slice(0, limit);
+  }
 
   return {
     fn,
@@ -533,6 +946,9 @@ export function executeWorkspaceFunction(
     totalNet: Number(totalNet.toFixed(2)),
     totalGross: Number(totalGross.toFixed(2)),
     documents: matchedDocs,
+    ...(summaryRows ? { summaryRows } : {}),
+    ...(wantsStacked ? { stackedSeries: buildStackedSeriesFromDocs(allMatchedDocs, spec.groupBy) } : {}),
+    ...(wantsPivot ? { pivotMatrix: buildPivotMatrixFromDocs(allMatchedDocs) } : {}),
   };
 }
 
@@ -666,6 +1082,24 @@ export const DEFAULT_WORKSPACE_FUNCTIONS: WorkspaceFunction[] = [
   },
 ];
 
+export function isFunctionVisibleToOperator(
+  fn: WorkspaceFunction,
+  operatorId: string,
+  operatorRole?: OperatorRole
+): boolean {
+  if (fn.scope === 'SHARED') return true;
+  if (fn.ownerOperatorId === operatorId) return true;
+  if (Array.isArray(fn.sharedWithUids) && fn.sharedWithUids.includes(operatorId)) return true;
+  if (
+    operatorRole &&
+    Array.isArray(fn.sharedWithRoles) &&
+    fn.sharedWithRoles.includes(operatorRole)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 /**
  * Fast 0-PLN local matching of a user command against saved functions OR instant system actions
  * before calling the AI Function Builder Agent.
@@ -673,7 +1107,8 @@ export const DEFAULT_WORKSPACE_FUNCTIONS: WorkspaceFunction[] = [
 export function matchSavedFunctionOrInstantAction(
   query: string,
   savedFunctions: WorkspaceFunction[],
-  activeOperatorId: string
+  activeOperatorId: string,
+  activeOperatorRole?: OperatorRole
 ): WorkspaceFunction | null {
   const norm = normalizePolish(query);
   if (!norm) return null;
@@ -700,8 +1135,8 @@ export function matchSavedFunctionOrInstantAction(
   }
 
   // 2. Exact/trigger match against user's saved bookmarks & shared functions (0 zł AI)
-  const visible = savedFunctions.filter(
-    (f) => f.scope === 'SHARED' || f.ownerOperatorId === activeOperatorId
+  const visible = savedFunctions.filter((f) =>
+    isFunctionVisibleToOperator(f, activeOperatorId, activeOperatorRole)
   );
   for (const fn of visible) {
     if (normalizePolish(fn.name) === norm || normalizePolish(fn.sourcePrompt) === norm) {

@@ -12,8 +12,10 @@ import {
   reorderWidgets,
   requestAccountingCorrection,
   resolveUserOsSettings,
+  setWidgetPresenceOnDesktop,
   sortIncomingRecords,
   toggleWidgetColSpan,
+  toggleWidgetTileMode,
   upsertPhysicalSignatureOnRecord,
 } from './osDesktopEngine';
 import {
@@ -326,7 +328,9 @@ test('QDŁATY OS desktop layout reorder, move, resize, sort, and per-user settin
   assert.equal(resized[0].colSpan, origSpan === 2 ? 1 : 2);
 
   const defaultOfficeWidgets = getDefaultOsWidgetsForRole('BIURO');
-  assert.equal(defaultOfficeWidgets[0].kind, 'APPROVAL_CORRECTIONS');
+  assert.equal(defaultOfficeWidgets[0].kind, 'APP_UPLOAD');
+  assert.equal(defaultOfficeWidgets[0].tileMode, 'ICON');
+  assert.ok(defaultOfficeWidgets.some((w) => w.kind === 'APPROVAL_CORRECTIONS'));
 
   const r1 = makeKsefInvoiceRecord();
   const r2: IncomingDocumentRecord = {
@@ -540,6 +544,27 @@ test('describeWorkspaceFunctionExecution & resolveUiBlocksForFunction report fil
   const types = blocks.map((b) => b.type);
   assert.ok(types.includes('CUTOUT_GALLERY'));
   assert.ok(types.indexOf('CUTOUT_GALLERY') < types.indexOf('DATA_TABLE'));
+});
+
+test('Puzzle/Icon desktop engine packs 3x3 icons, toggles tileMode, and toggles module presence per user', () => {
+  const packed = ensureWidgetGridRects(getDefaultOsWidgetsForRole('SZEF'));
+  const appTiles = packed.filter((w) => w.kind.startsWith('APP_'));
+  assert.equal(appTiles.length, 8);
+  assert.equal(appTiles[0].gridRect.w, 3);
+  assert.equal(appTiles[0].gridRect.h, 3);
+  assert.equal(appTiles[1].gridRect.x, 3);
+  assert.equal(appTiles[4].gridRect.x, 0);
+  assert.equal(appTiles[4].gridRect.y, 3);
+
+  const toggled = toggleWidgetTileMode(packed, appTiles[0].id);
+  assert.equal(toggled[0].tileMode, 'EXPANDED');
+  assert.equal(toggled[0].gridRect?.w, 6);
+
+  const withoutDb = setWidgetPresenceOnDesktop(packed, 'APP_DATABASE', false);
+  assert.equal(withoutDb.some((w) => w.kind === 'APP_DATABASE'), false);
+
+  const withDbAgain = setWidgetPresenceOnDesktop(withoutDb, 'APP_DATABASE', true);
+  assert.equal(withDbAgain.some((w) => w.kind === 'APP_DATABASE'), true);
 });
 
 

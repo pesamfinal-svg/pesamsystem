@@ -2,11 +2,13 @@
 
 import React from 'react';
 import { SlidersHorizontal } from 'lucide-react';
-import { PERMISSION_DESCRIPTORS } from '@/lib/fintable/osDesktopEngine';
+import { BUILTIN_WIDGET_CATALOG, PERMISSION_DESCRIPTORS } from '@/lib/fintable/osDesktopEngine';
 import type {
   OperatorPermissions,
   OperatorProfile,
   OperatorRole,
+  OsDesktopWidgetConfig,
+  OsDesktopWidgetKind,
   OsVisibleTabs,
   PesamOsUserSummary,
   SignaturePolicyConfig,
@@ -20,12 +22,20 @@ interface OsPermissionsViewProps {
   targetOperator: OperatorProfile;
   onSelectTargetOperator: (operatorId: string) => void;
   targetPerms: OperatorPermissions;
+  targetWidgets: OsDesktopWidgetConfig[];
   targetVisibleTabs: OsVisibleTabs;
   targetLocked: boolean;
   canManagePermissions: boolean;
   onUpdateUserPermissions: (operatorId: string, permissions: OperatorPermissions) => void;
+  onToggleTargetWidgetKind: (
+    operatorId: string,
+    kind: Exclude<OsDesktopWidgetKind, 'CUSTOM_FUNCTION'>,
+    enabled: boolean
+  ) => void;
   onUpdateUserVisibleTabs: (operatorId: string, visibleTabs: OsVisibleTabs) => void;
   onUpdateUserLocked: (operatorId: string, locked: boolean) => void;
+  resetPersonalOnSave: boolean;
+  onChangeResetPersonalOnSave: (val: boolean) => void;
   onSaveUserSettingsToCloud?: (operatorId: string) => Promise<void> | void;
   isSavingUserSettings?: boolean;
   roleLabels: Record<OperatorRole, string>;
@@ -39,16 +49,22 @@ export function OsPermissionsView({
   targetOperator,
   onSelectTargetOperator,
   targetPerms,
+  targetWidgets,
   targetVisibleTabs,
   targetLocked,
   canManagePermissions,
   onUpdateUserPermissions,
+  onToggleTargetWidgetKind,
   onUpdateUserVisibleTabs,
   onUpdateUserLocked,
+  resetPersonalOnSave,
+  onChangeResetPersonalOnSave,
   onSaveUserSettingsToCloud,
   isSavingUserSettings = false,
   roleLabels,
 }: OsPermissionsViewProps) {
+  const appItems = BUILTIN_WIDGET_CATALOG.filter((c) => c.category === 'APP');
+  const widgetItems = BUILTIN_WIDGET_CATALOG.filter((c) => c.category === 'WIDGET');
   return (
     <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
       {/* Signature Policy Card */}
@@ -244,6 +260,93 @@ export function OsPermissionsView({
               className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700"
             />
           </label>
+          <label className="flex items-start justify-between gap-3 py-1 cursor-pointer">
+            <div className="min-w-0">
+              <div className="text-xs font-semibold text-slate-900">
+                Nadpisz własny układ użytkownika przy zapisie w chmurze
+              </div>
+              <div className="text-[11px] text-slate-600">
+                Zaznaczone = zmiana kafelków i uprawnień będzie widoczna od razu na koncie tego użytkownika.
+              </div>
+            </div>
+            <input
+              type="checkbox"
+              disabled={!canManagePermissions}
+              checked={resetPersonalOnSave}
+              onChange={(e) => onChangeResetPersonalOnSave(e.target.checked)}
+              className="mt-1 h-4 w-4 rounded border-slate-300 text-emerald-700"
+            />
+          </label>
+        </div>
+
+        {/* Kafelki i moduły na pulpicie użytkownika */}
+        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+          <div className="text-[11px] font-bold uppercase tracking-wide text-slate-800">
+            Kafelki i moduły na pulpicie użytkownika ({targetWidgets.length})
+          </div>
+          <div className="space-y-1">
+            <div className="text-[11px] font-semibold text-slate-600">
+              Aplikacje systemowe (ikony-puzzle)
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+              {appItems.map((item) => {
+                const enabled = targetWidgets.some((w) => w.kind === item.kind);
+                return (
+                  <label
+                    key={item.kind}
+                    className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs cursor-pointer transition-colors ${
+                      enabled
+                        ? 'border-blue-300 bg-white text-slate-900 font-medium'
+                        : 'border-slate-200 bg-slate-100/60 text-slate-500'
+                    }`}
+                  >
+                    <span className="truncate">{item.defaultTitle}</span>
+                    <input
+                      type="checkbox"
+                      disabled={!canManagePermissions}
+                      checked={enabled}
+                      onChange={(e) =>
+                        onToggleTargetWidgetKind(targetOperator.id, item.kind, e.target.checked)
+                      }
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-blue-700 shrink-0"
+                    />
+                  </label>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="space-y-1 pt-1">
+            <div className="text-[11px] font-semibold text-slate-600">
+              Widżety na żywo na pulpicie
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+              {widgetItems.map((item) => {
+                const enabled = targetWidgets.some((w) => w.kind === item.kind);
+                return (
+                  <label
+                    key={item.kind}
+                    className={`flex items-center justify-between gap-2 rounded-md border px-2.5 py-1.5 text-xs cursor-pointer transition-colors ${
+                      enabled
+                        ? 'border-emerald-300 bg-white text-slate-900 font-medium'
+                        : 'border-slate-200 bg-slate-100/60 text-slate-500'
+                    }`}
+                  >
+                    <span className="truncate">{item.defaultTitle}</span>
+                    <input
+                      type="checkbox"
+                      disabled={!canManagePermissions}
+                      checked={enabled}
+                      onChange={(e) =>
+                        onToggleTargetWidgetKind(targetOperator.id, item.kind, e.target.checked)
+                      }
+                      className="h-3.5 w-3.5 rounded border-slate-300 text-emerald-700 shrink-0"
+                    />
+                  </label>
+                );
+              })}
+            </div>
+          </div>
         </div>
 
         <div className="divide-y divide-slate-100">

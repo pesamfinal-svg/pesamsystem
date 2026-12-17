@@ -5,27 +5,38 @@ import { GridLayout, type Layout } from 'react-grid-layout';
 import {
   AlertTriangle,
   ArrowDown,
+  ArrowLeft,
   ArrowUp,
   BarChart3,
   Bookmark,
   Bot,
+  Building2,
+  Calculator,
   Check,
   CheckCircle2,
+  Database,
   Download,
   Eye,
+  FileCheck2,
   FileSpreadsheet,
   Fingerprint,
   GripVertical,
+  HardHat,
   HelpCircle,
   Layers,
   Loader2,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   Pin,
   Search,
   Send,
+  Share2,
+  Smartphone,
   Sparkles,
   Trash2,
   Upload,
+  Users,
   X,
 } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
@@ -41,9 +52,12 @@ import {
   BUILTIN_WIDGET_CATALOG,
   ensureWidgetGridRects,
   getDefaultPermissionsForRole,
+  isSystemAppKind,
   moveWidgetByOffset,
+  setWidgetPresenceOnDesktop,
   sortIncomingRecords,
   toggleWidgetColSpan,
+  toggleWidgetTileMode,
 } from '@/lib/fintable/osDesktopEngine';
 import type {
   ConstructionSite,
@@ -68,14 +82,18 @@ import type {
   VisualCommandBookmark,
   WorkspaceFunction,
   WorkspaceFunctionExecutionResult,
+  WorkspaceParamKey,
   WorkspaceSystemActionType,
 } from '@/lib/fintable/types';
 import {
+  applyRuntimeParamOverrides,
   executeWorkspaceFunction,
+  isFunctionVisibleToOperator,
   matchSavedFunctionOrInstantAction,
 } from '@/lib/fintable/workspaceFunctions';
 import { OsControlStrip, type OsStageView } from './OsControlStrip';
 import { OsPermissionsView } from './OsPermissionsView';
+import { OsShareFunctionModal } from './OsShareFunctionModal';
 import { OsUiBlockRenderer } from './OsUiBlockRenderer';
 import { SiteSettlementWorkspace } from './SiteSettlementWorkspace';
 import type { SettlementRunResult, SettlementSchema } from '@/lib/fintable/types';
@@ -137,6 +155,28 @@ interface QdlatyOsWorkspaceProps {
   onApproveSettlement?: (updatedRecords: IncomingDocumentRecord[], run: SettlementRunResult) => Promise<void>;
   onSyncFromFirestore?: () => Promise<void>;
   isSyncingFirestore?: boolean;
+  renderUploadApp?: () => React.ReactNode;
+  renderDatabaseApp?: () => React.ReactNode;
+  renderTemplatesApp?: () => React.ReactNode;
+  renderSitesApp?: () => React.ReactNode;
+  renderEmployeesApp?: () => React.ReactNode;
+  renderMathSkillsApp?: () => React.ReactNode;
+  onOpenAndroidApk?: () => void;
+  templatesCount?: number;
+  sitesCount?: number;
+  employeesCount?: number;
+  openAppRequest?: OsDesktopWidgetKind | null;
+  onClearOpenAppRequest?: () => void;
+  onShareWorkspaceFunction?: (
+    fn: WorkspaceFunction,
+    pinForUids?: string[]
+  ) => Promise<void> | void;
+  onUpdateTargetUserWidgets?: (
+    operatorId: string,
+    nextWidgets: OsDesktopWidgetConfig[]
+  ) => void;
+  resetPersonalOnSave?: boolean;
+  onChangeResetPersonalOnSave?: (val: boolean) => void;
 }
 
 const STARTER_COMMANDS = [
@@ -273,6 +313,22 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   onApproveSettlement,
   onSyncFromFirestore,
   isSyncingFirestore = false,
+  renderUploadApp,
+  renderDatabaseApp,
+  renderTemplatesApp,
+  renderSitesApp,
+  renderEmployeesApp,
+  renderMathSkillsApp,
+  onOpenAndroidApk,
+  templatesCount = 0,
+  sitesCount,
+  employeesCount,
+  openAppRequest = null,
+  onClearOpenAppRequest,
+  onShareWorkspaceFunction,
+  onUpdateTargetUserWidgets,
+  resetPersonalOnSave = true,
+  onChangeResetPersonalOnSave,
 }) => {
   const perms = activeSettings.permissions;
   const activeVisibleTabs = activeSettings.visibleTabs ?? { settlements: isAdmin };
@@ -285,6 +341,12 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
 
   // Left OS canvas views & Fullscreen mode
   const [stageView, setStageView] = useState<OsStageView>('desktop');
+  const [openAppKind, setOpenAppKind] = useState<OsDesktopWidgetKind | null>(null);
+  const [liveParamValuesByFnId, setLiveParamValuesByFnId] = useState<
+    Record<string, Partial<Record<WorkspaceParamKey, unknown>>>
+  >({});
+  const [shareTargetFn, setShareTargetFn] = useState<WorkspaceFunction | null>(null);
+  const [isSharingFn, setIsSharingFn] = useState(false);
   const [settlementInitialSite, setSettlementInitialSite] = useState<string | null>(null);
   const fullscreenPrefKey = `qdlaty_os_fullscreen_pref_${loggedInOperator.id}`;
   const [isFullscreen, setIsFullscreen] = useState<boolean>(() => {
@@ -321,6 +383,20 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       setEditingPermOperatorId(editingTargetUid);
     }
   }, [editingTargetUid]);
+
+  useEffect(() => {
+    if (!openAppRequest) return;
+    if (openAppRequest === 'APP_ANDROID_APK') {
+      onOpenAndroidApk?.();
+    } else if (openAppRequest === 'APP_SETTLEMENTS') {
+      setStageView('settlements');
+      setOpenAppKind(null);
+    } else {
+      setStageView('desktop');
+      setOpenAppKind(openAppRequest);
+    }
+    onClearOpenAppRequest?.();
+  }, [openAppRequest, onClearOpenAppRequest, onOpenAndroidApk]);
 
   useEffect(() => {
     if (typeof initialFullscreen === 'boolean') {
@@ -477,10 +553,10 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
 
   const visibleSavedFunctions = useMemo(
     () =>
-      workspaceFunctions.filter(
-        (f) => f.scope === 'SHARED' || f.ownerOperatorId === activeOperator.id
+      workspaceFunctions.filter((f) =>
+        isFunctionVisibleToOperator(f, activeOperator.id, activeOperator.role)
       ),
-    [workspaceFunctions, activeOperator.id]
+    [workspaceFunctions, activeOperator.id, activeOperator.role]
   );
 
   // Pending physical signatures for SIGNATURE_APPROVALS widget
@@ -638,15 +714,50 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
 
   // Run any compiled function locally at 0 PLN AI
   const runCompiledFunction = (fn: WorkspaceFunction, note?: string) => {
-    const res = executeWorkspaceFunction(fn, records, constructionSites);
+    const paramOverrides = liveParamValuesByFnId[fn.id];
+    const effectiveFn = paramOverrides
+      ? { ...fn, spec: applyRuntimeParamOverrides(fn.spec, paramOverrides) }
+      : fn;
+    const res = executeWorkspaceFunction(effectiveFn, records, constructionSites);
     if (fn.spec.kind === 'SYSTEM_ACTION' && fn.spec.actionType) {
       executeSystemAction(fn.spec.actionType, fn.spec.actionPayload);
     }
     setActiveResult(res);
+    setOpenAppKind(null);
     setStageView('desktop');
     setPendingClarification(null);
     setUnsupportedInfo(null);
     if (note) setCommandNotice(note);
+  };
+
+  const handleOpenAppTile = (kind: OsDesktopWidgetKind) => {
+    if (kind === 'APP_ANDROID_APK') {
+      onOpenAndroidApk?.();
+      return;
+    }
+    if (kind === 'APP_SETTLEMENTS') {
+      setOpenAppKind(null);
+      setStageView('settlements');
+      return;
+    }
+    setStageView('desktop');
+    setOpenAppKind(kind);
+  };
+
+  const handleChangeFnParams = (
+    fn: WorkspaceFunction,
+    nextParams: Partial<Record<WorkspaceParamKey, unknown>>
+  ) => {
+    setLiveParamValuesByFnId((prev) => ({ ...prev, [fn.id]: nextParams }));
+    if (activeResult && activeResult.fn.id === fn.id) {
+      const overriddenSpec = applyRuntimeParamOverrides(fn.spec, nextParams);
+      const nextRes = executeWorkspaceFunction(
+        { ...fn, spec: overriddenSpec },
+        records,
+        constructionSites
+      );
+      setActiveResult(nextRes);
+    }
   };
 
   // Main QDŁATY OS Router call:
@@ -688,7 +799,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
         const localMatch = matchSavedFunctionOrInstantAction(
           q,
           workspaceFunctions,
-          activeOperator.id
+          activeOperator.id,
+          activeOperator.role
         );
         if (localMatch) {
           const msg = `Uruchomiłem gotową zakładkę „${localMatch.name}” (bez wywołania AI). Wynik otworzyłem po lewej — możesz go przypiąć jako okno na pulpicie.`;
@@ -803,18 +915,22 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   };
 
   // Pin any AI-composed function onto the operator's react-grid-layout desktop
-  const handlePinFunctionAsWidget = (fn: WorkspaceFunction) => {
+  const handlePinFunctionAsWidget = (
+    fn: WorkspaceFunction,
+    mode: 'ICON' | 'EXPANDED' = 'ICON'
+  ) => {
     onSaveWorkspaceFunction(fn);
     const already = widgets.find((w) => w.customFunctionId === fn.id);
     if (already) {
-      setCommandNotice(`Okno „${fn.name}” jest już przypięte na Twoim pulpicie.`);
+      setCommandNotice(`Skrót „${fn.name}” jest już na Twoim pulpicie.`);
       return;
     }
     const maxY = widgets.reduce((m, w) => Math.max(m, w.gridRect.y + w.gridRect.h), 0);
     const isWide =
-      fn.spec.kind === 'SEARCH_ITEMS' ||
-      fn.spec.kind === 'SEARCH_DOCUMENTS' ||
-      fn.spec.kind === 'SEARCH_SIGNATURES';
+      mode === 'EXPANDED' &&
+      (fn.spec.kind === 'SEARCH_ITEMS' ||
+        fn.spec.kind === 'SEARCH_DOCUMENTS' ||
+        fn.spec.kind === 'SEARCH_SIGNATURES');
     const nextWidget: OsDesktopWidgetConfig = {
       id: `w_fn_${Date.now()}`,
       kind: 'CUSTOM_FUNCTION',
@@ -823,24 +939,41 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       sortBy: 'date',
       sortDir: 'desc',
       customFunctionId: fn.id,
-      gridRect: { x: 0, y: maxY, w: isWide ? 12 : 6, h: 8 },
+      tileMode: mode,
+      gridRect:
+        mode === 'ICON'
+          ? { x: 0, y: maxY, w: 3, h: 3 }
+          : { x: 0, y: maxY, w: isWide ? 12 : 6, h: 7 },
     };
     onUpdateActiveWidgets([...widgets, nextWidget]);
-    setCommandNotice(`Przypięto okno „${fn.name}” na Twój pulpit QDŁATY OS.`);
+    setCommandNotice(
+      mode === 'ICON'
+        ? `Dodano ikonę-skrót „${fn.name}” na Pulpit QDŁATY OS.`
+        : `Przypięto okno „${fn.name}” na Pulpit QDŁATY OS.`
+    );
   };
 
   const handleAddBuiltinWidget = (kind: Exclude<OsDesktopWidgetKind, 'CUSTOM_FUNCTION'>) => {
     const meta = BUILTIN_WIDGET_CATALOG.find((c) => c.kind === kind);
     if (!meta) return;
+    if (meta.category === 'APP' && widgets.some((w) => w.kind === kind)) {
+      setCommandNotice(`Ikona „${meta.defaultTitle}” jest już na pulpicie.`);
+      setShowAddWidgetPicker(false);
+      return;
+    }
     const maxY = widgets.reduce((m, w) => Math.max(m, w.gridRect.y + w.gridRect.h), 0);
+    const isIcon = meta.defaultTileMode === 'ICON';
     const nextWidget: OsDesktopWidgetConfig = {
       id: `w_${kind.toLowerCase()}_${Date.now()}`,
       kind,
       title: meta.defaultTitle,
-      colSpan: meta.defaultColSpan,
+      colSpan: isIcon ? 1 : meta.defaultColSpan,
       sortBy: meta.defaultSortBy,
       sortDir: 'desc',
-      gridRect: { x: 0, y: maxY, w: meta.defaultColSpan === 2 ? 12 : 6, h: 8 },
+      tileMode: meta.defaultTileMode,
+      gridRect: isIcon
+        ? { x: 0, y: maxY, w: 3, h: 3 }
+        : { x: 0, y: maxY, w: meta.defaultColSpan === 2 ? 12 : 6, h: 7 },
     };
     onUpdateActiveWidgets([...widgets, nextWidget]);
     setShowAddWidgetPicker(false);
@@ -920,20 +1053,154 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
 
   const gridLayoutItems = useMemo<Layout>(
     () =>
-      widgets.map((w) => ({
-        i: w.id,
-        x: w.gridRect.x,
-        y: w.gridRect.y,
-        w: w.gridRect.w,
-        h: w.gridRect.h,
-        minW: 4,
-        minH: 5,
-      })),
+      widgets.map((w) => {
+        const isIcon =
+          w.tileMode === 'ICON' || (isSystemAppKind(w.kind) && w.tileMode !== 'EXPANDED');
+        return {
+          i: w.id,
+          x: w.gridRect.x,
+          y: w.gridRect.y,
+          w: w.gridRect.w,
+          h: w.gridRect.h,
+          minW: isIcon ? 2 : 4,
+          minH: isIcon ? 2 : 5,
+        };
+      }),
     [widgets]
   );
 
+  const getAppTileMeta = (
+    kind: OsDesktopWidgetKind,
+    customFn?: WorkspaceFunction
+  ): {
+    icon: React.ReactNode;
+    accentBg: string;
+    badgeText: string;
+    subtitle: string;
+  } => {
+    switch (kind) {
+      case 'APP_UPLOAD':
+        return {
+          icon: <Upload className="w-6 h-6 text-blue-700" />,
+          accentBg: 'bg-blue-50 border-blue-200',
+          badgeText: 'OCR + Fiszki',
+          subtitle: 'Wgraj PDF, skan lub zdjęcie WZ/FV',
+        };
+      case 'APP_DATABASE':
+        return {
+          icon: <Database className="w-6 h-6 text-slate-800" />,
+          accentBg: 'bg-slate-100 border-slate-300',
+          badgeText: `${records.length} dok.`,
+          subtitle: 'Spływające, rejestr, koszty i katalog',
+        };
+      case 'APP_SETTLEMENTS':
+        return {
+          icon: <FileCheck2 className="w-6 h-6 text-indigo-700" />,
+          accentBg: 'bg-indigo-50 border-indigo-200',
+          badgeText: 'WZ ↔ FV',
+          subtitle: 'Parowanie WZ z fakturami i rabaty',
+        };
+      case 'APP_EMPLOYEES':
+        return {
+          icon: <Users className="w-6 h-6 text-emerald-700" />,
+          accentBg: 'bg-emerald-50 border-emerald-200',
+          badgeText: `${employeesCount ?? employees.length} osób`,
+          subtitle: 'Kartoteka i wzorce podpisów SVG',
+        };
+      case 'APP_SITES':
+        return {
+          icon: <HardHat className="w-6 h-6 text-amber-700" />,
+          accentBg: 'bg-amber-50 border-amber-200',
+          badgeText: `${sitesCount ?? constructionSites.length} budów`,
+          subtitle: 'Inwestycje, aliasy i zasady zakupowe',
+        };
+      case 'APP_TEMPLATES':
+        return {
+          icon: <Building2 className="w-6 h-6 text-cyan-700" />,
+          accentBg: 'bg-cyan-50 border-cyan-200',
+          badgeText: `${templatesCount} wzorców`,
+          subtitle: 'Szablony kontrahentów i kolumny OCR',
+        };
+      case 'APP_MATH_SKILLS':
+        return {
+          icon: <Calculator className="w-6 h-6 text-violet-700" />,
+          accentBg: 'bg-violet-50 border-violet-200',
+          badgeText: 'big.js',
+          subtitle: 'Zamrożone reguły matematyki i VAT',
+        };
+      case 'APP_ANDROID_APK':
+        return {
+          icon: <Smartphone className="w-6 h-6 text-emerald-700" />,
+          accentBg: 'bg-emerald-50 border-emerald-200',
+          badgeText: 'APK',
+          subtitle: 'Aplikacja PESAM PLAC na telefon',
+        };
+      case 'CUSTOM_FUNCTION':
+      default:
+        return {
+          icon: <Sparkles className="w-6 h-6 text-indigo-700" />,
+          accentBg: 'bg-indigo-50 border-indigo-200',
+          badgeText: '0 zł AI',
+          subtitle: customFn?.summary || 'Zapisany skrót wyszukiwania i raportu',
+        };
+    }
+  };
+
+  const renderPuzzleIconTile = (w: OsDesktopWidgetConfig) => {
+    const customFn =
+      w.kind === 'CUSTOM_FUNCTION'
+        ? workspaceFunctions.find((f) => f.id === w.customFunctionId)
+        : undefined;
+    const meta = getAppTileMeta(w.kind, customFn);
+    const isCustom = w.kind === 'CUSTOM_FUNCTION';
+    const isSystemApp = isSystemAppKind(w.kind);
+
+    return (
+      <div className="h-full w-full p-2.5 flex flex-col justify-between">
+        <button
+          type="button"
+          onClick={() => {
+            if (isSystemApp) {
+              handleOpenAppTile(w.kind);
+            } else if (isCustom && customFn) {
+              runCompiledFunction(customFn);
+            } else {
+              onUpdateActiveWidgets(toggleWidgetTileMode(widgets, w.id));
+            }
+          }}
+          className="flex-1 text-left flex flex-col justify-between group cursor-pointer rounded-lg p-1.5 hover:bg-slate-50/90 transition-colors"
+        >
+          <div className="flex items-start justify-between gap-2 w-full">
+            <div
+              className={`w-11 h-11 rounded-xl border flex items-center justify-center shrink-0 group-hover:scale-105 transition-transform ${meta.accentBg}`}
+            >
+              {meta.icon}
+            </div>
+            <span className="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-[10px] font-mono font-semibold text-slate-700 shrink-0">
+              {meta.badgeText}
+            </span>
+          </div>
+          <div className="pt-2 min-w-0">
+            <div className="text-xs font-bold text-slate-900 truncate group-hover:text-blue-700">
+              {w.title}
+            </div>
+            <div className="text-[11px] text-slate-500 line-clamp-2 leading-snug mt-0.5">
+              {meta.subtitle}
+            </div>
+          </div>
+        </button>
+      </div>
+    );
+  };
+
   // Render body of each desktop window inside react-grid-layout
   const renderWidgetBody = (w: OsDesktopWidgetConfig) => {
+    const isIcon =
+      w.tileMode === 'ICON' || (isSystemAppKind(w.kind) && w.tileMode !== 'EXPANDED');
+    if (isIcon) {
+      return renderPuzzleIconTile(w);
+    }
+
     if (w.kind === 'CUSTOM_FUNCTION') {
       const fn = workspaceFunctions.find((f) => f.id === w.customFunctionId);
       if (!fn) {
@@ -943,7 +1210,11 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           </div>
         );
       }
-      const res = executeWorkspaceFunction(fn, records, constructionSites);
+      const overrides = liveParamValuesByFnId[fn.id];
+      const effectiveFn = overrides
+        ? { ...fn, spec: applyRuntimeParamOverrides(fn.spec, overrides) }
+        : fn;
+      const res = executeWorkspaceFunction(effectiveFn, records, constructionSites);
       return (
         <div className="p-3">
           <OsUiBlockRenderer
@@ -952,12 +1223,19 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
             permissions={perms}
             signaturePolicy={signaturePolicy}
             compact
+            knownSites={knownSites}
+            knownSuppliers={knownSuppliers}
+            paramValues={overrides}
+            onChangeParamValues={(next) => handleChangeFnParams(fn, next)}
             allRecords={records}
             onOpenOriginalModal={onOpenOriginalModal}
             onOpenDocumentInWorkspace={onOpenDocumentInWorkspace}
             onApproveSignatureDecision={onApproveSignatureDecision}
             onRejectSignatureDecision={onRejectSignatureDecision}
+            onSignDocument={(docId) => onSignDocument(docId, activeOperator.name)}
+            onSendToAccountingReview={onSendToAccountingReview}
             onRunSystemAction={(act) => executeSystemAction(act, fn.spec.actionPayload)}
+            getAuthToken={getAuthToken}
           />
         </div>
       );
@@ -1456,6 +1734,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   const targetPerms =
     targetUserSettings?.permissions ??
     getDefaultPermissionsForRole(targetOperator.role);
+  const targetWidgets = targetUserSettings?.widgets ?? activeSettings.widgets;
   const targetVisibleTabs = targetUserSettings?.visibleTabs ?? {
     settlements: targetOperator.role === 'SZEF',
   };
@@ -1485,7 +1764,10 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           isFullscreen={isFullscreen}
           onToggleFullscreen={toggleFullscreen}
           stageView={effectiveStageView}
-          onChangeStageView={setStageView}
+          onChangeStageView={(v) => {
+            setOpenAppKind(null);
+            setStageView(v);
+          }}
           widgetsCount={widgets.length}
           activeOperator={activeOperator}
           loggedInOperator={loggedInOperator}
@@ -1516,12 +1798,12 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           roleLabels={ROLE_LABELS}
         />
 
-        {/* Add Window Picker Drawer */}
+        {/* Add Window / Tile Picker Drawer */}
         {effectiveStageView === 'desktop' && canEditLayout && showAddWidgetPicker && (
-          <div className="bg-white border-b border-slate-200 p-4 space-y-3">
+          <div className="bg-white border-b border-slate-200 p-4 space-y-4 max-h-[55vh] overflow-y-auto">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-semibold text-slate-900">
-                Dodaj okno na pulpit ({activeOperator.name})
+                Dodaj kafelek / okno na pulpit ({activeOperator.name})
               </h3>
               <button
                 type="button"
@@ -1531,25 +1813,123 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2">
-              {BUILTIN_WIDGET_CATALOG.map((item) => (
-                <button
-                  key={item.kind}
-                  type="button"
-                  onClick={() => handleAddBuiltinWidget(item.kind)}
-                  className="text-left rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-blue-50/60 hover:border-blue-300 p-2.5 transition-colors"
-                >
-                  <div className="text-xs font-semibold text-slate-900">{item.defaultTitle}</div>
-                  <div className="text-[11px] text-slate-500 mt-0.5">{item.description}</div>
-                </button>
-              ))}
+
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-bold uppercase tracking-wide text-blue-800">
+                Aplikacje systemu (ikony-puzzle)
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-2">
+                {BUILTIN_WIDGET_CATALOG.filter((c) => c.category === 'APP').map((item) => (
+                  <button
+                    key={item.kind}
+                    type="button"
+                    onClick={() => handleAddBuiltinWidget(item.kind)}
+                    className="text-left rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-blue-50/60 hover:border-blue-300 p-2.5 transition-colors"
+                  >
+                    <div className="text-xs font-semibold text-slate-900">{item.defaultTitle}</div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">{item.description}</div>
+                  </button>
+                ))}
+              </div>
             </div>
+
+            <div className="space-y-1.5">
+              <div className="text-[11px] font-bold uppercase tracking-wide text-emerald-800">
+                Widżety na żywo
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2">
+                {BUILTIN_WIDGET_CATALOG.filter((c) => c.category === 'WIDGET').map((item) => (
+                  <button
+                    key={item.kind}
+                    type="button"
+                    onClick={() => handleAddBuiltinWidget(item.kind)}
+                    className="text-left rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-emerald-50/60 hover:border-emerald-300 p-2.5 transition-colors"
+                  >
+                    <div className="text-xs font-semibold text-slate-900">{item.defaultTitle}</div>
+                    <div className="text-[11px] text-slate-500 mt-0.5">{item.description}</div>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {visibleSavedFunctions.length > 0 && (
+              <div className="space-y-1.5">
+                <div className="text-[11px] font-bold uppercase tracking-wide text-indigo-800">
+                  Zapisane funkcje i skróty AI (0 zł)
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-3 gap-2">
+                  {visibleSavedFunctions.map((fn) => (
+                    <button
+                      key={fn.id}
+                      type="button"
+                      onClick={() => {
+                        handlePinFunctionAsWidget(fn, 'ICON');
+                        setShowAddWidgetPicker(false);
+                      }}
+                      className="text-left rounded-lg border border-indigo-200 bg-indigo-50/40 hover:bg-indigo-100/60 p-2.5 transition-colors"
+                    >
+                      <div className="text-xs font-semibold text-slate-900">{fn.name}</div>
+                      <div className="text-[11px] text-slate-500 mt-0.5 line-clamp-2">{fn.summary}</div>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            )}
           </div>
         )}
 
         {/* MAIN STAGE BODY */}
         <div className="flex-1 p-4 overflow-y-auto space-y-4">
-          {effectiveStageView === 'desktop' && (
+          {effectiveStageView === 'desktop' && openAppKind !== null && (
+            <div className="space-y-3">
+              {/* OS Embedded Application Window Header + Quick Taskbar Switcher */}
+              <div className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 shadow-2xs">
+                <div className="flex items-center gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => setOpenAppKind(null)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-semibold"
+                  >
+                    <ArrowLeft className="w-3.5 h-3.5" />
+                    Wróć na Pulpit OS
+                  </button>
+                  <span className="text-xs font-bold text-slate-900">
+                    {BUILTIN_WIDGET_CATALOG.find((c) => c.kind === openAppKind)?.defaultTitle ??
+                      openAppKind}
+                  </span>
+                </div>
+                <div className="flex flex-wrap items-center gap-1">
+                  {widgets
+                    .filter(
+                      (w) =>
+                        isSystemAppKind(w.kind) &&
+                        w.kind !== 'APP_ANDROID_APK' &&
+                        w.kind !== openAppKind
+                    )
+                    .map((w) => (
+                      <button
+                        key={w.id}
+                        type="button"
+                        onClick={() => handleOpenAppTile(w.kind)}
+                        className="px-2.5 py-1 rounded-md border border-slate-200 bg-slate-50 hover:bg-blue-50 hover:border-blue-300 text-[11px] font-medium text-slate-700"
+                      >
+                        {w.title}
+                      </button>
+                    ))}
+                </div>
+              </div>
+
+              {/* Embedded Unmodified FinTable Module */}
+              {openAppKind === 'APP_UPLOAD' && renderUploadApp?.()}
+              {openAppKind === 'APP_DATABASE' && renderDatabaseApp?.()}
+              {openAppKind === 'APP_TEMPLATES' && renderTemplatesApp?.()}
+              {openAppKind === 'APP_SITES' && renderSitesApp?.()}
+              {openAppKind === 'APP_EMPLOYEES' && renderEmployeesApp?.()}
+              {openAppKind === 'APP_MATH_SKILLS' && renderMathSkillsApp?.()}
+            </div>
+          )}
+
+          {effectiveStageView === 'desktop' && openAppKind === null && (
             <>
               {/* Active AI-Composed Result Stage */}
               {activeResult && (
@@ -1561,14 +1941,22 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                         {activeResult.fn.summary}
                       </div>
                     </div>
-                    <div className="flex items-center gap-2 shrink-0">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       <button
                         type="button"
-                        onClick={() => handlePinFunctionAsWidget(activeResult.fn)}
+                        onClick={() => handlePinFunctionAsWidget(activeResult.fn, 'ICON')}
                         className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold whitespace-nowrap"
                       >
                         <Pin className="w-3.5 h-3.5" />
-                        Przypnij jako okno
+                        Dodaj skrót na pulpit
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShareTargetFn(activeResult.fn)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-md bg-slate-800 hover:bg-slate-700 border border-slate-700 text-white text-xs font-semibold whitespace-nowrap"
+                      >
+                        <Share2 className="w-3.5 h-3.5" />
+                        Udostępnij…
                       </button>
                       <button
                         type="button"
@@ -1586,14 +1974,21 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                       employees={employees}
                       permissions={perms}
                       signaturePolicy={signaturePolicy}
+                      knownSites={knownSites}
+                      knownSuppliers={knownSuppliers}
+                      paramValues={liveParamValuesByFnId[activeResult.fn.id]}
+                      onChangeParamValues={(next) => handleChangeFnParams(activeResult.fn, next)}
                       allRecords={records}
                       onOpenOriginalModal={onOpenOriginalModal}
                       onOpenDocumentInWorkspace={onOpenDocumentInWorkspace}
                       onApproveSignatureDecision={onApproveSignatureDecision}
                       onRejectSignatureDecision={onRejectSignatureDecision}
+                      onSignDocument={(docId) => onSignDocument(docId, activeOperator.name)}
+                      onSendToAccountingReview={onSendToAccountingReview}
                       onRunSystemAction={(act) =>
                         executeSystemAction(act, activeResult.fn.spec.actionPayload)
                       }
+                      getAuthToken={getAuthToken}
                     />
                   </div>
                 </section>
@@ -1603,7 +1998,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 px-1">
                 <span>
                   {canEditLayout
-                    ? 'Przeciągnij dowolne okno za pasek tytułu lub rozciągnij za prawy dolny róg — układ zapisuje się dla: '
+                    ? 'Pulpit jak ekran komputera: kliknij kafelek, aby otworzyć moduł, lub przeciągnij i układaj puzzle dla: '
                     : 'Układ pulpitu zablokowany przez administratora — aktywny profil: '}
                   <strong className="text-slate-900">{activeOperator.name}</strong>
                 </span>
@@ -1624,85 +2019,115 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                     resizeConfig={{ enabled: canEditLayout, handles: ['se', 'e', 's'] }}
                     onLayoutChange={handleGridLayoutChange}
                   >
-                    {widgets.map((w, idx) => (
-                      <div
-                        key={w.id}
-                        className="rounded-xl border border-slate-200 bg-white flex flex-col overflow-hidden"
-                      >
+                    {widgets.map((w, idx) => {
+                      const isIcon =
+                        w.tileMode === 'ICON' ||
+                        (isSystemAppKind(w.kind) && w.tileMode !== 'EXPANDED');
+                      const isSystemApp = isSystemAppKind(w.kind);
+                      return (
                         <div
-                          className={`${
-                            canEditLayout
-                              ? 'os-window-drag-handle cursor-grab active:cursor-grabbing'
-                              : ''
-                          } flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-100 bg-slate-50/90 select-none`}
+                          key={w.id}
+                          className={`rounded-xl border bg-white flex flex-col overflow-hidden transition-shadow ${
+                            isIcon
+                              ? 'border-slate-200/90 hover:border-blue-300 shadow-2xs hover:shadow-sm'
+                              : 'border-slate-200'
+                          }`}
                         >
-                          <div className="flex items-center gap-1.5 min-w-0">
-                            {canEditLayout && (
-                              <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
-                            )}
-                            <span className="text-xs font-semibold text-slate-900 truncate">
-                              {w.title}
-                            </span>
-                          </div>
-                          {canEditLayout && (
-                            <div className="flex items-center gap-1 shrink-0">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onUpdateActiveWidgets(moveWidgetByOffset(widgets, w.id, -1))
-                                }
-                                disabled={idx === 0}
-                                className="p-1 text-slate-400 hover:text-slate-800 disabled:opacity-30"
-                                title="Przesuń wcześniej"
-                              >
-                                <ArrowUp className="w-3 h-3" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  onUpdateActiveWidgets(moveWidgetByOffset(widgets, w.id, 1))
-                                }
-                                disabled={idx === widgets.length - 1}
-                                className="p-1 text-slate-400 hover:text-slate-800 disabled:opacity-30"
-                                title="Przesuń później"
-                              >
-                                <ArrowDown className="w-3 h-3" />
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  const toggled = toggleWidgetColSpan(widgets, w.id).map((item) =>
-                                    item.id === w.id
-                                      ? {
-                                          ...item,
-                                          gridRect: {
-                                            ...(item.gridRect ?? w.gridRect),
-                                            w: item.colSpan === 2 ? 12 : 6,
-                                          },
-                                        }
-                                      : item
-                                  );
-                                  onUpdateActiveWidgets(toggled);
-                                }}
-                                className="px-1.5 py-0.5 text-[10px] font-mono text-slate-500 hover:text-slate-900 border border-slate-200 rounded bg-white"
-                                title="Przełącz szerokość 1/2 kolumny"
-                              >
-                                {w.gridRect.w >= 9 ? '12/12' : '6/12'}
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => handleRemoveWidget(w.id)}
-                                className="p-1 text-slate-400 hover:text-red-600"
-                                title="Usuń okno z pulpitu"
-                              >
-                                <X className="w-3.5 h-3.5" />
-                              </button>
+                          <div
+                            className={`${
+                              canEditLayout
+                                ? 'os-window-drag-handle cursor-grab active:cursor-grabbing'
+                                : ''
+                            } flex items-center justify-between gap-2 px-3 py-1.5 border-b border-slate-100 bg-slate-50/90 select-none`}
+                          >
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              {canEditLayout && (
+                                <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                              )}
+                              <span className="text-[11px] font-semibold text-slate-700 truncate">
+                                {isIcon ? (isSystemApp ? 'Aplikacja' : 'Skrót 0 zł') : w.title}
+                              </span>
                             </div>
-                          )}
+                            {canEditLayout && (
+                              <div className="flex items-center gap-1 shrink-0">
+                                {!isIcon && (
+                                  <>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateActiveWidgets(moveWidgetByOffset(widgets, w.id, -1))
+                                      }
+                                      disabled={idx === 0}
+                                      className="p-1 text-slate-400 hover:text-slate-800 disabled:opacity-30"
+                                      title="Przesuń wcześniej"
+                                    >
+                                      <ArrowUp className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() =>
+                                        onUpdateActiveWidgets(moveWidgetByOffset(widgets, w.id, 1))
+                                      }
+                                      disabled={idx === widgets.length - 1}
+                                      className="p-1 text-slate-400 hover:text-slate-800 disabled:opacity-30"
+                                      title="Przesuń później"
+                                    >
+                                      <ArrowDown className="w-3 h-3" />
+                                    </button>
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        const toggled = toggleWidgetColSpan(widgets, w.id).map((item) =>
+                                          item.id === w.id
+                                            ? {
+                                                ...item,
+                                                gridRect: {
+                                                  ...(item.gridRect ?? w.gridRect),
+                                                  w: item.colSpan === 2 ? 12 : 6,
+                                                },
+                                              }
+                                            : item
+                                        );
+                                        onUpdateActiveWidgets(toggled);
+                                      }}
+                                      className="px-1.5 py-0.5 text-[10px] font-mono text-slate-500 hover:text-slate-900 border border-slate-200 rounded bg-white"
+                                      title="Przełącz szerokość 1/2 kolumny"
+                                    >
+                                      {w.gridRect.w >= 9 ? '12/12' : '6/12'}
+                                    </button>
+                                  </>
+                                )}
+                                {!isSystemApp && (
+                                  <button
+                                    type="button"
+                                    onClick={() =>
+                                      onUpdateActiveWidgets(toggleWidgetTileMode(widgets, w.id))
+                                    }
+                                    className="p-1 text-slate-400 hover:text-blue-700"
+                                    title={isIcon ? 'Rozwiń podgląd na żywo' : 'Zwiń do ikony'}
+                                  >
+                                    {isIcon ? (
+                                      <Maximize2 className="w-3 h-3" />
+                                    ) : (
+                                      <Minimize2 className="w-3 h-3" />
+                                    )}
+                                  </button>
+                                )}
+                                <button
+                                  type="button"
+                                  onClick={() => handleRemoveWidget(w.id)}
+                                  className="p-1 text-slate-400 hover:text-red-600"
+                                  title="Usuń kafelek z pulpitu"
+                                >
+                                  <X className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                          <div className="flex-1 overflow-y-auto">{renderWidgetBody(w)}</div>
                         </div>
-                        <div className="flex-1 overflow-y-auto">{renderWidgetBody(w)}</div>
-                      </div>
-                    ))}
+                      );
+                    })}
                   </GridLayout>
                 ) : (
                   <div className="rounded-xl border border-dashed border-slate-300 bg-white p-10 text-center space-y-2">
@@ -1710,8 +2135,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                       Pulpit jest pusty
                     </div>
                     <p className="text-xs text-slate-500">
-                      Kliknij „Dodaj okno” albo wpisz polecenie po prawej stronie, aby przypiąć
-                      własne widoki na pulpit.
+                      Kliknij „Dodaj kafelek / okno” albo napisz polecenie po prawej stronie, aby przypiąć
+                      skróty na pulpit.
                     </p>
                   </div>
                 )}
@@ -1758,16 +2183,25 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                 onSelectEditingTarget?.(uid);
               }}
               targetPerms={targetPerms}
+              targetWidgets={targetWidgets}
               targetVisibleTabs={targetVisibleTabs}
               targetLocked={targetLocked}
               canManagePermissions={isAdmin || perms.canManagePermissions}
               onUpdateUserPermissions={onUpdateUserPermissions}
+              onToggleTargetWidgetKind={(uid, kind, enabled) => {
+                const currentWidgets =
+                  allUserSettings[uid]?.widgets ?? targetWidgets;
+                const next = setWidgetPresenceOnDesktop(currentWidgets, kind, enabled);
+                onUpdateTargetUserWidgets?.(uid, next);
+              }}
               onUpdateUserVisibleTabs={(uid, nextTabs) =>
                 onUpdateUserVisibleTabs?.(uid, nextTabs)
               }
               onUpdateUserLocked={(uid, nextLocked) =>
                 onUpdateUserLocked?.(uid, nextLocked)
               }
+              resetPersonalOnSave={resetPersonalOnSave}
+              onChangeResetPersonalOnSave={(val) => onChangeResetPersonalOnSave?.(val)}
               onSaveUserSettingsToCloud={
                 onSaveStarterDesktop ? (uid) => onSaveStarterDesktop(uid) : undefined
               }
@@ -2250,7 +2684,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                           </button>
                         )}
                       </div>
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <button
                           type="button"
                           onClick={() => {
@@ -2269,7 +2703,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                         </button>
                         <button
                           type="button"
-                          onClick={() => handlePinFunctionAsWidget(fn)}
+                          onClick={() => handlePinFunctionAsWidget(fn, 'ICON')}
                           className={`inline-flex items-center gap-1 px-2.5 py-1 rounded border text-[11px] font-semibold ${
                             isPinned
                               ? 'border-emerald-200 bg-emerald-50 text-emerald-800'
@@ -2277,7 +2711,16 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                           }`}
                         >
                           {isPinned ? <Check className="w-3 h-3" /> : <Pin className="w-3 h-3" />}
-                          {isPinned ? 'Na pulpicie' : 'Przypnij okno'}
+                          {isPinned ? 'Na pulpicie' : 'Dodaj skrót'}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setShareTargetFn(fn)}
+                          className="inline-flex items-center gap-1 px-2 py-1 rounded border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 text-[11px] font-semibold"
+                          title="Udostępnij funkcję innym osobom"
+                        >
+                          <Share2 className="w-3 h-3" />
+                          Udostępnij
                         </button>
                       </div>
                     </div>
@@ -2344,6 +2787,31 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           </button>
         </form>
       </aside>
+
+      <OsShareFunctionModal
+        fn={shareTargetFn}
+        pesamUsers={pesamUsers}
+        isAdmin={isAdmin}
+        isSaving={isSharingFn}
+        onClose={() => setShareTargetFn(null)}
+        onConfirmShare={async (updatedFn, pinForUids) => {
+          setIsSharingFn(true);
+          try {
+            if (onShareWorkspaceFunction) {
+              await onShareWorkspaceFunction(updatedFn, pinForUids);
+            } else {
+              onSaveWorkspaceFunction(updatedFn);
+            }
+            setCommandNotice(
+              `Udostępniono funkcję „${updatedFn.name}”${
+                pinForUids?.length ? ` i przypięto ją u ${pinForUids.length} osób.` : '.'
+              }`
+            );
+          } finally {
+            setIsSharingFn(false);
+          }
+        }}
+      />
     </div>
   );
 

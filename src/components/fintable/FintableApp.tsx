@@ -92,11 +92,14 @@ import {
 import { useAuth } from '@/lib/auth/AuthContext';
 import { isOsAdmin, pesamUserToOperator } from '@/lib/fintable/osAccess';
 import {
+  deleteSharedOsFunction,
   fetchDesktopForUser,
   fetchMyOsDesktop,
   fetchOsUsersList,
+  fetchSharedOsFunctions,
   saveMyPersonalWidgets,
   saveStarterDesktopForUser,
+  upsertSharedOsFunction,
 } from '@/lib/fintable/osDesktopStore';
 import { DEFAULT_WORKSPACE_FUNCTIONS } from '@/lib/fintable/workspaceFunctions';
 import type {
@@ -117,6 +120,7 @@ import type {
   OperatorPermissions,
   OperatorProfile,
   OsDesktopWidgetConfig,
+  OsDesktopWidgetKind,
   OsVisibleTabs,
   PesamOsUserSummary,
   PhysicalSignatureVerification,
@@ -389,7 +393,9 @@ function loadLocalSettlementSchemas(): SettlementSchema[] {
 function FinTableWorkspace() {
   const { user: pesamUser } = useAuth();
   const isAdmin = useMemo(() => isOsAdmin(pesamUser), [pesamUser]);
-  const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspace>('upload');
+  const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspace>('os');
+  const [openOsAppRequest, setOpenOsAppRequest] = useState<OsDesktopWidgetKind | null>(null);
+  const [resetPersonalOnSave, setResetPersonalOnSave] = useState<boolean>(true);
   const [showAndroidApkModal, setShowAndroidApkModal] = useState(false);
   const reanalyzeCarryoverRef = useRef<{
     replaceDocId: string;
@@ -682,6 +688,15 @@ function FinTableWorkspace() {
           if (!cancelled && usersList.length > 0) {
             setPesamUsers(usersList);
           }
+        }
+        const sharedFns = await fetchSharedOsFunctions(token).catch(() => []);
+        if (!cancelled && sharedFns.length > 0) {
+          setWorkspaceFunctions((prev) => {
+            const map = new Map<string, WorkspaceFunction>();
+            for (const f of prev) map.set(f.id, f);
+            for (const f of sharedFns) map.set(f.id, f);
+            return Array.from(map.values());
+          });
         }
       } catch (err) {
         console.warn('[FinTable] Nie udało się pobrać pulpitu OS z serwera:', err);
@@ -1253,6 +1268,7 @@ function FinTableWorkspace() {
             settlements: targetOp.role === 'SZEF',
           },
           locked: Boolean(resolved.locked),
+          resetPersonalWidgets: resetPersonalOnSave,
           signaturePolicy,
         });
         if (saved) {
@@ -1274,7 +1290,42 @@ function FinTableWorkspace() {
         setIsSavingStarterDesktop(false);
       }
     },
-    [isAdmin, osTargetOperator, pesamUsers, getFintableAuthToken, userOsSettingsMap, signaturePolicy]
+    [
+      isAdmin,
+      osTargetOperator,
+      pesamUsers,
+      getFintableAuthToken,
+      userOsSettingsMap,
+      signaturePolicy,
+      resetPersonalOnSave,
+    ]
+  );
+
+  const handleUpdateTargetUserWidgets = useCallback(
+    (operatorId: string, nextWidgets: OsDesktopWidgetConfig[]) => {
+      if (!isAdmin) return;
+      const foundPesam = pesamUsers.find((u) => u.uid === operatorId);
+      const targetOp: OperatorProfile = foundPesam
+        ? {
+            id: foundPesam.uid,
+            name: foundPesam.displayName,
+            role: foundPesam.operatorRole,
+            ...(foundPesam.email ? { email: foundPesam.email } : {}),
+          }
+        : employees.find((e) => e.id === operatorId) ?? osTargetOperator;
+      setUserOsSettingsMap((prev) => {
+        const current = resolveUserOsSettings(targetOp, prev);
+        return {
+          ...prev,
+          [operatorId]: {
+            ...current,
+            widgets: nextWidgets,
+            updatedAtIso: new Date().toISOString(),
+          },
+        };
+      });
+    },
+    [isAdmin, pesamUsers, employees, osTargetOperator]
   );
 
   const handleImportLegacyLocalDesktops = useCallback(async () => {
@@ -1325,19 +1376,50 @@ function FinTableWorkspace() {
     }
   }, [isAdmin, getFintableAuthToken, pesamUsers, loggedInOperator.id]);
 
-  const handleSaveWorkspaceFunction = useCallback((fn: WorkspaceFunction) => {
-    setWorkspaceFunctions((prev) =>
-      prev.some((f) => f.id === fn.id) ? prev.map((f) => (f.id === fn.id ? fn : f)) : [fn, ...prev]
-    );
-    setActionBanner(`Zapisano widok „${fn.name}” w QDŁATY OS.`);
-    setTimeout(() => setActionBanner(null), 4000);
-  }, []);
+  const handleSaveWorkspaceFunction = useCallback(
+    (fn: WorkspaceFunction) => {
+      setWorkspaceFunctions((prev) =>
+        prev.some((f) => f.id === fn.id) ? prev.map((f) => (f.id === fn.id ? fn : f)) : [fn, ...prev]
+      );
+      void (async () => {
+        const token = await getFintableAuthToken();
+        if (!token) return;
+        await upsertSharedOsFunction(token, fn).catch(() => {});
+      })();
+      setActionBanner(`Zapisano widok „${fn.name}” w QDŁATY OS.`);
+      setTimeout(() => setActionBanner(null), 4000);
+    },
+    [getFintableAuthToken]
+  );
 
-  const handleDeleteWorkspaceFunction = useCallback((fnId: string) => {
-    setWorkspaceFunctions((prev) => prev.filter((f) => f.id !== fnId));
-    setActionBanner('Usunięto zakładkę z QDŁATY OS.');
-    setTimeout(() => setActionBanner(null), 3000);
-  }, []);
+  const handleShareWorkspaceFunction = useCallback(
+    async (fn: WorkspaceFunction, pinForUids?: string[]) => {
+      setWorkspaceFunctions((prev) =>
+        prev.some((f) => f.id === fn.id) ? prev.map((f) => (f.id === fn.id ? fn : f)) : [fn, ...prev]
+      );
+      const token = await getFintableAuthToken();
+      if (token) {
+        await upsertSharedOsFunction(token, fn, pinForUids);
+      }
+      setActionBanner(`Udostępniono funkcję „${fn.name}”.`);
+      setTimeout(() => setActionBanner(null), 4000);
+    },
+    [getFintableAuthToken]
+  );
+
+  const handleDeleteWorkspaceFunction = useCallback(
+    (fnId: string) => {
+      setWorkspaceFunctions((prev) => prev.filter((f) => f.id !== fnId));
+      void (async () => {
+        const token = await getFintableAuthToken();
+        if (!token) return;
+        await deleteSharedOsFunction(token, fnId).catch(() => {});
+      })();
+      setActionBanner('Usunięto zakładkę z QDŁATY OS.');
+      setTimeout(() => setActionBanner(null), 3000);
+    },
+    [getFintableAuthToken]
+  );
 
   const handleApproveSignatureDecision = useCallback(
     (hit: FunctionSignatureHit, assignedEmployeeId: string, alsoSaveAsNewVersion: boolean) => {
@@ -1509,8 +1591,12 @@ function FinTableWorkspace() {
       setHasPendingDocumentEdits(false);
       setActiveFiszka('items');
       setAgentError(null);
-      setActiveWorkspace('upload');
-      setActiveTab('analyzer');
+      if (activeWorkspace === 'os') {
+        setOpenOsAppRequest('APP_UPLOAD');
+      } else {
+        setActiveWorkspace('upload');
+        setActiveTab('analyzer');
+      }
 
       // Hydrate original scan/PDF from IndexedDB so Kartka dokumentu displays immediately on the left
       const storedFile = await getDocumentOriginalFile(rec.meta.documentId);
@@ -1976,8 +2062,12 @@ function FinTableWorkspace() {
   const handleUploadFile = useCallback(
     async (file: File) => {
       setAgentError(null);
-      setActiveWorkspace('upload');
-      setActiveTab('analyzer');
+      if (activeWorkspace === 'os') {
+        setOpenOsAppRequest('APP_UPLOAD');
+      } else {
+        setActiveWorkspace('upload');
+        setActiveTab('analyzer');
+      }
 
       const resolvedMime =
         file.type ||
@@ -2003,7 +2093,7 @@ function FinTableWorkspace() {
         file.name
       );
     },
-    [runAgentOnFile]
+    [runAgentOnFile, activeWorkspace]
   );
 
   // Support Ctrl+V / Cmd+V screenshot or PDF paste anywhere in the workspace
@@ -2755,6 +2845,490 @@ function FinTableWorkspace() {
     }
   };
 
+  const renderUploadModule = () => (
+    <div className="space-y-3">
+      {activeWorkspace === 'os' && (
+        <div className="bg-white border border-slate-200 rounded-lg px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="font-medium text-slate-700">Tryb analizy:</span>
+            <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-md">
+              <button
+                type="button"
+                onClick={() => setStrategy('economical')}
+                className={`px-2 py-1 rounded text-[11px] font-medium ${
+                  strategy === 'economical'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Ekonomiczna (3.5-flash-lite + 4-hydrogen)
+              </button>
+              <button
+                type="button"
+                onClick={() => setStrategy('precise')}
+                className={`px-2 py-1 rounded text-[11px] font-medium ${
+                  strategy === 'precise'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Precyzyjna (4-hydrogen Medium)
+              </button>
+            </div>
+          </div>
+          <div className="flex items-center gap-2">
+            {uploadedFileData && (
+              <button
+                type="button"
+                disabled={isAnalyzing}
+                onClick={() => runAgentOnFile(uploadedFileData)}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-slate-800 bg-slate-100 hover:bg-slate-200 rounded-md disabled:opacity-60"
+              >
+                <Bot className="w-3.5 h-3.5" />
+                {isAnalyzing ? 'Analizuję…' : 'Analizuj ponownie'}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => globalUploadRef.current?.click()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 hover:bg-blue-800 rounded-md"
+            >
+              <Upload className="w-3.5 h-3.5" />
+              Wgraj PDF / skan
+            </button>
+          </div>
+        </div>
+      )}
+
+      {activeWorkspace === 'os' && actionBanner && (
+        <div
+          role="status"
+          className="bg-emerald-50 border border-emerald-200 rounded-lg px-4 py-2 text-xs text-emerald-900 flex items-center gap-2"
+        >
+          <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+          <span>{actionBanner}</span>
+        </div>
+      )}
+
+      {activeWorkspace === 'os' && agentError && (
+        <div
+          role="alert"
+          className="bg-red-50 border border-red-200 rounded-lg px-4 py-2.5 text-xs text-red-900"
+        >
+          <strong>Komunikat agenta:</strong> {agentError}
+        </div>
+      )}
+
+      <div
+        className={
+          isPanelExpanded
+            ? 'grid grid-cols-1 gap-4 items-start'
+            : 'grid grid-cols-1 xl:grid-cols-[minmax(380px,41%)_minmax(0,1fr)] gap-3 items-start'
+        }
+      >
+        <div className={isPanelExpanded ? 'w-full' : 'xl:sticky xl:top-3 space-y-4'}>
+          <DocumentViewer
+            uploadedFileName={uploadedFileName}
+            uploadedMimeType={uploadedMimeType}
+            uploadedPreviewUrl={uploadedPreviewUrl}
+            document={documentState}
+            mathReport={mathReport}
+            isAnalyzing={isAnalyzing}
+            selectedLineNo={selectedLineNo}
+            replaySignal={replaySignal}
+            magnifierHighlight={magnifierHighlight}
+            focusRegion={focusRegion}
+            onSelectLine={(lineNo) => {
+              setMagnifierHighlight(null);
+              setSelectedLineNo(lineNo);
+              if (lineNo !== null && activeFiszka !== 'items' && activeFiszka !== 'math') {
+                setActiveFiszka('items');
+              }
+            }}
+            onUploadFile={(file) => {
+              setMagnifierHighlight(null);
+              handleUploadFile(file);
+            }}
+            onClearFile={handleClearFile}
+            onReanalyze={() => {
+              setMagnifierHighlight(null);
+              if (uploadedFileData) runAgentOnFile(uploadedFileData);
+            }}
+            onOpenModalLoupe={() => {
+              if (!uploadedFileData && !uploadedPreviewUrl) return;
+              const docId =
+                activeIncomingDocId ||
+                (documentState?.documentNumber
+                  ? `live_${documentState.documentNumber}`
+                  : 'live_preview');
+              setOriginalPreviewRequest({
+                documentId: docId,
+                documentNumber:
+                  documentState?.documentNumber || uploadedFileName || 'Bieżący skan',
+                supplierName: documentState?.seller?.name,
+                supplierNip: documentState?.seller?.nip,
+                templateId: matchedExistingTemplate?.id || generatedTemplate?.id,
+                fallbackDataUrl: uploadedFileData?.base64 ?? uploadedPreviewUrl ?? null,
+                fallbackMimeType: uploadedFileData?.mimeType ?? uploadedMimeType ?? undefined,
+                initialLoupeOpen: true,
+              });
+            }}
+          />
+        </div>
+
+        <div className={isPanelExpanded ? 'w-full' : 'min-w-0 w-full'}>
+          {isAnalyzing ? (
+            <LivePipelineFlowchart
+              pipeline={pipelineState ?? createInitialPipelineState(uploadedFileName)}
+              isLive
+            />
+          ) : documentState && mathReport && generatedTemplate ? (
+            <FiszkaWorkspace
+              activeFiszka={activeFiszka}
+              onSelectFiszka={handleSelectFiszka}
+              isExpanded={isPanelExpanded}
+              onToggleExpand={() => setIsPanelExpanded((v) => !v)}
+              document={documentState}
+              mathReport={mathReport}
+              template={generatedTemplate}
+              savedTemplates={templates}
+              matchedExistingId={matchedExistingTemplate?.id ?? null}
+              filePayload={uploadedFileData}
+              selectedLineNo={selectedLineNo}
+              agentTrace={agentTrace}
+              pipelineState={pipelineState}
+              modelStrategyUsed={modelStrategyUsed}
+              totalDurationMs={totalDurationMs}
+              isSavingTemplate={isSavingTemplate}
+              isSignedIn={Boolean(user)}
+              onSelectLine={setSelectedLineNo}
+              onUpdateDocument={(updated) => {
+                setDocumentState(updated);
+                if (activeIncomingDocId) setHasPendingDocumentEdits(true);
+              }}
+              canEditAmounts={activePermissions.canEditAmounts}
+              canApproveCorrections={activePermissions.canApproveCorrections}
+              canSendToAccountingReview={activePermissions.canSendToAccountingReview}
+              activeOperator={activeOperator}
+              activeRecord={
+                activeIncomingDocId
+                  ? incomingDocuments.find((r) => r.meta.documentId === activeIncomingDocId) ??
+                    null
+                  : null
+              }
+              hasPendingEdits={hasPendingDocumentEdits}
+              onSendToAccountingReview={
+                activeIncomingDocId
+                  ? (reason) => handleSendDocumentToAccounting(activeIncomingDocId, reason)
+                  : undefined
+              }
+              onSaveAndApproveCorrection={
+                activeIncomingDocId && documentState && mathReport && generatedTemplate
+                  ? (note) => {
+                      if (!activePermissions.canApproveCorrections) return;
+                      const targetRec = incomingDocuments.find(
+                        (r) => r.meta.documentId === activeIncomingDocId
+                      );
+                      if (!targetRec) return;
+                      const assignedSite = documentState.siteMatch?.matchedSiteId
+                        ? constructionSites.find(
+                            (s) => s.id === documentState.siteMatch?.matchedSiteId
+                          ) ?? null
+                        : null;
+                      const corrected = applyCorrectionToIncomingRecord({
+                        record: targetRec,
+                        updatedDocument: documentState,
+                        mathReport,
+                        template: generatedTemplate,
+                        actor: activeOperator,
+                        note,
+                        assignedSite,
+                      });
+                      setIncomingDocuments((prev) =>
+                        prev.map((r) =>
+                          r.meta.documentId === activeIncomingDocId ? corrected : r
+                        )
+                      );
+                      setHasPendingDocumentEdits(false);
+                      showBanner(
+                        `Księgowość (${activeOperator.name}) zapisała i zatwierdziła korektę dokumentu ${corrected.dokument.numer}.`
+                      );
+                    }
+                  : undefined
+              }
+              onReplayAudit={() => {
+                setSelectedLineNo(null);
+                setReplaySignal((s) => s + 1);
+              }}
+              onSaveTemplate={handleSaveTemplate}
+              onHighlightRegion={(highlight) => {
+                setMagnifierHighlight(highlight);
+                if (highlight) setActiveFiszka('magnifier');
+              }}
+              onAddCustomRuleToTemplate={handleAddCustomRuleToTemplate}
+              onRemoveCustomRuleFromTemplate={handleRemoveCustomRuleFromTemplate}
+              onApplyClassification={handleApplyClassification}
+              constructionSites={constructionSites}
+              onConfirmSiteMatch={handleConfirmSiteMatch}
+              onCreateSiteFromClue={handleCreateSiteFromClue}
+              onRejectSiteMatch={handleRejectSiteMatch}
+              onOpenSitesManager={() => {
+                if (activeWorkspace === 'os') setOpenOsAppRequest('APP_SITES');
+                else setActiveTab('sites');
+              }}
+              visualBookmarks={visualBookmarks}
+              onOpenFullLoupeModal={() => {
+                const docId =
+                  activeIncomingDocId ||
+                  (documentState?.documentNumber
+                    ? `live_${documentState.documentNumber}`
+                    : 'live_preview');
+                setOriginalPreviewRequest({
+                  documentId: docId,
+                  documentNumber:
+                    documentState?.documentNumber || uploadedFileName || 'Bieżący skan',
+                  supplierName: documentState?.seller?.name,
+                  supplierNip: documentState?.seller?.nip,
+                  templateId: matchedExistingTemplate?.id || generatedTemplate?.id,
+                  fallbackDataUrl: uploadedFileData?.base64 ?? uploadedPreviewUrl ?? null,
+                  fallbackMimeType: uploadedFileData?.mimeType ?? uploadedMimeType ?? undefined,
+                  initialLoupeOpen: true,
+                });
+              }}
+            />
+          ) : (
+            <div className="space-y-4">
+              <section
+                aria-label="Oczekiwanie na dokument"
+                className="bg-white border border-slate-200 rounded-lg p-8 text-center space-y-4"
+              >
+                <FileSearch className="w-9 h-9 text-slate-400 mx-auto" />
+                <div className="max-w-lg mx-auto space-y-1.5">
+                  <h2 className="text-sm font-semibold text-slate-900">
+                    Wgraj PDF, skan lub zrzut ekranu, aby otworzyć fiszki robocze
+                  </h2>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Po wgraniu dokumentu kartka pozostaje zawsze widoczna po lewej stronie, a kolorowe fiszki z boku otwierają we wspólnym panelu odpowiednią sekcję i automatycznie przybliżają właściwy fragment:
+                  </p>
+                </div>
+                <div className="max-w-xl mx-auto grid grid-cols-1 sm:grid-cols-2 gap-3 text-left text-xs pt-2">
+                  <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
+                    <div className="font-semibold text-blue-800">Pozycje (niebieska fiszka)</div>
+                    <div className="text-slate-600 mt-0.5">
+                      Edytowalna wirtualna tabela z przeliczaniem big.js na żywo i zoomem na tabelę lub wybrany wiersz.
+                    </div>
+                  </div>
+                  <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
+                    <div className="font-semibold text-emerald-800">Matematyka (zielona fiszka)</div>
+                    <div className="text-slate-600 mt-0.5">
+                      Schemat liczenia i dowód równań w big.js z automatycznym zbliżeniem na sumy finansowe.
+                    </div>
+                  </div>
+                  <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
+                    <div className="font-semibold text-amber-800">Kontrahenci (bursztynowa fiszka)</div>
+                    <div className="text-slate-600 mt-0.5">
+                      Dane sprzedawcy i nabywcy, wzorzec JSON oraz zoom na górną strefę dokumentu.
+                    </div>
+                  </div>
+                  <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
+                    <div className="font-semibold text-violet-800">Lupa AI (fioletowa fiszka)</div>
+                    <div className="text-slate-600 mt-0.5">
+                      Pytania o podpisy, pieczątki i program ERP z natychmiastowym przybliżeniem detalu na skanie.
+                    </div>
+                  </div>
+                </div>
+              </section>
+
+              {agentTrace.length > 0 && (
+                <AgentTracePanel
+                  trace={agentTrace}
+                  modelStrategy={modelStrategyUsed}
+                  totalDurationMs={totalDurationMs}
+                />
+              )}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+
+  const renderTemplatesModule = () => (
+    <TemplatesLibraryView
+      templates={templates}
+      audits={audits}
+      isSignedIn={Boolean(user)}
+      isSaving={isSavingTemplate}
+      onSaveTemplate={handleSaveTemplate}
+      onApproveTemplate={handleApproveTemplate}
+      onDeleteTemplate={handleDeleteTemplate}
+      onClearAllTemplates={handleClearAllTemplates}
+      onRestorePresets={handleRestorePresets}
+      onApplyTemplateToEditor={(tpl) => {
+        if (activeWorkspace === 'os') {
+          setOpenOsAppRequest('APP_UPLOAD');
+        } else {
+          setActiveWorkspace('upload');
+          setActiveTab('analyzer');
+        }
+        showBanner(
+          `Wzorzec ${tpl.contractorName} (NIP: ${tpl.contractorNip}) gotowy — wgraj teraz dokument tego kontrahenta.`
+        );
+      }}
+    />
+  );
+
+  const renderSitesModule = () => (
+    <ConstructionSitesView
+      sites={constructionSites}
+      onAddSite={handleAddConstructionSite}
+      onUpdateSite={handleUpdateConstructionSite}
+      onAddAlias={handleAddAliasToSite}
+      onRemoveAlias={handleRemoveAliasFromSite}
+      onDeleteSite={handleDeleteConstructionSite}
+    />
+  );
+
+  const renderEmployeesModule = () => (
+    <EmployeesSignaturesView
+      employees={employees}
+      pesamUsers={pesamUsers}
+      isAdmin={isAdmin}
+      onAddEmployee={handleAddEmployee}
+      onUpdateEmployee={handleUpdateEmployee}
+      onDeleteEmployee={handleDeleteEmployee}
+      onAddSignatureToEmployee={handleAddSignatureToEmployee}
+      onDeleteSignatureFromEmployee={handleDeleteSignatureFromEmployee}
+    />
+  );
+
+  const renderMathSkillsModule = () => <MathAndSkillsView />;
+
+  const renderDatabaseModule = () => (
+    <DocumentsDatabaseWorkspace
+      activeSubTab={activeDatabaseTab}
+      onSelectSubTab={setActiveDatabaseTab}
+      records={incomingDocuments}
+      constructionSites={constructionSites}
+      onDeleteRecord={(docId) => {
+        setIncomingDocuments((prev) => prev.filter((r) => r.meta.documentId !== docId));
+        void deleteDocumentOriginalFile(docId);
+        void (async () => {
+          const token = await getFintableAuthToken();
+          if (!token) return;
+          await fetch('/api/fintable/os/sync-documents', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ action: 'DELETE_DOCUMENT', documentId: docId }),
+          }).catch(() => {});
+          window.dispatchEvent(new Event('pesam-acceptances-updated'));
+        })();
+      }}
+      onClearAllRecords={() => {
+        const idsToDelete = incomingDocuments.map((r) => r.meta.documentId);
+        setIncomingDocuments([]);
+        void clearAllDocumentOriginalFiles();
+        showBanner('Usuwanie dokumentów z bazy Firestore...');
+        void (async () => {
+          const token = await getFintableAuthToken();
+          if (!token) return;
+          await fetch('/api/fintable/os/sync-documents', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ action: 'DELETE_DOCUMENTS_BULK', documentIds: idsToDelete }),
+          }).catch(() => {});
+          window.dispatchEvent(new Event('pesam-acceptances-updated'));
+          showBanner(`Usunięto trwale ${idsToDelete.length} dokumentów z bazy Firestore.`);
+        })();
+      }}
+      onRequestUpload={() => {
+        if (activeWorkspace === 'os') {
+          setOpenOsAppRequest('APP_UPLOAD');
+        } else {
+          setActiveWorkspace('upload');
+          setActiveTab('analyzer');
+        }
+        globalUploadRef.current?.click();
+      }}
+      onUpdateApproval={handleUpdateDocumentApproval}
+      onReassignLineCategory={handleReassignLineCategory}
+      onClassifyUncategorized={handleClassifyUncategorized}
+      isClassifyingUncategorized={isClassifyingUncategorized}
+      onOpenOriginal={(req) =>
+        setOriginalPreviewRequest({
+          ...req,
+          fallbackDataUrl:
+            req.documentId === activeIncomingDocId ? uploadedFileData?.base64 ?? null : null,
+          fallbackMimeType:
+            req.documentId === activeIncomingDocId ? uploadedFileData?.mimeType : undefined,
+        })
+      }
+      onOpenInWorkspace={(docId, lineNo) => {
+        void handleOpenDocumentInWorkspace(docId, lineNo);
+      }}
+      onAnalyzeInFintable={(rec) => {
+        const storagePath =
+          typeof rec.polaDodatkowe?.storagePath === 'string'
+            ? rec.polaDodatkowe.storagePath
+            : '';
+        if (!storagePath) {
+          showBanner('Ten rekord nie ma zapisanego zdjęcia w Firebase Storage.');
+          return;
+        }
+        void (async () => {
+          try {
+            showBanner(`Ładowanie skanu ${rec.dokument.numer} do Analizatora FinTable...`);
+            const token = await getFintableAuthToken();
+            const res = await fetch(
+              `/api/shared/document-preview?path=${encodeURIComponent(storagePath)}`,
+              token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+            );
+            if (!res.ok) {
+              throw new Error('Nie udało się pobrać zdjęcia ze Storage.');
+            }
+            const blob = await res.blob();
+            const mimeType = blob.type || rec.meta.originalMimeType || 'image/jpeg';
+            const dataUrl = await new Promise<string>((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(String(reader.result || ''));
+              reader.onerror = () => reject(new Error('Błąd odczytu pliku obrazu.'));
+              reader.readAsDataURL(blob);
+            });
+            const fileName = rec.meta.originalFileName || `${rec.dokument.numer}.jpg`;
+            reanalyzeCarryoverRef.current = {
+              replaceDocId: rec.meta.documentId,
+              obiegPodpisow: rec.obiegPodpisow,
+              polaDodatkowe: rec.polaDodatkowe,
+            };
+            setUploadedFileName(fileName);
+            setUploadedMimeType(mimeType);
+            setUploadedPreviewUrl(dataUrl);
+            setUploadedFileData({ base64: dataUrl, mimeType });
+            if (activeWorkspace === 'os') {
+              setOpenOsAppRequest('APP_UPLOAD');
+            } else {
+              setActiveWorkspace('upload');
+              setActiveTab('analyzer');
+            }
+            void runAgentOnFile({ base64: dataUrl, mimeType }, fileName);
+          } catch (err) {
+            showBanner(
+              err instanceof Error
+                ? err.message
+                : 'Nie udało się uruchomić analizy w FinTable.'
+            );
+          }
+        })();
+      }}
+    />
+  );
+
   return (
     <div
       className={
@@ -2914,8 +3488,12 @@ function FinTableWorkspace() {
             <button
               type="button"
               onClick={() => {
-                setActiveWorkspace('upload');
-                setActiveTab('analyzer');
+                if (activeWorkspace === 'os') {
+                  setOpenOsAppRequest('APP_UPLOAD');
+                } else {
+                  setActiveWorkspace('upload');
+                  setActiveTab('analyzer');
+                }
                 globalUploadRef.current?.click();
               }}
               className="inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
@@ -3254,405 +3832,20 @@ function FinTableWorkspace() {
         )}
 
         {/* Active Workspace: Wgraj dokument — Analizator */}
-        {activeWorkspace === 'upload' && activeTab === 'analyzer' && (
-          <div
-            className={
-              isPanelExpanded
-                ? 'grid grid-cols-1 gap-4 items-start'
-                : 'grid grid-cols-1 xl:grid-cols-[minmax(400px,41%)_minmax(0,1fr)] gap-3 items-start'
-            }
-          >
-            {/* Left column: Always-visible Paper Sheet ("Kartka dokumentu") */}
-            <div className={isPanelExpanded ? 'w-full' : 'xl:sticky xl:top-3 space-y-4'}>
-              <DocumentViewer
-                uploadedFileName={uploadedFileName}
-                uploadedMimeType={uploadedMimeType}
-                uploadedPreviewUrl={uploadedPreviewUrl}
-                document={documentState}
-                mathReport={mathReport}
-                isAnalyzing={isAnalyzing}
-                selectedLineNo={selectedLineNo}
-                replaySignal={replaySignal}
-                magnifierHighlight={magnifierHighlight}
-                focusRegion={focusRegion}
-                onSelectLine={(lineNo) => {
-                  setMagnifierHighlight(null);
-                  setSelectedLineNo(lineNo);
-                  if (lineNo !== null && activeFiszka !== 'items' && activeFiszka !== 'math') {
-                    setActiveFiszka('items');
-                  }
-                }}
-                onUploadFile={(file) => {
-                  setMagnifierHighlight(null);
-                  handleUploadFile(file);
-                }}
-                onClearFile={handleClearFile}
-                onReanalyze={() => {
-                  setMagnifierHighlight(null);
-                  if (uploadedFileData) runAgentOnFile(uploadedFileData);
-                }}
-                onOpenModalLoupe={() => {
-                  if (!uploadedFileData && !uploadedPreviewUrl) return;
-                  const docId =
-                    activeIncomingDocId ||
-                    (documentState?.documentNumber
-                      ? `live_${documentState.documentNumber}`
-                      : 'live_preview');
-                  setOriginalPreviewRequest({
-                    documentId: docId,
-                    documentNumber:
-                      documentState?.documentNumber || uploadedFileName || 'Bieżący skan',
-                    supplierName: documentState?.seller?.name,
-                    supplierNip: documentState?.seller?.nip,
-                    templateId: matchedExistingTemplate?.id || generatedTemplate?.id,
-                    fallbackDataUrl: uploadedFileData?.base64 ?? uploadedPreviewUrl ?? null,
-                    fallbackMimeType: uploadedFileData?.mimeType ?? uploadedMimeType ?? undefined,
-                    initialLoupeOpen: true,
-                  });
-                }}
-              />
-            </div>
+        {activeWorkspace === 'upload' && activeTab === 'analyzer' && renderUploadModule()}
 
-            {/* Right column: Live Pipeline Flowchart during processing OR Colored Fiszki Sticky Tabs */}
-            <div className={isPanelExpanded ? 'w-full' : 'min-w-0 w-full'}>
-              {isAnalyzing ? (
-                <LivePipelineFlowchart
-                  pipeline={pipelineState ?? createInitialPipelineState(uploadedFileName)}
-                  isLive
-                />
-              ) : documentState && mathReport && generatedTemplate ? (
-                <FiszkaWorkspace
-                  activeFiszka={activeFiszka}
-                  onSelectFiszka={handleSelectFiszka}
-                  isExpanded={isPanelExpanded}
-                  onToggleExpand={() => setIsPanelExpanded((v) => !v)}
-                  document={documentState}
-                  mathReport={mathReport}
-                  template={generatedTemplate}
-                  savedTemplates={templates}
-                  matchedExistingId={matchedExistingTemplate?.id ?? null}
-                  filePayload={uploadedFileData}
-                  selectedLineNo={selectedLineNo}
-                  agentTrace={agentTrace}
-                  pipelineState={pipelineState}
-                  modelStrategyUsed={modelStrategyUsed}
-                  totalDurationMs={totalDurationMs}
-                  isSavingTemplate={isSavingTemplate}
-                  isSignedIn={Boolean(user)}
-                  onSelectLine={setSelectedLineNo}
-                  onUpdateDocument={(updated) => {
-                    setDocumentState(updated);
-                    if (activeIncomingDocId) setHasPendingDocumentEdits(true);
-                  }}
-                  canEditAmounts={activePermissions.canEditAmounts}
-                  canApproveCorrections={activePermissions.canApproveCorrections}
-                  canSendToAccountingReview={activePermissions.canSendToAccountingReview}
-                  activeOperator={activeOperator}
-                  activeRecord={
-                    activeIncomingDocId
-                      ? incomingDocuments.find((r) => r.meta.documentId === activeIncomingDocId) ??
-                        null
-                      : null
-                  }
-                  hasPendingEdits={hasPendingDocumentEdits}
-                  onSendToAccountingReview={
-                    activeIncomingDocId
-                      ? (reason) => handleSendDocumentToAccounting(activeIncomingDocId, reason)
-                      : undefined
-                  }
-                  onSaveAndApproveCorrection={
-                    activeIncomingDocId && documentState && mathReport && generatedTemplate
-                      ? (note) => {
-                          if (!activePermissions.canApproveCorrections) return;
-                          const targetRec = incomingDocuments.find(
-                            (r) => r.meta.documentId === activeIncomingDocId
-                          );
-                          if (!targetRec) return;
-                          const assignedSite = documentState.siteMatch?.matchedSiteId
-                            ? constructionSites.find(
-                                (s) => s.id === documentState.siteMatch?.matchedSiteId
-                              ) ?? null
-                            : null;
-                          const corrected = applyCorrectionToIncomingRecord({
-                            record: targetRec,
-                            updatedDocument: documentState,
-                            mathReport,
-                            template: generatedTemplate,
-                            actor: activeOperator,
-                            note,
-                            assignedSite,
-                          });
-                          setIncomingDocuments((prev) =>
-                            prev.map((r) =>
-                              r.meta.documentId === activeIncomingDocId ? corrected : r
-                            )
-                          );
-                          setHasPendingDocumentEdits(false);
-                          showBanner(
-                            `Księgowość (${activeOperator.name}) zapisała i zatwierdziła korektę dokumentu ${corrected.dokument.numer}.`
-                          );
-                        }
-                      : undefined
-                  }
-                  onReplayAudit={() => {
-                    setSelectedLineNo(null);
-                    setReplaySignal((s) => s + 1);
-                  }}
-                  onSaveTemplate={handleSaveTemplate}
-                  onHighlightRegion={(highlight) => {
-                    setMagnifierHighlight(highlight);
-                    if (highlight) setActiveFiszka('magnifier');
-                  }}
-                  onAddCustomRuleToTemplate={handleAddCustomRuleToTemplate}
-                  onRemoveCustomRuleFromTemplate={handleRemoveCustomRuleFromTemplate}
-                  onApplyClassification={handleApplyClassification}
-                  constructionSites={constructionSites}
-                  onConfirmSiteMatch={handleConfirmSiteMatch}
-                  onCreateSiteFromClue={handleCreateSiteFromClue}
-                  onRejectSiteMatch={handleRejectSiteMatch}
-                  onOpenSitesManager={() => setActiveTab('sites')}
-                  visualBookmarks={visualBookmarks}
-                  onOpenFullLoupeModal={() => {
-                    const docId =
-                      activeIncomingDocId ||
-                      (documentState?.documentNumber
-                        ? `live_${documentState.documentNumber}`
-                        : 'live_preview');
-                    setOriginalPreviewRequest({
-                      documentId: docId,
-                      documentNumber:
-                        documentState?.documentNumber || uploadedFileName || 'Bieżący skan',
-                      supplierName: documentState?.seller?.name,
-                      supplierNip: documentState?.seller?.nip,
-                      templateId: matchedExistingTemplate?.id || generatedTemplate?.id,
-                      fallbackDataUrl: uploadedFileData?.base64 ?? uploadedPreviewUrl ?? null,
-                      fallbackMimeType: uploadedFileData?.mimeType ?? uploadedMimeType ?? undefined,
-                      initialLoupeOpen: true,
-                    });
-                  }}
-                />
-              ) : (
-                <div className="space-y-4">
-                  <section
-                    aria-label="Oczekiwanie na dokument"
-                    className="bg-white border border-slate-200 rounded-lg p-8 text-center space-y-4"
-                  >
-                    <FileSearch className="w-9 h-9 text-slate-400 mx-auto" />
-                    <div className="max-w-lg mx-auto space-y-1.5">
-                      <h2 className="text-sm font-semibold text-slate-900">
-                        Wgraj PDF, skan lub zrzut ekranu, aby otworzyć fiszki robocze
-                      </h2>
-                      <p className="text-xs text-slate-600 leading-relaxed">
-                        Po wgraniu dokumentu kartka pozostaje zawsze widoczna po lewej stronie, a kolorowe fiszki z boku otwierają we wspólnym panelu odpowiednią sekcję i automatycznie przybliżają właściwy fragment:
-                      </p>
-                    </div>
-                    <div className="max-w-xl mx-auto grid grid-cols-1 sm:grid-cols-2 gap-3 text-left text-xs pt-2">
-                      <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
-                        <div className="font-semibold text-blue-800">Pozycje (niebieska fiszka)</div>
-                        <div className="text-slate-600 mt-0.5">
-                          Edytowalna wirtualna tabela z przeliczaniem big.js na żywo i zoomem na tabelę lub wybrany wiersz.
-                        </div>
-                      </div>
-                      <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
-                        <div className="font-semibold text-emerald-800">Matematyka (zielona fiszka)</div>
-                        <div className="text-slate-600 mt-0.5">
-                          Schemat liczenia i dowód równań w big.js z automatycznym zbliżeniem na sumy finansowe.
-                        </div>
-                      </div>
-                      <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
-                        <div className="font-semibold text-amber-800">Kontrahenci (bursztynowa fiszka)</div>
-                        <div className="text-slate-600 mt-0.5">
-                          Dane sprzedawcy i nabywcy, wzorzec JSON oraz zoom na górną strefę dokumentu.
-                        </div>
-                      </div>
-                      <div className="border border-slate-200 rounded-md p-3 bg-slate-50">
-                        <div className="font-semibold text-violet-800">Lupa AI (fioletowa fiszka)</div>
-                        <div className="text-slate-600 mt-0.5">
-                          Pytania o podpisy, pieczątki i program ERP z natychmiastowym przybliżeniem detalu na skanie.
-                        </div>
-                      </div>
-                    </div>
-                  </section>
+        {activeWorkspace === 'upload' && activeTab === 'templates' && renderTemplatesModule()}
 
-                  {agentTrace.length > 0 && (
-                    <AgentTracePanel
-                      trace={agentTrace}
-                      modelStrategy={modelStrategyUsed}
-                      totalDurationMs={totalDurationMs}
-                    />
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-        )}
+        {activeWorkspace === 'upload' && activeTab === 'sites' && renderSitesModule()}
 
-        {activeWorkspace === 'upload' && activeTab === 'templates' && (
-          <TemplatesLibraryView
-            templates={templates}
-            audits={audits}
-            isSignedIn={Boolean(user)}
-            isSaving={isSavingTemplate}
-            onSaveTemplate={handleSaveTemplate}
-            onApproveTemplate={handleApproveTemplate}
-            onDeleteTemplate={handleDeleteTemplate}
-            onClearAllTemplates={handleClearAllTemplates}
-            onRestorePresets={handleRestorePresets}
-            onApplyTemplateToEditor={(tpl) => {
-              setActiveWorkspace('upload');
-              setActiveTab('analyzer');
-              showBanner(
-                `Wzorzec ${tpl.contractorName} (NIP: ${tpl.contractorNip}) gotowy — wgraj teraz dokument tego kontrahenta.`
-              );
-            }}
-          />
-        )}
+        {activeWorkspace === 'upload' && activeTab === 'employees' && renderEmployeesModule()}
 
-        {activeWorkspace === 'upload' && activeTab === 'sites' && (
-          <ConstructionSitesView
-            sites={constructionSites}
-            onAddSite={handleAddConstructionSite}
-            onUpdateSite={handleUpdateConstructionSite}
-            onAddAlias={handleAddAliasToSite}
-            onRemoveAlias={handleRemoveAliasFromSite}
-            onDeleteSite={handleDeleteConstructionSite}
-          />
-        )}
-
-        {activeWorkspace === 'upload' && activeTab === 'employees' && (
-          <EmployeesSignaturesView
-            employees={employees}
-            pesamUsers={pesamUsers}
-            isAdmin={isAdmin}
-            onAddEmployee={handleAddEmployee}
-            onUpdateEmployee={handleUpdateEmployee}
-            onDeleteEmployee={handleDeleteEmployee}
-            onAddSignatureToEmployee={handleAddSignatureToEmployee}
-            onDeleteSignatureFromEmployee={handleDeleteSignatureFromEmployee}
-          />
-        )}
-
-        {activeWorkspace === 'upload' && activeTab === 'math-skills' && <MathAndSkillsView />}
+        {activeWorkspace === 'upload' && activeTab === 'math-skills' && renderMathSkillsModule()}
 
         {/* Active Workspace: Baza dokumentów (4 business tabs including Spływające Dokumenty) */}
-        {activeWorkspace === 'database' && (
-          <DocumentsDatabaseWorkspace
-            activeSubTab={activeDatabaseTab}
-            onSelectSubTab={setActiveDatabaseTab}
-            records={incomingDocuments}
-            constructionSites={constructionSites}
-            onDeleteRecord={(docId) => {
-              setIncomingDocuments((prev) => prev.filter((r) => r.meta.documentId !== docId));
-              void deleteDocumentOriginalFile(docId);
-              void (async () => {
-                const token = await getFintableAuthToken();
-                if (!token) return;
-                await fetch('/api/fintable/os/sync-documents', {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${token}`,
-                  },
-                  body: JSON.stringify({ action: 'DELETE_DOCUMENT', documentId: docId }),
-                }).catch(() => {});
-                window.dispatchEvent(new Event('pesam-acceptances-updated'));
-              })();
-            }}
-            onClearAllRecords={() => {
-              const idsToDelete = incomingDocuments.map((r) => r.meta.documentId);
-              setIncomingDocuments([]);
-              void clearAllDocumentOriginalFiles();
-              showBanner('Usuwanie dokumentów z bazy Firestore...');
-              void (async () => {
-                const token = await getFintableAuthToken();
-                if (!token) return;
-                await fetch('/api/fintable/os/sync-documents', {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    Authorization: `Bearer ${token}`,
-                  },
-                  body: JSON.stringify({ action: 'DELETE_DOCUMENTS_BULK', documentIds: idsToDelete }),
-                }).catch(() => {});
-                window.dispatchEvent(new Event('pesam-acceptances-updated'));
-                showBanner(`Usunięto trwale ${idsToDelete.length} dokumentów z bazy Firestore.`);
-              })();
-            }}
-            onRequestUpload={() => {
-              setActiveWorkspace('upload');
-              setActiveTab('analyzer');
-              globalUploadRef.current?.click();
-            }}
-            onUpdateApproval={handleUpdateDocumentApproval}
-            onReassignLineCategory={handleReassignLineCategory}
-            onClassifyUncategorized={handleClassifyUncategorized}
-            isClassifyingUncategorized={isClassifyingUncategorized}
-            onOpenOriginal={(req) =>
-              setOriginalPreviewRequest({
-                ...req,
-                fallbackDataUrl:
-                  req.documentId === activeIncomingDocId ? uploadedFileData?.base64 ?? null : null,
-                fallbackMimeType:
-                  req.documentId === activeIncomingDocId ? uploadedFileData?.mimeType : undefined,
-              })
-            }
-            onOpenInWorkspace={(docId, lineNo) => {
-              void handleOpenDocumentInWorkspace(docId, lineNo);
-            }}
-            onAnalyzeInFintable={(rec) => {
-              const storagePath =
-                typeof rec.polaDodatkowe?.storagePath === 'string'
-                  ? rec.polaDodatkowe.storagePath
-                  : '';
-              if (!storagePath) {
-                showBanner('Ten rekord nie ma zapisanego zdjęcia w Firebase Storage.');
-                return;
-              }
-              void (async () => {
-                try {
-                  showBanner(`Ładowanie skanu ${rec.dokument.numer} do Analizatora FinTable...`);
-                  const token = await getFintableAuthToken();
-                  const res = await fetch(
-                    `/api/shared/document-preview?path=${encodeURIComponent(storagePath)}`,
-                    token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
-                  );
-                  if (!res.ok) {
-                    throw new Error('Nie udało się pobrać zdjęcia ze Storage.');
-                  }
-                  const blob = await res.blob();
-                  const mimeType = blob.type || rec.meta.originalMimeType || 'image/jpeg';
-                  const dataUrl = await new Promise<string>((resolve, reject) => {
-                    const reader = new FileReader();
-                    reader.onload = () => resolve(String(reader.result || ''));
-                    reader.onerror = () => reject(new Error('Błąd odczytu pliku obrazu.'));
-                    reader.readAsDataURL(blob);
-                  });
-                  const fileName = rec.meta.originalFileName || `${rec.dokument.numer}.jpg`;
-                  reanalyzeCarryoverRef.current = {
-                    replaceDocId: rec.meta.documentId,
-                    obiegPodpisow: rec.obiegPodpisow,
-                    polaDodatkowe: rec.polaDodatkowe,
-                  };
-                  setUploadedFileName(fileName);
-                  setUploadedMimeType(mimeType);
-                  setUploadedPreviewUrl(dataUrl);
-                  setUploadedFileData({ base64: dataUrl, mimeType });
-                  setActiveWorkspace('upload');
-                  setActiveTab('analyzer');
-                  void runAgentOnFile({ base64: dataUrl, mimeType }, fileName);
-                } catch (err) {
-                  showBanner(
-                    err instanceof Error
-                      ? err.message
-                      : 'Nie udało się uruchomić analizy w FinTable.'
-                  );
-                }
-              })();
-            }}
-          />
-        )}
+        {activeWorkspace === 'database' && renderDatabaseModule()}
 
-        {/* Active Workspace: QDŁATY OS — Scan-Style Split Cockpit, Drag/Resize Windows & AI Router */}
+        {/* Active Workspace: QDŁATY OS — Unified Puzzle/Icon Desktop, Embedded Apps & AI Router */}
         {activeWorkspace === 'os' && (
           <QdlatyOsWorkspace
             records={incomingDocuments}
@@ -3721,18 +3914,33 @@ function FinTableWorkspace() {
             onApproveSignatureDecision={handleApproveSignatureDecision}
             onRejectSignatureDecision={handleRejectSignatureDecision}
             onTriggerUpload={() => {
-              setActiveWorkspace('upload');
-              setActiveTab('analyzer');
+              setOpenOsAppRequest('APP_UPLOAD');
               setTimeout(() => globalUploadRef.current?.click(), 50);
             }}
             onQuickAddEmployee={handleAddEmployee}
-            onNavigateDatabase={() => setActiveWorkspace('database')}
+            onNavigateDatabase={() => setOpenOsAppRequest('APP_DATABASE')}
             settlementSchemas={settlementSchemas}
             getAuthToken={getFintableAuthToken}
             onSaveSettlementSchema={handleSaveSettlementSchema}
             onApproveSettlement={handleApproveSettlement}
             onSyncFromFirestore={handleSyncFromFirestore}
             isSyncingFirestore={isSyncingFirestoreDocs}
+            renderUploadApp={renderUploadModule}
+            renderDatabaseApp={renderDatabaseModule}
+            renderTemplatesApp={renderTemplatesModule}
+            renderSitesApp={renderSitesModule}
+            renderEmployeesApp={renderEmployeesModule}
+            renderMathSkillsApp={renderMathSkillsModule}
+            onOpenAndroidApk={() => setShowAndroidApkModal(true)}
+            templatesCount={templates.length}
+            sitesCount={constructionSites.length}
+            employeesCount={employees.length}
+            openAppRequest={openOsAppRequest}
+            onClearOpenAppRequest={() => setOpenOsAppRequest(null)}
+            onShareWorkspaceFunction={handleShareWorkspaceFunction}
+            onUpdateTargetUserWidgets={handleUpdateTargetUserWidgets}
+            resetPersonalOnSave={resetPersonalOnSave}
+            onChangeResetPersonalOnSave={setResetPersonalOnSave}
           />
         )}
       </main>

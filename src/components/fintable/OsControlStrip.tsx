@@ -85,6 +85,9 @@ export function OsControlStrip({
   const isEditingOtherUser = isAdmin && editingTargetUid !== loggedInOperator.id;
   const canEditDesktopLayout = isAdmin || !locked;
   const showSettlementsTab = isAdmin || visibleTabs.settlements;
+  const selectedPesamUser = pesamUsers.find((u) => u.uid === editingTargetUid);
+  const selectedRoleDisplay =
+    selectedPesamUser?.roleName || roleLabels[activeOperator.role];
 
   return (
     <div className="shrink-0 bg-white border-b border-slate-200">
@@ -92,7 +95,8 @@ export function OsControlStrip({
         <div className="bg-amber-50 border-b border-amber-200 px-4 py-1.5 flex flex-wrap items-center justify-between gap-2 text-xs text-amber-950">
           <span>
             Tryb administratora — ustawiasz <strong>pulpit startowy</strong> dla:{' '}
-            <strong>{activeOperator.name}</strong> ({roleLabels[activeOperator.role]})
+            <strong>{selectedPesamUser?.displayName || activeOperator.name}</strong> (
+            {selectedRoleDisplay})
           </span>
           <button
             type="button"
@@ -252,7 +256,7 @@ export function OsControlStrip({
                   }`}
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Dodaj okno
+                  Dodaj kafelek / okno
                 </button>
               )}
 
@@ -325,6 +329,18 @@ export function OsControlStrip({
                 </button>
               )}
             </>
+          )}
+
+          {stageView === 'permissions' && isAdmin && onSaveStarterDesktop && (
+            <button
+              type="button"
+              disabled={isSavingStarter}
+              onClick={() => void onSaveStarterDesktop()}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 disabled:opacity-60 text-white text-xs font-semibold whitespace-nowrap"
+            >
+              <Save className="w-3.5 h-3.5" />
+              {isSavingStarter ? 'Zapisywanie…' : 'Zapisz dla użytkownika'}
+            </button>
           )}
 
           <button

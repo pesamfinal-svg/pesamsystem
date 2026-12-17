@@ -75,11 +75,15 @@ import type {
   OsRouterBuildResponse,
   OsUiBlockSpec,
   OsUiBlockType,
+  RelativeDateRange,
   SignaturePolicyConfig,
   VisualCommandBookmark,
   WorkspaceFunction,
   WorkspaceFunctionKind,
+  WorkspaceFunctionParamDef,
   WorkspaceFunctionSpec,
+  WorkspaceGroupBy,
+  WorkspaceParamKey,
   WorkspaceSystemActionType,
   PipelineProgressEvent,
   ProductCategoryMemoryEntry,
@@ -4485,6 +4489,9 @@ Zwróć ściśle poprawny obiekt JSON zgodny ze schematem:
                       'CHART_BAR',
                       'CHART_PIE',
                       'CHART_LINE',
+                      'CHART_STACKED_BAR',
+                      'PIVOT_MATRIX',
+                      'AUDIT_CARDS',
                       'DECISION_QUEUE',
                       'CUTOUT_GALLERY',
                     ],
@@ -4518,6 +4525,9 @@ Zwróć ściśle poprawny obiekt JSON zgodny ze schematem:
                 'CHART_BAR',
                 'CHART_PIE',
                 'CHART_LINE',
+                'CHART_STACKED_BAR',
+                'PIVOT_MATRIX',
+                'AUDIT_CARDS',
                 'DECISION_QUEUE',
                 'CUTOUT_GALLERY',
               ],
@@ -4546,6 +4556,81 @@ Zwróć ściśle poprawny obiekt JSON zgodny ze schematem:
             siteQuery: { type: Type.STRING },
             supplierQuery: { type: Type.STRING },
             categoryPrefix: { type: Type.STRING },
+            dateFrom: { type: Type.STRING },
+            dateTo: { type: Type.STRING },
+            relativeDateRange: {
+              type: Type.STRING,
+              enum: ['TODAY', 'LAST_7_DAYS', 'LAST_30_DAYS', 'THIS_MONTH', 'LAST_MONTH', 'THIS_YEAR'],
+            },
+            settlementStatus: {
+              type: Type.STRING,
+              enum: ['ALL', 'OTWARTA', 'CZESCIOWO_ROZLICZONA', 'ROZLICZONA'],
+            },
+            groupBy: {
+              type: Type.STRING,
+              enum: [
+                'NONE',
+                'SITE',
+                'SUPPLIER',
+                'CATEGORY',
+                'MONTH',
+                'WEEK',
+                'DAY',
+                'DOC_TYPE',
+                'SETTLEMENT_STATUS',
+                'SIGNATURE_STATUS',
+              ],
+            },
+            sortBy: {
+              type: Type.STRING,
+              enum: ['date', 'gross', 'net', 'count', 'label'],
+            },
+            sortDir: {
+              type: Type.STRING,
+              enum: ['asc', 'desc'],
+            },
+            runtimeParams: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  key: {
+                    type: Type.STRING,
+                    enum: [
+                      'siteQuery',
+                      'supplierQuery',
+                      'docTypes',
+                      'relativeDateRange',
+                      'dateFrom',
+                      'dateTo',
+                      'minGross',
+                      'maxGross',
+                      'keywords',
+                      'approvalStatus',
+                      'physicalSignatureStatus',
+                      'settlementStatus',
+                    ],
+                  },
+                  label: { type: Type.STRING },
+                  control: {
+                    type: Type.STRING,
+                    enum: [
+                      'SITE_SELECT',
+                      'SUPPLIER_SELECT',
+                      'DOC_TYPE_MULTI',
+                      'DATE_PRESET',
+                      'DATE_RANGE',
+                      'NUMBER_PLN',
+                      'TEXT',
+                      'STATUS_SELECT',
+                    ],
+                  },
+                },
+                required: ['key', 'label', 'control'],
+              },
+            },
+            tableColumns: { type: Type.ARRAY, items: { type: Type.STRING } },
+            visionInspectionPrompt: { type: Type.STRING },
             signerQuery: { type: Type.STRING },
             minSignatureScore: { type: Type.NUMBER },
             maxSignatureScore: { type: Type.NUMBER },
@@ -4650,6 +4735,9 @@ Zwróć ściśle poprawny obiekt JSON zgodny ze schematem:
       'CHART_BAR',
       'CHART_PIE',
       'CHART_LINE',
+      'CHART_STACKED_BAR',
+      'PIVOT_MATRIX',
+      'AUDIT_CARDS',
       'DECISION_QUEUE',
       'CUTOUT_GALLERY',
     ]);
@@ -4752,6 +4840,9 @@ Zwróć ściśle poprawny obiekt JSON zgodny ze schematem:
       'CHART_BAR',
       'CHART_PIE',
       'CHART_LINE',
+      'CHART_STACKED_BAR',
+      'PIVOT_MATRIX',
+      'AUDIT_CARDS',
       'DECISION_QUEUE',
       'CUTOUT_GALLERY',
     ]);
@@ -4761,12 +4852,103 @@ Zwróć ściśle poprawny obiekt JSON zgodny ze schematem:
         ? (p.preferredView as WorkspaceFunctionSpec['preferredView'])
         : undefined);
 
+    const validRuntimeParamKeys = new Set<string>([
+      'siteQuery',
+      'supplierQuery',
+      'docTypes',
+      'relativeDateRange',
+      'dateFrom',
+      'dateTo',
+      'minGross',
+      'maxGross',
+      'keywords',
+      'approvalStatus',
+      'physicalSignatureStatus',
+      'settlementStatus',
+    ]);
+    const validControls = new Set<string>([
+      'SITE_SELECT',
+      'SUPPLIER_SELECT',
+      'DOC_TYPE_MULTI',
+      'DATE_PRESET',
+      'DATE_RANGE',
+      'NUMBER_PLN',
+      'TEXT',
+      'STATUS_SELECT',
+    ]);
+    const runtimeParams: WorkspaceFunctionParamDef[] | undefined = Array.isArray(p.runtimeParams)
+      ? p.runtimeParams
+          .map((rawParam): WorkspaceFunctionParamDef | null => {
+            const pr = rawParam as Record<string, unknown>;
+            const key = String(pr.key || '');
+            const control = String(pr.control || '');
+            if (!validRuntimeParamKeys.has(key) || !validControls.has(control)) return null;
+            return {
+              key: key as WorkspaceParamKey,
+              label: String(pr.label || key).slice(0, 40),
+              control: control as WorkspaceFunctionParamDef['control'],
+            };
+          })
+          .filter((x): x is WorkspaceFunctionParamDef => x !== null)
+      : undefined;
+
+    const validRelDates = new Set<string>([
+      'TODAY',
+      'LAST_7_DAYS',
+      'LAST_30_DAYS',
+      'THIS_MONTH',
+      'LAST_MONTH',
+      'THIS_YEAR',
+    ]);
+    const validGroupBys = new Set<string>([
+      'NONE',
+      'SITE',
+      'SUPPLIER',
+      'CATEGORY',
+      'MONTH',
+      'WEEK',
+      'DAY',
+      'DOC_TYPE',
+      'SETTLEMENT_STATUS',
+      'SIGNATURE_STATUS',
+    ]);
+
     const spec: WorkspaceFunctionSpec = {
       kind,
       ...(keywords && keywords.length > 0 ? { keywords } : {}),
       ...(docTypes && docTypes.length > 0 ? { docTypes } : {}),
       ...(typeof p.siteQuery === 'string' && p.siteQuery.trim()
         ? { siteQuery: p.siteQuery.trim().slice(0, 80) }
+        : {}),
+      ...(typeof p.dateFrom === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(p.dateFrom.trim())
+        ? { dateFrom: p.dateFrom.trim() }
+        : {}),
+      ...(typeof p.dateTo === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(p.dateTo.trim())
+        ? { dateTo: p.dateTo.trim() }
+        : {}),
+      ...(typeof p.relativeDateRange === 'string' && validRelDates.has(p.relativeDateRange)
+        ? { relativeDateRange: p.relativeDateRange as RelativeDateRange }
+        : {}),
+      ...(typeof p.settlementStatus === 'string' &&
+      ['ALL', 'OTWARTA', 'CZESCIOWO_ROZLICZONA', 'ROZLICZONA'].includes(p.settlementStatus)
+        ? { settlementStatus: p.settlementStatus as WorkspaceFunctionSpec['settlementStatus'] }
+        : {}),
+      ...(typeof p.groupBy === 'string' && validGroupBys.has(p.groupBy)
+        ? { groupBy: p.groupBy as WorkspaceGroupBy }
+        : {}),
+      ...(typeof p.sortBy === 'string' &&
+      ['date', 'gross', 'net', 'count', 'label'].includes(p.sortBy)
+        ? { sortBy: p.sortBy as WorkspaceFunctionSpec['sortBy'] }
+        : {}),
+      ...(typeof p.sortDir === 'string' && ['asc', 'desc'].includes(p.sortDir)
+        ? { sortDir: p.sortDir as WorkspaceFunctionSpec['sortDir'] }
+        : {}),
+      ...(runtimeParams && runtimeParams.length > 0 ? { runtimeParams } : {}),
+      ...(Array.isArray(p.tableColumns) && p.tableColumns.length > 0
+        ? { tableColumns: p.tableColumns.map((c) => String(c).trim()).filter(Boolean).slice(0, 8) }
+        : {}),
+      ...(typeof p.visionInspectionPrompt === 'string' && p.visionInspectionPrompt.trim()
+        ? { visionInspectionPrompt: p.visionInspectionPrompt.trim().slice(0, 240) }
         : {}),
       ...(typeof p.supplierQuery === 'string' && p.supplierQuery.trim()
         ? { supplierQuery: p.supplierQuery.trim().slice(0, 80) }

@@ -794,10 +794,83 @@ export type OsUiBlockType =
   | 'CHART_RANKING'
   | 'CHART_PIE'
   | 'CHART_LINE'
+  | 'CHART_STACKED_BAR'
+  | 'PIVOT_MATRIX'
   | 'DECISION_QUEUE'
   | 'CHOICE_PICKER'
   | 'CUTOUT_GALLERY'
+  | 'PARAM_BAR'
+  | 'AUDIT_CARDS'
+  | 'EXPORT_BAR'
   | 'ACTION_BAR';
+
+export type RelativeDateRange =
+  | 'TODAY'
+  | 'LAST_7_DAYS'
+  | 'LAST_30_DAYS'
+  | 'THIS_MONTH'
+  | 'LAST_MONTH'
+  | 'THIS_YEAR';
+
+export type WorkspaceGroupBy =
+  | 'NONE'
+  | 'SITE'
+  | 'SUPPLIER'
+  | 'CATEGORY'
+  | 'MONTH'
+  | 'WEEK'
+  | 'DAY'
+  | 'DOC_TYPE'
+  | 'SETTLEMENT_STATUS'
+  | 'SIGNATURE_STATUS';
+
+export type SafePredicateField =
+  | 'dokument.typ'
+  | 'dokument.numer'
+  | 'dokument.dataWystawienia'
+  | 'dostawca.nazwa'
+  | 'dostawca.nip'
+  | 'podsumowanie.razemNetto'
+  | 'podsumowanie.razemBrutto'
+  | 'obiegPodpisow.status'
+  | 'obiegKorekty.status'
+  | 'stanRozliczenia.status'
+  | 'audytMatematyczny.status'
+  | 'polaDodatkowe.przypisanaBudowa';
+
+export interface SafeFieldPredicate {
+  field: SafePredicateField;
+  op: 'EQ' | 'NEQ' | 'GT' | 'GTE' | 'LT' | 'LTE' | 'CONTAINS' | 'IS_EMPTY' | 'IS_NOT_EMPTY';
+  value?: string | number | boolean;
+}
+
+export type WorkspaceParamKey =
+  | 'siteQuery'
+  | 'supplierQuery'
+  | 'docTypes'
+  | 'relativeDateRange'
+  | 'dateFrom'
+  | 'dateTo'
+  | 'minGross'
+  | 'maxGross'
+  | 'keywords'
+  | 'approvalStatus'
+  | 'physicalSignatureStatus'
+  | 'settlementStatus';
+
+export interface WorkspaceFunctionParamDef {
+  key: WorkspaceParamKey;
+  label: string;
+  control:
+    | 'SITE_SELECT'
+    | 'SUPPLIER_SELECT'
+    | 'DOC_TYPE_MULTI'
+    | 'DATE_PRESET'
+    | 'DATE_RANGE'
+    | 'NUMBER_PLN'
+    | 'TEXT'
+    | 'STATUS_SELECT';
+}
 
 export interface OsUiBlockSpec {
   id: string;
@@ -819,6 +892,17 @@ export interface WorkspaceFunctionSpec {
   siteQuery?: string;
   supplierQuery?: string;
   categoryPrefix?: string;
+  dateFrom?: string;
+  dateTo?: string;
+  relativeDateRange?: RelativeDateRange;
+  settlementStatus?: 'ALL' | 'OTWARTA' | 'CZESCIOWO_ROZLICZONA' | 'ROZLICZONA';
+  customPredicates?: SafeFieldPredicate[];
+  groupBy?: WorkspaceGroupBy;
+  sortBy?: 'date' | 'gross' | 'net' | 'count' | 'label';
+  sortDir?: 'asc' | 'desc';
+  runtimeParams?: WorkspaceFunctionParamDef[];
+  tableColumns?: string[];
+  visionInspectionPrompt?: string;
   approvalStatus?: 'ALL' | 'UNSIGNED' | 'SIGNED' | 'QUESTIONED';
   physicalSignatureStatus?:
     | 'ALL'
@@ -842,6 +926,9 @@ export interface WorkspaceFunctionSpec {
     | 'CHART_BAR'
     | 'CHART_PIE'
     | 'CHART_LINE'
+    | 'CHART_STACKED_BAR'
+    | 'PIVOT_MATRIX'
+    | 'AUDIT_CARDS'
     | 'DECISION_QUEUE'
     | 'CUTOUT_GALLERY';
   /** Declarative atomic UI blocks composed from the QDŁATY OS Capability Manual */
@@ -869,11 +956,15 @@ export interface WorkspaceFunction {
   /** 'SHARED' or specific operatorId */
   scope: 'SHARED' | 'PERSONAL';
   ownerOperatorId?: string;
+  ownerOperatorName?: string;
+  sharedWithUids?: string[];
+  sharedWithRoles?: OperatorRole[];
   /** Operator IDs that pinned this function as a live widget on their personal cockpit */
   pinnedByOperatorIds: string[];
   /** Optional roles that see this widget by default before customizing */
   defaultForRoles?: OperatorRole[];
   createdAtIso: string;
+  updatedAtIso?: string;
   createdByModel?: string;
 }
 
@@ -947,6 +1038,21 @@ export interface FunctionSignatureHit {
   verification: PhysicalSignatureVerification;
 }
 
+export interface WorkspaceStackedSeriesPoint {
+  label: string;
+  signedGross: number;
+  unsignedGross: number;
+  settledGross: number;
+  openGross: number;
+  count: number;
+}
+
+export interface WorkspacePivotMatrix {
+  rowHeaders: string[];
+  colHeaders: string[];
+  cells: Record<string, Record<string, number>>;
+}
+
 export interface WorkspaceFunctionExecutionResult {
   fn: WorkspaceFunction;
   executedAtIso: string;
@@ -958,6 +1064,8 @@ export interface WorkspaceFunctionExecutionResult {
   documents?: IncomingDocumentRecord[];
   summaryRows?: FunctionSummaryRow[];
   signatureHits?: FunctionSignatureHit[];
+  stackedSeries?: WorkspaceStackedSeriesPoint[];
+  pivotMatrix?: WorkspacePivotMatrix;
   actionNotice?: string;
 }
 
@@ -1002,6 +1110,14 @@ export interface DocumentCorrectionWorkflow {
 }
 
 export type OsDesktopWidgetKind =
+  | 'APP_UPLOAD'
+  | 'APP_DATABASE'
+  | 'APP_SETTLEMENTS'
+  | 'APP_TEMPLATES'
+  | 'APP_SITES'
+  | 'APP_EMPLOYEES'
+  | 'APP_MATH_SKILLS'
+  | 'APP_ANDROID_APK'
   | 'INCOMING_FEED'
   | 'APPROVAL_CORRECTIONS'
   | 'SIGNATURE_APPROVALS'
@@ -1030,6 +1146,9 @@ export interface OsDesktopWidgetConfig {
   filterText?: string;
   docTypeFilter?: 'ALL' | DocumentType;
   customFunctionId?: string;
+  /** 'ICON' renders as a compact desktop puzzle shortcut (3x3), 'EXPANDED' renders live content */
+  tileMode?: 'ICON' | 'EXPANDED';
+  iconName?: string;
   /** Persisted react-grid-layout coordinates (12-column OS desktop grid) */
   gridRect?: OsWidgetGridRect;
 }

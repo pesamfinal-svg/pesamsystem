@@ -14,6 +14,8 @@ const testEntries = [
   'src/lib/plac/ksef-no-paper.test.ts',
   'src/lib/fintable/settlementEngine.test.ts',
   'src/lib/fintable/osAccess.test.ts',
+  'src/lib/fintable/workspaceFunctions.test.ts',
+  'src/lib/fintable/osDesktopEngine.test.ts',
 ];
 
 const tempTsConfigPath = path.join(root, '.tmp-tsconfig.tests.json');

@@ -3,9 +3,12 @@ import test from 'node:test';
 import type { IncomingDocumentRecord, WorkspaceFunction } from './types';
 import {
   DEFAULT_WORKSPACE_FUNCTIONS,
+  applyRuntimeParamOverrides,
   executeWorkspaceFunction,
   getPinnedFunctionsForOperator,
+  isFunctionVisibleToOperator,
   matchSavedFunctionOrInstantAction,
+  resolveRelativeDateBounds,
 } from './workspaceFunctions';
 
 const SAMPLE_RECORDS: IncomingDocumentRecord[] = [
@@ -204,4 +207,56 @@ test('matchSavedFunctionOrInstantAction resolves instant upload and per-role def
   assert.ok(bossWidgets.some((w) => w.id === 'fn_builtin_unsigned_wz'));
   assert.ok(monikaWidgets.some((w) => w.id === 'fn_builtin_all_recent_docs'));
   assert.notEqual(bossWidgets[0].id, monikaWidgets[0].id);
+});
+
+test('V2 DSL filters: date bounds, settlementStatus, customPredicates, groupBy MONTH, stackedSeries, pivotMatrix, and runtimeParam overrides', () => {
+  const bounds = resolveRelativeDateBounds('LAST_MONTH', new Date(2026, 11, 17));
+  assert.equal(bounds.from, '2026-11-01');
+  assert.equal(bounds.to, '2026-11-30');
+
+  const baseFn: WorkspaceFunction = {
+    id: 'fn_v2_test',
+    name: 'Prześwietlenie WZ',
+    summary: 'WZ powyżej 200 zł',
+    sourcePrompt: 'Prześwietl WZ > 200 zł',
+    commandTriggers: ['przeswietl wz'],
+    spec: {
+      kind: 'SEARCH_DOCUMENTS',
+      docTypes: ['WZ'],
+      dateFrom: '2026-11-01',
+      dateTo: '2026-11-30',
+      settlementStatus: 'OTWARTA',
+      customPredicates: [{ field: 'podsumowanie.razemBrutto', op: 'GT', value: 200 }],
+      groupBy: 'MONTH',
+      preferredView: 'CHART_STACKED_BAR',
+      uiBlocks: [
+        { id: 'b1', type: 'PARAM_BAR' },
+        { id: 'b2', type: 'CHART_STACKED_BAR' },
+        { id: 'b3', type: 'PIVOT_MATRIX' },
+      ],
+    },
+    scope: 'PERSONAL',
+    ownerOperatorId: 'op_boss',
+    sharedWithUids: ['uid_monika'],
+    pinnedByOperatorIds: [],
+    createdAtIso: '2026-12-01T00:00:00.000Z',
+  };
+
+  const res = executeWorkspaceFunction(baseFn, SAMPLE_RECORDS);
+  assert.equal(res.documents?.length, 1);
+  assert.equal(res.documents?.[0].dokument.numer, 'WZP/1671/2026/D');
+  assert.equal(res.summaryRows?.[0].label, '2026-11');
+  assert.equal(res.stackedSeries?.length, 1);
+  assert.equal(res.stackedSeries?.[0].unsignedGross, 319.8);
+  assert.deepEqual(res.pivotMatrix?.rowHeaders, ['MAGAZYN']);
+  assert.equal(res.pivotMatrix?.cells['MAGAZYN']['2026-11'], 319.8);
+
+  // Runtime param override at 0 PLN changes minGross above 319.8 -> 0 hits
+  const overriddenSpec = applyRuntimeParamOverrides(baseFn.spec, { minGross: 500 });
+  const resOverridden = executeWorkspaceFunction({ ...baseFn, spec: overriddenSpec }, SAMPLE_RECORDS);
+  assert.equal(resOverridden.documents?.length, 0);
+
+  // Sharing visibility check
+  assert.equal(isFunctionVisibleToOperator(baseFn, 'uid_monika', 'BIURO'), true);
+  assert.equal(isFunctionVisibleToOperator(baseFn, 'uid_other', 'KIEROWNIK'), false);
 });
