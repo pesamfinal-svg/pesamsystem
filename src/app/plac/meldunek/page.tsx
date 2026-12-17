@@ -775,6 +775,10 @@ export default function PlacMeldunekPage() {
       const json = (await res.json()) as {
         success?: boolean;
         error?: string;
+        deferred_to_biuro_schema?: boolean;
+        auto_signed?: boolean;
+        assigned_manager_name?: string | null;
+        reconciled_delivery?: { reconciliation_id?: string };
         data?: CanonicalIngestPayload;
         extra_payloads?: CanonicalIngestPayload[];
         a2a_meta?: {
@@ -783,6 +787,50 @@ export default function PlacMeldunekPage() {
       };
       if (!res.ok || !json.success || !json.data) {
         throw new Error(json.error || 'Nie udało się odczytać dokumentu.');
+      }
+
+      // Nowy wzór dokumentu (brak schematu) -> zapisano od razu w Biurze bez czekania 60s na budowie!
+      if (json.deferred_to_biuro_schema) {
+        const hdBlobs = photoPages.map(p => p.originalFile || p.file);
+        if (hdBlobs.length > 0) {
+          const hdId = `HD-${Date.now().toString(36).toUpperCase()}-${Math.random().toString(36).slice(2, 6).toUpperCase()}`;
+          await enqueuePendingHdUpload({
+            id: hdId,
+            doc_type: docType,
+            doc_number: json.data.document?.number || wzRef.trim() || hdId,
+            reconciliation_id: json.reconciled_delivery?.reconciliation_id || null,
+            event_date: json.data.document?.issue_date || eventDate,
+            submitted_by_uid: user?.uid || null,
+            original_blobs: hdBlobs,
+            file_names: hdBlobs.map((b, i) => (b instanceof File ? b.name : `strona_${i + 1}_hd.jpg`)),
+            status: 'PENDING',
+            attempts: 0,
+            created_at: new Date().toISOString(),
+          }).catch(() => {});
+          void syncPendingHdUploads();
+        }
+
+        setSubmittedSummary({
+          title: json.auto_signed
+            ? '🟢 Nowy wzór — wysłano do Biura (podpisany automatycznie przez Ciebie)'
+            : '🟡 Nowy wzór — wysłano do Biura i do podpisu Kierownika',
+          date: json.data.document?.issue_date || eventDate,
+          site: displaySiteName,
+          vendor: json.data.document?.seller?.name || 'Nowy kontrahent (schemat w Biurze)',
+          modeLabel:
+            docType === 'WZ'
+              ? `WZ (${photoPages.length} str. · nowy schemat)`
+              : `Zakup bez WZ (${photoPages.length} str. · nowy schemat)`,
+          wzRef: json.data.document?.number || wzRef.trim() || undefined,
+          itemsText: json.auto_signed
+            ? 'Biuro zbuduje schemat i potwierdzi kwoty — dokument ma już status podpisanego przez Kierownika Budowy.'
+            : json.assigned_manager_name
+              ? `Biuro zbuduje schemat i potwierdzi kwoty. Wysłano do podpisu Kierownika: ${json.assigned_manager_name}.`
+              : 'Biuro zbuduje schemat i potwierdzi kwoty. Dokument trafił do podpisu Kierownika Budowy.',
+        });
+        setStep('DONE');
+        await loadData();
+        return;
       }
 
       const rawDocs: CanonicalIngestPayload[] = [
@@ -901,6 +949,8 @@ export default function PlacMeldunekPage() {
       const json = (await res.json()) as {
         success?: boolean;
         error?: string;
+        auto_signed?: boolean;
+        assigned_manager_name?: string | null;
         queued_for_biuro_count?: number;
         reconciled_delivery?: { reconciliation_id?: string };
       };
@@ -936,11 +986,13 @@ export default function PlacMeldunekPage() {
       const isQueuedInBiuro = Number(json.queued_for_biuro_count || 0) > 0;
 
       setSubmittedSummary({
-        title: isQueuedInBiuro
-          ? '🟡 Wysłano do Biura (czeka na potwierdzenie np. nowego kontrahenta / duplikatu)'
-          : updatedPayloads.length > 1
-            ? `🟢 ${updatedPayloads.length} dokumenty (${docPreviewType === 'WZ' ? 'WZ' : 'Zakup bez WZ'}) zaksięgowane`
-            : `🟢 ${docPreviewType === 'WZ' ? 'WZ' : 'Zakup bez WZ'} zaksięgowany (100% budowa)`,
+        title: json.auto_signed
+          ? `🟢 ${docPreviewType === 'WZ' ? 'WZ' : 'Zakup bez WZ'} zaksięgowany i podpisany automatycznie (Kierownik)`
+          : isQueuedInBiuro
+            ? '🟡 Wysłano do Biura i do podpisu Kierownika Budowy'
+            : json.assigned_manager_name
+              ? `📩 Wysłano do podpisu Kierownika (${json.assigned_manager_name})`
+              : `📩 ${docPreviewType === 'WZ' ? 'WZ' : 'Zakup bez WZ'} wysłany do podpisu Kierownika Budowy`,
         date: updatedPayloads[0]?.document.issue_date || eventDate,
         site: displaySiteName,
         vendor: updatedPayloads[0]?.document.seller?.name || 'Rozpoznawany przez Biuro AI',

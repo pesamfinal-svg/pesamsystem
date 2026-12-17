@@ -51,6 +51,7 @@ interface AcceptancesPayload {
     directInvoices: DocumentMessageItem[];
     finalInvoices: DocumentMessageItem[];
   };
+  recentlySigned?: DocumentMessageItem[];
   biuroView: {
     pendingByManager: ManagerPendingSummary[];
     disputes: DocumentMessageItem[];
@@ -101,6 +102,7 @@ export default function CentrumAkceptacjiPage() {
   const [toast, setToast] = useState<{ kind: 'success' | 'error'; text: string } | null>(null);
 
   const [viewMode, setViewMode] = useState<'MANAGER' | 'BIURO'>('MANAGER');
+  const [managerInboxTab, setManagerInboxTab] = useState<'PENDING' | 'SIGNED'>('PENDING');
   const [inboxFilter, setInboxFilter] = useState<InboxFilterKey>('ALL');
   const [biuroTab, setBiuroTab] = useState<BiuroTabKey>('PENDING_MANAGERS');
   const [disputeFilter, setDisputeFilter] = useState<'OPEN' | 'ALL'>('OPEN');
@@ -111,7 +113,7 @@ export default function CentrumAkceptacjiPage() {
   // Masowe zaznaczanie i czyszczenie starych WZ (tylko Biuro / Szef / Admin)
   const [selectedWzKeys, setSelectedWzKeys] = useState<Record<string, DocumentMessageItem>>({});
   const [showCleanupModal, setShowCleanupModal] = useState(false);
-  const [cleanupMode, setCleanupMode] = useState<'SELECTED' | 'AGE' | 'DATE'>('AGE');
+  const [cleanupMode, setCleanupMode] = useState<'SELECTED' | 'AGE' | 'DATE' | 'ALL'>('AGE');
   const [cleanupDays, setCleanupDays] = useState<number>(30);
   const [cleanupBeforeDate, setCleanupBeforeDate] = useState<string>('');
   const [cleanupIncludeBilled, setCleanupIncludeBilled] = useState<boolean>(false);
@@ -156,6 +158,7 @@ export default function CentrumAkceptacjiPage() {
           ...json.managerQueue.paragony,
           ...json.managerQueue.directInvoices,
           ...json.managerQueue.finalInvoices,
+          ...(json.recentlySigned || []),
           ...(json.biuroView?.disputes || []),
           ...(json.biuroView?.pendingByManager.flatMap((m) => m.sites.flatMap((s) => s.docs)) || []),
         ];
@@ -285,7 +288,13 @@ export default function CentrumAkceptacjiPage() {
 
   const handleDeleteSingleWz = async (doc: DocumentMessageItem) => {
     if (!firebaseUser) return;
-    if (doc.collectionType !== 'WZ' && doc.collectionType !== 'RECOVERY_QUEUE') return;
+    if (
+      doc.collectionType !== 'WZ' &&
+      doc.collectionType !== 'RECOVERY_QUEUE' &&
+      doc.collectionType !== 'FINTABLE_DOC'
+    ) {
+      return;
+    }
     const key = getDocKey(doc);
     setBusyDocKey(key);
     try {
@@ -334,7 +343,7 @@ export default function CentrumAkceptacjiPage() {
     }
   };
 
-  const runCleanupPreview = async (overrideMode?: 'SELECTED' | 'AGE' | 'DATE') => {
+  const runCleanupPreview = async (overrideMode?: 'SELECTED' | 'AGE' | 'DATE' | 'ALL') => {
     if (!firebaseUser) return;
     const effectiveMode = overrideMode || cleanupMode;
     setCleanupLoading(true);
@@ -347,13 +356,19 @@ export default function CentrumAkceptacjiPage() {
       };
       if (effectiveMode === 'SELECTED') {
         payload.targets = selectedWzList
-          .filter((d) => d.collectionType === 'WZ' || d.collectionType === 'RECOVERY_QUEUE')
+          .filter(
+            (d) =>
+              d.collectionType === 'WZ' ||
+              d.collectionType === 'RECOVERY_QUEUE' ||
+              d.collectionType === 'FINTABLE_DOC'
+          )
           .map((d) => ({ collectionType: d.collectionType, docId: d.docId }));
       } else if (effectiveMode === 'DATE' && cleanupBeforeDate) {
         payload.beforeDate = cleanupBeforeDate;
-      } else {
+      } else if (effectiveMode === 'AGE') {
         payload.olderThanDays = cleanupDays;
       }
+      // effectiveMode === 'ALL' -> brak cutoffDate, zwraca wszystkie WZ bez limitu wieku!
       const res = await fetch('/api/wz-cleanup', {
         method: 'POST',
         headers: {
@@ -402,7 +417,9 @@ export default function CentrumAkceptacjiPage() {
           reason:
             cleanupMode === 'SELECTED'
               ? 'Masowe usunięcie zaznaczonych WZ w Centrum Akceptacji'
-              : `Masowe czyszczenie starych WZ (${cleanupMode === 'DATE' ? `do ${cleanupBeforeDate}` : `starsze niż ${cleanupDays} dni`})`,
+              : cleanupMode === 'ALL'
+                ? 'Masowe wyczyszczenie wszystkich starych WZ z Centrum Akceptacji'
+                : `Masowe czyszczenie starych WZ (${cleanupMode === 'DATE' ? `do ${cleanupBeforeDate}` : `starsze niż ${cleanupDays} dni`})`,
         }),
       });
       const json = (await res.json()) as {
@@ -453,6 +470,36 @@ export default function CentrumAkceptacjiPage() {
     if (inboxFilter === 'ALL') return allManagerMessages;
     return allManagerMessages.filter((m) => m.docType === inboxFilter);
   }, [allManagerMessages, inboxFilter]);
+
+  const selectableVisibleWzs = useMemo(
+    () =>
+      filteredManagerMessages.filter(
+        (m) =>
+          m.docType === 'WZ' &&
+          (m.collectionType === 'WZ' ||
+            m.collectionType === 'RECOVERY_QUEUE' ||
+            m.collectionType === 'FINTABLE_DOC')
+      ),
+    [filteredManagerMessages]
+  );
+
+  const allVisibleWzsSelected =
+    selectableVisibleWzs.length > 0 &&
+    selectableVisibleWzs.every((m) => Boolean(selectedWzKeys[getDocKey(m)]));
+
+  const toggleSelectAllVisibleWzs = () => {
+    if (allVisibleWzsSelected) {
+      setSelectedWzKeys({});
+      return;
+    }
+    const next: Record<string, DocumentMessageItem> = { ...selectedWzKeys };
+    for (const m of selectableVisibleWzs) {
+      next[getDocKey(m)] = m;
+    }
+    setSelectedWzKeys(next);
+  };
+
+  const recentlySignedDocs = useMemo(() => data?.recentlySigned || [], [data]);
 
   const filteredDisputes = useMemo(() => {
     return (data?.biuroView?.disputes || []).filter((d) =>
@@ -573,6 +620,120 @@ export default function CentrumAkceptacjiPage() {
       ) : viewMode === 'MANAGER' && hasManagedSites ? (
         /* ── SKRZYNKA KIEROWNIKA (MESSENGER INBOX) ── */
         <div className="space-y-3">
+          {/* Zakładki: Do podpisu vs Podpisane / Moje wrzucone */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="inline-flex bg-slate-100 p-1 rounded-xl border border-slate-200">
+              <button
+                type="button"
+                onClick={() => setManagerInboxTab('PENDING')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                  managerInboxTab === 'PENDING'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                📩 Do podpisu ({allManagerMessages.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setManagerInboxTab('SIGNED')}
+                className={`px-3.5 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                  managerInboxTab === 'SIGNED'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                ✅ Podpisane / Moje wrzucone ({recentlySignedDocs.length})
+              </button>
+            </div>
+
+            {managerInboxTab === 'PENDING' && isBiuroOrBoss && selectableVisibleWzs.length > 0 && (
+              <button
+                type="button"
+                onClick={toggleSelectAllVisibleWzs}
+                className="px-3 py-1.5 rounded-xl bg-white hover:bg-rose-50 border border-slate-200 hover:border-rose-300 text-slate-700 hover:text-rose-800 text-xs font-bold transition cursor-pointer"
+              >
+                {allVisibleWzsSelected
+                  ? `☑ Odznacz wszystkie (${selectableVisibleWzs.length})`
+                  : `☐ Zaznacz wszystkie widoczne WZ (${selectableVisibleWzs.length})`}
+              </button>
+            )}
+          </div>
+
+          {managerInboxTab === 'SIGNED' ? (
+            recentlySignedDocs.length === 0 ? (
+              <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center space-y-2">
+                <div className="text-4xl">📁</div>
+                <div className="text-sm font-bold text-slate-800">Brak podpisanych dokumentów</div>
+                <p className="text-xs text-slate-500">
+                  Dokumenty wgrane bezpośrednio przez Ciebie (auto-podpis) oraz podpisane z kolejki pojawią się tutaj.
+                </p>
+              </div>
+            ) : (
+              <div className="bg-white rounded-2xl border border-slate-200 shadow-xs divide-y divide-slate-100 overflow-hidden">
+                {recentlySignedDocs.map((msg) => {
+                  const meta = getDocMeta(msg.docType);
+                  return (
+                    <button
+                      key={`signed-${getDocKey(msg)}`}
+                      type="button"
+                      onClick={() => setActiveModalDoc(msg)}
+                      className="w-full text-left p-4 hover:bg-emerald-50/40 transition cursor-pointer flex items-center justify-between gap-4 group"
+                    >
+                      <div className="flex items-start gap-3.5 min-w-0">
+                        <div className="w-10 h-10 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-center text-lg shrink-0">
+                          {meta.icon}
+                        </div>
+                        <div className="min-w-0 space-y-1">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${meta.pill}`}>
+                              {meta.label}
+                            </span>
+                            <span className="font-mono text-sm font-black text-slate-900 group-hover:text-blue-700">
+                              {msg.docNumber}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-800 text-[11px] font-bold">
+                              📍 {msg.siteName}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-800 text-[10px] font-bold">
+                              {msg.autoSigned ? '✅ Auto-podpis (wgrałeś Ty)' : '✅ Podpisano'}
+                            </span>
+                            {msg.needsSchemaBuilding && (
+                              <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[10px] font-bold">
+                                🆕 Nowy wzór — Biuro potwierdza kwoty
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-xs text-slate-600 truncate">
+                            <span className="font-semibold text-slate-800">{msg.vendorName}</span>
+                            <span className="mx-1.5 text-slate-300">·</span>
+                            <span>{msg.date}</span>
+                            {msg.managerSignature?.signed_by && (
+                              <>
+                                <span className="mx-1.5 text-slate-300">·</span>
+                                <span className="text-emerald-700 font-semibold">
+                                  Podpisał: {msg.managerSignature.signed_by}
+                                </span>
+                              </>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="text-right font-mono shrink-0">
+                        <div className="text-sm font-black text-slate-900">
+                          {msg.needsSchemaBuilding && msg.amountNet === 0
+                            ? 'Wycena Biura'
+                            : `${msg.amountNet.toFixed(2)} zł`}
+                        </div>
+                        <div className="text-[10px] text-emerald-700 font-bold">Podgląd →</div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            )
+          ) : (
+            <>
           {/* Pasek filtrów typów wiadomości */}
           <div className="flex flex-wrap items-center gap-2">
             {(
@@ -630,7 +791,9 @@ export default function CentrumAkceptacjiPage() {
                 const canSelectWz =
                   isBiuroOrBoss &&
                   msg.docType === 'WZ' &&
-                  (msg.collectionType === 'WZ' || msg.collectionType === 'RECOVERY_QUEUE');
+                  (msg.collectionType === 'WZ' ||
+                    msg.collectionType === 'RECOVERY_QUEUE' ||
+                    msg.collectionType === 'FINTABLE_DOC');
                 const isSelected = Boolean(selectedWzKeys[msgKey]);
                 return (
                   <div
@@ -675,6 +838,16 @@ export default function CentrumAkceptacjiPage() {
                           <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-800 text-[11px] font-bold">
                             📍 {msg.siteName}
                           </span>
+                          {msg.uploadedBy && (
+                            <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-bold">
+                              {msg.uploadedBy.role === 'BIURO' ? '🏢' : '🚚'} {msg.uploadedBy.name}
+                            </span>
+                          )}
+                          {msg.needsSchemaBuilding && (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[10px] font-bold">
+                              🆕 Nowy wzór (schemat w Biurze)
+                            </span>
+                          )}
                           {msg.dispute?.status === 'OPEN' && (
                             <span className="px-2 py-0.5 rounded-full bg-amber-100 text-amber-900 text-[10px] font-bold">
                               💬 Zgłoszono uwagę
@@ -714,6 +887,8 @@ export default function CentrumAkceptacjiPage() {
                 );
               })}
             </div>
+          )}
+            </>
           )}
         </div>
       ) : (
@@ -944,7 +1119,8 @@ export default function CentrumAkceptacjiPage() {
               activeModalDoc &&
               activeModalDoc.docType === 'WZ' &&
               (activeModalDoc.collectionType === 'WZ' ||
-                activeModalDoc.collectionType === 'RECOVERY_QUEUE')
+                activeModalDoc.collectionType === 'RECOVERY_QUEUE' ||
+                activeModalDoc.collectionType === 'FINTABLE_DOC')
           )
         }
         isBiuroMode={viewMode === 'BIURO'}
@@ -1009,6 +1185,20 @@ export default function CentrumAkceptacjiPage() {
                 )}
                 <button
                   type="button"
+                  onClick={() => {
+                    setCleanupMode('ALL');
+                    void runCleanupPreview('ALL');
+                  }}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer ${
+                    cleanupMode === 'ALL'
+                      ? 'bg-rose-600 text-white border-rose-600'
+                      : 'bg-white text-slate-700 border-slate-200'
+                  }`}
+                >
+                  Wszystkie (bez limitu dni)
+                </button>
+                <button
+                  type="button"
                   onClick={() => setCleanupMode('AGE')}
                   className={`px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer ${
                     cleanupMode === 'AGE'
@@ -1030,6 +1220,22 @@ export default function CentrumAkceptacjiPage() {
                   Starsze niż konkretna data
                 </button>
               </div>
+
+              {cleanupMode === 'ALL' && (
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-rose-50 p-3 rounded-xl border border-rose-200">
+                  <span className="text-xs font-bold text-rose-900">
+                    Pokazuje wszystkie dokumenty WZ niezależnie od daty (również z ostatnich 30 dni).
+                  </span>
+                  <button
+                    type="button"
+                    disabled={cleanupLoading}
+                    onClick={() => void runCleanupPreview('ALL')}
+                    className="px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {cleanupLoading ? 'Szukam...' : '🔄 Odśwież listę'}
+                  </button>
+                </div>
+              )}
 
               {cleanupMode === 'AGE' && (
                 <div className="flex flex-wrap items-center gap-2 bg-slate-50 p-3 rounded-xl border border-slate-200">

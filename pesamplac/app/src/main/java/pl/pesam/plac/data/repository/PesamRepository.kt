@@ -651,6 +651,14 @@ class PesamRepository(
      * Calls Fintable AI bridge `POST /api/plac/ingest` with `previewOnly=true`
      * to extract structured header, line items, and vendor warnings.
      */
+    data class IngestPreviewOutcome(
+        val drafts: List<ExtractedDocDraft>,
+        val warnings: List<VendorCheckWarning>,
+        val deferredToBiuroSchema: Boolean = false,
+        val autoSigned: Boolean = false,
+        val assignedManagerName: String? = null
+    )
+
     suspend fun previewMeldunekIngest(
         mode: MeldunekMode,
         site: Site,
@@ -658,7 +666,7 @@ class PesamRepository(
         vendorHint: String,
         wzRef: String,
         pages: List<PhotoPage>
-    ): Result<Pair<List<ExtractedDocDraft>, List<VendorCheckWarning>>> {
+    ): Result<IngestPreviewOutcome> {
         return try {
             val parts = pages.mapNotNull { page ->
                 val f = File(page.compressedPath)
@@ -703,7 +711,15 @@ class PesamRepository(
                 val warnings = body.a2aMeta?.vendorChecks.orEmpty().map {
                     VendorCheckWarning(it.code, it.message, it.severity)
                 }
-                Result.success(drafts to warnings)
+                Result.success(
+                    IngestPreviewOutcome(
+                        drafts = drafts,
+                        warnings = warnings,
+                        deferredToBiuroSchema = body.deferredToBiuroSchema,
+                        autoSigned = body.autoSigned,
+                        assignedManagerName = body.assignedManagerName
+                    )
+                )
             } else {
                 Result.failure(IllegalStateException("HTTP ${res.code()}: nie udało się odczytać dokumentu przez /api/plac/ingest."))
             }

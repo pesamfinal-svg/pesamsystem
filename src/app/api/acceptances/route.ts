@@ -20,12 +20,14 @@ import type {
 } from '@/types/shared/reconciledDelivery.types';
 import type { SiteExpenseRecord } from '@/types/shared/siteExpense.types';
 import type { RecoveryQueueItem } from '@/types/shared/recoveryQueue.types';
+import type { IncomingDocumentRecord } from '@/lib/fintable/types';
+import { normalizeNip } from '@/lib/fintable/mathEngine';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export type AcceptanceDocType = 'WZ' | 'PARAGON' | 'DIRECT_INVOICE' | 'FINAL_INVOICE';
-export type AcceptanceCollectionType = 'WZ' | 'PARAGON' | 'INVOICE' | 'RECOVERY_QUEUE';
+export type AcceptanceCollectionType = 'WZ' | 'PARAGON' | 'INVOICE' | 'RECOVERY_QUEUE' | 'FINTABLE_DOC';
 
 export interface AcceptanceDocItem {
   docType: AcceptanceDocType;
@@ -34,6 +36,7 @@ export interface AcceptanceDocItem {
   docNumber: string;
   date: string;
   vendorName: string;
+  vendorNip?: string;
   siteId: string | null;
   siteName: string;
   amountNet: number;
@@ -42,6 +45,14 @@ export interface AcceptanceDocItem {
     driverName?: string | null;
     text?: string | null;
   } | null;
+  uploadedBy?: {
+    name: string;
+    role: string;
+    at?: string;
+  } | null;
+  needsSchemaBuilding?: boolean;
+  autoSigned?: boolean;
+  isBilled?: boolean;
   items: Array<{
     name: string;
     quantity?: number;
@@ -180,6 +191,8 @@ function mapWzToItem(
     del.driver_audit?.driver_note_comment ||
     null;
 
+  const isBilled = del.financial_summary?.billing_status === 'FULLY_BILLED';
+
   return {
     docType: 'WZ',
     collectionType: 'WZ',
@@ -187,6 +200,7 @@ function mapWzToItem(
     docNumber: del.metadata?.source_wz_id || docId,
     date: del.metadata?.document_date || (del.metadata?.created_at || '').slice(0, 10) || '-',
     vendorName: del.parties?.vendor?.name || del.parties?.vendor?.nip || 'Dostawca',
+    vendorNip: normalizeNip(del.parties?.vendor?.nip || ''),
     siteId,
     siteName,
     amountNet: Number(del.financial_summary?.total_net_wz || 0),
@@ -194,6 +208,7 @@ function mapWzToItem(
       del.financial_summary?.total_gross_wz !== undefined
         ? Number(del.financial_summary.total_gross_wz)
         : null,
+    isBilled,
     driverReport: driverText
       ? {
           driverName: del.driver_audit?.driver_name || null,
@@ -395,6 +410,143 @@ function mapRecoveryToItem(
   };
 }
 
+function mapFintableDocToItem(
+  docId: string,
+  raw: IncomingDocumentRecord & {
+    manager_signature?: AcceptanceDocItem['managerSignature'];
+    manager_dispute?: ManagerDisputeInfo | null;
+  },
+  siteNameMap: Map<string, string>
+): AcceptanceDocItem | null {
+  if (!raw?.dokument?.numer) return null;
+  const pola = (raw.polaDodatkowe || {}) as Record<string, unknown>;
+  const siteId = typeof pola.budowaId === 'string' && pola.budowaId.trim() ? pola.budowaId.trim() : null;
+  const siteName =
+    (siteId && siteNameMap.get(siteId)) ||
+    (typeof pola.przypisanaBudowa === 'string' && pola.przypisanaBudowa.trim()) ||
+    'Nie przypisano';
+
+  const rawTyp = raw.dokument.typ;
+  const docType: AcceptanceDocType =
+    rawTyp === 'WZ'
+      ? 'WZ'
+      : rawTyp === 'PARAGON'
+        ? 'PARAGON'
+        : pola.zrodloTerenowe === 'DRIVER_APP'
+          ? 'DIRECT_INVOICE'
+          : 'FINAL_INVOICE';
+
+  const obieg = raw.obiegPodpisow;
+  const isAutoSigned = obieg?.status === 'PODPISANY_AUTOMATYCZNIE';
+  const isSignedFromWorkflow =
+    obieg?.status === 'PODPISANY_AUTOMATYCZNIE' || obieg?.status === 'PODPISANY_RECZNIE';
+  const isSigned = Boolean(raw.manager_signature?.is_signed || isSignedFromWorkflow);
+
+  const managerSignature: AcceptanceDocItem['managerSignature'] = isSigned
+    ? {
+        is_signed: true,
+        signed_at: raw.manager_signature?.signed_at || obieg?.podpisanoIso,
+        signed_by: raw.manager_signature?.signed_by || obieg?.podpisal,
+        signed_by_uid: raw.manager_signature?.signed_by_uid || null,
+      }
+    : null;
+
+  const storagePath = typeof pola.storagePath === 'string' ? pola.storagePath : null;
+  const needsSchemaBuilding = Boolean(pola.needsSchemaBuilding);
+  const driverComment =
+    typeof pola.driverNoteComment === 'string' && pola.driverNoteComment.trim()
+      ? pola.driverNoteComment.trim()
+      : null;
+  const kierowca =
+    typeof pola.kierowca === 'string' && pola.kierowca.trim()
+      ? pola.kierowca.trim()
+      : obieg?.wprowadzil?.osoba || null;
+
+  const isBilled = raw.stanRozliczenia?.status === 'ROZLICZONA';
+
+  const items = (raw.tabelaPozycji || []).map((row) => {
+    const z = row.zWydruku || {};
+    const v = row.wirtualneWyliczone || {};
+    const pickStr = (keys: string[]) => {
+      for (const k of keys) {
+        for (const [rk, rv] of Object.entries(z)) {
+          if (rk.toLowerCase().includes(k) && rv != null && String(rv).trim() !== '') {
+            return String(rv);
+          }
+        }
+      }
+      return '';
+    };
+    const pickNum = (keys: string[]) => {
+      for (const k of keys) {
+        for (const src of [z, v]) {
+          for (const [rk, rv] of Object.entries(src)) {
+            if (rk.toLowerCase().includes(k) && typeof rv === 'number' && Number.isFinite(rv)) {
+              return rv;
+            }
+          }
+        }
+      }
+      return null;
+    };
+    return {
+      name: pickStr(['nazwa', 'towar', 'usług', 'opis']) || `Pozycja #${row.lp}`,
+      quantity: pickNum(['ilość', 'ilosc', 'il.']) ?? undefined,
+      unit: pickStr(['j.m', 'jm', 'jedn']) || undefined,
+      unitPriceNet: pickNum(['cena']),
+      totalNet: pickNum(['wartość', 'wartosc', 'netto']),
+    };
+  });
+
+  return {
+    docType,
+    collectionType: 'FINTABLE_DOC',
+    docId,
+    docNumber: raw.dokument.numer,
+    date: String(raw.dokument.dataWystawienia || raw.meta?.processedAtIso || '').slice(0, 10) || '-',
+    vendorName: raw.dostawca?.nazwa || raw.dostawca?.nip || 'Dostawca',
+    vendorNip: normalizeNip(raw.dostawca?.nip || ''),
+    siteId,
+    siteName,
+    amountNet: Number(raw.podsumowanie?.razemNetto ?? 0),
+    amountGross:
+      raw.podsumowanie?.razemBrutto !== undefined && raw.podsumowanie?.razemBrutto !== null
+        ? Number(raw.podsumowanie.razemBrutto)
+        : null,
+    driverReport: driverComment
+      ? {
+          driverName: kierowca,
+          text: driverComment,
+        }
+      : null,
+    uploadedBy: obieg?.wprowadzil
+      ? {
+          name: obieg.wprowadzil.osoba,
+          role: obieg.wprowadzil.rola,
+          at: obieg.wprowadzil.czasIso,
+        }
+      : kierowca
+        ? { name: kierowca, role: pola.zrodloTerenowe === 'DRIVER_APP' ? 'KIEROWCA' : 'BIURO' }
+        : null,
+    needsSchemaBuilding,
+    autoSigned: isAutoSigned,
+    isBilled,
+    items,
+    sourceFile: storagePath
+      ? {
+          storage_path: storagePath,
+          file_name: raw.meta?.originalFileName || `${raw.dokument.numer}.jpg`,
+          mime_type: raw.meta?.originalMimeType || 'image/jpeg',
+        }
+      : null,
+    biuroVerified: !needsSchemaBuilding && raw.audytMatematyczny?.status === 'SPÓJNY_MATEMATYCZNIE',
+    biuroVerifiedBy: null,
+    awaitingBiuro: needsSchemaBuilding,
+    managerSignature,
+    dispute: raw.manager_dispute || null,
+  };
+}
+
 export async function GET(req: Request) {
   const resolved = await resolveActor(req);
   if (!resolved.ok) return resolved.response;
@@ -405,7 +557,8 @@ export async function GET(req: Request) {
     const { searchParams } = new URL(req.url);
     const countOnly = searchParams.get('countOnly') === '1';
 
-    const [delSnap, invSnap, expSnap, recSnap, sitesSnap, usersSnap] = await Promise.all([
+    const [ftSnap, delSnap, invSnap, expSnap, recSnap, sitesSnap, usersSnap] = await Promise.all([
+      adminDb.collection('fintable_documents').limit(400).get().catch(() => null),
       adminDb.collection('reconciled_deliveries').limit(400).get(),
       adminDb.collection('reconciled_invoices').limit(400).get(),
       adminDb.collection('site_expenses').limit(400).get(),
@@ -422,9 +575,33 @@ export async function GET(req: Request) {
 
     const allDocs: AcceptanceDocItem[] = [];
     const seenExpenseIds = new Set<string>();
+    const seenFtKeys = new Set<string>();
+
+    if (ftSnap) {
+      for (const d of ftSnap.docs) {
+        const mapped = mapFintableDocToItem(
+          d.id,
+          d.data() as IncomingDocumentRecord & {
+            manager_signature?: AcceptanceDocItem['managerSignature'];
+            manager_dispute?: ManagerDisputeInfo | null;
+          },
+          siteNameMap
+        );
+        if (mapped) {
+          allDocs.push(mapped);
+          seenFtKeys.add(
+            `${mapped.docType}::${mapped.vendorNip || ''}::${mapped.docNumber.trim().toUpperCase()}`
+          );
+        }
+      }
+    }
 
     for (const d of delSnap.docs) {
-      allDocs.push(mapWzToItem(d.id, d.data() as ReconciledDelivery, siteNameMap));
+      const mapped = mapWzToItem(d.id, d.data() as ReconciledDelivery, siteNameMap);
+      const dedupKey = `${mapped.docType}::${mapped.vendorNip || ''}::${mapped.docNumber.trim().toUpperCase()}`;
+      if (!seenFtKeys.has(dedupKey)) {
+        allDocs.push(mapped);
+      }
     }
 
     for (const d of expSnap.docs) {
@@ -436,7 +613,11 @@ export async function GET(req: Request) {
     }
 
     for (const d of invSnap.docs) {
-      allDocs.push(mapInvoiceToItem(d.id, d.data() as KSeFMatchResult, siteNameMap));
+      const mapped = mapInvoiceToItem(d.id, d.data() as KSeFMatchResult, siteNameMap);
+      const dedupKey = `${mapped.docType}::${mapped.vendorNip || ''}::${mapped.docNumber.trim().toUpperCase()}`;
+      if (!seenFtKeys.has(dedupKey)) {
+        allDocs.push(mapped);
+      }
     }
 
     for (const d of recSnap.docs) {
@@ -451,8 +632,19 @@ export async function GET(req: Request) {
 
     const managedSet = new Set(actor.managedSiteIds);
     const managerUnsigned = allDocs.filter(
-      (doc) => Boolean(doc.siteId && managedSet.has(doc.siteId)) && !doc.managerSignature?.is_signed
+      (doc) =>
+        Boolean(doc.siteId && managedSet.has(doc.siteId)) &&
+        !doc.managerSignature?.is_signed &&
+        !(doc.collectionType === 'WZ' && doc.isBilled)
     );
+
+    const recentlySigned = allDocs
+      .filter(
+        (doc) =>
+          Boolean(doc.siteId && managedSet.has(doc.siteId)) &&
+          Boolean(doc.managerSignature?.is_signed)
+      )
+      .slice(0, 30);
 
     const managerQueue = {
       wz: managerUnsigned.filter((d) => d.docType === 'WZ'),
@@ -517,7 +709,9 @@ export async function GET(req: Request) {
     } | null = null;
 
     if (actor.isBiuroOrBoss && usersSnap) {
-      const unsignedAll = allDocs.filter((d) => !d.managerSignature?.is_signed);
+      const unsignedAll = allDocs.filter(
+        (d) => !d.managerSignature?.is_signed && !(d.collectionType === 'WZ' && d.isBilled)
+      );
       const managedSiteIdsCovered = new Set<string>();
 
       const pendingByManager = usersSnap.docs
@@ -586,6 +780,7 @@ export async function GET(req: Request) {
           openDisputesCount,
         },
         managerQueue,
+        recentlySigned,
         biuroView,
       },
       { headers: NO_STORE_HEADERS }
@@ -622,7 +817,7 @@ export async function POST(req: Request) {
       !action ||
       !['SIGN', 'DISPUTE', 'REPLY_DISPUTE'].includes(action) ||
       !collectionType ||
-      !['WZ', 'PARAGON', 'INVOICE', 'RECOVERY_QUEUE'].includes(collectionType) ||
+      !['WZ', 'PARAGON', 'INVOICE', 'RECOVERY_QUEUE', 'FINTABLE_DOC'].includes(collectionType) ||
       !docId ||
       docId.includes('/') ||
       docId.includes('..')
@@ -640,6 +835,8 @@ export async function POST(req: Request) {
         ? 'site_expenses'
         : collectionType === 'RECOVERY_QUEUE'
         ? 'biuro_recovery_queue'
+        : collectionType === 'FINTABLE_DOC'
+        ? 'fintable_documents'
         : 'reconciled_invoices';
 
     const docRef = adminDb.collection(colName).doc(docId);
@@ -661,6 +858,9 @@ export async function POST(req: Request) {
     } else if (collectionType === 'RECOVERY_QUEUE') {
       const draft = docData.draft_contract as { target_site_id?: string | null } | undefined;
       siteId = draft?.target_site_id || null;
+    } else if (collectionType === 'FINTABLE_DOC') {
+      const pola = docData.polaDodatkowe as { budowaId?: string | null } | undefined;
+      siteId = typeof pola?.budowaId === 'string' ? pola.budowaId : null;
     } else {
       siteId = typeof docData.target_site_id === 'string' ? docData.target_site_id : null;
     }
@@ -692,6 +892,18 @@ export async function POST(req: Request) {
         updates.approvedByUid = actor.uid;
         updates.approvedByName = actor.fullName;
         updates.approvedAt = nowIso;
+      }
+
+      if (collectionType === 'FINTABLE_DOC') {
+        const existingObieg =
+          (docData.obiegPodpisow as Record<string, unknown> | undefined) || {};
+        updates.obiegPodpisow = {
+          ...existingObieg,
+          status: 'PODPISANY_RECZNIE',
+          podpisal: actor.fullName,
+          podpisanoIso: nowIso,
+          powodStatusu: 'Podpisano przez Kierownika Budowy w Centrum Akceptacji.',
+        };
       }
 
       if (existingDispute && existingDispute.status === 'OPEN') {
@@ -737,13 +949,21 @@ export async function POST(req: Request) {
         messages: [...(existingDispute?.messages || []), newMsg],
       };
 
-      await docRef.set(
-        {
-          manager_dispute: nextDispute,
-          updated_at: nowIso,
-        },
-        { merge: true }
-      );
+      const disputeUpdates: Record<string, unknown> = {
+        manager_dispute: nextDispute,
+        updated_at: nowIso,
+      };
+      if (collectionType === 'FINTABLE_DOC') {
+        const existingObieg =
+          (docData.obiegPodpisow as Record<string, unknown> | undefined) || {};
+        disputeUpdates.obiegPodpisow = {
+          ...existingObieg,
+          status: 'ZAKWESTIONOWANY',
+          komentarz: trimmedComment,
+          powodStatusu: `Zakwestionowano przez ${actor.fullName}: ${trimmedComment.slice(0, 120)}`,
+        };
+      }
+      await docRef.set(disputeUpdates, { merge: true });
       return NextResponse.json({ success: true }, { headers: NO_STORE_HEADERS });
     }
 

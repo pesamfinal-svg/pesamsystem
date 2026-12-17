@@ -649,20 +649,45 @@ class MeldunekViewModel(private val container: AppContainer) : ViewModel() {
                     pages = state.pages
                 )
                 res.fold(
-                    onSuccess = { (drafts, warnings) ->
+                    onSuccess = { outcome ->
+                        val drafts = outcome.drafts
+                        val warnings = outcome.warnings
                         val first = drafts.firstOrNull()
-                        pushStep(MeldunekWizardStep.DOC_PREVIEW) {
-                            it.copy(
-                                isPreviewLoading = false,
-                                extractedDocs = drafts,
-                                vendorWarnings = warnings,
-                                wzRef = it.wzRef.ifBlank { first?.docNumber.orEmpty() },
-                                previewNotice = if (drafts.size > 1) {
-                                    "Fintable AI wykrył ${drafts.size} dokumenty — zweryfikuj dane przed wysyłką."
+                        if (outcome.deferredToBiuroSchema) {
+                            val msg = if (outcome.autoSigned) {
+                                "🟢 Nowy wzór — wysłano do Biura (podpisany automatycznie przez Kierownika Budowy). Biuro zbuduje schemat i potwierdzi kwoty."
+                            } else {
+                                val mgr = outcome.assignedManagerName?.takeIf { it.isNotBlank() }
+                                if (mgr != null) {
+                                    "🟡 Nowy wzór — wysłano do Biura oraz do podpisu Kierownika ($mgr)."
                                 } else {
-                                    "Odczytano przez Fintable AI (/api/plac/ingest) — sprawdź pozycje i dane."
+                                    "🟡 Nowy wzór — wysłano do Biura oraz do podpisu Kierownika Budowy."
                                 }
-                            )
+                            }
+                            pushStep(MeldunekWizardStep.DONE) {
+                                it.copy(
+                                    isPreviewLoading = false,
+                                    extractedDocs = drafts,
+                                    vendorWarnings = warnings,
+                                    wzRef = it.wzRef.ifBlank { first?.docNumber.orEmpty() },
+                                    submitSuccessMessage = msg
+                                )
+                            }
+                            refreshMyToday()
+                        } else {
+                            pushStep(MeldunekWizardStep.DOC_PREVIEW) {
+                                it.copy(
+                                    isPreviewLoading = false,
+                                    extractedDocs = drafts,
+                                    vendorWarnings = warnings,
+                                    wzRef = it.wzRef.ifBlank { first?.docNumber.orEmpty() },
+                                    previewNotice = if (drafts.size > 1) {
+                                        "Fintable AI wykrył ${drafts.size} dokumenty — zweryfikuj kwoty przed wysyłką."
+                                    } else {
+                                        "Odczytano przez Flash (znany schemat) — potwierdź kwoty i wyślij."
+                                    }
+                                )
+                            }
                         }
                     },
                     onFailure = {

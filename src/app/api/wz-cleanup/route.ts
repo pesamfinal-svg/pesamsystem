@@ -447,8 +447,25 @@ export async function POST(req: Request) {
     for (const item of candidates) {
       try {
         const colName = getCollectionName(item.collectionType);
+        const targetSnap = await adminDb.collection(colName).doc(item.docId).get().catch(() => null);
+        const targetData = targetSnap?.exists ? (targetSnap.data() as Record<string, unknown>) : null;
         await adminDb.collection(colName).doc(item.docId).delete();
         deletedCount++;
+
+        // Cascade delete linked mirror record between fintable_documents <-> documentAudits
+        if (item.collectionType === 'FINTABLE_DOC' && targetData) {
+          const pola = targetData.polaDodatkowe as { sourceAuditId?: string; sourceDeliveryId?: string } | undefined;
+          if (typeof pola?.sourceAuditId === 'string' && isSafeDocId(pola.sourceAuditId)) {
+            await adminDb.collection('documentAudits').doc(pola.sourceAuditId).delete().catch(() => {});
+          }
+          if (typeof pola?.sourceDeliveryId === 'string' && isSafeDocId(pola.sourceDeliveryId)) {
+            await adminDb.collection('reconciled_deliveries').doc(pola.sourceDeliveryId).delete().catch(() => {});
+          }
+        } else if (item.collectionType === 'DOCUMENT_AUDIT' && targetData) {
+          if (typeof targetData.fintableDocId === 'string' && isSafeDocId(targetData.fintableDocId)) {
+            await adminDb.collection('fintable_documents').doc(targetData.fintableDocId).delete().catch(() => {});
+          }
+        }
 
         // Delete corresponding lightweight preview in Firebase Storage if present
         if (isSafeStoragePath(item.storagePath)) {

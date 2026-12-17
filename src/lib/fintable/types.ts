@@ -745,6 +745,7 @@ export interface AgentAnalysisResult {
   routerDiagnostics?: RouterDiagnostics;
   incomingDocumentRecord?: IncomingDocumentRecord;
   isNewVersionFromDrift?: boolean;
+  deferredToBiuroSchema?: boolean;
 }
 
 export interface DocumentAuditRecord {

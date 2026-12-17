@@ -5,8 +5,16 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.height
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -74,6 +82,9 @@ private fun PesamPlacRoot(container: AppContainer) {
     val voiceThinking by mainVm.voiceThinking.collectAsState()
     val voiceReply by mainVm.voiceReply.collectAsState()
     val voiceError by mainVm.voiceError.collectAsState()
+    val availableUpdate by mainVm.availableUpdate.collectAsState()
+    val isDownloadingUpdate by mainVm.isDownloadingUpdate.collectAsState()
+    val updateError by mainVm.updateError.collectAsState()
 
     var showVoiceHub by remember { mutableStateOf(false) }
     var showSyncQueue by remember { mutableStateOf(false) }
@@ -219,6 +230,51 @@ private fun PesamPlacRoot(container: AppContainer) {
             onRefreshServerConfig = { mainVm.refreshConfig() },
             onClearCache = { mainVm.clearCache() },
             onDismiss = { showSettings = false }
+        )
+    }
+
+    val pendingUpdate = availableUpdate
+    if (pendingUpdate != null) {
+        AlertDialog(
+            onDismissRequest = { if (!isDownloadingUpdate) mainVm.dismissUpdate() },
+            title = {
+                Text("Nowa wersja PESAM PLAC v${pendingUpdate.versionName}")
+            },
+            text = {
+                Column {
+                    Text(
+                        if (pendingUpdate.releaseNotes.isNotBlank()) {
+                            pendingUpdate.releaseNotes
+                        } else {
+                            "Dostępna jest nowa wersja aplikacji PESAM PLAC (kod ${pendingUpdate.versionCode})."
+                        }
+                    )
+                    if (isDownloadingUpdate) {
+                        Spacer(modifier = Modifier.height(12.dp))
+                        Text("⏳ Pobieranie pliku APK...")
+                    }
+                    if (!updateError.isNullOrBlank()) {
+                        Spacer(modifier = Modifier.height(8.dp))
+                        Text("❌ $updateError")
+                    }
+                }
+            },
+            confirmButton = {
+                Button(
+                    enabled = !isDownloadingUpdate,
+                    onClick = { mainVm.downloadAndInstallUpdate() }
+                ) {
+                    Text(if (isDownloadingUpdate) "Pobieranie..." else "Pobierz i zainstaluj")
+                }
+            },
+            dismissButton = {
+                TextButton(
+                    enabled = !isDownloadingUpdate,
+                    onClick = { mainVm.dismissUpdate() }
+                ) {
+                    Text("Później")
+                }
+            }
         )
     }
 }

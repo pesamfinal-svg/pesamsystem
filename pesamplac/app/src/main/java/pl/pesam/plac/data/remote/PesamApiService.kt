@@ -235,7 +235,10 @@ data class PlacIngestResponse(
     @Json(name = "extra_payloads") val extraPayloads: List<CanonicalIngestPayloadDto> = emptyList(),
     @Json(name = "a2a_meta") val a2aMeta: IngestMetaDto? = null,
     @Json(name = "queued_for_biuro_count") val queuedForBiuroCount: Int = 0,
-    @Json(name = "driver_status") val driverStatus: String? = null
+    @Json(name = "driver_status") val driverStatus: String? = null,
+    @Json(name = "deferred_to_biuro_schema") val deferredToBiuroSchema: Boolean = false,
+    @Json(name = "auto_signed") val autoSigned: Boolean = false,
+    @Json(name = "assigned_manager_name") val assignedManagerName: String? = null
 )
 
 data class ParseReceiptDataDto(

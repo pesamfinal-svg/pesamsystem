@@ -10,7 +10,7 @@ import React, { useEffect, useState } from 'react';
 import ZoomableImage from './ZoomableImage';
 
 export type MessageDocType = 'WZ' | 'PARAGON' | 'DIRECT_INVOICE' | 'FINAL_INVOICE';
-export type MessageCollectionType = 'WZ' | 'PARAGON' | 'INVOICE' | 'RECOVERY_QUEUE';
+export type MessageCollectionType = 'WZ' | 'PARAGON' | 'INVOICE' | 'RECOVERY_QUEUE' | 'FINTABLE_DOC';
 
 export interface MessageDisputeEntry {
   id: string;
@@ -46,6 +46,14 @@ export interface DocumentMessageItem {
     driverName?: string | null;
     text?: string | null;
   } | null;
+  uploadedBy?: {
+    name: string;
+    role: string;
+    at?: string;
+  } | null;
+  needsSchemaBuilding?: boolean;
+  autoSigned?: boolean;
+  isBilled?: boolean;
   items: Array<{
     name: string;
     quantity?: number;
@@ -298,12 +306,17 @@ export default function DocumentMessageModal({
                   </div>
                   {isSigned ? (
                     <div className="text-xs font-bold text-emerald-700">
-                      ✓ Potwierdził kierownik
+                      ✓ {doc.autoSigned ? 'Podpisano automatycznie (wgrał kierownik)' : 'Potwierdził kierownik'}
                       {doc.managerSignature?.signed_by ? ` (${doc.managerSignature.signed_by})` : ''}
                     </div>
                   ) : (
                     <div className="text-xs font-bold text-rose-600">
                       ❌ Czeka na podpis kierownika
+                    </div>
+                  )}
+                  {doc.uploadedBy && (
+                    <div className="text-[11px] text-slate-600 pt-0.5">
+                      Wgrał: <b>{doc.uploadedBy.name}</b> ({doc.uploadedBy.role})
                     </div>
                   )}
                 </div>
@@ -315,6 +328,10 @@ export default function DocumentMessageModal({
                   {doc.biuroVerified ? (
                     <div className="text-xs font-bold text-emerald-700">
                       ✓ Zweryfikowało Biuro{doc.biuroVerifiedBy ? ` (${doc.biuroVerifiedBy})` : ''}
+                    </div>
+                  ) : doc.needsSchemaBuilding ? (
+                    <div className="text-xs font-semibold text-amber-700">
+                      🆕 Nowy wzór — Biuro zbuduje schemat i potwierdzi kwoty
                     </div>
                   ) : (
                     <div className="text-xs font-semibold text-amber-700">

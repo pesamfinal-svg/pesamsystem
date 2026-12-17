@@ -4,13 +4,45 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { runFinancialDocumentAgent } from '@/lib/fintable/server/agentEngine';
-import { verifyDocumentMath } from '@/lib/fintable/mathEngine';
+import { verifyDocumentMath, normalizeNip } from '@/lib/fintable/mathEngine';
+import { synthesizeContractorTemplate } from '@/lib/fintable/templateSynthesizer';
+import { buildIncomingDocumentRecord } from '@/lib/fintable/incomingDocumentBuilder';
 import { getTodayWarsaw, getYearMonth } from '@/lib/shared/date-utils';
 import { createPendingSiteExpense, detectRepairIntentFromNote } from '@/lib/shared/site-expense-sync';
 import type { CanonicalIngestPayload } from '@/types/shared/canonicalDocument';
-import type { ConstructionSite, ExtractedFinancialDocument } from '@/lib/fintable/types';
+import type {
+  AgentAnalysisResult,
+  ConstructionSite,
+  ContractorTemplate,
+  ExtractedFinancialDocument,
+  IncomingDocumentRecord,
+  OperatorProfile,
+} from '@/lib/fintable/types';
 
 export const maxDuration = 120;
+
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
+function sanitizeDocId(raw: string): string {
+  const cleaned = String(raw || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 120);
+  return cleaned || `doc_${Date.now()}`;
+}
 
 function mapFintableToCanonical(
   doc: ExtractedFinancialDocument,
@@ -100,6 +132,507 @@ async function loadActiveSites(): Promise<ConstructionSite[]> {
   }
 }
 
+async function loadKnownTemplates(): Promise<ContractorTemplate[]> {
+  try {
+    const snap = await adminDb.collection('contractorTemplates').limit(200).get();
+    return snap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const rules = (data.extractionRules || {}) as Record<string, unknown>;
+      const clsProfile = rules.classificationProfile as { documentType?: string } | undefined;
+      return {
+        id: d.id,
+        ownerId: typeof data.ownerId === 'string' ? data.ownerId : undefined,
+        contractorNip: String(data.contractorNip ?? ''),
+        contractorName: String(data.contractorName ?? ''),
+        documentType:
+          clsProfile?.documentType === 'FAKTURA_ZALICZKOWA'
+            ? 'FAKTURA_ZALICZKOWA'
+            : ((data.documentType as ContractorTemplate['documentType']) || 'FAKTURA_VAT'),
+        templateName: String(data.templateName ?? ''),
+        verbalDescription: String(data.verbalDescription ?? ''),
+        mathMode: (data.mathMode as ContractorTemplate['mathMode']) || 'NETTO_DRIVEN',
+        vatAggregationMode:
+          (data.vatAggregationMode as ContractorTemplate['vatAggregationMode']) || 'PER_BUCKET',
+        columns: Array.isArray(data.columns)
+          ? (data.columns as ContractorTemplate['columns'])
+          : [],
+        mathProfile:
+          (rules.mathProfile as ContractorTemplate['mathProfile']) ??
+          (data.mathProfile as ContractorTemplate['mathProfile']) ??
+          undefined,
+        extractionRules: {
+          headerKeywords: Array.isArray(rules.headerKeywords)
+            ? rules.headerKeywords.map(String)
+            : [],
+          unitMultipliers:
+            rules.unitMultipliers && typeof rules.unitMultipliers === 'object'
+              ? (rules.unitMultipliers as Record<string, number>)
+              : {},
+          priceBasisPerUnit:
+            (rules.priceBasisPerUnit as ContractorTemplate['extractionRules']['priceBasisPerUnit']) ||
+            'PER_STATED_UNIT',
+          discountHandling:
+            (rules.discountHandling as ContractorTemplate['extractionRules']['discountHandling']) ||
+            'NONE',
+          currencyDefault: String(rules.currencyDefault ?? 'PLN'),
+          summaryKeywords: Array.isArray(rules.summaryKeywords)
+            ? rules.summaryKeywords.map(String)
+            : [],
+          ...(rules.layoutBlueprint
+            ? {
+                layoutBlueprint:
+                  rules.layoutBlueprint as ContractorTemplate['extractionRules']['layoutBlueprint'],
+              }
+            : {}),
+          ...(Array.isArray(rules.customMetadataRules)
+            ? {
+                customMetadataRules:
+                  rules.customMetadataRules as ContractorTemplate['extractionRules']['customMetadataRules'],
+              }
+            : {}),
+          ...(rules.classificationProfile
+            ? {
+                classificationProfile:
+                  rules.classificationProfile as ContractorTemplate['extractionRules']['classificationProfile'],
+              }
+            : {}),
+          ...(rules.versioning
+            ? {
+                versioning:
+                  rules.versioning as ContractorTemplate['extractionRules']['versioning'],
+              }
+            : {}),
+        },
+        sampleCount: Number(data.sampleCount ?? 1),
+        source: 'firestore',
+      };
+    });
+  } catch (err) {
+    console.warn('[plac/ingest] Failed to load contractorTemplates:', err);
+    return [];
+  }
+}
+
+interface ResolvedUploader {
+  uid: string | null;
+  fullName: string;
+  email?: string;
+  isAssignedSiteManager: boolean;
+  assignedSiteManagerName?: string;
+  operatorProfile: OperatorProfile;
+}
+
+async function resolveUploaderAndManager(
+  uid: string | null,
+  explicitSiteId: string | null,
+  fallbackName: string
+): Promise<ResolvedUploader> {
+  let fullName = fallbackName || 'Kierowca';
+  let email: string | undefined;
+  let managedSiteIds: string[] = [];
+
+  if (uid) {
+    try {
+      const userSnap = await adminDb.collection('users').doc(uid).get();
+      if (userSnap.exists) {
+        const u = userSnap.data() as Record<string, unknown>;
+        const fn = typeof u.firstName === 'string' ? u.firstName.trim() : '';
+        const ln = typeof u.lastName === 'string' ? u.lastName.trim() : '';
+        const resolved = [fn, ln].filter(Boolean).join(' ').trim();
+        if (resolved) fullName = resolved;
+        if (typeof u.email === 'string' && u.email.trim()) email = u.email.trim();
+        if (Array.isArray(u.managedSiteIds)) {
+          managedSiteIds = u.managedSiteIds.filter(
+            (x): x is string => typeof x === 'string' && x.trim().length > 0
+          );
+        }
+      }
+    } catch (err) {
+      console.warn('[plac/ingest] resolveUploader user lookup warning:', err);
+    }
+  }
+
+  const isAssignedSiteManager = Boolean(explicitSiteId && managedSiteIds.includes(explicitSiteId));
+  let assignedSiteManagerName: string | undefined = isAssignedSiteManager ? fullName : undefined;
+
+  if (explicitSiteId && !isAssignedSiteManager) {
+    try {
+      const mgrSnap = await adminDb
+        .collection('users')
+        .where('managedSiteIds', 'array-contains', explicitSiteId)
+        .limit(1)
+        .get();
+      if (!mgrSnap.empty) {
+        const m = mgrSnap.docs[0].data() as Record<string, unknown>;
+        const mFn = typeof m.firstName === 'string' ? m.firstName.trim() : '';
+        const mLn = typeof m.lastName === 'string' ? m.lastName.trim() : '';
+        const mName = [mFn, mLn].filter(Boolean).join(' ').trim();
+        if (mName) assignedSiteManagerName = mName;
+        else if (typeof m.email === 'string' && m.email.trim()) assignedSiteManagerName = m.email.trim();
+      }
+    } catch (err) {
+      console.warn('[plac/ingest] resolveSiteManager lookup warning:', err);
+    }
+  }
+
+  const operatorProfile: OperatorProfile = {
+    id: uid || 'driver',
+    name: fullName,
+    role: isAssignedSiteManager ? 'KIEROWNIK' : 'PRACOWNIK',
+    ...(email ? { email } : {}),
+  };
+
+  return {
+    uid,
+    fullName,
+    email,
+    isAssignedSiteManager,
+    assignedSiteManagerName,
+    operatorProfile,
+  };
+}
+
+async function uploadPrimaryFileToStorage(
+  files: File[],
+  explicitDocType: string | null,
+  explicitEventDate: string | null,
+  docRefHint: string | null
+): Promise<{ storagePath: string; fileName: string; mimeType: string } | null> {
+  if (files.length === 0) return null;
+  const firstFile = files[0];
+  const buf = Buffer.from(await firstFile.arrayBuffer());
+  const ym = getYearMonth(explicitEventDate || getTodayWarsaw());
+  const prefix = explicitDocType === 'WZ' ? 'WZ' : 'FV';
+  const safeRef = (docRefHint || `DOC_${Date.now()}`)
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 60);
+  const ext = firstFile.name.split('.').pop() || 'jpg';
+  const storagePath = `biuro_originals/${ym}/${prefix}_${safeRef}_${Date.now()}.${ext}`;
+  const fileName = firstFile.name;
+  const mimeType = firstFile.type || 'image/jpeg';
+
+  try {
+    const bucketName = process.env.STORAGE_BUCKET || 'pesam-system-81165.firebasestorage.app';
+    const bucket = adminStorage.bucket(bucketName);
+    await bucket.file(storagePath).save(buf, {
+      contentType: mimeType,
+      resumable: false,
+    });
+    return { storagePath, fileName, mimeType };
+  } catch (storageErr) {
+    console.warn('[plac/ingest] Storage upload warning:', storageErr);
+    return null;
+  }
+}
+
+async function persistDocuments(opts: {
+  payloads: CanonicalIngestPayload[];
+  extractedDocs: ExtractedFinancialDocument[];
+  agentResults: AgentAnalysisResult[];
+  isDeferredSchema: boolean;
+  uploader: ResolvedUploader;
+  storageInfo: { storagePath: string; fileName: string; mimeType: string } | null;
+  explicitSiteId: string | null;
+  explicitSiteName: string | null;
+  explicitEventDate: string | null;
+  driverSubmissionMode: string | null;
+  driverNoteComment: string;
+  driverAudioTranscript: string;
+}) {
+  const {
+    payloads,
+    extractedDocs,
+    agentResults,
+    isDeferredSchema,
+    uploader,
+    storageInfo,
+    explicitSiteId,
+    explicitSiteName,
+    explicitEventDate,
+    driverSubmissionMode,
+    driverNoteComment,
+    driverAudioTranscript,
+  } = opts;
+
+  const nowIso = new Date().toISOString();
+  const createdDocIds: string[] = [];
+  const createdAuditIds: string[] = [];
+  const extractedNumbers: string[] = [];
+  let queuedForBiuroCount = 0;
+
+  for (let i = 0; i < payloads.length; i++) {
+    const p = payloads[i];
+    const agentRes = agentResults[i];
+    const docNum = p.document.number || `DOC-${Date.now()}-${i + 1}`;
+    extractedNumbers.push(docNum);
+
+    const syntheticDoc: ExtractedFinancialDocument = extractedDocs[i] || {
+      documentNumber: docNum,
+      documentType: p.document.type === 'WZ' ? 'WZ' : 'FAKTURA_VAT',
+      issueDate: p.document.issue_date || explicitEventDate || getTodayWarsaw(),
+      currency: p.totals.currency || 'PLN',
+      mathMode: 'NETTO_DRIVEN',
+      vatAggregationMode: 'PER_BUCKET',
+      rawHeaders: [],
+      seller: {
+        name: p.document.seller?.name || 'Nieznany dostawca',
+        nip: p.document.seller?.nip || '',
+        address: '',
+      },
+      buyer: {
+        name: p.document.buyer?.name || 'PESAM',
+        nip: p.document.buyer?.nip || '',
+        address: '',
+      },
+      lineItems: p.items.map((it, idx) => ({
+        lineNo: it.lp || idx + 1,
+        productName: it.raw_name,
+        unit: it.raw_unit || 'szt',
+        quantity: Number(it.quantity ?? 0),
+        unitNetPrice: it.unit_price_net ?? 0,
+        netValue: it.total_net ?? 0,
+        vatRateLabel: it.vat_rate != null ? `${it.vat_rate}%` : '23%',
+        vatRateDecimal: it.vat_rate ?? 23,
+        vatValue: 0,
+        grossValue: 0,
+      })),
+      summary: {
+        totalNet: p.totals.total_net,
+        totalVat: p.totals.total_vat,
+        totalGross: p.totals.total_gross,
+        vatBuckets: [],
+      },
+    };
+
+    const mathReport = agentRes?.mathReport || verifyDocumentMath(syntheticDoc);
+    const needsBiuroReview = isDeferredSchema || !mathReport.isVerified || !p.document.seller?.nip;
+    if (needsBiuroReview) queuedForBiuroCount++;
+
+    const auditId = `aud_plac_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+    createdAuditIds.push(auditId);
+
+    const template = agentRes?.generatedTemplate || synthesizeContractorTemplate(syntheticDoc, null);
+    const assignedSite: ConstructionSite | null = explicitSiteId
+      ? {
+          id: explicitSiteId,
+          name: explicitSiteName || explicitSiteId,
+          aliases: [],
+          ...(uploader.assignedSiteManagerName
+            ? { managerName: uploader.assignedSiteManagerName }
+            : {}),
+        }
+      : null;
+
+    const record: IncomingDocumentRecord = buildIncomingDocumentRecord({
+      document: syntheticDoc,
+      mathReport,
+      template,
+      routingPath: isDeferredSchema ? 'FIRST_SCAN_HEAVY' : (agentRes?.routingPath ?? 'FAST_PATH'),
+      modelStrategy: isDeferredSchema
+        ? 'plac-deferred-schema'
+        : (agentRes?.modelStrategy ?? 'plac-fast-path'),
+      routerDiagnostics: agentRes?.routerDiagnostics ?? {
+        nipMatched: Boolean(syntheticDoc.seller.nip),
+        matchedNip: syntheticDoc.seller.nip || null,
+        supplierSource: syntheticDoc.seller.nip ? 'NIP_EXACT' : 'NAME_FALLBACK',
+        docTypeStatus: 'MATCHED',
+        headerFingerprintMatched: !isDeferredSchema,
+      },
+      processedAtIso: nowIso,
+      uploadedBy: uploader.operatorProfile,
+      assignedSite,
+    });
+
+    // Enforce exact site-manager vs driver signature workflow
+    if (uploader.isAssignedSiteManager) {
+      record.obiegPodpisow = {
+        status: 'PODPISANY_AUTOMATYCZNIE',
+        wprowadzil: {
+          osoba: uploader.fullName,
+          rola: 'KIEROWNIK',
+          ...(uploader.email ? { email: uploader.email } : {}),
+          czasIso: nowIso,
+        },
+        przypisanyKierownikBudowy: uploader.fullName,
+        podpisal: uploader.fullName,
+        podpisanoIso: nowIso,
+        powodStatusu: isDeferredSchema
+          ? 'Wgrano przez Kierownika Budowy (nowy wzór — Biuro zbuduje schemat i potwierdzi kwoty).'
+          : 'Wgrano i potwierdzono bezpośrednio przez Kierownika Budowy.',
+      };
+    } else {
+      record.obiegPodpisow = {
+        status: 'OCZEKUJE_NA_PODPIS',
+        wprowadzil: {
+          osoba: uploader.fullName,
+          rola: 'KIEROWCA',
+          ...(uploader.email ? { email: uploader.email } : {}),
+          czasIso: nowIso,
+        },
+        ...(uploader.assignedSiteManagerName
+          ? { przypisanyKierownikBudowy: uploader.assignedSiteManagerName }
+          : {}),
+        powodStatusu: isDeferredSchema
+          ? 'Wgrano przez kierowcę (nowy wzór — Biuro zbuduje schemat, Kierownik podpisze).'
+          : 'Wgrano przez kierowcę — oczekuje na podpis Kierownika Budowy.',
+      };
+    }
+
+    const effectiveSiteId = explicitSiteId || p.document.declared_site_id || null;
+    const effectiveSiteName =
+      explicitSiteName || p.document.declared_site_name || 'Nieprzypisana';
+
+    record.polaDodatkowe = {
+      ...(record.polaDodatkowe || {}),
+      przypisanaBudowa: effectiveSiteName,
+      ...(effectiveSiteId ? { budowaId: effectiveSiteId } : {}),
+      zrodloTerenowe: 'DRIVER_APP',
+      kierowca: uploader.fullName,
+      sourceAuditId: auditId,
+      needsSchemaBuilding: isDeferredSchema,
+      aiProcessingStatus: isDeferredSchema ? 'PENDING_SCHEMA_BIURO' : 'READY',
+      ...(storageInfo?.storagePath ? { storagePath: storageInfo.storagePath } : {}),
+      ...(driverNoteComment ? { driverNoteComment } : {}),
+    };
+
+    if (storageInfo) {
+      record.meta.originalFileName = storageInfo.fileName;
+      record.meta.originalMimeType = storageInfo.mimeType;
+    }
+
+    const safeFtId = sanitizeDocId(record.meta.documentId);
+    record.meta.documentId = safeFtId;
+    createdDocIds.push(safeFtId);
+
+    const ftPayload = stripUndefinedDeep({
+      ...record,
+      manager_signature: uploader.isAssignedSiteManager
+        ? {
+            is_signed: true,
+            signed_at: nowIso,
+            signed_by: uploader.fullName,
+            signed_by_uid: uploader.uid,
+            auto_signed_on_upload: true,
+          }
+        : {
+            is_signed: false,
+          },
+      updated_at: nowIso,
+    });
+
+    await adminDb.collection('fintable_documents').doc(safeFtId).set(ftPayload, { merge: true });
+
+    await adminDb
+      .collection('documentAudits')
+      .doc(auditId)
+      .set(
+        stripUndefinedDeep({
+          ownerId: uploader.uid || 'driver',
+          fintableDocId: safeFtId,
+          documentNumber: docNum,
+          documentType: p.document.type === 'WZ' ? 'WZ' : 'FAKTURA_VAT',
+          contractorNip: normalizeNip(p.document.seller?.nip || '').slice(0, 20),
+          contractorName: (p.document.seller?.name || 'Nieznany').slice(0, 200),
+          templateId: isDeferredSchema ? 'plac_pending_schema' : template.id || 'plac_driver_upload',
+          mathVerified: mathReport.isVerified,
+          mathSummary: mathReport.summaryMessage.slice(0, 600),
+          totalNet: mathReport.computedTotalNet || p.totals.total_net,
+          totalVat: mathReport.computedTotalVat || p.totals.total_vat,
+          totalGross: mathReport.computedTotalGross || p.totals.total_gross,
+          currency: p.totals.currency || 'PLN',
+          lineItemCount: p.items.length,
+          sourceOrigin: 'DRIVER_APP',
+          driverSubmissionMode:
+            driverSubmissionMode || (p.document.type === 'WZ' ? 'WZ' : 'DIRECT_NO_WZ'),
+          submittedByUid: uploader.uid || null,
+          driverName: uploader.fullName,
+          driverNoteComment: driverNoteComment || null,
+          driverAudioTranscript: driverAudioTranscript || null,
+          siteId: effectiveSiteId,
+          siteName: effectiveSiteName,
+          eventDate: explicitEventDate || p.document.issue_date || getTodayWarsaw(),
+          approvalStatus: needsBiuroReview ? 'WAITING_BIURO' : 'BOOKED',
+          needsSchemaBuilding: isDeferredSchema,
+          autoSignedByManager: uploader.isAssignedSiteManager,
+          obiegPodpisow: record.obiegPodpisow,
+          source_file: storageInfo
+            ? {
+                storage_path: storageInfo.storagePath,
+                file_name: storageInfo.fileName,
+                mime_type: storageInfo.mimeType,
+                uploaded_at: nowIso,
+              }
+            : null,
+          items: p.items,
+          createdAt: FieldValue.serverTimestamp(),
+          created_at_iso: nowIso,
+        })
+      );
+
+    // Keep driver_wz_notes synced for WZ submissions
+    if (p.document.type === 'WZ') {
+      const noteText =
+        driverNoteComment ||
+        driverAudioTranscript ||
+        `WZ ${docNum} (${p.document.seller?.name || 'dostawca'})`;
+      await adminDb.collection('driver_wz_notes').add({
+        wz_ref: docNum,
+        purchase_mode: 'WZ_DELIVERY',
+        declared_line_count: p.items.length,
+        raw_text: noteText,
+        vendor_hint: p.document.seller?.name || null,
+        vendor_nip_hint: p.document.seller?.nip || null,
+        site_hint: effectiveSiteName,
+        site_id: effectiveSiteId,
+        items: p.items.map((it) => ({
+          name: it.raw_name,
+          quantity: it.quantity,
+          unit: it.raw_unit,
+        })),
+        driver_name: uploader.fullName,
+        submitted_by_uid: uploader.uid || null,
+        source: 'DRIVER_APP_PHOTO',
+        event_date: explicitEventDate || p.document.issue_date || getTodayWarsaw(),
+        matched_document_no: docNum,
+        matched_document_type: 'WZ',
+        fintable_doc_id: safeFtId,
+        created_at_iso: nowIso,
+        createdAt: FieldValue.serverTimestamp(),
+      });
+    }
+
+    // Check repair expense intent
+    const repairDetected =
+      driverNoteComment && (await detectRepairIntentFromNote(driverNoteComment));
+    if (repairDetected && effectiveSiteId) {
+      await createPendingSiteExpense({
+        siteId: effectiveSiteId,
+        siteName: effectiveSiteName,
+        title: `Naprawa: ${p.document.seller?.name || docNum}`,
+        category: 'NAPRAWA',
+        sourceType: p.document.type === 'WZ' ? 'WZ_REPAIR' : 'FV_REPAIR',
+        linkedDocType: p.document.type === 'WZ' ? 'WZ' : 'FAKTURA',
+        linkedDocId: auditId,
+        linkedDocNo: docNum,
+        vendorName: p.document.seller?.name || null,
+        vendorNip: p.document.seller?.nip || null,
+        date: explicitEventDate || getTodayWarsaw(),
+        notes: driverNoteComment,
+        reportedByUid: uploader.uid || undefined,
+        reportedByName: uploader.fullName,
+        amount: p.totals.total_net || 0,
+      });
+    }
+  }
+
+  return {
+    createdDocIds,
+    createdAuditIds,
+    extractedNumbers,
+    queuedForBiuroCount,
+  };
+}
+
 export async function POST(req: Request) {
   const startedAt = Date.now();
   try {
@@ -139,8 +672,12 @@ export async function POST(req: Request) {
       .concat(formData.getAll('file'))
       .filter((f): f is File => f instanceof File && f.size > 0);
 
+    const uploader = await resolveUploaderAndManager(submittedByUid, explicitSiteId, driverName);
+
     let payloads: CanonicalIngestPayload[] = [];
     const extractedDocs: ExtractedFinancialDocument[] = [];
+    const agentResults: AgentAnalysisResult[] = [];
+    let anyDeferredSchema = false;
 
     if (preParsedPayloadsRaw) {
       try {
@@ -157,7 +694,11 @@ export async function POST(req: Request) {
       if (files.length === 0) {
         return NextResponse.json({ error: 'Brak plików do analizy.' }, { status: 400 });
       }
-      const sites = await loadActiveSites();
+      const [sites, knownTemplates] = await Promise.all([
+        loadActiveSites(),
+        loadKnownTemplates(),
+      ]);
+
       for (const file of files) {
         const buffer = Buffer.from(await file.arrayBuffer());
         const base64 = buffer.toString('base64');
@@ -166,16 +707,18 @@ export async function POST(req: Request) {
         const agentRes = await runFinancialDocumentAgent({
           imageBase64: base64,
           mimeType,
-          knownTemplates: [],
+          knownTemplates,
           constructionSites: sites,
           strategy: 'economical',
-          uploadedBy: {
-            id: submittedByUid || 'driver',
-            name: driverName,
-            role: 'PRACOWNIK',
-          },
+          uploadedBy: uploader.operatorProfile,
+          fastPathOnly: previewOnly,
         });
+
+        agentResults.push(agentRes);
         extractedDocs.push(agentRes.document);
+        if (agentRes.deferredToBiuroSchema) {
+          anyDeferredSchema = true;
+        }
         payloads.push(
           mapFintableToCanonical(agentRes.document, {
             explicitDocType,
@@ -191,197 +734,95 @@ export async function POST(req: Request) {
     }
 
     if (previewOnly) {
+      // Unknown / new schema -> immediately save to Storage & Firestore so phone doesn't wait 60s!
+      if (anyDeferredSchema) {
+        const storageInfo = await uploadPrimaryFileToStorage(
+          files,
+          explicitDocType,
+          explicitEventDate,
+          payloads[0]?.document?.number || explicitWzRef
+        );
+        const persisted = await persistDocuments({
+          payloads,
+          extractedDocs,
+          agentResults,
+          isDeferredSchema: true,
+          uploader,
+          storageInfo,
+          explicitSiteId,
+          explicitSiteName,
+          explicitEventDate,
+          driverSubmissionMode,
+          driverNoteComment,
+          driverAudioTranscript,
+        });
+
+        return NextResponse.json({
+          success: true,
+          deferred_to_biuro_schema: true,
+          fast_path: false,
+          auto_signed: uploader.isAssignedSiteManager,
+          assigned_manager_name: uploader.assignedSiteManagerName || null,
+          data: payloads[0] || null,
+          extra_payloads: payloads.slice(1),
+          queued_for_biuro_count: persisted.queuedForBiuroCount,
+          reconciled_delivery: {
+            reconciliation_id: persisted.createdDocIds[0] || null,
+          },
+          recovery_queue_id: persisted.createdAuditIds[0] || null,
+          extracted_numbers: persisted.extractedNumbers,
+          a2a_meta: { vendor_checks: [] },
+        });
+      }
+
+      // Known schema -> Fast-Path succeeded in Flash (~3-5s), show quick DOC_PREVIEW to confirm amounts!
       return NextResponse.json({
         success: true,
+        deferred_to_biuro_schema: false,
+        fast_path: true,
+        auto_signed: uploader.isAssignedSiteManager,
+        assigned_manager_name: uploader.assignedSiteManagerName || null,
         data: payloads[0] || null,
         extra_payloads: payloads.slice(1),
         a2a_meta: { vendor_checks: [] },
       });
     }
 
-    // Final submission: upload original to Storage & persist documentAudits + driver_wz_notes
-    let primaryStoragePath: string | null = null;
-    let primaryFileName: string | null = null;
-    let primaryMimeType: string | null = null;
-
-    if (files.length > 0) {
-      const firstFile = files[0];
-      const buf = Buffer.from(await firstFile.arrayBuffer());
-      const ym = getYearMonth(explicitEventDate || getTodayWarsaw());
-      const prefix = explicitDocType === 'WZ' ? 'WZ' : 'FV';
-      const safeRef = (payloads[0]?.document?.number || `DOC_${Date.now()}`)
-        .replace(/[^a-zA-Z0-9_-]/g, '_')
-        .slice(0, 60);
-      const ext = firstFile.name.split('.').pop() || 'jpg';
-      primaryStoragePath = `biuro_originals/${ym}/${prefix}_${safeRef}_${Date.now()}.${ext}`;
-      primaryFileName = firstFile.name;
-      primaryMimeType = firstFile.type || 'image/jpeg';
-
-      try {
-        const bucket = adminStorage.bucket();
-        await bucket.file(primaryStoragePath).save(buf, {
-          contentType: primaryMimeType,
-          resumable: false,
-        });
-      } catch (storageErr) {
-        console.warn('[plac/ingest] Storage upload warning:', storageErr);
-      }
-    }
-
-    const createdAuditIds: string[] = [];
-    const extractedNumbers: string[] = [];
-    let queuedForBiuroCount = 0;
-
-    for (let i = 0; i < payloads.length; i++) {
-      const p = payloads[i];
-      const docNum = p.document.number || `DOC-${Date.now()}-${i + 1}`;
-      extractedNumbers.push(docNum);
-
-      const syntheticDoc: ExtractedFinancialDocument = extractedDocs[i] || {
-        documentNumber: docNum,
-        documentType: p.document.type === 'WZ' ? 'WZ' : 'FAKTURA_VAT',
-        issueDate: p.document.issue_date || explicitEventDate || getTodayWarsaw(),
-        currency: p.totals.currency || 'PLN',
-        mathMode: 'NETTO_DRIVEN',
-        vatAggregationMode: 'PER_BUCKET',
-        rawHeaders: [],
-        seller: {
-          name: p.document.seller?.name || 'Nieznany dostawca',
-          nip: p.document.seller?.nip || '',
-        },
-        buyer: {
-          name: p.document.buyer?.name || 'PESAM',
-          nip: p.document.buyer?.nip || '',
-        },
-        lineItems: p.items.map((it, idx) => ({
-          lineNo: it.lp || idx + 1,
-          productName: it.raw_name,
-          unit: it.raw_unit || 'szt',
-          quantity: Number(it.quantity ?? 0),
-          unitNetPrice: it.unit_price_net ?? 0,
-          netValue: it.total_net ?? 0,
-          vatRateLabel: it.vat_rate != null ? `${it.vat_rate}%` : '23%',
-          vatRateDecimal: it.vat_rate ?? 23,
-          vatValue: 0,
-          grossValue: 0,
-        })),
-        summary: {
-          totalNet: p.totals.total_net,
-          totalVat: p.totals.total_vat,
-          totalGross: p.totals.total_gross,
-          vatBuckets: [],
-        },
-      };
-
-      const mathReport = verifyDocumentMath(syntheticDoc);
-      const needsBiuroReview = !mathReport.isVerified || !p.document.seller?.nip;
-      if (needsBiuroReview) queuedForBiuroCount++;
-
-      const auditId = `aud_plac_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
-      createdAuditIds.push(auditId);
-
-      await adminDb.collection('documentAudits').doc(auditId).set({
-        ownerId: submittedByUid || 'driver',
-        documentNumber: docNum,
-        documentType: p.document.type === 'WZ' ? 'WZ' : 'FAKTURA_VAT',
-        contractorNip: (p.document.seller?.nip || '').replace(/\D/g, '').slice(0, 20),
-        contractorName: (p.document.seller?.name || 'Nieznany').slice(0, 200),
-        templateId: 'plac_driver_upload',
-        mathVerified: mathReport.isVerified,
-        mathSummary: mathReport.summaryMessage.slice(0, 600),
-        totalNet: mathReport.computedTotalNet || p.totals.total_net,
-        totalVat: mathReport.computedTotalVat || p.totals.total_vat,
-        totalGross: mathReport.computedTotalGross || p.totals.total_gross,
-        currency: p.totals.currency || 'PLN',
-        lineItemCount: p.items.length,
-        sourceOrigin: 'DRIVER_APP',
-        driverSubmissionMode: driverSubmissionMode || (p.document.type === 'WZ' ? 'WZ' : 'DIRECT_NO_WZ'),
-        submittedByUid: submittedByUid || null,
-        driverName,
-        driverNoteComment: driverNoteComment || null,
-        driverAudioTranscript: driverAudioTranscript || null,
-        siteId: explicitSiteId || p.document.declared_site_id || null,
-        siteName: explicitSiteName || p.document.declared_site_name || null,
-        eventDate: explicitEventDate || p.document.issue_date || getTodayWarsaw(),
-        approvalStatus: needsBiuroReview ? 'WAITING_BIURO' : 'BOOKED',
-        source_file: primaryStoragePath
-          ? {
-              storage_path: primaryStoragePath,
-              file_name: primaryFileName,
-              mime_type: primaryMimeType,
-              uploaded_at: new Date().toISOString(),
-            }
-          : null,
-        items: p.items,
-        createdAt: FieldValue.serverTimestamp(),
-        created_at_iso: new Date().toISOString(),
-      });
-
-      // Keep driver_wz_notes synced for WZ submissions
-      if (p.document.type === 'WZ') {
-        const noteText =
-          driverNoteComment ||
-          driverAudioTranscript ||
-          `WZ ${docNum} (${p.document.seller?.name || 'dostawca'})`;
-        await adminDb.collection('driver_wz_notes').add({
-          wz_ref: docNum,
-          purchase_mode: 'WZ_DELIVERY',
-          declared_line_count: p.items.length,
-          raw_text: noteText,
-          vendor_hint: p.document.seller?.name || null,
-          vendor_nip_hint: p.document.seller?.nip || null,
-          site_hint: explicitSiteName || p.document.declared_site_name || null,
-          site_id: explicitSiteId || null,
-          items: p.items.map((it) => ({
-            name: it.raw_name,
-            quantity: it.quantity,
-            unit: it.raw_unit,
-          })),
-          driver_name: driverName,
-          submitted_by_uid: submittedByUid || null,
-          source: 'DRIVER_APP_PHOTO',
-          event_date: explicitEventDate || p.document.issue_date || getTodayWarsaw(),
-          matched_document_no: docNum,
-          matched_document_type: 'WZ',
-          created_at_iso: new Date().toISOString(),
-          createdAt: FieldValue.serverTimestamp(),
-        });
-      }
-
-      // Check repair expense intent
-      const repairDetected =
-        driverNoteComment && (await detectRepairIntentFromNote(driverNoteComment));
-      if (repairDetected && explicitSiteId) {
-        await createPendingSiteExpense({
-          siteId: explicitSiteId,
-          siteName: explicitSiteName || explicitSiteId,
-          title: `Naprawa: ${p.document.seller?.name || docNum}`,
-          category: 'NAPRAWA',
-          sourceType: p.document.type === 'WZ' ? 'WZ_REPAIR' : 'FV_REPAIR',
-          linkedDocType: p.document.type === 'WZ' ? 'WZ' : 'FAKTURA',
-          linkedDocId: auditId,
-          linkedDocNo: docNum,
-          vendorName: p.document.seller?.name || null,
-          vendorNip: p.document.seller?.nip || null,
-          date: explicitEventDate || getTodayWarsaw(),
-          notes: driverNoteComment,
-          reportedByUid: submittedByUid || undefined,
-          reportedByName: driverName,
-          amount: p.totals.total_net || 0,
-        });
-      }
-    }
+    // Final submission (after DOC_PREVIEW confirmation or offline queue sync)
+    const storageInfo = await uploadPrimaryFileToStorage(
+      files,
+      explicitDocType,
+      explicitEventDate,
+      payloads[0]?.document?.number || explicitWzRef
+    );
+    const persisted = await persistDocuments({
+      payloads,
+      extractedDocs,
+      agentResults,
+      isDeferredSchema: anyDeferredSchema,
+      uploader,
+      storageInfo,
+      explicitSiteId,
+      explicitSiteName,
+      explicitEventDate,
+      driverSubmissionMode,
+      driverNoteComment,
+      driverAudioTranscript,
+    });
 
     return NextResponse.json({
       success: true,
+      deferred_to_biuro_schema: anyDeferredSchema,
+      auto_signed: uploader.isAssignedSiteManager,
+      assigned_manager_name: uploader.assignedSiteManagerName || null,
       data: payloads[0] || null,
       extra_payloads: payloads.slice(1),
-      queued_for_biuro_count: queuedForBiuroCount,
+      queued_for_biuro_count: persisted.queuedForBiuroCount,
       reconciled_delivery: {
-        reconciliation_id: createdAuditIds[0] || null,
+        reconciliation_id: persisted.createdDocIds[0] || null,
       },
-      recovery_queue_id: queuedForBiuroCount > 0 ? createdAuditIds[0] : null,
-      extracted_numbers: extractedNumbers,
+      recovery_queue_id: persisted.queuedForBiuroCount > 0 ? persisted.createdAuditIds[0] : null,
+      extracted_numbers: persisted.extractedNumbers,
     });
   } catch (error) {
     console.error('[/api/plac/ingest] Error:', error);

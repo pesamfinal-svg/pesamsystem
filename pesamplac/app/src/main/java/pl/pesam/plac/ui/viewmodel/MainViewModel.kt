@@ -7,6 +7,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import pl.pesam.plac.AppContainer
@@ -16,6 +17,8 @@ import pl.pesam.plac.data.local.PendingHdUploadEntity
 import pl.pesam.plac.data.local.PendingMeldunekEntity
 import pl.pesam.plac.data.local.PendingPlacPhotoEntity
 import pl.pesam.plac.data.media.VoiceAssistantManager
+import pl.pesam.plac.data.remote.AppUpdateChecker
+import pl.pesam.plac.data.remote.AvailableAppUpdate
 import pl.pesam.plac.domain.PlacRoute
 import pl.pesam.plac.domain.PlacServerConfig
 import pl.pesam.plac.domain.UserProfile
@@ -108,9 +111,53 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     private val _toastMessage = MutableStateFlow<String?>(null)
     val toastMessage: StateFlow<String?> = _toastMessage.asStateFlow()
 
+    private val _availableUpdate = MutableStateFlow<AvailableAppUpdate?>(null)
+    val availableUpdate: StateFlow<AvailableAppUpdate?> = _availableUpdate.asStateFlow()
+
+    private val _isDownloadingUpdate = MutableStateFlow(false)
+    val isDownloadingUpdate: StateFlow<Boolean> = _isDownloadingUpdate.asStateFlow()
+
+    private val _updateError = MutableStateFlow<String?>(null)
+    val updateError: StateFlow<String?> = _updateError.asStateFlow()
+
     init {
         restoreSession()
         refreshConfig()
+        checkForAppUpdate()
+    }
+
+    fun checkForAppUpdate() {
+        viewModelScope.launch {
+            val baseUrl = prefs.serverUrlFlow.first()
+            val update = AppUpdateChecker.checkForUpdate(baseUrl)
+            if (update != null) {
+                _availableUpdate.value = update
+            }
+        }
+    }
+
+    fun downloadAndInstallUpdate() {
+        val update = _availableUpdate.value ?: return
+        if (_isDownloadingUpdate.value) return
+        viewModelScope.launch {
+            _isDownloadingUpdate.value = true
+            _updateError.value = null
+            val res = AppUpdateChecker.downloadAndLaunchInstaller(container.appContext, update)
+            _isDownloadingUpdate.value = false
+            res.fold(
+                onSuccess = {
+                    _availableUpdate.value = null
+                },
+                onFailure = { e ->
+                    _updateError.value = e.localizedMessage ?: "Nie udało się pobrać aktualizacji."
+                }
+            )
+        }
+    }
+
+    fun dismissUpdate() {
+        _availableUpdate.value = null
+        _updateError.value = null
     }
 
     private fun restoreSession() {

@@ -66,6 +66,7 @@ import type {
   MagnifierResult,
   MathFormulaRule,
   MathMode,
+  MathVerificationReport,
   ModalLoupeInspectionResult,
   OperatorProfile,
   OperatorRole,
@@ -588,6 +589,8 @@ export interface AnalyzeAgentInput {
   uploadedBy?: OperatorProfile;
   productCategoryMemory?: ProductCategoryMemoryEntry[];
   onProgress?: (event: PipelineProgressEvent) => void;
+  /** When true (mobile app /plac/ingest), stop right after Stage 1 if no ACTIVE template matched so phone doesn't wait 60s for schema synthesis. */
+  fastPathOnly?: boolean;
 }
 
 function loadLocalAssetBase64(assetPath: string): { base64: string; mimeType: string } {
@@ -1730,6 +1733,58 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
     branchTaken: chosenBranch,
     durationMs: routerElapsedMs,
   });
+
+  if (input.fastPathOnly && !isLiteTemplateFastPath) {
+    const deferredDoc: ExtractedFinancialDocument = {
+      documentNumber: skeleton.documentNumber || 'BRAK-NR',
+      documentType: skeleton.documentType,
+      issueDate: skeleton.issueDate || '',
+      ...(skeleton.deliveryDate ? { deliveryDate: skeleton.deliveryDate } : {}),
+      currency: skeleton.currency || 'PLN',
+      mathMode: skeleton.mathMode,
+      vatAggregationMode: skeleton.vatAggregationMode,
+      rawHeaders: skeleton.rawHeaders,
+      seller: skeleton.seller,
+      buyer: skeleton.buyer,
+      lineItems: [],
+      summary: {
+        totalNet: 0,
+        totalVat: 0,
+        totalGross: 0,
+        vatBuckets: [],
+      },
+    };
+    const deferredMath: MathVerificationReport = {
+      isVerified: false,
+      documentStatus: 'BŁĄD_DO_WERYFIKACJI',
+      hasRoundingAnnotation: false,
+      roundingInfoCount: 0,
+      confidenceScore: 0,
+      mathModeDetected: skeleton.mathMode,
+      vatAggregationDetected: skeleton.vatAggregationMode,
+      checks: [],
+      computedTotalNet: 0,
+      computedTotalVat: 0,
+      computedTotalGross: 0,
+      deltaNet: 0,
+      deltaVat: 0,
+      deltaGross: 0,
+      summaryMessage: 'Nowy wzór dokumentu — przekazano do Biura (budowanie schematu i potwierdzenie kwot).',
+    };
+    const stubTemplate = synthesizeContractorTemplate(deferredDoc, null);
+    return {
+      document: deferredDoc,
+      mathReport: deferredMath,
+      generatedTemplate: stubTemplate,
+      matchedExistingTemplateId: null,
+      trace,
+      modelStrategy: 'fast-path-deferred-to-biuro',
+      totalDurationMs: Math.max(1, Date.now() - startAll),
+      routingPath: 'FIRST_SCAN_HEAVY',
+      routerDiagnostics: routing.diagnostics,
+      deferredToBiuroSchema: true,
+    };
+  }
 
   if (isLiteTemplateFastPath) {
     emitProgress({

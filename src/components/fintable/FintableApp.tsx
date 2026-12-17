@@ -41,6 +41,7 @@ import {
   type OriginalPreviewRequest,
 } from '@/components/fintable/OriginalDocumentModal';
 import { TemplatesLibraryView } from '@/components/fintable/TemplatesLibraryView';
+import AndroidApkReleaseModal from '@/components/shared/AndroidApkReleaseModal';
 import {
   buildProductMemoryKeys,
   evaluateApprovalWorkflow,
@@ -377,6 +378,7 @@ function loadLocalSettlementSchemas(): SettlementSchema[] {
 
 function FinTableWorkspace() {
   const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspace>('upload');
+  const [showAndroidApkModal, setShowAndroidApkModal] = useState(false);
   const [activeTab, setActiveTab] = useState<ActiveTab>('analyzer');
   const [activeDatabaseTab, setActiveDatabaseTab] = useState<DatabaseSubTab>('incoming');
   const [openedFromWorkspace, setOpenedFromWorkspace] = useState<ActiveWorkspace | null>(null);
@@ -2454,6 +2456,20 @@ function FinTableWorkspace() {
               OS
             </span>
           </button>
+          <button
+            type="button"
+            onClick={() => setShowAndroidApkModal(true)}
+            title="Aplikacja Android PESAM PLAC (.apk) — wgraj nową wersję lub pobierz aktualny APK"
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md text-xs sm:text-sm font-bold tracking-tight transition-all whitespace-nowrap shrink-0 border bg-emerald-950 text-emerald-100 border-emerald-700/70 hover:bg-emerald-900 hover:border-emerald-400/70 shadow-xs cursor-pointer"
+          >
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" aria-hidden="true" className="shrink-0">
+              <path
+                d="M17.6 9.48l1.84-3.18a.5.5 0 00-.18-.68.5.5 0 00-.68.18l-1.87 3.24A11.35 11.35 0 0012 8c-1.71 0-3.32.38-4.71 1.04L5.42 5.8a.5.5 0 00-.68-.18.5.5 0 00-.18.68L6.4 9.48A10.17 10.17 0 002 17.5h20a10.17 10.17 0 00-4.4-8.02zM8.5 14.5a1 1 0 110-2 1 1 0 010 2zm7 0a1 1 0 110-2 1 1 0 010 2z"
+                fill="#34d399"
+              />
+            </svg>
+            <span className="hidden sm:inline">APK</span>
+          </button>
         </nav>
 
         <div className="shrink-0">
@@ -3262,6 +3278,10 @@ function FinTableWorkspace() {
           />
         );
       })()}
+      <AndroidApkReleaseModal
+        open={showAndroidApkModal}
+        onClose={() => setShowAndroidApkModal(false)}
+      />
     </div>
   );
 }
