@@ -1,4 +1,4 @@
-﻿package pl.pesam.plac.data.remote
+package pl.pesam.plac.data.remote
 
 import com.squareup.moshi.Json
 import okhttp3.MultipartBody
@@ -88,6 +88,9 @@ interface PesamApiService {
         @Part("submittedByUid") submittedByUid: RequestBody? = null,
         @Part files: List<MultipartBody.Part>
     ): Response<HdUploadResponse>
+
+    @GET("api/plac/purge-signals")
+    suspend fun getPurgeSignals(): Response<PurgeSignalsResponse>
 
     @GET("api/plac/my-today")
     suspend fun getMyToday(
@@ -306,6 +309,14 @@ data class GenericApiResponse(
     val message: String? = null,
     val summary: String? = null,
     val error: String? = null
+)
+
+data class PurgeSignalsResponse(
+    val success: Boolean = false,
+    val generatedAtIso: String? = null,
+    val closedMonths: List<String> = emptyList(),
+    val purgedOrSettledDocIds: List<String> = emptyList(),
+    val purgedOrSettledDocNumbers: List<String> = emptyList()
 )
 
 data class MyTodayItemDto(

@@ -61,6 +61,20 @@ interface AcceptancesPayload {
 type InboxFilterKey = 'ALL' | MessageDocType;
 type BiuroTabKey = 'PENDING_MANAGERS' | 'DISPUTES';
 
+interface WzCleanupCandidate {
+  collectionType: 'WZ' | 'RECOVERY_QUEUE' | 'DOCUMENT_AUDIT' | 'FINTABLE_DOC';
+  docId: string;
+  docNumber: string;
+  date: string;
+  vendorName: string;
+  siteId: string | null;
+  siteName: string;
+  amountNet: number;
+  storagePath: string | null;
+  isBilled: boolean;
+  billingWarning: string | null;
+}
+
 function getDocKey(doc: Pick<DocumentMessageItem, 'collectionType' | 'docId'>): string {
   return `${doc.collectionType}:${doc.docId}`;
 }
@@ -93,6 +107,18 @@ export default function CentrumAkceptacjiPage() {
 
   const [activeModalDoc, setActiveModalDoc] = useState<DocumentMessageItem | null>(null);
   const [busyDocKey, setBusyDocKey] = useState<string | null>(null);
+
+  // Masowe zaznaczanie i czyszczenie starych WZ (tylko Biuro / Szef / Admin)
+  const [selectedWzKeys, setSelectedWzKeys] = useState<Record<string, DocumentMessageItem>>({});
+  const [showCleanupModal, setShowCleanupModal] = useState(false);
+  const [cleanupMode, setCleanupMode] = useState<'SELECTED' | 'AGE' | 'DATE'>('AGE');
+  const [cleanupDays, setCleanupDays] = useState<number>(30);
+  const [cleanupBeforeDate, setCleanupBeforeDate] = useState<string>('');
+  const [cleanupIncludeBilled, setCleanupIncludeBilled] = useState<boolean>(false);
+  const [cleanupLoading, setCleanupLoading] = useState<boolean>(false);
+  const [cleanupExecuting, setCleanupExecuting] = useState<boolean>(false);
+  const [cleanupCandidates, setCleanupCandidates] = useState<WzCleanupCandidate[]>([]);
+  const [cleanupPreviewed, setCleanupPreviewed] = useState<boolean>(false);
 
   const getIdToken = useCallback(async () => {
     if (!firebaseUser) throw new Error('Brak sesji użytkownika.');
@@ -243,6 +269,172 @@ export default function CentrumAkceptacjiPage() {
     }
   };
 
+  const toggleWzSelection = (doc: DocumentMessageItem) => {
+    const key = getDocKey(doc);
+    setSelectedWzKeys((prev) => {
+      if (prev[key]) {
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      }
+      return { ...prev, [key]: doc };
+    });
+  };
+
+  const selectedWzList = useMemo(() => Object.values(selectedWzKeys), [selectedWzKeys]);
+
+  const handleDeleteSingleWz = async (doc: DocumentMessageItem) => {
+    if (!firebaseUser) return;
+    if (doc.collectionType !== 'WZ' && doc.collectionType !== 'RECOVERY_QUEUE') return;
+    const key = getDocKey(doc);
+    setBusyDocKey(key);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch('/api/wz-cleanup', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          mode: 'EXECUTE',
+          targets: [{ collectionType: doc.collectionType, docId: doc.docId }],
+          reason: 'Pojedyncze usunięcie WZ z Centrum Akceptacji',
+        }),
+      });
+      const json = (await res.json()) as {
+        success?: boolean;
+        deletedCount?: number;
+        storageFilesDeletedCount?: number;
+        error?: string;
+      };
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się usunąć dokumentu WZ.');
+      }
+      setActiveModalDoc(null);
+      setSelectedWzKeys((prev) => {
+        if (!prev[key]) return prev;
+        const next = { ...prev };
+        delete next[key];
+        return next;
+      });
+      window.dispatchEvent(new Event('pesam-acceptances-updated'));
+      await fetchAcceptances();
+      setToast({
+        kind: 'success',
+        text: `Usunięto WZ ${doc.docNumber} (miniaturki Storage: ${json.storageFilesDeletedCount || 0}, wysłano sygnał czyszczenia HD na telefon).`,
+      });
+    } catch (err) {
+      setToast({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Błąd usuwania dokumentu WZ.',
+      });
+    } finally {
+      setBusyDocKey(null);
+    }
+  };
+
+  const runCleanupPreview = async (overrideMode?: 'SELECTED' | 'AGE' | 'DATE') => {
+    if (!firebaseUser) return;
+    const effectiveMode = overrideMode || cleanupMode;
+    setCleanupLoading(true);
+    setCleanupPreviewed(false);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const payload: Record<string, unknown> = {
+        mode: 'PREVIEW',
+        includeBilled: cleanupIncludeBilled,
+      };
+      if (effectiveMode === 'SELECTED') {
+        payload.targets = selectedWzList
+          .filter((d) => d.collectionType === 'WZ' || d.collectionType === 'RECOVERY_QUEUE')
+          .map((d) => ({ collectionType: d.collectionType, docId: d.docId }));
+      } else if (effectiveMode === 'DATE' && cleanupBeforeDate) {
+        payload.beforeDate = cleanupBeforeDate;
+      } else {
+        payload.olderThanDays = cleanupDays;
+      }
+      const res = await fetch('/api/wz-cleanup', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify(payload),
+      });
+      const json = (await res.json()) as {
+        success?: boolean;
+        candidates?: WzCleanupCandidate[];
+        error?: string;
+      };
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się pobrać podglądu starych WZ.');
+      }
+      setCleanupCandidates(json.candidates || []);
+      setCleanupPreviewed(true);
+    } catch (err) {
+      setToast({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Błąd podglądu czyszczenia WZ.',
+      });
+    } finally {
+      setCleanupLoading(false);
+    }
+  };
+
+  const executeBulkCleanup = async () => {
+    if (!firebaseUser || cleanupCandidates.length === 0) return;
+    setCleanupExecuting(true);
+    try {
+      const token = await firebaseUser.getIdToken();
+      const res = await fetch('/api/wz-cleanup', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          mode: 'EXECUTE',
+          targets: cleanupCandidates.map((c) => ({
+            collectionType: c.collectionType,
+            docId: c.docId,
+          })),
+          reason:
+            cleanupMode === 'SELECTED'
+              ? 'Masowe usunięcie zaznaczonych WZ w Centrum Akceptacji'
+              : `Masowe czyszczenie starych WZ (${cleanupMode === 'DATE' ? `do ${cleanupBeforeDate}` : `starsze niż ${cleanupDays} dni`})`,
+        }),
+      });
+      const json = (await res.json()) as {
+        success?: boolean;
+        deletedCount?: number;
+        storageFilesDeletedCount?: number;
+        purgeSignalsCreated?: number;
+        error?: string;
+      };
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się usunąć wybranych WZ.');
+      }
+      setShowCleanupModal(false);
+      setCleanupCandidates([]);
+      setCleanupPreviewed(false);
+      setSelectedWzKeys({});
+      window.dispatchEvent(new Event('pesam-acceptances-updated'));
+      await fetchAcceptances();
+      setToast({
+        kind: 'success',
+        text: `Usunięto ${json.deletedCount || 0} WZ, ${json.storageFilesDeletedCount || 0} miniaturek ze Storage i wysłano ${json.purgeSignalsCreated || 0} sygnałów czyszczenia zdjęć HD na telefony.`,
+      });
+    } catch (err) {
+      setToast({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Błąd podczas masowego usuwania WZ.',
+      });
+    } finally {
+      setCleanupExecuting(false);
+    }
+  };
+
   const hasManagedSites = (data?.actor.managedSiteIds.length || 0) > 0;
   const isBiuroOrBoss = Boolean(data?.actor.isBiuroOrBoss);
 
@@ -293,6 +485,25 @@ export default function CentrumAkceptacjiPage() {
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          {isBiuroOrBoss && (
+            <button
+              type="button"
+              onClick={() => {
+                const mode = selectedWzList.length > 0 ? 'SELECTED' : 'AGE';
+                setCleanupMode(mode);
+                setShowCleanupModal(true);
+                void runCleanupPreview(mode);
+              }}
+              className="px-3.5 py-2 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-800 text-xs font-extrabold transition cursor-pointer flex items-center gap-1.5"
+            >
+              <span>🧹</span>
+              <span>
+                {selectedWzList.length > 0
+                  ? `Usuń zaznaczone WZ (${selectedWzList.length})`
+                  : 'Wyczyść stare WZ'}
+              </span>
+            </button>
+          )}
           {hasManagedSites && isBiuroOrBoss && (
             <div className="inline-flex bg-slate-100 p-1 rounded-xl border border-slate-200">
               <button
@@ -415,13 +626,35 @@ export default function CentrumAkceptacjiPage() {
             <div className="bg-white rounded-2xl border border-slate-200 shadow-xs divide-y divide-slate-100 overflow-hidden">
               {filteredManagerMessages.map((msg) => {
                 const meta = getDocMeta(msg.docType);
+                const msgKey = getDocKey(msg);
+                const canSelectWz =
+                  isBiuroOrBoss &&
+                  msg.docType === 'WZ' &&
+                  (msg.collectionType === 'WZ' || msg.collectionType === 'RECOVERY_QUEUE');
+                const isSelected = Boolean(selectedWzKeys[msgKey]);
                 return (
-                  <button
-                    key={getDocKey(msg)}
-                    type="button"
-                    onClick={() => setActiveModalDoc(msg)}
-                    className="w-full text-left p-4 hover:bg-blue-50/50 transition cursor-pointer flex items-center justify-between gap-4 group"
+                  <div
+                    key={msgKey}
+                    className={`flex items-center transition ${
+                      isSelected ? 'bg-rose-50/60' : 'hover:bg-blue-50/50'
+                    }`}
                   >
+                    {canSelectWz && (
+                      <label className="pl-4 pr-1 py-4 flex items-center cursor-pointer shrink-0">
+                        <input
+                          type="checkbox"
+                          checked={isSelected}
+                          onChange={() => toggleWzSelection(msg)}
+                          aria-label={`Zaznacz ${msg.docNumber} do usunięcia`}
+                          className="w-4 h-4 rounded border-slate-300 text-rose-600 focus:ring-rose-500 cursor-pointer"
+                        />
+                      </label>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setActiveModalDoc(msg)}
+                      className="flex-1 text-left p-4 cursor-pointer flex items-center justify-between gap-4 group min-w-0"
+                    >
                     <div className="flex items-start gap-3.5 min-w-0">
                       {/* Czerwona kropka nieprzeczytanej wiadomości + ikona */}
                       <div className="relative shrink-0 mt-0.5">
@@ -477,6 +710,7 @@ export default function CentrumAkceptacjiPage() {
                       </div>
                     </div>
                   </button>
+                  </div>
                 );
               })}
             </div>
@@ -704,13 +938,232 @@ export default function CentrumAkceptacjiPage() {
                   data?.actor.managedSiteIds.includes(activeModalDoc.siteId)))
           )
         }
+        canDelete={
+          Boolean(
+            isBiuroOrBoss &&
+              activeModalDoc &&
+              activeModalDoc.docType === 'WZ' &&
+              (activeModalDoc.collectionType === 'WZ' ||
+                activeModalDoc.collectionType === 'RECOVERY_QUEUE')
+          )
+        }
         isBiuroMode={viewMode === 'BIURO'}
         isBusy={Boolean(activeModalDoc && busyDocKey === getDocKey(activeModalDoc))}
         onClose={() => setActiveModalDoc(null)}
         onSign={handleSignDoc}
         onDispute={handleDisputeDoc}
         onReplyDispute={handleReplyDisputeDoc}
+        onDelete={handleDeleteSingleWz}
       />
+
+      {/* Modal masowego czyszczenia starych WZ (Biuro / Szef / Admin) */}
+      {showCleanupModal && isBiuroOrBoss && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => !cleanupExecuting && setShowCleanupModal(false)}
+          role="dialog"
+          aria-modal="true"
+        >
+          <div
+            className="bg-white rounded-2xl w-full max-w-2xl max-h-[88vh] flex flex-col shadow-2xl border border-slate-200 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 bg-slate-900 text-white flex items-center justify-between gap-3">
+              <div>
+                <h2 className="text-base font-black flex items-center gap-2">
+                  <span>🧹</span>
+                  <span>Czyszczenie starych dokumentów WZ</span>
+                </h2>
+                <p className="text-[11px] text-slate-300 mt-0.5">
+                  Usuwa wybrane stare WZ z bazy, ich miniaturki ze Storage i wysyła sygnał usunięcia zdjęć HD z telefonów kierowców.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={cleanupExecuting}
+                onClick={() => setShowCleanupModal(false)}
+                className="w-8 h-8 rounded-lg bg-slate-800 hover:bg-rose-600 text-white text-xs font-bold cursor-pointer"
+              >
+                ✕
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-4">
+              {/* Tryb wyboru */}
+              <div className="flex flex-wrap gap-2">
+                {selectedWzList.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCleanupMode('SELECTED');
+                      void runCleanupPreview('SELECTED');
+                    }}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer ${
+                      cleanupMode === 'SELECTED'
+                        ? 'bg-rose-600 text-white border-rose-600'
+                        : 'bg-white text-slate-700 border-slate-200'
+                    }`}
+                  >
+                    Zaznaczone na liście ({selectedWzList.length})
+                  </button>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setCleanupMode('AGE')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer ${
+                    cleanupMode === 'AGE'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-700 border-slate-200'
+                  }`}
+                >
+                  Wg wieku (dni)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setCleanupMode('DATE')}
+                  className={`px-3 py-1.5 rounded-lg text-xs font-bold border cursor-pointer ${
+                    cleanupMode === 'DATE'
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-700 border-slate-200'
+                  }`}
+                >
+                  Starsze niż konkretna data
+                </button>
+              </div>
+
+              {cleanupMode === 'AGE' && (
+                <div className="flex flex-wrap items-center gap-2 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                  <span className="text-xs font-bold text-slate-700">Usuń WZ starsze niż:</span>
+                  {[14, 30, 60, 90].map((d) => (
+                    <button
+                      key={d}
+                      type="button"
+                      onClick={() => setCleanupDays(d)}
+                      className={`px-2.5 py-1 rounded-lg text-xs font-bold border cursor-pointer ${
+                        cleanupDays === d
+                          ? 'bg-blue-600 text-white border-blue-600'
+                          : 'bg-white text-slate-700 border-slate-300'
+                      }`}
+                    >
+                      {d} dni
+                    </button>
+                  ))}
+                  <button
+                    type="button"
+                    disabled={cleanupLoading}
+                    onClick={() => void runCleanupPreview('AGE')}
+                    className="ml-auto px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {cleanupLoading ? 'Szukam...' : '🔍 Pokaż listę'}
+                  </button>
+                </div>
+              )}
+
+              {cleanupMode === 'DATE' && (
+                <div className="flex flex-wrap items-center gap-2 bg-slate-50 p-3 rounded-xl border border-slate-200">
+                  <span className="text-xs font-bold text-slate-700">WZ z datą do:</span>
+                  <input
+                    type="date"
+                    value={cleanupBeforeDate}
+                    onChange={(e) => setCleanupBeforeDate(e.target.value)}
+                    className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-xs font-bold"
+                  />
+                  <button
+                    type="button"
+                    disabled={cleanupLoading || !cleanupBeforeDate}
+                    onClick={() => void runCleanupPreview('DATE')}
+                    className="ml-auto px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-bold cursor-pointer disabled:opacity-50"
+                  >
+                    {cleanupLoading ? 'Szukam...' : '🔍 Pokaż listę'}
+                  </button>
+                </div>
+              )}
+
+              {cleanupMode !== 'SELECTED' && (
+                <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={cleanupIncludeBilled}
+                    onChange={(e) => setCleanupIncludeBilled(e.target.checked)}
+                    className="rounded border-slate-300 text-rose-600"
+                  />
+                  <span>Uwzględnij także WZ powiązane z fakturą (domyślnie chronione)</span>
+                </label>
+              )}
+
+              {/* Podgląd kandydatów */}
+              {cleanupLoading ? (
+                <div className="p-8 text-center text-xs text-slate-500">
+                  ⏳ Sprawdzam stare dokumenty WZ...
+                </div>
+              ) : cleanupPreviewed ? (
+                cleanupCandidates.length === 0 ? (
+                  <div className="p-6 text-center rounded-xl bg-slate-50 border border-slate-200 text-xs text-slate-600 font-semibold">
+                    ✅ Brak starych dokumentów WZ spełniających wybrane kryteria.
+                  </div>
+                ) : (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between text-xs font-bold text-slate-700">
+                      <span>Znaleziono do usunięcia: {cleanupCandidates.length} WZ</span>
+                      <span className="text-rose-700">Operacja nieodwracalna</span>
+                    </div>
+                    <div className="max-h-64 overflow-y-auto border border-slate-200 rounded-xl divide-y divide-slate-100">
+                      {cleanupCandidates.map((c) => (
+                        <div
+                          key={`${c.collectionType}:${c.docId}`}
+                          className="px-3 py-2 text-xs flex items-center justify-between gap-3"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-mono font-bold text-slate-900 truncate">
+                              {c.docNumber}{' '}
+                              <span className="font-sans font-normal text-slate-500">
+                                · {c.date} · {c.siteName}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {c.vendorName}
+                              {c.storagePath ? ' · 📎 ma miniaturkę w Storage' : ''}
+                            </div>
+                            {c.billingWarning && (
+                              <div className="text-[11px] font-bold text-amber-700 mt-0.5">
+                                ⚠️ {c.billingWarning}
+                              </div>
+                            )}
+                          </div>
+                          <span className="font-mono font-bold text-slate-800 shrink-0">
+                            {c.amountNet.toFixed(2)} zł
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )
+              ) : null}
+            </div>
+
+            <div className="px-5 py-3.5 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-3">
+              <button
+                type="button"
+                disabled={cleanupExecuting}
+                onClick={() => setShowCleanupModal(false)}
+                className="px-4 py-2 rounded-xl bg-white border border-slate-300 text-xs font-bold text-slate-700 cursor-pointer"
+              >
+                Anuluj
+              </button>
+              <button
+                type="button"
+                disabled={cleanupExecuting || cleanupCandidates.length === 0}
+                onClick={() => void executeBulkCleanup()}
+                className="px-5 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold cursor-pointer disabled:opacity-40"
+              >
+                {cleanupExecuting
+                  ? '⏳ Usuwanie...'
+                  : `🗑️ Usuń trwale (${cleanupCandidates.length}) WZ`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

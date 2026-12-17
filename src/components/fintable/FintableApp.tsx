@@ -109,6 +109,8 @@ import type {
   PhysicalSignatureVerification,
   ProductCategoryMemoryEntry,
   QdlatyOsJsonPack,
+  SettlementRunResult,
+  SettlementSchema,
   SignaturePolicyConfig,
   SitePurchaseRule,
   UserOsSettings,
@@ -129,6 +131,7 @@ const LOCAL_EMPLOYEES_KEY = 'fintable_employees_v1';
 const LOCAL_WORKSPACE_FUNCTIONS_KEY = 'fintable_workspace_functions_v1';
 const LOCAL_QDLATY_OS_SETTINGS_KEY = 'fintable_qdlaty_os_settings_v1';
 const LOCAL_QDLATY_SIGNATURE_POLICY_KEY = 'fintable_qdlaty_signature_policy_v1';
+const LOCAL_SETTLEMENT_SCHEMAS_KEY = 'fintable_settlement_schemas_v1';
 const DELETED_PRESETS_KEY = 'fintable_deleted_preset_templates_v1';
 
 const DEFAULT_OPERATORS: OperatorProfile[] = [
@@ -361,6 +364,17 @@ function loadLocalSignaturePolicy(): SignaturePolicyConfig {
   }
 }
 
+function loadLocalSettlementSchemas(): SettlementSchema[] {
+  try {
+    const raw = localStorage.getItem(LOCAL_SETTLEMENT_SCHEMAS_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as SettlementSchema[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
 function FinTableWorkspace() {
   const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspace>('upload');
   const [activeTab, setActiveTab] = useState<ActiveTab>('analyzer');
@@ -392,6 +406,10 @@ function FinTableWorkspace() {
     useState<Record<string, UserOsSettings>>(loadLocalOsSettings);
   const [signaturePolicy, setSignaturePolicy] =
     useState<SignaturePolicyConfig>(loadLocalSignaturePolicy);
+  const [settlementSchemas, setSettlementSchemas] = useState<SettlementSchema[]>(
+    loadLocalSettlementSchemas
+  );
+  const [isSyncingFirestoreDocs, setIsSyncingFirestoreDocs] = useState(false);
   const [activeOperator, setActiveOperator] = useState<OperatorProfile>(loadLocalOperator);
   const [originalPreviewRequest, setOriginalPreviewRequest] =
     useState<OriginalPreviewRequest | null>(null);
@@ -563,6 +581,136 @@ function FinTableWorkspace() {
       // Ignore storage quota errors
     }
   }, [signaturePolicy]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(LOCAL_SETTLEMENT_SCHEMAS_KEY, JSON.stringify(settlementSchemas));
+    } catch {
+      // Ignore storage quota errors
+    }
+  }, [settlementSchemas]);
+
+  const getFintableAuthToken = useCallback(async (): Promise<string | null> => {
+    if (!auth.currentUser) return null;
+    try {
+      return await auth.currentUser.getIdToken();
+    } catch {
+      return null;
+    }
+  }, []);
+
+  const handleSyncFromFirestore = useCallback(async () => {
+    const token = await getFintableAuthToken();
+    if (!token) return;
+    setIsSyncingFirestoreDocs(true);
+    try {
+      const res = await fetch('/api/fintable/os/sync-documents', {
+        headers: { Authorization: `Bearer ${token}` },
+        cache: 'no-store',
+      });
+      const json = (await res.json()) as {
+        success?: boolean;
+        documents?: IncomingDocumentRecord[];
+        settlementSchemas?: SettlementSchema[];
+        sites?: Array<{ id: string; name: string; aliases: string[] }>;
+      };
+      if (!res.ok || !json.success) return;
+
+      if (Array.isArray(json.documents) && json.documents.length > 0) {
+        setIncomingDocuments((prev) => {
+          const map = new Map(prev.map((d) => [d.meta.documentId, d]));
+          for (const remoteDoc of json.documents!) {
+            if (!map.has(remoteDoc.meta.documentId)) {
+              map.set(remoteDoc.meta.documentId, remoteDoc);
+            }
+          }
+          return Array.from(map.values())
+            .sort((a, b) =>
+              (b.dokument.dataWystawienia || '').localeCompare(a.dokument.dataWystawienia || '')
+            )
+            .slice(0, 250);
+        });
+      }
+
+      if (Array.isArray(json.settlementSchemas) && json.settlementSchemas.length > 0) {
+        setSettlementSchemas((prev) => {
+          const map = new Map(prev.map((s) => [s.id, s]));
+          for (const sc of json.settlementSchemas!) {
+            map.set(sc.id, sc);
+          }
+          return Array.from(map.values());
+        });
+      }
+
+      if (Array.isArray(json.sites) && json.sites.length > 0) {
+        setConstructionSites((prev) => {
+          const byName = new Map(prev.map((s) => [s.name.trim().toLowerCase(), s]));
+          for (const rs of json.sites!) {
+            const key = rs.name.trim().toLowerCase();
+            if (!byName.has(key)) {
+              byName.set(key, {
+                id: rs.id,
+                name: rs.name,
+                aliases: rs.aliases || [],
+              });
+            }
+          }
+          return Array.from(byName.values());
+        });
+      }
+    } catch (err) {
+      console.error('[FinTable] Sync from Firestore warning:', err);
+    } finally {
+      setIsSyncingFirestoreDocs(false);
+    }
+  }, [getFintableAuthToken]);
+
+  useEffect(() => {
+    if (user) {
+      void handleSyncFromFirestore();
+    }
+  }, [user, handleSyncFromFirestore]);
+
+  const handleSaveSettlementSchema = useCallback(
+    (schema: SettlementSchema) => {
+      setSettlementSchemas((prev) => [schema, ...prev.filter((s) => s.id !== schema.id)]);
+      void (async () => {
+        const token = await getFintableAuthToken();
+        if (!token) return;
+        await fetch('/api/fintable/os/sync-documents', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ action: 'UPSERT_SCHEMA', schema }),
+        }).catch(() => {});
+      })();
+    },
+    [getFintableAuthToken]
+  );
+
+  const handleApproveSettlement = useCallback(
+    async (updatedRecords: IncomingDocumentRecord[], run: SettlementRunResult) => {
+      setIncomingDocuments(updatedRecords);
+      const token = await getFintableAuthToken();
+      if (!token) return;
+      const touchedIds = new Set([...run.invoiceIds, ...run.wzIdsMatched]);
+      const settledDocuments = updatedRecords.filter((r) => touchedIds.has(r.meta.documentId));
+      await fetch('/api/fintable/os/sync-documents', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          action: 'APPROVE_SETTLEMENT',
+          settledDocuments,
+        }),
+      });
+    },
+    [getFintableAuthToken]
+  );
 
   const handleSaveVisualBookmark = useCallback(
     (bookmark: VisualCommandBookmark, alsoAddTemplateRule?: CustomMetadataRule) => {
@@ -3035,6 +3183,12 @@ function FinTableWorkspace() {
             }}
             onQuickAddEmployee={handleAddEmployee}
             onNavigateDatabase={() => setActiveWorkspace('database')}
+            settlementSchemas={settlementSchemas}
+            getAuthToken={getFintableAuthToken}
+            onSaveSettlementSchema={handleSaveSettlementSchema}
+            onApproveSettlement={handleApproveSettlement}
+            onSyncFromFirestore={handleSyncFromFirestore}
+            isSyncingFirestore={isSyncingFirestoreDocs}
           />
         )}
       </main>

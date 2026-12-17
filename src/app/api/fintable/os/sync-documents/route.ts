@@ -1,0 +1,428 @@
+// src/app/api/fintable/os/sync-documents/route.ts
+//
+// Mostek JSON między Firestore (dokumenty z FinTable + WZ z aplikacji kierowców `pesamplac`
+// w `documentAudits` i `reconciled_deliveries`) a QDŁATY OS.
+// - GET: zwraca zunifikowane `IncomingDocumentRecord[]` oraz zapisane `SettlementSchema[]`.
+// - POST: zapisuje dokument JSON, zapisuje schemat rozliczenia dostawcy (`settlement_schemas`)
+//   lub zatwierdza rozliczenie budowy (oznaczając WZ jako ROZLICZONA i emitując sygnał do
+//   `mobile_photo_purge_signals`, aby telefony Android `pesamplac` skasowały ciężkie zdjęcia HD,
+//   przy jednoczesnym zachowaniu lekkich miniaturek ~200 KB i pełnej historii WZ na serwerze).
+
+import { NextResponse } from 'next/server';
+import { adminDb } from '@/lib/firebase/admin';
+import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
+import { normalizeNip } from '@/lib/fintable/mathEngine';
+import type {
+  IncomingDocumentRecord,
+  SettlementSchema,
+} from '@/lib/fintable/types';
+import type { ReconciledDelivery } from '@/types/shared/reconciledDelivery.types';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+const NO_STORE_HEADERS = { 'Cache-Control': 'no-store, max-age=0' };
+
+function sanitizeId(raw: string): string {
+  return String(raw || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 120);
+}
+
+function mapDriverAuditToIncomingRecord(
+  docId: string,
+  data: Record<string, unknown>,
+  siteNameMap: Map<string, string>
+): IncomingDocumentRecord {
+  const siteId = typeof data.siteId === 'string' ? data.siteId : '';
+  const siteName =
+    (siteId && siteNameMap.get(siteId)) ||
+    (typeof data.siteName === 'string' ? data.siteName : '') ||
+    'Nieprzypisana';
+  const rawItems = Array.isArray(data.items) ? (data.items as Array<Record<string, unknown>>) : [];
+  const docNum = String(data.documentNumber || docId);
+  const issueDate = String(data.eventDate || data.created_at_iso || '').slice(0, 10);
+  const sf = data.source_file as { storage_path?: string; file_name?: string; mime_type?: string } | null | undefined;
+  const docType = data.documentType === 'WZ' ? 'WZ' : 'FAKTURA_VAT';
+
+  return {
+    meta: {
+      documentId: `audit_${docId}`,
+      processedAtIso: String(data.created_at_iso || new Date().toISOString()),
+      templateId: String(data.templateId || 'plac_driver_upload'),
+      templateName: 'WZ z aplikacji kierowców (PESAM PLAC)',
+      templateVersion: 1,
+      templateLifecycleStatus: 'ACTIVE',
+      routingPath: 'FAST_PATH',
+      modelStrategy: 'plac-driver-bridge',
+      matcherDiagnostics: {
+        nipMatched: Boolean(data.contractorNip),
+        matchedNip: typeof data.contractorNip === 'string' ? data.contractorNip : null,
+        supplierSource: data.contractorNip ? 'NIP_EXACT' : 'NAME_FALLBACK',
+        docTypeStatus: 'MATCHED',
+        headerFingerprintMatched: true,
+      },
+      originalFileName: sf?.file_name || docNum,
+      originalMimeType: sf?.mime_type || 'image/jpeg',
+    },
+    dostawca: {
+      nazwa: String(data.contractorName || 'Nieznany dostawca'),
+      nip: normalizeNip(String(data.contractorNip || '')) || 'BRAK',
+    },
+    nabywca: {
+      nazwa: 'PESAM',
+      nip: '',
+    },
+    dokument: {
+      typ: docType,
+      numer: docNum,
+      dataWystawienia: issueDate,
+      waluta: String(data.currency || 'PLN'),
+    },
+    tabelaPozycji: rawItems.map((it, idx) => ({
+      lp: Number(it.lp || idx + 1),
+      zWydruku: {
+        'Nazwa towaru': String(it.raw_name || it.name || `Pozycja #${idx + 1}`),
+        'Ilość': Number(it.quantity ?? 0),
+        'jm.': String(it.raw_unit || it.unit || 'szt.'),
+        'Cena sprzed. netto': it.unit_price_net != null ? Number(it.unit_price_net) : null,
+        'Wartość w cenach sprzed. netto': it.total_net != null ? Number(it.total_net) : null,
+      },
+      wirtualneWyliczone: {},
+    })),
+    podsumowanie: {
+      razemNetto: data.totalNet != null ? Number(data.totalNet) : null,
+      razemVat: data.totalVat != null ? Number(data.totalVat) : null,
+      razemBrutto: data.totalGross != null ? Number(data.totalGross) : null,
+      koszykiVat: [],
+    },
+    audytMatematyczny: {
+      status: data.mathVerified ? 'SPÓJNY_MATEMATYCZNIE' : 'BŁĄD_DO_WERYFIKACJI',
+      zdaneTesty: data.mathVerified ? 1 : 0,
+      wszystkieTesty: 1,
+      uzyteSkille: [],
+      podsumowanie: String(data.mathSummary || 'Zaimportowano z PESAM PLAC'),
+    },
+    polaDodatkowe: {
+      przypisanaBudowa: siteName,
+      ...(siteId ? { budowaId: siteId } : {}),
+      sourceAuditId: docId,
+      zrodloTerenowe: 'DRIVER_APP',
+      ...(sf?.storage_path ? { storagePath: sf.storage_path } : {}),
+      ...(data.driverName ? { kierowca: String(data.driverName) } : {}),
+    },
+  };
+}
+
+function mapLegacyDeliveryToIncomingRecord(
+  docId: string,
+  del: ReconciledDelivery,
+  siteNameMap: Map<string, string>
+): IncomingDocumentRecord {
+  const siteId = del.parties?.target_site_id || '';
+  const siteName =
+    (siteId && siteNameMap.get(siteId)) || del.parties?.target_site || 'Nieprzypisana';
+  const docNum = del.metadata?.source_wz_id || docId;
+  const issueDate = String(del.metadata?.document_date || del.metadata?.created_at || '').slice(0, 10);
+  const sf = del.metadata?.source_file;
+  const isBilled = del.financial_summary?.billing_status === 'FULLY_BILLED';
+
+  return {
+    meta: {
+      documentId: `del_${docId}`,
+      processedAtIso: del.metadata?.created_at || new Date().toISOString(),
+      templateId: 'legacy_reconciled_delivery',
+      templateName: 'WZ z systemu PESAM (reconciled_deliveries)',
+      templateVersion: 1,
+      templateLifecycleStatus: 'ACTIVE',
+      routingPath: 'FAST_PATH',
+      modelStrategy: 'pesam-delivery-bridge',
+      matcherDiagnostics: {
+        nipMatched: Boolean(del.parties?.vendor?.nip),
+        matchedNip: del.parties?.vendor?.nip || null,
+        supplierSource: del.parties?.vendor?.nip ? 'NIP_EXACT' : 'NAME_FALLBACK',
+        docTypeStatus: 'MATCHED',
+        headerFingerprintMatched: true,
+      },
+      originalFileName: sf?.file_name || docNum,
+      originalMimeType: sf?.mime_type || 'image/jpeg',
+    },
+    dostawca: {
+      nazwa: del.parties?.vendor?.name || 'Dostawca',
+      nip: normalizeNip(del.parties?.vendor?.nip || '') || 'BRAK',
+    },
+    nabywca: {
+      nazwa: del.parties?.buyer?.name || 'PESAM',
+      nip: normalizeNip(del.parties?.buyer?.nip || '') || '',
+    },
+    dokument: {
+      typ: 'WZ',
+      numer: docNum,
+      dataWystawienia: issueDate,
+      waluta: 'PLN',
+    },
+    tabelaPozycji: (del.items || []).map((it, idx) => ({
+      lp: it.lp || idx + 1,
+      zWydruku: {
+        'Nazwa towaru': it.raw?.name || it.normalized?.standard_name || `Pozycja #${idx + 1}`,
+        'Ilość': Number(it.raw?.quantity ?? 0),
+        'jm.': it.raw?.unit || 'szt.',
+        'Cena sprzed. netto': it.raw?.unit_price_net ?? null,
+        'Wartość w cenach sprzed. netto': it.raw?.total_net ?? null,
+      },
+      wirtualneWyliczone: {},
+    })),
+    podsumowanie: {
+      razemNetto: Number(del.financial_summary?.total_net_wz ?? 0),
+      razemVat: Number(del.financial_summary?.total_vat_wz ?? 0),
+      razemBrutto: Number(del.financial_summary?.total_gross_wz ?? 0),
+      koszykiVat: [],
+    },
+    audytMatematyczny: {
+      status: 'SPÓJNY_MATEMATYCZNIE',
+      zdaneTesty: 1,
+      wszystkieTesty: 1,
+      uzyteSkille: [],
+      podsumowanie: 'Zaimportowano z kolejki dostaw WZ',
+    },
+    ...(isBilled
+      ? {
+          stanRozliczenia: {
+            status: 'ROZLICZONA' as const,
+            powiazaneDokumenty: del.financial_summary?.ksef_matched_invoice_no
+              ? [del.financial_summary.ksef_matched_invoice_no]
+              : [],
+            powiazaneDokumentyIds: [],
+          },
+        }
+      : {}),
+    polaDodatkowe: {
+      przypisanaBudowa: siteName,
+      ...(siteId ? { budowaId: siteId } : {}),
+      sourceDeliveryId: docId,
+      zrodloTerenowe: 'RECONCILED_DELIVERY',
+      ...(sf?.storage_path ? { storagePath: sf.storage_path } : {}),
+    },
+  };
+}
+
+export async function GET(req: Request) {
+  const auth = await verifyApiRequestAuth(req);
+  if (!auth.ok) return auth.response;
+
+  try {
+    const [sitesSnap, ftDocsSnap, auditsSnap, delSnap, schemasSnap] = await Promise.all([
+      adminDb.collection('sites').limit(200).get().catch(() => null),
+      adminDb.collection('fintable_documents').limit(400).get().catch(() => null),
+      adminDb.collection('documentAudits').limit(300).get().catch(() => null),
+      adminDb.collection('reconciled_deliveries').limit(300).get().catch(() => null),
+      adminDb.collection('settlement_schemas').limit(200).get().catch(() => null),
+    ]);
+
+    const siteNameMap = new Map<string, string>();
+    const sitesList: Array<{ id: string; name: string; aliases: string[] }> = [];
+    if (sitesSnap) {
+      for (const s of sitesSnap.docs) {
+        const d = s.data() as { name?: string; aliases?: string[] };
+        if (d.name) {
+          siteNameMap.set(s.id, d.name);
+          sitesList.push({
+            id: s.id,
+            name: d.name,
+            aliases: Array.isArray(d.aliases) ? d.aliases.map(String) : [],
+          });
+        }
+      }
+    }
+
+    const byId = new Map<string, IncomingDocumentRecord>();
+    const seenDocKey = new Set<string>();
+
+    // 1. Primary FinTable synced JSON documents
+    if (ftDocsSnap) {
+      for (const d of ftDocsSnap.docs) {
+        const rec = d.data() as IncomingDocumentRecord;
+        if (!rec?.meta?.documentId || !rec?.dokument?.numer) continue;
+        byId.set(rec.meta.documentId, rec);
+        seenDocKey.add(
+          `${rec.dokument.typ}::${normalizeNip(rec.dostawca?.nip || '')}::${rec.dokument.numer.trim().toUpperCase()}`
+        );
+      }
+    }
+
+    // 2. Driver-app uploaded WZ / invoices from documentAudits
+    if (auditsSnap) {
+      for (const d of auditsSnap.docs) {
+        const raw = d.data() as Record<string, unknown>;
+        if (!raw.documentNumber) continue;
+        const mapped = mapDriverAuditToIncomingRecord(d.id, raw, siteNameMap);
+        const dedupKey = `${mapped.dokument.typ}::${normalizeNip(mapped.dostawca.nip)}::${mapped.dokument.numer.trim().toUpperCase()}`;
+        if (!byId.has(mapped.meta.documentId) && !seenDocKey.has(dedupKey)) {
+          byId.set(mapped.meta.documentId, mapped);
+          seenDocKey.add(dedupKey);
+        }
+      }
+    }
+
+    // 3. Legacy WZ deliveries from reconciled_deliveries
+    if (delSnap) {
+      for (const d of delSnap.docs) {
+        const mapped = mapLegacyDeliveryToIncomingRecord(
+          d.id,
+          d.data() as ReconciledDelivery,
+          siteNameMap
+        );
+        const dedupKey = `${mapped.dokument.typ}::${normalizeNip(mapped.dostawca.nip)}::${mapped.dokument.numer.trim().toUpperCase()}`;
+        if (!byId.has(mapped.meta.documentId) && !seenDocKey.has(dedupKey)) {
+          byId.set(mapped.meta.documentId, mapped);
+          seenDocKey.add(dedupKey);
+        }
+      }
+    }
+
+    const settlementSchemas: SettlementSchema[] = [];
+    if (schemasSnap) {
+      for (const s of schemasSnap.docs) {
+        settlementSchemas.push(s.data() as SettlementSchema);
+      }
+    }
+
+    const documents = Array.from(byId.values()).sort((a, b) =>
+      (b.dokument.dataWystawienia || '').localeCompare(a.dokument.dataWystawienia || '')
+    );
+
+    return NextResponse.json(
+      {
+        success: true,
+        documents,
+        settlementSchemas,
+        sites: sitesList,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
+  } catch (err) {
+    console.error('[API /api/fintable/os/sync-documents GET] Error:', err);
+    return NextResponse.json(
+      { success: false, error: 'Nie udało się zsynchronizować dokumentów JSON z Firestore.' },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
+  }
+}
+
+export async function POST(req: Request) {
+  const auth = await verifyApiRequestAuth(req);
+  if (!auth.ok) return auth.response;
+
+  try {
+    const body = (await req.json()) as {
+      action?: 'UPSERT_DOCUMENT' | 'UPSERT_SCHEMA' | 'DELETE_SCHEMA' | 'APPROVE_SETTLEMENT';
+      document?: IncomingDocumentRecord;
+      schema?: SettlementSchema;
+      schemaId?: string;
+      settledDocuments?: IncomingDocumentRecord[];
+    };
+
+    if (body.action === 'UPSERT_DOCUMENT' && body.document?.meta?.documentId) {
+      const safeId = sanitizeId(body.document.meta.documentId);
+      await adminDb.collection('fintable_documents').doc(safeId).set(body.document, { merge: true });
+      return NextResponse.json({ success: true, id: safeId }, { headers: NO_STORE_HEADERS });
+    }
+
+    if (body.action === 'UPSERT_SCHEMA' && body.schema?.id) {
+      const safeId = sanitizeId(body.schema.id);
+      const nextSchema: SettlementSchema = {
+        ...body.schema,
+        id: safeId,
+        updatedAtIso: new Date().toISOString(),
+      };
+      await adminDb.collection('settlement_schemas').doc(safeId).set(nextSchema, { merge: true });
+      return NextResponse.json({ success: true, schema: nextSchema }, { headers: NO_STORE_HEADERS });
+    }
+
+    if (body.action === 'DELETE_SCHEMA' && body.schemaId) {
+      const safeId = sanitizeId(body.schemaId);
+      await adminDb.collection('settlement_schemas').doc(safeId).delete();
+      return NextResponse.json({ success: true }, { headers: NO_STORE_HEADERS });
+    }
+
+    if (body.action === 'APPROVE_SETTLEMENT' && Array.isArray(body.settledDocuments)) {
+      const nowIso = new Date().toISOString();
+      let purgeSignalsCount = 0;
+
+      for (const doc of body.settledDocuments.slice(0, 100)) {
+        if (!doc?.meta?.documentId) continue;
+        const safeId = sanitizeId(doc.meta.documentId);
+        await adminDb.collection('fintable_documents').doc(safeId).set(doc, { merge: true });
+
+        // If a WZ is now fully settled, emit mobile_photo_purge_signals so Android pesamplac
+        // deletes heavy HD original from the phone, while keeping ~200 KB thumbnail & JSON on server!
+        if (doc.dokument.typ === 'WZ' && doc.stanRozliczenia?.status === 'ROZLICZONA') {
+          const sourceAuditId =
+            typeof doc.polaDodatkowe?.sourceAuditId === 'string'
+              ? doc.polaDodatkowe.sourceAuditId
+              : null;
+          const sourceDeliveryId =
+            typeof doc.polaDodatkowe?.sourceDeliveryId === 'string'
+              ? doc.polaDodatkowe.sourceDeliveryId
+              : null;
+
+          const signalId = sanitizeId(`settled_${safeId}`);
+          await adminDb.collection('mobile_photo_purge_signals').doc(signalId).set(
+            {
+              docId: sourceAuditId || sourceDeliveryId || safeId,
+              docNumber: doc.dokument.numer,
+              eventDate: doc.dokument.dataWystawienia,
+              reason: 'WZ_SETTLED',
+              createdAtIso: nowIso,
+            },
+            { merge: true }
+          );
+          purgeSignalsCount++;
+
+          if (sourceAuditId) {
+            await adminDb
+              .collection('documentAudits')
+              .doc(sourceAuditId)
+              .set({ settlementStatus: 'SETTLED', settledAtIso: nowIso }, { merge: true })
+              .catch(() => {});
+          }
+          if (sourceDeliveryId) {
+            await adminDb
+              .collection('reconciled_deliveries')
+              .doc(sourceDeliveryId)
+              .set(
+                {
+                  financial_summary: {
+                    billing_status: 'FULLY_BILLED',
+                    ksef_matched_invoice_no: doc.stanRozliczenia.powiazaneDokumenty[0] || null,
+                  },
+                },
+                { merge: true }
+              )
+              .catch(() => {});
+          }
+        }
+      }
+
+      return NextResponse.json(
+        {
+          success: true,
+          updatedCount: body.settledDocuments.length,
+          purgeSignalsCount,
+        },
+        { headers: NO_STORE_HEADERS }
+      );
+    }
+
+    return NextResponse.json(
+      { success: false, error: 'Nieprawidłowa akcja synchronizacji.' },
+      { status: 400, headers: NO_STORE_HEADERS }
+    );
+  } catch (err) {
+    console.error('[API /api/fintable/os/sync-documents POST] Error:', err);
+    return NextResponse.json(
+      { success: false, error: 'Błąd zapisu synchronizacji w Firestore.' },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
+  }
+}

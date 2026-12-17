@@ -499,6 +499,48 @@ class MeldunekViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    fun onScannedPagesCaptured(
+        context: Context,
+        scannedFiles: List<File>,
+        cameraConfig: ServerCameraConfig
+    ) {
+        if (scannedFiles.isEmpty()) return
+        viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(isProcessingImage = true, errorMessage = null)
+            try {
+                val preset = _uiState.value.compressionPreset
+                val uid = container.firebaseGateway.currentUserUid()
+                val startIndex = _uiState.value.pages.size + 1
+                val newPages = withContext(Dispatchers.IO) {
+                    scannedFiles.mapIndexed { idx, file ->
+                        val page = ImageProcessor.processScannedDocumentFile(
+                            context = context,
+                            scannedFile = file,
+                            preset = preset,
+                            pageIndex = startIndex + idx,
+                            cameraConfig = cameraConfig,
+                            userId = uid
+                        )
+                        // Remove temp cache file after permanent HD copy is safely written to filesDir/hd_originals/<uid>/
+                        if (file.absolutePath != page.hdOriginalPath) {
+                            file.delete()
+                        }
+                        page
+                    }
+                }
+                _uiState.value = _uiState.value.copy(
+                    pages = _uiState.value.pages + newPages,
+                    isProcessingImage = false
+                )
+            } catch (e: Exception) {
+                _uiState.value = _uiState.value.copy(
+                    isProcessingImage = false,
+                    errorMessage = e.localizedMessage ?: "Błąd przetwarzania zeskanowanego dokumentu."
+                )
+            }
+        }
+    }
+
     fun onPhotoCapturedWithQuad(
         context: Context,
         hdFile: File,
@@ -512,6 +554,7 @@ class MeldunekViewModel(private val container: AppContainer) : ViewModel() {
             try {
                 val preset = _uiState.value.compressionPreset
                 val nextIndex = _uiState.value.pages.size + 1
+                val uid = container.firebaseGateway.currentUserUid()
                 val page = withContext(Dispatchers.IO) {
                     ImageProcessor.processFileWithQuad(
                         context = context,
@@ -521,7 +564,8 @@ class MeldunekViewModel(private val container: AppContainer) : ViewModel() {
                         quad = quad,
                         flatten = flatten,
                         enhancePaper = enhancePaper,
-                        cameraConfig = cameraConfig
+                        cameraConfig = cameraConfig,
+                        userId = uid
                     )
                 }
                 _uiState.value = _uiState.value.copy(

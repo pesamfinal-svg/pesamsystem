@@ -108,6 +108,28 @@ interface OfflineRecordingDao {
 }
 
 @Dao
+interface LocalHdArchiveDao {
+    @Query("SELECT * FROM local_hd_archive ORDER BY createdAtMs ASC")
+    suspend fun getAllOnce(): List<LocalHdArchiveEntity>
+
+    @Query("SELECT COUNT(*) FROM local_hd_archive")
+    fun observeCount(): Flow<Int>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsert(entity: LocalHdArchiveEntity)
+
+    @Query("UPDATE local_hd_archive SET reconciliationId = :reconciliationId, docNumber = :docNumber WHERE parentMeldunekId = :parentMeldunekId")
+    suspend fun attachReconciliationId(
+        parentMeldunekId: String,
+        reconciliationId: String,
+        docNumber: String
+    )
+
+    @Query("DELETE FROM local_hd_archive WHERE id = :id")
+    suspend fun deleteById(id: String)
+}
+
+@Dao
 interface OfflineCacheDao {
     @Query("SELECT * FROM offline_cache WHERE `key` = :key LIMIT 1")
     suspend fun get(key: String): OfflineCacheEntity?

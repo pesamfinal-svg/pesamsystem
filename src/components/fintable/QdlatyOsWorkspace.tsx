@@ -80,6 +80,8 @@ import {
   matchSavedFunctionOrInstantAction,
 } from '@/lib/fintable/workspaceFunctions';
 import { OsUiBlockRenderer } from './OsUiBlockRenderer';
+import { SiteSettlementWorkspace } from './SiteSettlementWorkspace';
+import type { SettlementRunResult, SettlementSchema } from '@/lib/fintable/types';
 
 interface QdlatyOsWorkspaceProps {
   records: IncomingDocumentRecord[];
@@ -116,6 +118,12 @@ interface QdlatyOsWorkspaceProps {
     employee: Omit<EmployeeProfile, 'id' | 'signatureReferences' | 'createdAtIso'>
   ) => EmployeeProfile;
   onNavigateDatabase: () => void;
+  settlementSchemas?: SettlementSchema[];
+  getAuthToken?: () => Promise<string | null>;
+  onSaveSettlementSchema?: (schema: SettlementSchema) => void;
+  onApproveSettlement?: (updatedRecords: IncomingDocumentRecord[], run: SettlementRunResult) => Promise<void>;
+  onSyncFromFirestore?: () => Promise<void>;
+  isSyncingFirestore?: boolean;
 }
 
 const STARTER_COMMANDS = [
@@ -230,6 +238,12 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   onTriggerUpload,
   onQuickAddEmployee,
   onNavigateDatabase,
+  settlementSchemas = [],
+  getAuthToken,
+  onSaveSettlementSchema,
+  onApproveSettlement,
+  onSyncFromFirestore,
+  isSyncingFirestore = false,
 }) => {
   const perms = activeSettings.permissions;
   const widgets = useMemo(
@@ -238,7 +252,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   );
 
   // Left OS canvas views & Fullscreen mode
-  const [stageView, setStageView] = useState<'desktop' | 'permissions' | 'manual'>('desktop');
+  const [stageView, setStageView] = useState<'desktop' | 'settlements' | 'permissions' | 'manual'>('desktop');
+  const [settlementInitialSite, setSettlementInitialSite] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [showAddWidgetPicker, setShowAddWidgetPicker] = useState(false);
   const [editingPermOperatorId, setEditingPermOperatorId] = useState<string>(activeOperator.id);
@@ -1147,7 +1162,19 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                   </div>
                   <div className="text-right font-mono tabular-nums">
                     <div className="font-semibold text-slate-900">{formatPln(row.gross)}</div>
-                    <div className="text-[11px] text-slate-500">Netto {formatPln(row.net)}</div>
+                    <div className="text-[11px] text-slate-500 flex items-center justify-end gap-2">
+                      <span>Netto {formatPln(row.net)}</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSettlementInitialSite(row.fullName);
+                          setStageView('settlements');
+                        }}
+                        className="px-2 py-0.5 rounded bg-blue-50 hover:bg-blue-600 text-blue-700 hover:text-white border border-blue-200 text-[10px] font-bold transition cursor-pointer font-sans"
+                      >
+                        ⚖️ Rozlicz
+                      </button>
+                    </div>
                   </div>
                 </div>
               ))
@@ -1379,6 +1406,17 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                 }`}
               >
                 Pulpit OS ({widgets.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setStageView('settlements')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
+                  stageView === 'settlements'
+                    ? 'bg-blue-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                ⚖️ Rozliczenia budów
               </button>
               <button
                 type="button"
@@ -1648,6 +1686,30 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           {/* =============================================================== */}
           {/* VIEW 2: UPRAWNIENIA UŻYTKOWNIKÓW + POLITYKA PODPISÓW (0.90)     */}
           {/* =============================================================== */}
+          {stageView === 'settlements' && (
+            <SiteSettlementWorkspace
+              records={records}
+              constructionSites={constructionSites}
+              settlementSchemas={settlementSchemas}
+              activeOperator={activeOperator}
+              initialSiteName={settlementInitialSite}
+              getAuthToken={getAuthToken || (async () => null)}
+              onSaveSchema={(schema) => onSaveSettlementSchema?.(schema)}
+              onApproveSettlement={async (updated, run) => {
+                if (onApproveSettlement) {
+                  await onApproveSettlement(updated, run);
+                }
+              }}
+              onSyncFromFirestore={async () => {
+                if (onSyncFromFirestore) {
+                  await onSyncFromFirestore();
+                }
+              }}
+              onOpenOriginalModal={onOpenOriginalModal}
+              isSyncingFirestore={isSyncingFirestore}
+            />
+          )}
+
           {stageView === 'permissions' && (
             <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
               {/* Signature Policy Card */}

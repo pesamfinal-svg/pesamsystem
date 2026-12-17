@@ -451,3 +451,37 @@ class ProtocolAudioSyncWorker(
         return if (anyRetry) Result.retry() else Result.success()
     }
 }
+
+/**
+ * Local HD Archive cleanup worker: queries `GET /api/plac/purge-signals` and automatically
+ * deletes heavy 100% HD JPEG originals from the phone (`filesDir/hd_originals/<uid>/`)
+ * once their WZ has been settled, deleted by Biuro, or its accounting month is closed.
+ */
+class LocalArchiveCleanupWorker(
+    appContext: Context,
+    params: WorkerParameters
+) : CoroutineWorker(appContext, params) {
+
+    override suspend fun doWork(): Result {
+        val container = (applicationContext as PesamApplication).container
+        val api = container.apiService
+        val repo = container.repository
+        return try {
+            val res = api.getPurgeSignals()
+            if (!res.isSuccessful || res.body() == null) {
+                return Result.retry()
+            }
+            val body = res.body()!!
+            repo.cleanupLocalHdArchive(
+                closedMonths = body.closedMonths.toSet(),
+                purgedOrSettledDocIds = body.purgedOrSettledDocIds.toSet(),
+                purgedOrSettledDocNumbers = body.purgedOrSettledDocNumbers
+                    .map { it.trim().uppercase(Locale.ROOT) }
+                    .toSet()
+            )
+            Result.success()
+        } catch (_: Exception) {
+            Result.retry()
+        }
+    }
+}

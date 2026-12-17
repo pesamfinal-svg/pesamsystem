@@ -7,15 +7,20 @@ import android.graphics.Matrix
 import androidx.exifinterface.media.ExifInterface
 import pl.pesam.plac.domain.PhotoPage
 import pl.pesam.plac.domain.ServerCameraConfig
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 import java.util.UUID
 import kotlin.math.max
+import kotlin.math.min
 import kotlin.math.roundToInt
 
 enum class CompressionPreset(val defaultMaxEdgePx: Int, val defaultJpegQuality: Int) {
-    DOCUMENT(2400, 85),
-    RECEIPT(1800, 84)
+    DOCUMENT(1800, 80),
+    RECEIPT(1600, 78)
 }
 
 data class PhotoQualityReport(
@@ -116,12 +121,25 @@ object ImageProcessor {
         )
     }
 
+    private const val AI_TARGET_MAX_BYTES = 280 * 1024 // ~200-300 KB sweet spot for Gemini Vision OCR
+    private const val AI_HARD_CAP_BYTES = 310 * 1024
+
+    fun userHdArchiveDir(context: Context, userId: String?): File {
+        val safeUid = (userId ?: "anonymous")
+            .trim()
+            .replace(Regex("[^A-Za-z0-9_-]"), "_")
+            .ifBlank { "anonymous" }
+            .take(64)
+        return File(context.filesDir, "hd_originals/$safeUid").apply { mkdirs() }
+    }
+
     fun processCapturedFile(
         context: Context,
         hdOriginalFile: File,
         preset: CompressionPreset,
         pageIndex: Int,
-        cameraConfig: ServerCameraConfig = ServerCameraConfig()
+        cameraConfig: ServerCameraConfig = ServerCameraConfig(),
+        userId: String? = null
     ): PhotoPage {
         val source = decodeWithExifRotation(hdOriginalFile)
         val detectedQuad = if (cameraConfig.autoCropBackground) {
@@ -138,7 +156,38 @@ object ImageProcessor {
             quad = detectedQuad,
             flatten = cameraConfig.autoFlattenDocument,
             enhancePaper = cameraConfig.enhanceContrast,
-            cameraConfig = cameraConfig
+            cameraConfig = cameraConfig,
+            userId = userId
+        )
+        source.recycle()
+        return result
+    }
+
+    /**
+     * Processes a page already cropped & flattened by Google ML Kit Document Scanner:
+     * 1) Saves untouched HD scan to `filesDir/hd_originals/<uid>/`.
+     * 2) Produces a crisp ~200-300 KB JPEG in `filesDir/ocr_compressed/` for fast AI OCR.
+     */
+    fun processScannedDocumentFile(
+        context: Context,
+        scannedFile: File,
+        preset: CompressionPreset,
+        pageIndex: Int,
+        cameraConfig: ServerCameraConfig = ServerCameraConfig(),
+        userId: String? = null
+    ): PhotoPage {
+        val source = decodeWithExifRotation(scannedFile)
+        val result = processBitmapInternal(
+            context = context,
+            sourceBitmap = source,
+            hdOriginalFile = scannedFile,
+            preset = preset,
+            pageIndex = pageIndex,
+            quad = DocumentQuad.FULL_FRAME,
+            flatten = false,
+            enhancePaper = false,
+            cameraConfig = cameraConfig,
+            userId = userId
         )
         source.recycle()
         return result
@@ -152,7 +201,8 @@ object ImageProcessor {
         quad: DocumentQuad,
         flatten: Boolean,
         enhancePaper: Boolean,
-        cameraConfig: ServerCameraConfig = ServerCameraConfig()
+        cameraConfig: ServerCameraConfig = ServerCameraConfig(),
+        userId: String? = null
     ): PhotoPage {
         val source = decodeWithExifRotation(hdOriginalFile)
         val result = processBitmapInternal(
@@ -164,7 +214,8 @@ object ImageProcessor {
             quad = quad,
             flatten = flatten,
             enhancePaper = enhancePaper,
-            cameraConfig = cameraConfig
+            cameraConfig = cameraConfig,
+            userId = userId
         )
         source.recycle()
         return result
@@ -179,21 +230,23 @@ object ImageProcessor {
         quad: DocumentQuad,
         flatten: Boolean,
         enhancePaper: Boolean,
-        cameraConfig: ServerCameraConfig
+        cameraConfig: ServerCameraConfig,
+        userId: String?
     ): PhotoPage {
-        val maxEdge = if (preset == CompressionPreset.DOCUMENT) {
-            cameraConfig.documentMaxEdgePx
+        val ocrMaxEdge = if (preset == CompressionPreset.DOCUMENT) {
+            min(cameraConfig.documentMaxEdgePx, 1800)
         } else {
-            cameraConfig.receiptMaxEdgePx
+            min(cameraConfig.receiptMaxEdgePx, 1600)
         }
         val jpegQuality = if (preset == CompressionPreset.DOCUMENT) {
-            cameraConfig.documentJpegQuality
+            min(cameraConfig.documentJpegQuality, 82)
         } else {
-            cameraConfig.receiptJpegQuality
+            min(cameraConfig.receiptJpegQuality, 80)
         }
 
-        val hdDir = File(context.filesDir, "hd_originals").apply { mkdirs() }
-        val permanentHd = File(hdDir, "HD_${UUID.randomUUID()}.jpg")
+        val hdDir = userHdArchiveDir(context, userId)
+        val ts = SimpleDateFormat("yyyyMMdd_HHmmss", Locale.US).format(Date())
+        val permanentHd = File(hdDir, "HD_${ts}_${UUID.randomUUID().toString().take(6)}.jpg")
         if (hdOriginalFile.absolutePath != permanentHd.absolutePath) {
             hdOriginalFile.copyTo(permanentHd, overwrite = true)
         }
@@ -201,9 +254,9 @@ object ImageProcessor {
         val quality = assessQuality(sourceBitmap, cameraConfig)
 
         val flattened = if (flatten && !quad.isFullFrame()) {
-            DocumentFlattener.flattenPerspective(sourceBitmap, quad, maxEdge)
+            DocumentFlattener.flattenPerspective(sourceBitmap, quad, ocrMaxEdge)
         } else {
-            scaleDownToMaxEdge(sourceBitmap, maxEdge)
+            scaleDownToMaxEdge(sourceBitmap, ocrMaxEdge)
         }
 
         val finalBitmap = if (enhancePaper) {
@@ -216,8 +269,9 @@ object ImageProcessor {
 
         val ocrDir = File(context.filesDir, "ocr_compressed").apply { mkdirs() }
         val compressedFile = File(ocrDir, "OCR_${pageIndex}_${UUID.randomUUID()}.jpg")
+        val compressedBytes = compressBitmapToTargetBytes(finalBitmap, jpegQuality)
         FileOutputStream(compressedFile).use { fos ->
-            finalBitmap.compress(Bitmap.CompressFormat.JPEG, jpegQuality.coerceIn(50, 96), fos)
+            fos.write(compressedBytes)
         }
         if (finalBitmap != sourceBitmap) finalBitmap.recycle()
 
@@ -231,6 +285,37 @@ object ImageProcessor {
             isDark = quality.isDark,
             isOverexposed = quality.isOverexposed
         )
+    }
+
+    private fun compressBitmapToTargetBytes(bitmap: Bitmap, startQuality: Int): ByteArray {
+        val baos = ByteArrayOutputStream()
+        var q = startQuality.coerceIn(55, 85)
+        while (q >= 50) {
+            baos.reset()
+            bitmap.compress(Bitmap.CompressFormat.JPEG, q, baos)
+            if (baos.size() <= AI_TARGET_MAX_BYTES) {
+                return baos.toByteArray()
+            }
+            q -= 6
+        }
+        if (baos.size() <= AI_HARD_CAP_BYTES) {
+            return baos.toByteArray()
+        }
+        val smaller = scaleDownToMaxEdge(bitmap, 1350)
+        try {
+            var q2 = 72
+            while (q2 >= 48) {
+                baos.reset()
+                smaller.compress(Bitmap.CompressFormat.JPEG, q2, baos)
+                if (baos.size() <= AI_TARGET_MAX_BYTES) {
+                    return baos.toByteArray()
+                }
+                q2 -= 6
+            }
+            return baos.toByteArray()
+        } finally {
+            if (smaller != bitmap) smaller.recycle()
+        }
     }
 
     fun compressResidualPhoto(context: Context, sourceFile: File, maxEdgePx: Int = 1400, quality: Int = 82): File {

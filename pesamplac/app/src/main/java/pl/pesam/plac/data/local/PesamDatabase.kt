@@ -9,16 +9,18 @@ import androidx.room.RoomDatabase
     entities = [
         PendingMeldunekEntity::class,
         PendingHdUploadEntity::class,
+        LocalHdArchiveEntity::class,
         PendingPlacPhotoEntity::class,
         OfflineRecordingEntity::class,
         OfflineCacheEntity::class
     ],
-    version = 1,
+    version = 2,
     exportSchema = false
 )
 abstract class PesamDatabase : RoomDatabase() {
     abstract fun pendingMeldunekDao(): PendingMeldunekDao
     abstract fun pendingHdUploadDao(): PendingHdUploadDao
+    abstract fun localHdArchiveDao(): LocalHdArchiveDao
     abstract fun pendingPlacPhotoDao(): PendingPlacPhotoDao
     abstract fun offlineRecordingDao(): OfflineRecordingDao
     abstract fun offlineCacheDao(): OfflineCacheDao

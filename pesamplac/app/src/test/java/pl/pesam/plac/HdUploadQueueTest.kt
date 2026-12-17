@@ -93,7 +93,7 @@ class HdUploadQueueTest {
     }
 
     @Test
-    fun `HD files are retained when confirmedSaved is false and deleted only when confirmedSaved is true`() = runTest {
+    fun `HD queue row is removed only when confirmedSaved is true while local HD file is preserved`() = runTest {
         val dao = db.pendingHdUploadDao()
         val tempHd = File(ctx.cacheDir, "hd_test_2.jpg").apply { writeBytes(byteArrayOf(4, 5, 6)) }
 
@@ -110,7 +110,7 @@ class HdUploadQueueTest {
             )
         )
 
-        // Case 1: HTTP 200 but confirmed_saved == false -> MUST retain
+        // Case 1: HTTP 200 but confirmed_saved == false -> MUST retain queue row & file
         val deletedFalse = repo.handleHdUploadOutcome(
             entityId = "hd_m2",
             httpSuccessful = true,
@@ -121,7 +121,7 @@ class HdUploadQueueTest {
         assertTrue(tempHd.exists())
         assertNotNull(dao.getById("hd_m2"))
 
-        // Case 2: HTTP 200 AND confirmed_saved == true -> MUST delete
+        // Case 2: HTTP 200 AND confirmed_saved == true -> queue row removed, local HD original preserved
         val deletedTrue = repo.handleHdUploadOutcome(
             entityId = "hd_m2",
             httpSuccessful = true,
@@ -129,7 +129,8 @@ class HdUploadQueueTest {
             errorMessage = null
         )
         assertTrue(deletedTrue)
-        assertFalse(tempHd.exists())
+        assertTrue(tempHd.exists())
         assertNull(dao.getById("hd_m2"))
+        tempHd.delete()
     }
 }

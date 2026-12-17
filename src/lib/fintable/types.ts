@@ -728,6 +728,7 @@ export interface IncomingDocumentRecord {
   /** Structured list of all physical signature cutouts / matches captured on this document */
   fizycznePodpisy?: PhysicalSignatureVerification[];
   kontrolaZasadBudowy?: SiteRuleAuditSummary;
+  stanRozliczenia?: DocumentSettlementState;
   polaDodatkowe: Record<string, string | number | boolean | null>;
 }
 
@@ -1047,6 +1048,227 @@ export interface QdlatyOsJsonPack {
   visualBookmarks?: VisualCommandBookmark[];
   desktopWidgets?: OsDesktopWidgetConfig[];
   signaturePolicy?: SignaturePolicyConfig;
+  settlementSchemas?: SettlementSchema[];
+}
+
+// ============================================================================
+// MODUŁ ROZLICZEŃ BUDÓW (WZ ↔ FAKTURA) W QDŁATY OS
+// ============================================================================
+
+export type DocumentSettlementStatus = 'OTWARTA' | 'CZESCIOWO_ROZLICZONA' | 'ROZLICZONA';
+
+export interface DocumentSettlementState {
+  status: DocumentSettlementStatus;
+  powiazaneDokumenty: string[]; // numery faktur (dla WZ) lub numery WZ (dla faktury)
+  powiazaneDokumentyIds: string[];
+  rozliczonoIso?: string;
+  rozliczylOperator?: string;
+  zastosowanySchematId?: string;
+  sumaRabatuNetto?: number;
+  pozostalaIloscWgLp?: Record<number, number>;
+}
+
+export type SettlementFunctionId =
+  | 'LINK_BY_SITE_POOL'
+  | 'LINK_BY_EXPLICIT_WZ_REFS'
+  | 'MATCH_BY_PRODUCT_CODE'
+  | 'MATCH_BY_LEARNED_ALIAS'
+  | 'MATCH_BY_NAME_AND_AGGREGATE'
+  | 'DETECT_UNIT_CONVERSION'
+  | 'SMALL_MODEL_SEMANTIC_MATCH'
+  | 'VERIFY_PRICE_WZ_GE_FV'
+  | 'VERIFY_PRICE_STRICT_1_TO_1'
+  | 'SEPARATE_TRANSPORT_AND_PALLETS'
+  | 'CHECK_MISSING_WZ_REFS';
+
+export interface SettlementLearnedAlias {
+  wzNameNormalized: string;
+  invoiceNameNormalized: string;
+  wzSample: string;
+  invoiceSample: string;
+  unitMultiplier?: number;
+  createdAtIso: string;
+}
+
+export interface SettlementSchema {
+  id: string;
+  supplierNip: string;
+  supplierName: string;
+  scope: 'SUPPLIER_GLOBAL' | 'SUPPLIER_ON_SITE';
+  siteOverrideName?: string;
+  schemaName: string;
+  verbalGuidelines: string;
+  aiRationale?: string;
+  createdByModel: string;
+  version: number;
+  createdAtIso: string;
+  updatedAtIso: string;
+  documentLinking: 'BY_SITE_POOL' | 'BY_EXPLICIT_WZ_NUMBERS' | 'HYBRID';
+  wzRefPatterns: string[];
+  wzRefFieldKeys: string[];
+  dateWindowDays: number;
+  itemMatching: {
+    matchByCodeFirst: boolean;
+    allowMultiWzAggregation: boolean;
+    useSmallModelSemanticFallback: boolean;
+    allowUnitConversion: boolean;
+  };
+  pricePolicy: {
+    mode: 'WZ_CAN_BE_HIGHER' | 'STRICT_1_TO_1' | 'ALLOW_VARIANCE_PCT';
+    tolerancePln: number;
+    maxVariancePct?: number;
+    expectedDiscountAlertThresholdPct?: number;
+  };
+  completenessPolicy: {
+    requireAllWzItemsOnInvoice: boolean;
+    allowPartialWzSettlement: boolean;
+    separateTransportAndPallets: boolean;
+    transportKeywords: string[];
+  };
+  enabledFunctions: SettlementFunctionId[];
+  learnedItemAliases: SettlementLearnedAlias[];
+}
+
+export interface SettlementWzSourceRef {
+  wzDocumentId: string;
+  wzNumber: string;
+  wzDate: string;
+  wzLineLp: number;
+  wzProductName: string;
+  wzCode?: string;
+  wzQuantityAllocated: number;
+  wzUnit: string;
+  wzUnitNetPrice: number | null;
+  wzNetAllocated: number | null;
+  wzBbox?: BoundingBox;
+}
+
+export type SettlementLineStatus =
+  | 'MATCHED_OK'
+  | 'MATCHED_WITH_DISCOUNT'
+  | 'PRICE_ALERT_HIGHER_ON_INVOICE'
+  | 'QTY_MISMATCH'
+  | 'MISSING_TYPICAL_DISCOUNT'
+  | 'EXTRA_ON_INVOICE_NO_WZ'
+  | 'TRANSPORT_OR_PALLET';
+
+export interface SettlementLineMatch {
+  id: string;
+  invoiceDocumentId: string;
+  invoiceNumber: string;
+  invoiceLineLp: number;
+  invoiceProductName: string;
+  invoiceCode?: string;
+  invoiceQuantity: number;
+  invoiceUnit: string;
+  invoiceUnitNetPrice: number | null;
+  invoiceNetValue: number | null;
+  invoiceBbox?: BoundingBox;
+  wzSources: SettlementWzSourceRef[];
+  matchedQuantityTotal: number;
+  wzWeightedUnitNetPrice: number | null;
+  wzTotalNetMatched: number | null;
+  discountNetPln: number | null; // dodatni = oszczędność (WZ > FV), ujemny = dopłata (FV > WZ)
+  discountPct: number | null;
+  matchMethod:
+    | 'CODE_EXACT'
+    | 'LEARNED_ALIAS'
+    | 'NAME_EXACT'
+    | 'NAME_TOKENS'
+    | 'UNIT_CONVERSION'
+    | 'FLASH_LITE_SEMANTIC'
+    | 'MANUAL_OVERRIDE'
+    | 'TRANSPORT_RULE'
+    | 'UNMATCHED';
+  matchConfidence: number; // 0..1
+  unitMultiplierApplied?: number;
+  status: SettlementLineStatus;
+  explanationPl: string;
+}
+
+export interface SettlementMissingWzAlert {
+  invoiceDocumentId: string;
+  invoiceNumber: string;
+  missingWzNumber: string;
+  messagePl: string;
+}
+
+export interface SettlementOpenWzRemainder {
+  wzDocumentId: string;
+  wzNumber: string;
+  wzDate: string;
+  wzLineLp: number;
+  productName: string;
+  code?: string;
+  originalQuantity: number;
+  settledQuantity: number;
+  remainingQuantity: number;
+  unit: string;
+  unitNetPrice: number | null;
+  remainingNetValue: number | null;
+  bbox?: BoundingBox;
+}
+
+export interface SettlementTraceStep {
+  stepNo: number;
+  engine: 'JS_DETERMINISTIC' | 'gemini-3.5-flash-lite' | 'gemini-4-hydrogen';
+  functionName: string;
+  title: string;
+  detail: string;
+  status: 'done' | 'warning' | 'error';
+  durationMs: number;
+}
+
+export interface SettlementSemanticPairHint {
+  invoiceDocumentId: string;
+  invoiceLineLp: number;
+  wzDocumentId: string;
+  wzLineLp: number;
+  confidence: number;
+  unitMultiplier?: number;
+  reasonPl: string;
+}
+
+export interface SettlementRunResult {
+  runId: string;
+  executedAtIso: string;
+  siteName: string;
+  supplierNip: string;
+  supplierName: string;
+  schemaId: string;
+  schemaName: string;
+  executorModel: string;
+  invoiceIds: string[];
+  wzIdsConsidered: string[];
+  wzIdsMatched: string[];
+  lineMatches: SettlementLineMatch[];
+  openWzRemainders: SettlementOpenWzRemainder[];
+  missingWzAlerts: SettlementMissingWzAlert[];
+  trace: SettlementTraceStep[];
+  summary: {
+    totalInvoiceNet: number;
+    totalWzMatchedNet: number;
+    totalDiscountSavedNet: number;
+    averageDiscountPct: number | null;
+    matchedLinesCount: number;
+    discountLinesCount: number;
+    priceAlertCount: number;
+    extraInvoiceLinesCount: number;
+    transportLinesCount: number;
+    openWzRemaindersCount: number;
+    missingWzDocsCount: number;
+    overallStatus: 'READY_TO_APPROVE' | 'NEEDS_REVIEW' | 'HAS_ALERTS';
+  };
+}
+
+export interface SettlementChatMessage {
+  id: string;
+  role: 'user' | 'ai';
+  modelUsed?: string;
+  text: string;
+  createdAtIso: string;
+  proposedSchema?: SettlementSchema;
+  clarificationChips?: string[];
 }
 
 

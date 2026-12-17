@@ -75,12 +75,14 @@ interface DocumentMessageModalProps {
   doc: DocumentMessageItem | null;
   getIdToken: () => Promise<string>;
   canSign: boolean;
+  canDelete?: boolean;
   isBiuroMode: boolean;
   isBusy: boolean;
   onClose: () => void;
   onSign: (doc: DocumentMessageItem) => Promise<void>;
   onDispute: (doc: DocumentMessageItem, comment: string) => Promise<void>;
   onReplyDispute: (doc: DocumentMessageItem, comment: string, closeCase: boolean) => Promise<void>;
+  onDelete?: (doc: DocumentMessageItem) => Promise<void>;
 }
 
 const QUICK_REASONS = [
@@ -107,12 +109,14 @@ export default function DocumentMessageModal({
   doc,
   getIdToken,
   canSign,
+  canDelete = false,
   isBiuroMode,
   isBusy,
   onClose,
   onSign,
   onDispute,
   onReplyDispute,
+  onDelete,
 }: DocumentMessageModalProps) {
   const [preview, setPreview] = useState<{
     url: string | null;
@@ -123,6 +127,7 @@ export default function DocumentMessageModal({
 
   const [showCommentBox, setShowCommentBox] = useState(false);
   const [commentText, setCommentText] = useState('');
+  const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
 
   // ESC zamyka modal
   useEffect(() => {
@@ -141,6 +146,7 @@ export default function DocumentMessageModal({
       if (cancelled) return;
       setShowCommentBox(false);
       setCommentText('');
+      setShowDeleteConfirm(false);
     });
     return () => {
       cancelled = true;
@@ -499,28 +505,74 @@ export default function DocumentMessageModal({
               )}
             </div>
 
-            {/* Dolny pasek akcji */}
-            {!isSigned && (canSign || !isBiuroMode) && (
-              <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => setShowCommentBox((v) => !v)}
-                  className="px-4 py-2.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-extrabold cursor-pointer transition disabled:opacity-50"
-                >
-                  💬 Zgłoś uwagę / Odrzuć
-                </button>
-
-                <button
-                  type="button"
-                  disabled={isBusy}
-                  onClick={() => void onSign(doc)}
-                  className="flex-1 min-w-[200px] px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold shadow-sm cursor-pointer transition disabled:opacity-50"
-                >
-                  {isBusy ? '⏳ Zapisywanie podpisu...' : '✅ Potwierdzam (Podpisz)'}
-                </button>
+            {/* Potwierdzenie usunięcia WZ (inline modal React) */}
+            {showDeleteConfirm && canDelete && onDelete && (
+              <div className="p-4 bg-rose-50 border-t border-rose-200 space-y-2.5 shrink-0">
+                <div className="text-xs font-extrabold text-rose-900">
+                  🗑️ Czy na pewno trwale usunąć dokument {doc.docNumber}?
+                </div>
+                <p className="text-[11px] text-rose-800 leading-relaxed">
+                  Operacja usunie ten rekord WZ z bazy, skasuje powiązaną miniaturkę ze Storage oraz wyśle sygnał usunięcia zdjęcia HD z telefonu kierowcy.
+                </p>
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => setShowDeleteConfirm(false)}
+                    className="px-3 py-1.5 rounded-lg bg-white border border-slate-300 text-xs font-bold text-slate-700 cursor-pointer"
+                  >
+                    Anuluj
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void onDelete(doc)}
+                    className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-xs font-extrabold cursor-pointer disabled:opacity-50"
+                  >
+                    {isBusy ? '⏳ Usuwanie...' : '🗑️ Tak, usuń trwale WZ'}
+                  </button>
+                </div>
               </div>
             )}
+
+            {/* Dolny pasek akcji */}
+            {(!isSigned && (canSign || !isBiuroMode)) || (canDelete && onDelete) ? (
+              <div className="p-4 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2.5 shrink-0">
+                <div className="flex flex-wrap items-center gap-2">
+                  {!isSigned && (canSign || !isBiuroMode) && (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setShowCommentBox((v) => !v)}
+                      className="px-4 py-2.5 rounded-xl bg-amber-50 hover:bg-amber-100 border border-amber-300 text-amber-900 text-xs font-extrabold cursor-pointer transition disabled:opacity-50"
+                    >
+                      💬 Zgłoś uwagę / Odrzuć
+                    </button>
+                  )}
+                  {canDelete && onDelete && (
+                    <button
+                      type="button"
+                      disabled={isBusy}
+                      onClick={() => setShowDeleteConfirm((v) => !v)}
+                      className="px-3.5 py-2.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-300 text-rose-800 text-xs font-extrabold cursor-pointer transition disabled:opacity-50"
+                    >
+                      🗑️ Usuń WZ
+                    </button>
+                  )}
+                </div>
+
+                {!isSigned && (canSign || !isBiuroMode) && (
+                  <button
+                    type="button"
+                    disabled={isBusy}
+                    onClick={() => void onSign(doc)}
+                    className="flex-1 min-w-[200px] px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold shadow-sm cursor-pointer transition disabled:opacity-50"
+                  >
+                    {isBusy ? '⏳ Zapisywanie podpisu...' : '✅ Potwierdzam (Podpisz)'}
+                  </button>
+                )}
+              </div>
+            ) : null}
           </div>
 
           {/* PRAWA POŁOWA: Oryginał dokumentu (Zdjęcie z kółkiem myszy / PDF) */}

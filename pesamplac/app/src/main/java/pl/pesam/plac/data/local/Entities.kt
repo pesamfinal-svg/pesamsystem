@@ -72,6 +72,19 @@ data class OfflineRecordingEntity(
     val createdAtMs: Long = System.currentTimeMillis()
 )
 
+@Entity(tableName = "local_hd_archive")
+data class LocalHdArchiveEntity(
+    @PrimaryKey val id: String,
+    val parentMeldunekId: String = "",
+    val reconciliationId: String = "",
+    val docType: String,
+    val docNumber: String,
+    val eventDate: String,
+    val billingMonth: String,
+    val hdFilePathsJson: String,
+    val createdAtMs: Long = System.currentTimeMillis()
+)
+
 @Entity(tableName = "offline_cache")
 data class OfflineCacheEntity(
     @PrimaryKey val key: String,

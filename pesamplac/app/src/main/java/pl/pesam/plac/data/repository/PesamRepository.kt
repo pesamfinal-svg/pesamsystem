@@ -11,6 +11,7 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import pl.pesam.plac.data.local.LocalHdArchiveEntity
 import pl.pesam.plac.data.local.OfflineCacheEntity
 import pl.pesam.plac.data.local.OfflineRecordingEntity
 import pl.pesam.plac.data.local.PendingHdUploadEntity
@@ -72,6 +73,7 @@ class PesamRepository(
 
     private val meldunekDao = database.pendingMeldunekDao()
     private val hdDao = database.pendingHdUploadDao()
+    private val localHdArchiveDao = database.localHdArchiveDao()
     private val residualPhotoDao = database.pendingPlacPhotoDao()
     private val recordingDao = database.offlineRecordingDao()
     private val cacheDao = database.offlineCacheDao()
@@ -186,21 +188,22 @@ class PesamRepository(
         val isFintablePhotoTrack = mode == MeldunekMode.WZ_PHOTO || mode == MeldunekMode.INVOICE_PHOTO
         if (hdPaths.isNotEmpty() && isFintablePhotoTrack) {
             val docType = if (mode == MeldunekMode.WZ_PHOTO) "WZ" else "FAKTURA"
-            hdDao.upsert(
-                PendingHdUploadEntity(
+            val billingMonth = if (eventDate.length >= 7) eventDate.substring(0, 7) else ""
+            // Oryginały HD zostają WYŁĄCZNIE lokalnie na telefonie (`filesDir/hd_originals/<uid>/`)
+            // bez wysyłania na Google Drive / Google Storage. Są automatycznie kasowane po
+            // rozliczeniu WZ, zamknięciu miesiąca lub ręcznym usunięciu WZ przez Biuro.
+            localHdArchiveDao.upsert(
+                LocalHdArchiveEntity(
                     id = "hd_$id",
                     parentMeldunekId = id,
+                    reconciliationId = "",
                     docType = docType,
                     docNumber = wzRef.ifBlank { "AUTO-${id.take(6).uppercase()}" },
-                    reconciliationId = "",
                     eventDate = eventDate,
-                    hdFilePathsJson = stringListAdapter.toJson(hdPaths),
-                    status = SyncStatus.WAITING_FOR_INGEST
+                    billingMonth = billingMonth,
+                    hdFilePathsJson = stringListAdapter.toJson(hdPaths)
                 )
             )
-        } else if (hdPaths.isNotEmpty()) {
-            // Receipts do not use /api/plac/upload-hd-original; compressed receipt is already sent to /api/plac/parse-receipt
-            hdPaths.forEach { File(it).delete() }
         }
 
         SyncScheduler.enqueueMeldunki(context)
@@ -217,29 +220,70 @@ class PesamRepository(
         serverReconciliationId: String,
         resolvedDocNumber: String?
     ): Boolean {
-        val existing = hdDao.getByParentMeldunekId(parentMeldunekId) ?: return false
-        if (serverReconciliationId.isBlank()) {
-            hdDao.updateStatus(
-                id = existing.id,
-                status = SyncStatus.ERROR,
-                attempts = existing.attempts + 1,
-                lastError = "Serwer nie zwrócił reconciliation_id."
-            )
-            return false
-        }
-        val docNum = resolvedDocNumber?.takeIf { it.isNotBlank() } ?: existing.docNumber
-        hdDao.attachReconciliationId(
+        if (serverReconciliationId.isBlank()) return false
+        val docNum = resolvedDocNumber?.takeIf { it.isNotBlank() } ?: ""
+        localHdArchiveDao.attachReconciliationId(
             parentMeldunekId = parentMeldunekId,
             reconciliationId = serverReconciliationId,
-            docNumber = docNum,
-            status = SyncStatus.PENDING_SYNC
+            docNumber = docNum
         )
-        return true
+        // Return false so HdOriginalUploadWorker does not upload heavy HD originals to cloud storage
+        return false
     }
 
     /**
-     * Strict HD retention invariant: local DB row and HD image files are deleted
-     * ONLY when HTTP succeeded AND `confirmed_saved == true`.
+     * Automatically deletes local HD original JPEG files stored in `filesDir/hd_originals/`
+     * when their document has been settled, deleted by Biuro, or belongs to a closed month.
+     * Lightweight ~200 KB thumbnails and JSON records remain safely on the server.
+     */
+    suspend fun cleanupLocalHdArchive(
+        closedMonths: Set<String>,
+        purgedOrSettledDocIds: Set<String>,
+        purgedOrSettledDocNumbers: Set<String>
+    ): Int {
+        val entries = localHdArchiveDao.getAllOnce()
+        if (entries.isEmpty()) return 0
+
+        val stringListAdapter = moshi.adapter<List<String>>(
+            Types.newParameterizedType(List::class.java, String::class.java)
+        )
+        val hdRootCanonical = File(context.filesDir, "hd_originals").canonicalPath + File.separator
+        var deletedFilesCount = 0
+
+        for (entry in entries) {
+            val normDocNo = entry.docNumber.trim().uppercase(Locale.ROOT)
+            val shouldPurge =
+                (entry.billingMonth.isNotBlank() && closedMonths.contains(entry.billingMonth)) ||
+                (entry.reconciliationId.isNotBlank() && purgedOrSettledDocIds.contains(entry.reconciliationId)) ||
+                (normDocNo.isNotBlank() && purgedOrSettledDocNumbers.contains(normDocNo))
+
+            if (!shouldPurge) continue
+
+            val paths = try {
+                stringListAdapter.fromJson(entry.hdFilePathsJson).orEmpty()
+            } catch (_: Exception) {
+                emptyList()
+            }
+
+            for (rawPath in paths) {
+                try {
+                    val file = File(rawPath)
+                    val canonical = file.canonicalPath
+                    if (canonical.startsWith(hdRootCanonical) && file.exists() && file.delete()) {
+                        deletedFilesCount++
+                    }
+                } catch (_: Exception) {
+                }
+            }
+            localHdArchiveDao.deleteById(entry.id)
+        }
+        return deletedFilesCount
+    }
+
+    /**
+     * Strict HD upload queue invariant: local queue row is removed ONLY when HTTP succeeded
+     * AND `confirmed_saved == true`. The HD original JPEG files themselves are intentionally
+     * preserved locally in `filesDir/hd_originals/<uid>/` so the user can re-fetch them if needed.
      */
     suspend fun handleHdUploadOutcome(
         entityId: String,
@@ -249,15 +293,6 @@ class PesamRepository(
     ): Boolean {
         val current = hdDao.getById(entityId) ?: return false
         return if (httpSuccessful && confirmedSaved) {
-            val stringListAdapter = moshi.adapter<List<String>>(
-                Types.newParameterizedType(List::class.java, String::class.java)
-            )
-            val paths = try {
-                stringListAdapter.fromJson(current.hdFilePathsJson).orEmpty()
-            } catch (_: Exception) {
-                emptyList()
-            }
-            paths.forEach { File(it).delete() }
             hdDao.deleteById(entityId)
             true
         } else {
@@ -269,6 +304,16 @@ class PesamRepository(
             )
             false
         }
+    }
+
+    fun listLocalHdOriginalsForCurrentUser(): List<File> {
+        val dir = pl.pesam.plac.data.media.ImageProcessor.userHdArchiveDir(
+            context,
+            firebase.currentUserUid()
+        )
+        return dir.listFiles { f -> f.isFile && f.name.endsWith(".jpg", ignoreCase = true) }
+            ?.sortedByDescending { it.lastModified() }
+            .orEmpty()
     }
 
     suspend fun queueResidualPhoto(

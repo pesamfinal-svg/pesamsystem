@@ -13,6 +13,7 @@ object SyncScheduler {
 
     private const val WORK_MELDUNKI = "pesam_sync_meldunki"
     private const val WORK_HD = "pesam_sync_hd"
+    private const val WORK_LOCAL_ARCHIVE_CLEANUP = "pesam_local_archive_cleanup"
     private const val WORK_RESIDUALS = "pesam_sync_residuals"
     private const val WORK_AUDIO = "pesam_sync_audio"
 
@@ -69,10 +70,22 @@ object SyncScheduler {
         )
     }
 
+    fun enqueueLocalArchiveCleanup(context: Context) {
+        val req = OneTimeWorkRequestBuilder<LocalArchiveCleanupWorker>()
+            .setConstraints(connectedConstraints())
+            .setBackoffCriteria(BackoffPolicy.EXPONENTIAL, 30, TimeUnit.SECONDS)
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            WORK_LOCAL_ARCHIVE_CLEANUP,
+            ExistingWorkPolicy.KEEP,
+            req
+        )
+    }
+
     fun enqueueAll(context: Context) {
         enqueueMeldunki(context)
-        enqueueHdUploads(context)
         enqueueResidualPhotos(context)
         enqueueProtocolAudio(context)
+        enqueueLocalArchiveCleanup(context)
     }
 }
