@@ -27,6 +27,7 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
+import { auth } from '@/lib/fintable/firebase';
 import {
   getDocumentOriginalFile,
   saveDocumentOriginalFile,
@@ -354,11 +355,14 @@ export const OriginalDocumentModal: React.FC<OriginalDocumentModalProps> = ({
     setCompiledManualDraft(null);
     resetView();
 
-    getDocumentOriginalFile(request.documentId).then((stored) => {
+    getDocumentOriginalFile(request.documentId).then(async (stored) => {
       if (cancelled) return;
       if (stored) {
         setFile(stored);
-      } else if (request.fallbackDataUrl) {
+        setLoading(false);
+        return;
+      }
+      if (request.fallbackDataUrl) {
         setFile({
           documentId: request.documentId,
           dataUrl: request.fallbackDataUrl,
@@ -366,16 +370,54 @@ export const OriginalDocumentModal: React.FC<OriginalDocumentModalProps> = ({
           fileName: request.documentNumber,
           savedAtIso: new Date().toISOString(),
         });
-      } else {
-        setFile(null);
+        setLoading(false);
+        return;
       }
-      setLoading(false);
+      const storagePath = typeof record?.polaDodatkowe?.storagePath === 'string' ? record.polaDodatkowe.storagePath : '';
+      if (storagePath) {
+        try {
+          const token = auth.currentUser ? await auth.currentUser.getIdToken() : null;
+          const res = await fetch(
+            `/api/shared/document-preview?path=${encodeURIComponent(storagePath)}`,
+            token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+          );
+          if (res.ok) {
+            const blob = await res.blob();
+            const mimeType = blob.type || record?.meta?.originalMimeType || 'image/jpeg';
+            const dataUrl = await new Promise<string>((resolve, reject) => {
+              const reader = new FileReader();
+              reader.onload = () => resolve(String(reader.result ?? ''));
+              reader.onerror = () => reject(new Error('Błąd odczytu pliku.'));
+              reader.readAsDataURL(blob);
+            });
+            if (!cancelled && dataUrl) {
+              const fetched = {
+                documentId: request.documentId,
+                dataUrl,
+                mimeType,
+                fileName: record?.meta?.originalFileName || request.documentNumber,
+                savedAtIso: new Date().toISOString(),
+              };
+              setFile(fetched);
+              void saveDocumentOriginalFile(fetched);
+              setLoading(false);
+              return;
+            }
+          }
+        } catch {
+          // ignore
+        }
+      }
+      if (!cancelled) {
+        setFile(null);
+        setLoading(false);
+      }
     });
 
     return () => {
       cancelled = true;
     };
-  }, [request, resetView]);
+  }, [request, record, resetView]);
 
   // Produce raster image URL for canvas cutouts & bbox overlays (even for PDFs via pdfjs-dist)
   useEffect(() => {

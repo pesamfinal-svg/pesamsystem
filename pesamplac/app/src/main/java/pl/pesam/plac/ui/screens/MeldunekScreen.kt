@@ -85,6 +85,7 @@ import pl.pesam.plac.domain.MeldunekTrack
 import pl.pesam.plac.domain.ParagonCategory
 import pl.pesam.plac.domain.PlacServerConfig
 import pl.pesam.plac.domain.ReceiptPreviewDraft
+import pl.pesam.plac.ui.components.CameraCaptureDialog
 import pl.pesam.plac.ui.components.DocumentScannerLauncher
 import pl.pesam.plac.ui.components.DocumentCropReviewDialog
 import pl.pesam.plac.ui.components.OnlineStatusPill
@@ -159,12 +160,11 @@ fun MeldunekScreen(
     }
 
     if (showCamera) {
-        DocumentScannerLauncher(
-            maxPages = if (state.selectedTrack == MeldunekTrack.PARAGON) 3 else 10,
+        CameraCaptureDialog(
             onDismiss = { showCamera = false },
-            onPagesScanned = { scannedFiles ->
+            onPhotoCaptured = { file ->
                 showCamera = false
-                viewModel.onScannedPagesCaptured(context, scannedFiles, serverConfig.cameraConfig)
+                pendingCropFile = file
             }
         )
     }
