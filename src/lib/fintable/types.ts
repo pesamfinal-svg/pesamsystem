@@ -300,6 +300,8 @@ export interface EmployeeSignatureReference {
 
 export interface EmployeeProfile {
   id: string;
+  /** Powiązanie z kontem użytkownika PESAM (kolekcja `users`) */
+  pesamUid?: string;
   name: string;
   role: OperatorRole;
   phone?: string;
@@ -1032,12 +1034,47 @@ export interface OsDesktopWidgetConfig {
   gridRect?: OsWidgetGridRect;
 }
 
+export interface OsVisibleTabs {
+  settlements: boolean;
+}
+
 export interface UserOsSettings {
   operatorId: string;
   widgets: OsDesktopWidgetConfig[];
   permissions: OperatorPermissions;
+  visibleTabs?: OsVisibleTabs;
+  personalWidgets?: OsDesktopWidgetConfig[];
+  personalUpdatedAtIso?: string;
+  locked?: boolean;
+  starterUpdatedAtIso?: string;
+  updatedByUid?: string;
   signaturePolicy?: SignaturePolicyConfig;
   updatedAtIso: string;
+}
+
+export interface StoredOsDesktop {
+  uid: string;
+  widgets: OsDesktopWidgetConfig[];
+  permissions: OperatorPermissions;
+  visibleTabs: OsVisibleTabs;
+  personalWidgets?: OsDesktopWidgetConfig[];
+  personalUpdatedAtIso?: string;
+  locked: boolean;
+  updatedByUid: string;
+  updatedAtIso: string;
+}
+
+export interface PesamOsUserSummary {
+  uid: string;
+  email: string;
+  firstName: string;
+  lastName: string;
+  displayName: string;
+  roleId: string;
+  roleName: string;
+  operatorRole: OperatorRole;
+  isAdmin: boolean;
+  hasDesktop: boolean;
 }
 
 export interface QdlatyOsJsonPack {

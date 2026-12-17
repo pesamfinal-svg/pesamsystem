@@ -13,6 +13,7 @@ fs.rmSync(outDir, { recursive: true, force: true });
 const testEntries = [
   'src/lib/plac/ksef-no-paper.test.ts',
   'src/lib/fintable/settlementEngine.test.ts',
+  'src/lib/fintable/osAccess.test.ts',
 ];
 
 const tempTsConfigPath = path.join(root, '.tmp-tsconfig.tests.json');

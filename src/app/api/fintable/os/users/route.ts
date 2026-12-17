@@ -1,0 +1,99 @@
+import { NextResponse } from 'next/server';
+import { adminDb } from '@/lib/firebase/admin';
+import {
+  buildPesamDisplayName,
+  isOsAdmin,
+  mapPesamRoleToOperatorRole,
+  type OsAuthUserLike,
+} from '@/lib/fintable/osAccess';
+import { resolveServerOsActor } from '@/lib/fintable/server/osAuthServer';
+import type { PesamOsUserSummary } from '@/lib/fintable/types';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+const NO_STORE_HEADERS = { 'Cache-Control': 'no-store, max-age=0' };
+
+export async function GET(req: Request) {
+  const actor = await resolveServerOsActor(req);
+  if (!actor.ok) return actor.response;
+
+  if (!actor.isAdmin) {
+    return NextResponse.json(
+      { success: false, error: 'Brak uprawnień do listy użytkowników PESAM.' },
+      { status: 403, headers: NO_STORE_HEADERS }
+    );
+  }
+
+  try {
+    const [usersSnap, rolesSnap, desktopsSnap] = await Promise.all([
+      adminDb.collection('users').get(),
+      adminDb.collection('roles').get(),
+      adminDb.collection('qdlaty_os_desktops').select().get(),
+    ]);
+
+    const rolesMap = new Map<
+      string,
+      { name: string; permissions: Record<string, boolean> }
+    >();
+    for (const d of rolesSnap.docs) {
+      const data = d.data() as Record<string, unknown>;
+      rolesMap.set(d.id, {
+        name: typeof data.name === 'string' ? data.name : d.id,
+        permissions:
+          data.permissions && typeof data.permissions === 'object'
+            ? (data.permissions as Record<string, boolean>)
+            : {},
+      });
+    }
+
+    const desktopUids = new Set(desktopsSnap.docs.map((d) => d.id));
+
+    const users: PesamOsUserSummary[] = usersSnap.docs.map((d) => {
+      const data = d.data() as Record<string, unknown>;
+      const roleId = typeof data.roleId === 'string' ? data.roleId : '';
+      const roleMeta = roleId ? rolesMap.get(roleId) : undefined;
+      const roleName = roleMeta?.name ?? (roleId || 'Brak roli');
+
+      const userLike: OsAuthUserLike = {
+        uid: d.id,
+        email: typeof data.email === 'string' ? data.email : '',
+        firstName: typeof data.firstName === 'string' ? data.firstName : '',
+        lastName: typeof data.lastName === 'string' ? data.lastName : '',
+        roleId,
+        roleName,
+        rolePermissions: roleMeta?.permissions ?? {},
+        permissionOverrides:
+          data.permissionOverrides && typeof data.permissionOverrides === 'object'
+            ? (data.permissionOverrides as Record<string, boolean>)
+            : {},
+      };
+
+      return {
+        uid: d.id,
+        email: userLike.email ?? '',
+        firstName: userLike.firstName ?? '',
+        lastName: userLike.lastName ?? '',
+        displayName: buildPesamDisplayName(userLike),
+        roleId,
+        roleName,
+        operatorRole: mapPesamRoleToOperatorRole(userLike),
+        isAdmin: isOsAdmin(userLike),
+        hasDesktop: desktopUids.has(d.id),
+      };
+    });
+
+    users.sort((a, b) => a.displayName.localeCompare(b.displayName, 'pl'));
+
+    return NextResponse.json(
+      { success: true, users },
+      { headers: NO_STORE_HEADERS }
+    );
+  } catch (err) {
+    console.error('[os/users GET] error:', err);
+    return NextResponse.json(
+      { success: false, error: 'Nie udało się pobrać listy użytkowników PESAM.' },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
+  }
+}

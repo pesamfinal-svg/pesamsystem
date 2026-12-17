@@ -9,6 +9,7 @@ import {
   FileSearch,
   LogIn,
   LogOut,
+  Maximize2,
   Monitor,
   Sparkles,
   Trash2,
@@ -88,6 +89,15 @@ import {
   resolveUserOsSettings,
   upsertPhysicalSignatureOnRecord,
 } from '@/lib/fintable/osDesktopEngine';
+import { useAuth } from '@/lib/auth/AuthContext';
+import { isOsAdmin, pesamUserToOperator } from '@/lib/fintable/osAccess';
+import {
+  fetchDesktopForUser,
+  fetchMyOsDesktop,
+  fetchOsUsersList,
+  saveMyPersonalWidgets,
+  saveStarterDesktopForUser,
+} from '@/lib/fintable/osDesktopStore';
 import { DEFAULT_WORKSPACE_FUNCTIONS } from '@/lib/fintable/workspaceFunctions';
 import type {
   AgentAnalysisResult,
@@ -107,6 +117,8 @@ import type {
   OperatorPermissions,
   OperatorProfile,
   OsDesktopWidgetConfig,
+  OsVisibleTabs,
+  PesamOsUserSummary,
   PhysicalSignatureVerification,
   ProductCategoryMemoryEntry,
   QdlatyOsJsonPack,
@@ -114,6 +126,7 @@ import type {
   SettlementSchema,
   SignaturePolicyConfig,
   SitePurchaseRule,
+  StoredOsDesktop,
   UserOsSettings,
   VisualCommandBookmark,
   WorkspaceFunction,
@@ -126,7 +139,6 @@ const LOCAL_TEMPLATES_KEY = 'fintable_saved_templates_v2';
 const LOCAL_INCOMING_DOCS_KEY = 'fintable_incoming_documents_v1';
 const LOCAL_SITES_KEY = 'fintable_construction_sites_v1';
 const LOCAL_CATEGORY_MEMORY_KEY = 'fintable_category_memory_v1';
-const LOCAL_OPERATOR_KEY = 'fintable_active_operator_v1';
 const LOCAL_VISUAL_BOOKMARKS_KEY = 'fintable_visual_bookmarks_v1';
 const LOCAL_EMPLOYEES_KEY = 'fintable_employees_v1';
 const LOCAL_WORKSPACE_FUNCTIONS_KEY = 'fintable_workspace_functions_v1';
@@ -135,19 +147,26 @@ const LOCAL_QDLATY_SIGNATURE_POLICY_KEY = 'fintable_qdlaty_signature_policy_v1';
 const LOCAL_SETTLEMENT_SCHEMAS_KEY = 'fintable_settlement_schemas_v1';
 const DELETED_PRESETS_KEY = 'fintable_deleted_preset_templates_v1';
 
-const DEFAULT_OPERATORS: OperatorProfile[] = [
-  { id: 'op_boss', name: 'Szef (Właściciel)', role: 'SZEF' },
-  { id: 'op_office', name: 'Monika (Biuro / Księgowość)', role: 'BIURO' },
-  { id: 'op_procurement', name: 'Dział Zaopatrzenia', role: 'ZAOPATRZENIE' },
-];
+const GUEST_OPERATOR: OperatorProfile = {
+  id: 'guest',
+  name: 'Użytkownik PESAM',
+  role: 'PRACOWNIK',
+};
 
-const DEFAULT_EMPLOYEES: EmployeeProfile[] = DEFAULT_OPERATORS.map((op) => ({
-  id: op.id,
-  name: op.name,
-  role: op.role,
-  signatureReferences: [],
-  createdAtIso: '2026-01-01T00:00:00.000Z',
-}));
+function storedDesktopToUserOsSettings(d: StoredOsDesktop): UserOsSettings {
+  return {
+    operatorId: d.uid,
+    widgets: d.widgets,
+    permissions: d.permissions,
+    visibleTabs: d.visibleTabs,
+    ...(Array.isArray(d.personalWidgets) ? { personalWidgets: d.personalWidgets } : {}),
+    ...(d.personalUpdatedAtIso ? { personalUpdatedAtIso: d.personalUpdatedAtIso } : {}),
+    locked: Boolean(d.locked),
+    starterUpdatedAtIso: d.updatedAtIso,
+    updatedByUid: d.updatedByUid,
+    updatedAtIso: d.updatedAtIso,
+  };
+}
 
 function loadDeletedPresetIds(): Set<string> {
   try {
@@ -272,16 +291,7 @@ function loadLocalCategoryMemory(): ProductCategoryMemoryEntry[] {
 }
 
 function loadLocalOperator(): OperatorProfile {
-  try {
-    const raw = localStorage.getItem(LOCAL_OPERATOR_KEY);
-    if (raw) {
-      const parsed = JSON.parse(raw) as OperatorProfile;
-      if (parsed && parsed.name && parsed.role) return parsed;
-    }
-  } catch {
-    // fallback below
-  }
-  return DEFAULT_OPERATORS[0];
+  return GUEST_OPERATOR;
 }
 
 function loadLocalVisualBookmarks(): VisualCommandBookmark[] {
@@ -298,7 +308,7 @@ function loadLocalVisualBookmarks(): VisualCommandBookmark[] {
 function loadLocalEmployees(): EmployeeProfile[] {
   try {
     const raw = localStorage.getItem(LOCAL_EMPLOYEES_KEY);
-    if (!raw) return DEFAULT_EMPLOYEES;
+    if (!raw) return [];
     const parsed = JSON.parse(raw) as EmployeeProfile[];
     if (Array.isArray(parsed) && parsed.length > 0) {
       return parsed.map((emp) => ({
@@ -306,9 +316,9 @@ function loadLocalEmployees(): EmployeeProfile[] {
         signatureReferences: Array.isArray(emp.signatureReferences) ? emp.signatureReferences : [],
       }));
     }
-    return DEFAULT_EMPLOYEES;
+    return [];
   } catch {
-    return DEFAULT_EMPLOYEES;
+    return [];
   }
 }
 
@@ -377,6 +387,8 @@ function loadLocalSettlementSchemas(): SettlementSchema[] {
 }
 
 function FinTableWorkspace() {
+  const { user: pesamUser } = useAuth();
+  const isAdmin = useMemo(() => isOsAdmin(pesamUser), [pesamUser]);
   const [activeWorkspace, setActiveWorkspace] = useState<ActiveWorkspace>('upload');
   const [showAndroidApkModal, setShowAndroidApkModal] = useState(false);
   const reanalyzeCarryoverRef = useRef<{
@@ -390,6 +402,21 @@ function FinTableWorkspace() {
   const [hasPendingDocumentEdits, setHasPendingDocumentEdits] = useState(false);
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [pesamUsers, setPesamUsers] = useState<PesamOsUserSummary[]>([]);
+  const [editingTargetUid, setEditingTargetUid] = useState<string>('');
+  const [isSavingStarterDesktop, setIsSavingStarterDesktop] = useState(false);
+  const [osInitialFullscreen, setOsInitialFullscreen] = useState<boolean | undefined>(undefined);
+  const [hasLegacyLocalDesktops, setHasLegacyLocalDesktops] = useState<boolean>(() => {
+    try {
+      const raw = localStorage.getItem(LOCAL_QDLATY_OS_SETTINGS_KEY);
+      if (!raw) return false;
+      const parsed = JSON.parse(raw) as Record<string, unknown>;
+      return Boolean(parsed && typeof parsed === 'object' && Object.keys(parsed).length > 0);
+    } catch {
+      return false;
+    }
+  });
+  const personalSaveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const globalUploadRef = useRef<HTMLInputElement>(null);
 
@@ -534,14 +561,13 @@ function FinTableWorkspace() {
     }
   }, [productCategoryMemory]);
 
-  // Persist active operator profile locally
   useEffect(() => {
-    try {
-      localStorage.setItem(LOCAL_OPERATOR_KEY, JSON.stringify(activeOperator));
-    } catch {
-      // Ignore storage quota errors
-    }
-  }, [activeOperator]);
+    return () => {
+      if (personalSaveTimerRef.current) {
+        clearTimeout(personalSaveTimerRef.current);
+      }
+    };
+  }, []);
 
   // Persist user's Lupa AI visual command bookmarks locally
   useEffect(() => {
@@ -605,6 +631,93 @@ function FinTableWorkspace() {
       return null;
     }
   }, []);
+
+  const loggedInOperator = useMemo<OperatorProfile>(() => {
+    if (pesamUser) return pesamUserToOperator(pesamUser);
+    if (user) {
+      return {
+        id: user.uid,
+        name: user.displayName || user.email || 'Użytkownik PESAM',
+        role: 'PRACOWNIK',
+        ...(user.email ? { email: user.email } : {}),
+      };
+    }
+    return GUEST_OPERATOR;
+  }, [pesamUser, user]);
+
+  // Keep activeOperator locked to loggedInOperator for non-admins; default for admin
+  useEffect(() => {
+    if (!isAdmin) {
+      setActiveOperator(loggedInOperator);
+      setEditingTargetUid(loggedInOperator.id);
+      return;
+    }
+    setActiveOperator((prev) =>
+      prev.id === 'guest' ? loggedInOperator : prev
+    );
+    setEditingTargetUid((prev) => prev || loggedInOperator.id);
+  }, [isAdmin, loggedInOperator]);
+
+  // Load current user's desktop (+ PESAM users list if admin) from Firestore API
+  useEffect(() => {
+    let cancelled = false;
+    const loadOsFromServer = async () => {
+      const token = await getFintableAuthToken();
+      if (!token || cancelled) return;
+      try {
+        const myRes = await fetchMyOsDesktop(token);
+        if (cancelled) return;
+        if (myRes?.desktop) {
+          const mapped = storedDesktopToUserOsSettings(myRes.desktop);
+          setUserOsSettingsMap((prev) => ({
+            ...prev,
+            [myRes.desktop!.uid]: mapped,
+          }));
+        }
+        if (myRes?.signaturePolicy) {
+          setSignaturePolicy(myRes.signaturePolicy);
+        }
+        if (isAdmin) {
+          const usersList = await fetchOsUsersList(token);
+          if (!cancelled && usersList.length > 0) {
+            setPesamUsers(usersList);
+          }
+        }
+      } catch (err) {
+        console.warn('[FinTable] Nie udało się pobrać pulpitu OS z serwera:', err);
+      }
+    };
+    if (user || pesamUser) {
+      void loadOsFromServer();
+    }
+    return () => {
+      cancelled = true;
+    };
+  }, [user, pesamUser, isAdmin, getFintableAuthToken]);
+
+  // When admin selects another PESAM user to configure their starter desktop, load it from Firestore
+  useEffect(() => {
+    if (!isAdmin || !editingTargetUid || editingTargetUid === loggedInOperator.id) return;
+    let cancelled = false;
+    const loadTarget = async () => {
+      const token = await getFintableAuthToken();
+      if (!token || cancelled) return;
+      try {
+        const desktop = await fetchDesktopForUser(token, editingTargetUid);
+        if (cancelled || !desktop) return;
+        setUserOsSettingsMap((prev) => ({
+          ...prev,
+          [editingTargetUid]: storedDesktopToUserOsSettings(desktop),
+        }));
+      } catch {
+        // fallback to role defaults
+      }
+    };
+    void loadTarget();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, editingTargetUid, loggedInOperator.id, getFintableAuthToken]);
 
   const handleSyncFromFirestore = useCallback(async () => {
     const token = await getFintableAuthToken();
@@ -814,7 +927,10 @@ function FinTableWorkspace() {
     (
       employeeId: string,
       patch: Partial<
-        Pick<EmployeeProfile, 'name' | 'role' | 'phone' | 'email' | 'deviceLabel' | 'deviceId'>
+        Pick<
+          EmployeeProfile,
+          'pesamUid' | 'name' | 'role' | 'phone' | 'email' | 'deviceLabel' | 'deviceId'
+        >
       >
     ) => {
       setEmployees((prev) =>
@@ -883,20 +999,92 @@ function FinTableWorkspace() {
     []
   );
 
+  const osTargetOperator = useMemo<OperatorProfile>(() => {
+    if (!isAdmin) return loggedInOperator;
+    const targetUid = editingTargetUid || loggedInOperator.id;
+    const found = pesamUsers.find((u) => u.uid === targetUid);
+    if (found) {
+      return {
+        id: found.uid,
+        name: found.displayName,
+        role: found.operatorRole,
+        ...(found.email ? { email: found.email } : {}),
+      };
+    }
+    return loggedInOperator;
+  }, [isAdmin, editingTargetUid, pesamUsers, loggedInOperator]);
+
   // Active operator's QDŁATY OS desktop layout & granular permissions (persisted per user)
-  const activeUserOsSettings = useMemo(
-    () => resolveUserOsSettings(activeOperator, userOsSettingsMap),
-    [activeOperator, userOsSettingsMap]
+  const rawTargetOsSettings = useMemo(
+    () => resolveUserOsSettings(osTargetOperator, userOsSettingsMap),
+    [osTargetOperator, userOsSettingsMap]
   );
-  const activePermissions = activeUserOsSettings.permissions;
+
+  // For non-admins, show personalWidgets if customized; for admin, edit starter widgets directly
+  const activeUserOsSettings = useMemo<UserOsSettings>(() => {
+    if (!isAdmin && Array.isArray(rawTargetOsSettings.personalWidgets)) {
+      return {
+        ...rawTargetOsSettings,
+        widgets: rawTargetOsSettings.personalWidgets,
+      };
+    }
+    return rawTargetOsSettings;
+  }, [isAdmin, rawTargetOsSettings]);
+
+  const hasPersonalChanges = Boolean(
+    !isAdmin && Array.isArray(rawTargetOsSettings.personalWidgets)
+  );
+  const starterUpdatedNotice = Boolean(
+    !isAdmin &&
+      Array.isArray(rawTargetOsSettings.personalWidgets) &&
+      rawTargetOsSettings.starterUpdatedAtIso &&
+      rawTargetOsSettings.personalUpdatedAtIso &&
+      rawTargetOsSettings.starterUpdatedAtIso > rawTargetOsSettings.personalUpdatedAtIso
+  );
+
+  // Permissions for FinTable actions always come from the logged-in user (never from previewed user)
+  const loggedInOsSettings = useMemo(
+    () => resolveUserOsSettings(loggedInOperator, userOsSettingsMap),
+    [loggedInOperator, userOsSettingsMap]
+  );
+  const activePermissions = loggedInOsSettings.permissions;
 
   const handleUpdateActiveWidgets = useCallback(
     (nextWidgets: OsDesktopWidgetConfig[]) => {
+      if (!isAdmin) {
+        if (rawTargetOsSettings.locked) return;
+        const now = new Date().toISOString();
+        setUserOsSettingsMap((prev) => {
+          const current = resolveUserOsSettings(loggedInOperator, prev);
+          return {
+            ...prev,
+            [loggedInOperator.id]: {
+              ...current,
+              personalWidgets: nextWidgets,
+              personalUpdatedAtIso: now,
+            },
+          };
+        });
+        if (personalSaveTimerRef.current) {
+          clearTimeout(personalSaveTimerRef.current);
+        }
+        personalSaveTimerRef.current = setTimeout(async () => {
+          const token = await getFintableAuthToken();
+          if (!token) return;
+          try {
+            await saveMyPersonalWidgets(token, nextWidgets);
+          } catch (err) {
+            console.warn('[FinTable] Nie udało się zapisać układu okna:', err);
+          }
+        }, 450);
+        return;
+      }
+
       setUserOsSettingsMap((prev) => {
-        const current = resolveUserOsSettings(activeOperator, prev);
+        const current = resolveUserOsSettings(osTargetOperator, prev);
         return {
           ...prev,
-          [activeOperator.id]: {
+          [osTargetOperator.id]: {
             ...current,
             widgets: nextWidgets,
             updatedAtIso: new Date().toISOString(),
@@ -904,32 +1092,70 @@ function FinTableWorkspace() {
         };
       });
     },
-    [activeOperator]
+    [
+      isAdmin,
+      rawTargetOsSettings.locked,
+      loggedInOperator,
+      osTargetOperator,
+      getFintableAuthToken,
+    ]
   );
 
   const handleResetActiveWidgets = useCallback(() => {
     setUserOsSettingsMap((prev) => {
-      const current = resolveUserOsSettings(activeOperator, prev);
+      const current = resolveUserOsSettings(osTargetOperator, prev);
       return {
         ...prev,
-        [activeOperator.id]: {
+        [osTargetOperator.id]: {
           ...current,
-          widgets: getDefaultOsWidgetsForRole(activeOperator.role),
+          widgets: getDefaultOsWidgetsForRole(osTargetOperator.role),
           updatedAtIso: new Date().toISOString(),
         },
       };
     });
-    setActionBanner(`Przywrócono domyślny pulpit QDŁATY OS dla: ${activeOperator.name}.`);
+    setActionBanner(`Przywrócono domyślny układ roli dla: ${osTargetOperator.name}.`);
     setTimeout(() => setActionBanner(null), 4000);
-  }, [activeOperator]);
+  }, [osTargetOperator]);
+
+  const handleRestoreStarterDesktop = useCallback(async () => {
+    setUserOsSettingsMap((prev) => {
+      const current = resolveUserOsSettings(loggedInOperator, prev);
+      const { personalWidgets: _pw, personalUpdatedAtIso: _pu, ...rest } = current;
+      return {
+        ...prev,
+        [loggedInOperator.id]: rest,
+      };
+    });
+    const token = await getFintableAuthToken();
+    if (token) {
+      try {
+        const updated = await saveMyPersonalWidgets(token, null);
+        if (updated) {
+          setUserOsSettingsMap((prev) => ({
+            ...prev,
+            [loggedInOperator.id]: storedDesktopToUserOsSettings(updated),
+          }));
+        }
+      } catch (err) {
+        console.warn('[FinTable] Nie udało się przywrócić pulpitu startowego:', err);
+      }
+    }
+    setActionBanner('Przywrócono Twój pulpit startowy ustawiony przez administratora.');
+    setTimeout(() => setActionBanner(null), 4000);
+  }, [loggedInOperator, getFintableAuthToken]);
 
   const handleUpdateOperatorPermissions = useCallback(
     (operatorId: string, nextPermissions: OperatorPermissions) => {
-      if (!activePermissions.canManagePermissions) return;
-      const targetOp =
-        employees.find((e) => e.id === operatorId) ??
-        DEFAULT_OPERATORS.find((o) => o.id === operatorId) ??
-        activeOperator;
+      if (!isAdmin) return;
+      const foundPesam = pesamUsers.find((u) => u.uid === operatorId);
+      const targetOp: OperatorProfile = foundPesam
+        ? {
+            id: foundPesam.uid,
+            name: foundPesam.displayName,
+            role: foundPesam.operatorRole,
+            ...(foundPesam.email ? { email: foundPesam.email } : {}),
+          }
+        : employees.find((e) => e.id === operatorId) ?? osTargetOperator;
       setUserOsSettingsMap((prev) => {
         const current = resolveUserOsSettings(targetOp, prev);
         return {
@@ -941,11 +1167,163 @@ function FinTableWorkspace() {
           },
         };
       });
-      setActionBanner(`Zapisano uprawnienia użytkownika ${targetOp.name}.`);
+      setActionBanner(`Zmieniono uprawnienia dla ${targetOp.name} (kliknij „Zapisz w chmurze” lub „Zapisz jako pulpit startowy”).`);
       setTimeout(() => setActionBanner(null), 3500);
     },
-    [activePermissions.canManagePermissions, employees, activeOperator]
+    [isAdmin, pesamUsers, employees, osTargetOperator]
   );
+
+  const handleUpdateUserVisibleTabs = useCallback(
+    (operatorId: string, nextVisibleTabs: OsVisibleTabs) => {
+      if (!isAdmin) return;
+      const foundPesam = pesamUsers.find((u) => u.uid === operatorId);
+      const targetOp: OperatorProfile = foundPesam
+        ? {
+            id: foundPesam.uid,
+            name: foundPesam.displayName,
+            role: foundPesam.operatorRole,
+          }
+        : osTargetOperator;
+      setUserOsSettingsMap((prev) => {
+        const current = resolveUserOsSettings(targetOp, prev);
+        return {
+          ...prev,
+          [operatorId]: {
+            ...current,
+            visibleTabs: nextVisibleTabs,
+            updatedAtIso: new Date().toISOString(),
+          },
+        };
+      });
+    },
+    [isAdmin, pesamUsers, osTargetOperator]
+  );
+
+  const handleUpdateUserLocked = useCallback(
+    (operatorId: string, nextLocked: boolean) => {
+      if (!isAdmin) return;
+      const foundPesam = pesamUsers.find((u) => u.uid === operatorId);
+      const targetOp: OperatorProfile = foundPesam
+        ? {
+            id: foundPesam.uid,
+            name: foundPesam.displayName,
+            role: foundPesam.operatorRole,
+          }
+        : osTargetOperator;
+      setUserOsSettingsMap((prev) => {
+        const current = resolveUserOsSettings(targetOp, prev);
+        return {
+          ...prev,
+          [operatorId]: {
+            ...current,
+            locked: nextLocked,
+            updatedAtIso: new Date().toISOString(),
+          },
+        };
+      });
+    },
+    [isAdmin, pesamUsers, osTargetOperator]
+  );
+
+  const handleSaveStarterDesktop = useCallback(
+    async (uidOverride?: string) => {
+      if (!isAdmin) return;
+      const targetUid = uidOverride || osTargetOperator.id;
+      const foundPesam = pesamUsers.find((u) => u.uid === targetUid);
+      const targetOp: OperatorProfile = foundPesam
+        ? {
+            id: foundPesam.uid,
+            name: foundPesam.displayName,
+            role: foundPesam.operatorRole,
+            ...(foundPesam.email ? { email: foundPesam.email } : {}),
+          }
+        : osTargetOperator;
+      const token = await getFintableAuthToken();
+      if (!token) {
+        setActionBanner('Brak sesji uwierzytelnienia — zaloguj się ponownie.');
+        return;
+      }
+      setIsSavingStarterDesktop(true);
+      try {
+        const resolved = resolveUserOsSettings(targetOp, userOsSettingsMap);
+        const saved = await saveStarterDesktopForUser(token, targetUid, {
+          widgets: resolved.widgets,
+          permissions: resolved.permissions,
+          visibleTabs: resolved.visibleTabs ?? {
+            settlements: targetOp.role === 'SZEF',
+          },
+          locked: Boolean(resolved.locked),
+          signaturePolicy,
+        });
+        if (saved) {
+          setUserOsSettingsMap((prev) => ({
+            ...prev,
+            [targetUid]: storedDesktopToUserOsSettings(saved),
+          }));
+          setPesamUsers((prev) =>
+            prev.map((u) => (u.uid === targetUid ? { ...u, hasDesktop: true } : u))
+          );
+        }
+        setActionBanner(`Zapisano pulpit startowy w chmurze dla: ${targetOp.name}.`);
+        setTimeout(() => setActionBanner(null), 4000);
+      } catch (err) {
+        setActionBanner(
+          err instanceof Error ? err.message : 'Nie udało się zapisać pulpitu startowego.'
+        );
+      } finally {
+        setIsSavingStarterDesktop(false);
+      }
+    },
+    [isAdmin, osTargetOperator, pesamUsers, getFintableAuthToken, userOsSettingsMap, signaturePolicy]
+  );
+
+  const handleImportLegacyLocalDesktops = useCallback(async () => {
+    if (!isAdmin) return;
+    const token = await getFintableAuthToken();
+    if (!token) return;
+    try {
+      const raw = localStorage.getItem(LOCAL_QDLATY_OS_SETTINGS_KEY);
+      if (!raw) {
+        setHasLegacyLocalDesktops(false);
+        return;
+      }
+      const parsed = JSON.parse(raw) as Record<string, UserOsSettings>;
+      let importedCount = 0;
+      for (const [legacyKey, entry] of Object.entries(parsed)) {
+        if (!entry || !Array.isArray(entry.widgets)) continue;
+        let targetUid: string | null = null;
+        if (pesamUsers.some((u) => u.uid === legacyKey)) {
+          targetUid = legacyKey;
+        } else if (legacyKey === 'op_boss') {
+          targetUid = loggedInOperator.id;
+        } else if (legacyKey === 'op_office') {
+          targetUid = pesamUsers.find((u) => u.operatorRole === 'BIURO')?.uid ?? null;
+        } else if (legacyKey === 'op_procurement') {
+          targetUid = pesamUsers.find((u) => u.operatorRole === 'ZAOPATRZENIE')?.uid ?? null;
+        }
+        if (!targetUid) continue;
+        await saveStarterDesktopForUser(token, targetUid, {
+          widgets: entry.widgets,
+          permissions: entry.permissions,
+          visibleTabs: entry.visibleTabs ?? { settlements: targetUid === loggedInOperator.id },
+          locked: Boolean(entry.locked),
+        });
+        importedCount += 1;
+      }
+      localStorage.removeItem(LOCAL_QDLATY_OS_SETTINGS_KEY);
+      setHasLegacyLocalDesktops(false);
+      setActionBanner(
+        importedCount > 0
+          ? `Zaimportowano ${importedCount} lokalnych pulpitów do Firestore.`
+          : 'Brak pasujących lokalnych pulpitów do zaimportowania.'
+      );
+      setTimeout(() => setActionBanner(null), 4500);
+    } catch (err) {
+      setActionBanner(
+        err instanceof Error ? err.message : 'Błąd importu lokalnych pulpitów.'
+      );
+    }
+  }, [isAdmin, getFintableAuthToken, pesamUsers, loggedInOperator.id]);
 
   const handleSaveWorkspaceFunction = useCallback((fn: WorkspaceFunction) => {
     setWorkspaceFunctions((prev) =>
@@ -1222,46 +1600,20 @@ function FinTableWorkspace() {
     [activePermissions.canApproveCorrections, activeOperator]
   );
 
-  // Dynamic list of selectable operators: employees registry + site managers from Budowy i Aliasy + signed-in Google user
+  // Selectable operators for admin "Wprowadza:" switcher (strictly sourced from PESAM users)
   const availableOperators = useMemo<OperatorProfile[]>(() => {
-    const list: OperatorProfile[] = employees.map((emp) => ({
-      id: emp.id,
-      name: emp.name,
-      role: emp.role,
-      ...(emp.email ? { email: emp.email } : {}),
-      ...(emp.phone ? { phone: emp.phone } : {}),
-      ...(emp.deviceLabel ? { deviceLabel: emp.deviceLabel } : {}),
+    if (!isAdmin) return [loggedInOperator];
+    const list: OperatorProfile[] = pesamUsers.map((u) => ({
+      id: u.uid,
+      name: u.displayName,
+      role: u.operatorRole,
+      ...(u.email ? { email: u.email } : {}),
     }));
-    const seenNames = new Set(list.map((o) => o.name.trim().toLowerCase()));
-    for (const site of constructionSites) {
-      const mgr = site.managerName?.trim();
-      if (mgr && !seenNames.has(mgr.toLowerCase())) {
-        seenNames.add(mgr.toLowerCase());
-        list.push({
-          id: `op_mgr_${site.id}`,
-          name: mgr,
-          role: 'KIEROWNIK',
-          ...(site.managerEmail ? { email: site.managerEmail } : {}),
-        });
-      }
-    }
-    if (user && (user.displayName || user.email)) {
-      const uName = user.displayName || user.email || 'Użytkownik Google';
-      if (!seenNames.has(uName.toLowerCase())) {
-        seenNames.add(uName.toLowerCase());
-        list.push({
-          id: `op_google_${user.uid}`,
-          name: uName,
-          role: 'KIEROWNIK',
-          ...(user.email ? { email: user.email } : {}),
-        });
-      }
-    }
-    if (!seenNames.has(activeOperator.name.trim().toLowerCase())) {
-      list.push(activeOperator);
+    if (!list.some((o) => o.id === loggedInOperator.id)) {
+      list.unshift(loggedInOperator);
     }
     return list;
-  }, [employees, constructionSites, user, activeOperator]);
+  }, [isAdmin, pesamUsers, loggedInOperator]);
 
   // Aggregate business KPIs for the Baza dokumentów workspace toolbar
   const databaseKpis = useMemo(
@@ -2464,52 +2816,69 @@ function FinTableWorkspace() {
           >
             Baza dokumentów ({incomingDocuments.length})
           </button>
-          <button
-            type="button"
-            onClick={() => setActiveWorkspace('os')}
-            title="Otwórz inteligentny pulpit QDŁATY OS (okna, widgety, AI i podpisy)"
-            className={`group relative inline-flex items-center gap-2 px-3.5 sm:px-4 py-1.5 rounded-md text-xs sm:text-sm font-bold tracking-tight transition-all whitespace-nowrap shrink-0 border ${
-              activeWorkspace === 'os'
-                ? 'bg-slate-950 text-white border-indigo-400/70 shadow-sm ring-2 ring-indigo-500/25'
-                : 'bg-slate-900 text-slate-100 border-slate-700 hover:bg-indigo-950 hover:border-indigo-400/60 shadow-xs'
-            }`}
-          >
-            <svg
-              width="16"
-              height="16"
-              viewBox="0 0 20 20"
-              fill="none"
-              aria-hidden="true"
-              className="shrink-0"
-            >
-              <rect
-                x="1.5"
-                y="2.5"
-                width="17"
-                height="15"
-                rx="3"
-                className={
-                  activeWorkspace === 'os'
-                    ? 'stroke-indigo-300 fill-indigo-950/80'
-                    : 'stroke-indigo-400 fill-slate-800/90'
-                }
-                strokeWidth="1.5"
-              />
-              <rect x="4" y="5" width="7" height="5" rx="1" className="fill-indigo-400" />
-              <rect x="4" y="11.5" width="7" height="3.5" rx="1" className="fill-sky-400/90" />
-              <rect x="12.5" y="5" width="3.5" height="10" rx="1" className="fill-emerald-400/90" />
-            </svg>
-            <span className="tracking-wide">QDŁATY</span>
-            <span
-              className={`font-mono text-[10px] font-bold px-1 py-0.5 rounded leading-none ${
+          <div className="inline-flex items-center shrink-0">
+            <button
+              type="button"
+              onClick={() => {
+                setOsInitialFullscreen(undefined);
+                setActiveWorkspace('os');
+              }}
+              title="Otwórz inteligentny pulpit QDŁATY OS (okna, widgety, AI i podpisy)"
+              className={`group relative inline-flex items-center gap-2 px-3.5 sm:px-4 py-1.5 rounded-l-md text-xs sm:text-sm font-bold tracking-tight transition-all whitespace-nowrap shrink-0 border ${
                 activeWorkspace === 'os'
-                  ? 'bg-indigo-500 text-white'
-                  : 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/30'
+                  ? 'bg-slate-950 text-white border-indigo-400/70 shadow-sm ring-2 ring-indigo-500/25'
+                  : 'bg-slate-900 text-slate-100 border-slate-700 hover:bg-indigo-950 hover:border-indigo-400/60 shadow-xs'
               }`}
             >
-              OS
-            </span>
-          </button>
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 20 20"
+                fill="none"
+                aria-hidden="true"
+                className="shrink-0"
+              >
+                <rect
+                  x="1.5"
+                  y="2.5"
+                  width="17"
+                  height="15"
+                  rx="3"
+                  className={
+                    activeWorkspace === 'os'
+                      ? 'stroke-indigo-300 fill-indigo-950/80'
+                      : 'stroke-indigo-400 fill-slate-800/90'
+                  }
+                  strokeWidth="1.5"
+                />
+                <rect x="4" y="5" width="7" height="5" rx="1" className="fill-indigo-400" />
+                <rect x="4" y="11.5" width="7" height="3.5" rx="1" className="fill-sky-400/90" />
+                <rect x="12.5" y="5" width="3.5" height="10" rx="1" className="fill-emerald-400/90" />
+              </svg>
+              <span className="tracking-wide">QDŁATY</span>
+              <span
+                className={`font-mono text-[10px] font-bold px-1 py-0.5 rounded leading-none ${
+                  activeWorkspace === 'os'
+                    ? 'bg-indigo-500 text-white'
+                    : 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/30'
+                }`}
+              >
+                OS
+              </span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setOsInitialFullscreen(true);
+                setActiveWorkspace('os');
+              }}
+              title="Otwórz QDŁATY OS od razu na pełnym ekranie"
+              aria-label="Otwórz QDŁATY OS na pełnym ekranie"
+              className="inline-flex items-center justify-center px-2 py-1.5 rounded-r-md border border-l-0 border-slate-700 bg-slate-900 text-slate-300 hover:bg-indigo-950 hover:text-white transition-colors"
+            >
+              <Maximize2 className="w-3.5 h-3.5" />
+            </button>
+          </div>
           <button
             type="button"
             onClick={() => setShowAndroidApkModal(true)}
@@ -2737,25 +3106,32 @@ function FinTableWorkspace() {
           )}
 
           <div className="flex flex-wrap items-center gap-2 sm:gap-3">
-            {/* Active Operator Selector (for multi-user auto-sign vs pending approval workflow) */}
-            <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
-              <span className="font-medium text-slate-700 whitespace-nowrap">Wprowadza:</span>
-              <select
-                aria-label="Aktywny operator wprowadzający dokumenty"
-                value={activeOperator.id}
-                onChange={(e) => {
-                  const found = availableOperators.find((o) => o.id === e.target.value);
-                  if (found) setActiveOperator(found);
-                }}
-                className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-900 focus:border-blue-600 focus:outline-none"
-              >
-                {availableOperators.map((op) => (
-                  <option key={op.id} value={op.id}>
-                    {op.name} ({op.role})
-                  </option>
-                ))}
-              </select>
-            </label>
+            {/* Active Operator: selectable by admin (on behalf of someone), fixed text for regular users */}
+            {isAdmin ? (
+              <label className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                <span className="font-medium text-slate-700 whitespace-nowrap">Wprowadza:</span>
+                <select
+                  aria-label="Aktywny operator wprowadzający dokumenty"
+                  value={activeOperator.id}
+                  onChange={(e) => {
+                    const found = availableOperators.find((o) => o.id === e.target.value);
+                    if (found) setActiveOperator(found);
+                  }}
+                  className="rounded-md border border-slate-300 bg-white px-2 py-1 text-xs font-medium text-slate-900 focus:border-blue-600 focus:outline-none"
+                >
+                  {availableOperators.map((op) => (
+                    <option key={op.id} value={op.id}>
+                      {op.name} ({op.role})
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : (
+              <div className="inline-flex items-center gap-1.5 text-xs text-slate-600">
+                <span className="font-medium text-slate-700 whitespace-nowrap">Wprowadza:</span>
+                <span className="font-semibold text-slate-900">{loggedInOperator.name}</span>
+              </div>
+            )}
 
             {activeWorkspace === 'upload' &&
               templates.length > 0 &&
@@ -3146,6 +3522,8 @@ function FinTableWorkspace() {
         {activeWorkspace === 'upload' && activeTab === 'employees' && (
           <EmployeesSignaturesView
             employees={employees}
+            pesamUsers={pesamUsers}
+            isAdmin={isAdmin}
             onAddEmployee={handleAddEmployee}
             onUpdateEmployee={handleUpdateEmployee}
             onDeleteEmployee={handleDeleteEmployee}
@@ -3281,16 +3659,34 @@ function FinTableWorkspace() {
             constructionSites={constructionSites}
             employees={employees}
             operators={availableOperators}
-            activeOperator={activeOperator}
+            activeOperator={osTargetOperator}
+            loggedInOperator={loggedInOperator}
+            isAdmin={isAdmin}
+            pesamUsers={pesamUsers}
+            editingTargetUid={editingTargetUid || loggedInOperator.id}
+            onSelectEditingTarget={(uid) => setEditingTargetUid(uid)}
             onChangeActiveOperator={(operatorId) => {
-              const found = availableOperators.find((op) => op.id === operatorId);
-              if (found) setActiveOperator(found);
+              if (!isAdmin) return;
+              setEditingTargetUid(operatorId);
             }}
             activeSettings={activeUserOsSettings}
             allUserSettings={userOsSettingsMap}
             onUpdateActiveWidgets={handleUpdateActiveWidgets}
             onResetActiveWidgets={handleResetActiveWidgets}
             onUpdateUserPermissions={handleUpdateOperatorPermissions}
+            onUpdateUserVisibleTabs={handleUpdateUserVisibleTabs}
+            onUpdateUserLocked={handleUpdateUserLocked}
+            onSaveStarterDesktop={handleSaveStarterDesktop}
+            isSavingStarterDesktop={isSavingStarterDesktop}
+            onRestoreStarterDesktop={handleRestoreStarterDesktop}
+            hasPersonalChanges={hasPersonalChanges}
+            starterUpdatedNotice={starterUpdatedNotice}
+            hasLegacyLocalDesktops={hasLegacyLocalDesktops}
+            onImportLegacyLocalDesktops={handleImportLegacyLocalDesktops}
+            initialFullscreen={osInitialFullscreen}
+            onFullscreenChange={(fs) => {
+              if (!fs) setOsInitialFullscreen(undefined);
+            }}
             signaturePolicy={signaturePolicy}
             onUpdateSignaturePolicy={setSignaturePolicy}
             workspaceFunctions={workspaceFunctions}

@@ -9,7 +9,6 @@ import {
   Loader2,
   Mail,
   Phone,
-  Plus,
   Search,
   Trash2,
   Upload,
@@ -28,14 +27,20 @@ import type {
   EmployeeProfile,
   EmployeeSignatureReference,
   OperatorRole,
+  PesamOsUserSummary,
 } from '@/lib/fintable/types';
+import { PesamUserPicker } from './PesamUserPicker';
 
 interface EmployeesSignaturesViewProps {
   employees: EmployeeProfile[];
+  pesamUsers?: PesamOsUserSummary[];
+  isAdmin?: boolean;
   onAddEmployee: (employee: Omit<EmployeeProfile, 'id' | 'signatureReferences' | 'createdAtIso'>) => void;
   onUpdateEmployee: (
     employeeId: string,
-    patch: Partial<Pick<EmployeeProfile, 'name' | 'role' | 'phone' | 'email' | 'deviceLabel' | 'deviceId'>>
+    patch: Partial<
+      Pick<EmployeeProfile, 'pesamUid' | 'name' | 'role' | 'phone' | 'email' | 'deviceLabel' | 'deviceId'>
+    >
   ) => void;
   onDeleteEmployee: (employeeId: string) => void;
   onAddSignatureToEmployee: (employeeId: string, ref: EmployeeSignatureReference) => void;
@@ -80,17 +85,14 @@ interface BenchMatchRow {
 
 export function EmployeesSignaturesView({
   employees,
+  pesamUsers = [],
+  isAdmin = false,
   onAddEmployee,
   onUpdateEmployee,
   onDeleteEmployee,
   onAddSignatureToEmployee,
   onDeleteSignatureFromEmployee,
 }: EmployeesSignaturesViewProps) {
-  const [name, setName] = useState('');
-  const [role, setRole] = useState<OperatorRole>('PRACOWNIK');
-  const [phone, setPhone] = useState('');
-  const [email, setEmail] = useState('');
-  const [deviceLabel, setDeviceLabel] = useState('');
   const [searchQuery, setSearchQuery] = useState('');
 
   // Inline edit state
@@ -133,22 +135,30 @@ export function EmployeesSignaturesView({
     );
   }, [employees, searchQuery]);
 
-  const handleCreateEmployee = (e: React.FormEvent) => {
-    e.preventDefault();
-    const cleanName = name.trim();
-    if (!cleanName) return;
+  const linkedPesamUids = useMemo(
+    () =>
+      new Set(
+        employees
+          .map((e) => e.pesamUid)
+          .filter((uid): uid is string => Boolean(uid))
+      ),
+    [employees]
+  );
+
+  const handleSelectPesamUser = (u: PesamOsUserSummary) => {
+    if (linkedPesamUids.has(u.uid)) {
+      setErrorMessage(`Użytkownik „${u.displayName}” jest już dodany w kartotece podpisów.`);
+      return;
+    }
     onAddEmployee({
-      name: cleanName,
-      role,
-      phone: phone.trim() || undefined,
-      email: email.trim() || undefined,
-      deviceLabel: deviceLabel.trim() || undefined,
+      pesamUid: u.uid,
+      name: u.displayName,
+      role: u.operatorRole,
+      ...(u.email ? { email: u.email } : {}),
     });
-    setName('');
-    setPhone('');
-    setEmail('');
-    setDeviceLabel('');
-    setStatusMessage(`Dodano pracownika „${cleanName}” do rejestru systemu.`);
+    setStatusMessage(
+      `Dodano pracownika „${u.displayName}” z listy PESAM (rola: ${ROLE_LABELS[u.operatorRole]}).`
+    );
     setErrorMessage(null);
   };
 
@@ -298,52 +308,31 @@ export function EmployeesSignaturesView({
           </div>
         </div>
 
-        {/* Add Employee Form */}
-        <form
-          onSubmit={handleCreateEmployee}
-          className="grid grid-cols-1 md:grid-cols-6 gap-2.5 pt-3 border-t border-slate-100"
-        >
-          <input
-            type="text"
-            required
-            value={name}
-            onChange={(e) => setName(e.target.value)}
-            placeholder="Imię i nazwisko (np. Jan Kowalski)"
-            className="md:col-span-2 rounded-md border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
-          />
-          <select
-            value={role}
-            onChange={(e) => setRole(e.target.value as OperatorRole)}
-            className="rounded-md border border-slate-300 bg-white px-2.5 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
-          >
-            {(Object.keys(ROLE_LABELS) as OperatorRole[]).map((r) => (
-              <option key={r} value={r}>
-                {ROLE_LABELS[r]}
-              </option>
-            ))}
-          </select>
-          <input
-            type="tel"
-            value={phone}
-            onChange={(e) => setPhone(e.target.value)}
-            placeholder="Nr telefonu (opcjonalnie)"
-            className="rounded-md border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
-          />
-          <input
-            type="text"
-            value={deviceLabel}
-            onChange={(e) => setDeviceLabel(e.target.value)}
-            placeholder="Urządzenie (np. iPhone 15 — Jan)"
-            className="rounded-md border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600"
-          />
-          <button
-            type="submit"
-            className="inline-flex items-center justify-center gap-1.5 rounded-md bg-blue-700 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-800 transition-colors whitespace-nowrap"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            Dodaj pracownika
-          </button>
-        </form>
+        {/* Add Employee via PESAM Users List (no manual free-text user creation) */}
+        <div className="pt-3 border-t border-slate-100">
+          {isAdmin && pesamUsers.length > 0 ? (
+            <PesamUserPicker
+              users={pesamUsers}
+              existingUids={linkedPesamUids}
+              title="Dodaj osobę z listy użytkowników PESAM (rola przypisuje się automatycznie)"
+              actionLabel="Dodaj do kartoteki"
+              onSelectUser={handleSelectPesamUser}
+            />
+          ) : (
+            <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                Nowych pracowników i role zakłada administrator w module{' '}
+                <strong className="text-slate-800">Zarządzanie Pracownikami</strong>.
+              </span>
+              <a
+                href="/dashboard/admin/users"
+                className="font-semibold text-blue-700 hover:underline"
+              >
+                Otwórz listę pracowników PESAM →
+              </a>
+            </div>
+          )}
+        </div>
 
         {statusMessage && (
           <div className="rounded-md border border-emerald-200 bg-emerald-50 px-3 py-2 text-xs text-emerald-900">
@@ -565,6 +554,37 @@ export function EmployeesSignaturesView({
                         <UserCheck className="w-4 h-4 text-blue-700 shrink-0" />
                         <span className="text-sm font-semibold text-slate-900">{emp.name}</span>
                         <span className="text-xs text-slate-500">· {ROLE_LABELS[emp.role]}</span>
+                        {emp.pesamUid ? (
+                          <span className="rounded bg-emerald-50 border border-emerald-200 px-1.5 py-0.5 text-[10px] font-medium text-emerald-800">
+                            PESAM
+                          </span>
+                        ) : isAdmin && pesamUsers.length > 0 ? (
+                          <select
+                            aria-label={`Powiąż ${emp.name} z użytkownikiem PESAM`}
+                            value=""
+                            onChange={(e) => {
+                              const picked = pesamUsers.find((u) => u.uid === e.target.value);
+                              if (!picked) return;
+                              onUpdateEmployee(emp.id, {
+                                pesamUid: picked.uid,
+                                name: picked.displayName,
+                                role: picked.operatorRole,
+                                ...(picked.email ? { email: picked.email } : {}),
+                              });
+                              setStatusMessage(
+                                `Powiązano profil „${emp.name}” z kontem PESAM (${picked.displayName}).`
+                              );
+                            }}
+                            className="rounded border border-amber-300 bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-900"
+                          >
+                            <option value="">Powiąż z użytkownikiem PESAM…</option>
+                            {pesamUsers.map((u) => (
+                              <option key={u.uid} value={u.uid}>
+                                {u.displayName} ({u.roleName})
+                              </option>
+                            ))}
+                          </select>
+                        ) : null}
                       </div>
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-slate-600">
                         <span className="inline-flex items-center gap-1">

@@ -161,7 +161,7 @@ export function getDefaultPermissionsForRole(role: OperatorRole): OperatorPermis
         canSendToAccountingReview: true,
         canManageTemplates: true,
         canDeleteDocuments: true,
-        canManagePermissions: true,
+        canManagePermissions: false,
       };
     case 'SZEF':
       return {
@@ -358,11 +358,14 @@ export function resolveUserOsSettings(
 ): UserOsSettings {
   const existing = storedMap[operator.id];
   const defaultPerms = getDefaultPermissionsForRole(operator.role);
+  const defaultVisibleTabs = { settlements: operator.role === 'SZEF' };
   if (!existing) {
     return {
       operatorId: operator.id,
       widgets: getDefaultOsWidgetsForRole(operator.role),
       permissions: defaultPerms,
+      visibleTabs: defaultVisibleTabs,
+      locked: false,
       updatedAtIso: new Date().toISOString(),
     };
   }
@@ -373,6 +376,8 @@ export function resolveUserOsSettings(
       ...defaultPerms,
       ...(existing.permissions ?? {}),
     },
+    visibleTabs: existing.visibleTabs ?? defaultVisibleTabs,
+    locked: Boolean(existing.locked),
     widgets:
       Array.isArray(existing.widgets) && existing.widgets.length > 0
         ? existing.widgets

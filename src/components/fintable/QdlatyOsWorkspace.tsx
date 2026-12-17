@@ -1,12 +1,12 @@
 'use client';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { GridLayout, type Layout } from 'react-grid-layout';
 import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
   BarChart3,
-  BookOpen,
   Bookmark,
   Bot,
   Check,
@@ -19,16 +19,10 @@ import {
   HelpCircle,
   Layers,
   Loader2,
-  Maximize2,
   MessageSquare,
-  Minimize2,
   Pin,
-  Plus,
-  RotateCcw,
   Search,
   Send,
-  Shield,
-  SlidersHorizontal,
   Sparkles,
   Trash2,
   Upload,
@@ -45,7 +39,6 @@ import {
 } from '@/lib/fintable/osCapabilityManual';
 import {
   BUILTIN_WIDGET_CATALOG,
-  PERMISSION_DESCRIPTORS,
   ensureWidgetGridRects,
   getDefaultPermissionsForRole,
   moveWidgetByOffset,
@@ -66,7 +59,9 @@ import type {
   OsDesktopWidgetConfig,
   OsDesktopWidgetKind,
   OsRouterBuildResponse,
+  OsVisibleTabs,
   OsWidgetSortField,
+  PesamOsUserSummary,
   QdlatyOsJsonPack,
   SignaturePolicyConfig,
   UserOsSettings,
@@ -79,6 +74,8 @@ import {
   executeWorkspaceFunction,
   matchSavedFunctionOrInstantAction,
 } from '@/lib/fintable/workspaceFunctions';
+import { OsControlStrip, type OsStageView } from './OsControlStrip';
+import { OsPermissionsView } from './OsPermissionsView';
 import { OsUiBlockRenderer } from './OsUiBlockRenderer';
 import { SiteSettlementWorkspace } from './SiteSettlementWorkspace';
 import type { SettlementRunResult, SettlementSchema } from '@/lib/fintable/types';
@@ -89,12 +86,28 @@ interface QdlatyOsWorkspaceProps {
   employees: EmployeeProfile[];
   operators: OperatorProfile[];
   activeOperator: OperatorProfile;
+  loggedInOperator: OperatorProfile;
+  isAdmin: boolean;
+  pesamUsers?: PesamOsUserSummary[];
+  editingTargetUid?: string;
+  onSelectEditingTarget?: (uid: string) => void;
   onChangeActiveOperator: (operatorId: string) => void;
   activeSettings: UserOsSettings;
   allUserSettings: Record<string, UserOsSettings>;
   onUpdateActiveWidgets: (widgets: OsDesktopWidgetConfig[]) => void;
   onResetActiveWidgets: () => void;
   onUpdateUserPermissions: (operatorId: string, permissions: OperatorPermissions) => void;
+  onUpdateUserVisibleTabs?: (operatorId: string, visibleTabs: OsVisibleTabs) => void;
+  onUpdateUserLocked?: (operatorId: string, locked: boolean) => void;
+  onSaveStarterDesktop?: (uid?: string) => Promise<void>;
+  isSavingStarterDesktop?: boolean;
+  onRestoreStarterDesktop?: () => Promise<void>;
+  hasPersonalChanges?: boolean;
+  starterUpdatedNotice?: boolean;
+  hasLegacyLocalDesktops?: boolean;
+  onImportLegacyLocalDesktops?: () => Promise<void>;
+  initialFullscreen?: boolean;
+  onFullscreenChange?: (isFullscreen: boolean) => void;
   signaturePolicy: SignaturePolicyConfig;
   onUpdateSignaturePolicy: (policy: SignaturePolicyConfig) => void;
   workspaceFunctions: WorkspaceFunction[];
@@ -215,12 +228,28 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   employees,
   operators,
   activeOperator,
-  onChangeActiveOperator,
+  loggedInOperator,
+  isAdmin,
+  pesamUsers = [],
+  editingTargetUid,
+  onSelectEditingTarget,
+  onChangeActiveOperator: _onChangeActiveOperator,
   activeSettings,
   allUserSettings,
   onUpdateActiveWidgets,
   onResetActiveWidgets,
   onUpdateUserPermissions,
+  onUpdateUserVisibleTabs,
+  onUpdateUserLocked,
+  onSaveStarterDesktop,
+  isSavingStarterDesktop = false,
+  onRestoreStarterDesktop,
+  hasPersonalChanges = false,
+  starterUpdatedNotice = false,
+  hasLegacyLocalDesktops = false,
+  onImportLegacyLocalDesktops,
+  initialFullscreen,
+  onFullscreenChange,
   signaturePolicy,
   onUpdateSignaturePolicy,
   workspaceFunctions,
@@ -246,17 +275,67 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   isSyncingFirestore = false,
 }) => {
   const perms = activeSettings.permissions;
+  const activeVisibleTabs = activeSettings.visibleTabs ?? { settlements: isAdmin };
+  const isLayoutLocked = Boolean(activeSettings.locked);
+  const canEditLayout = isAdmin || !isLayoutLocked;
   const widgets = useMemo(
     () => ensureWidgetGridRects(activeSettings.widgets),
     [activeSettings.widgets]
   );
 
   // Left OS canvas views & Fullscreen mode
-  const [stageView, setStageView] = useState<'desktop' | 'settlements' | 'permissions' | 'manual'>('desktop');
+  const [stageView, setStageView] = useState<OsStageView>('desktop');
   const [settlementInitialSite, setSettlementInitialSite] = useState<string | null>(null);
-  const [isFullscreen, setIsFullscreen] = useState(false);
+  const fullscreenPrefKey = `qdlaty_os_fullscreen_pref_${loggedInOperator.id}`;
+  const [isFullscreen, setIsFullscreen] = useState<boolean>(() => {
+    if (typeof initialFullscreen === 'boolean') return initialFullscreen;
+    if (typeof window === 'undefined') return false;
+    try {
+      const saved = localStorage.getItem(fullscreenPrefKey);
+      if (saved === 'true') return true;
+      if (saved === 'false') return false;
+      return window.innerWidth < 768;
+    } catch {
+      return false;
+    }
+  });
+  const [mobileAiOpen, setMobileAiOpen] = useState(false);
   const [showAddWidgetPicker, setShowAddWidgetPicker] = useState(false);
-  const [editingPermOperatorId, setEditingPermOperatorId] = useState<string>(activeOperator.id);
+  const [editingPermOperatorId, setEditingPermOperatorId] = useState<string>(
+    editingTargetUid ?? activeOperator.id
+  );
+
+  // Guard stageView against unauthorized views for non-admins
+  useEffect(() => {
+    if (!isAdmin && (stageView === 'permissions' || stageView === 'manual')) {
+      setStageView('desktop');
+      return;
+    }
+    if (!isAdmin && stageView === 'settlements' && !activeVisibleTabs.settlements) {
+      setStageView('desktop');
+    }
+  }, [isAdmin, stageView, activeVisibleTabs.settlements]);
+
+  useEffect(() => {
+    if (editingTargetUid) {
+      setEditingPermOperatorId(editingTargetUid);
+    }
+  }, [editingTargetUid]);
+
+  useEffect(() => {
+    if (typeof initialFullscreen === 'boolean') {
+      setIsFullscreen(initialFullscreen);
+    }
+  }, [initialFullscreen]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(fullscreenPrefKey, isFullscreen ? 'true' : 'false');
+    } catch {
+      // ignore storage errors
+    }
+    onFullscreenChange?.(isFullscreen);
+  }, [isFullscreen, fullscreenPrefKey, onFullscreenChange]);
 
   // Right QDŁATY OS persistent AI conversation rail (always pinned & visible)
   const [railTab, setRailTab] = useState<'commands' | 'bookmarks'>('commands');
@@ -490,13 +569,34 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       return;
     }
     if (actionType === 'ADD_EMPLOYEE' && payload?.employeeName) {
+      const q = payload.employeeName.trim().toLowerCase();
+      const matched = pesamUsers.find(
+        (u) =>
+          u.displayName.toLowerCase().includes(q) ||
+          u.email.toLowerCase().includes(q)
+      );
+      if (!matched) {
+        setCommandError(
+          `Nie znaleziono „${payload.employeeName}” na liście użytkowników PESAM. Nową osobę zakłada się w Zarządzaniu Pracownikami (/dashboard/admin/users).`
+        );
+        return;
+      }
+      const already = employees.find((e) => e.pesamUid === matched.uid);
+      if (already) {
+        setCommandNotice(
+          `Użytkownik ${matched.displayName} (${ROLE_LABELS[matched.operatorRole]}) jest już w kartotece.`
+        );
+        return;
+      }
       const added = onQuickAddEmployee({
-        name: payload.employeeName,
-        role: payload.employeeRole || 'PRACOWNIK',
-        ...(payload.employeePhone ? { phone: payload.employeePhone } : {}),
-        ...(payload.employeeDevice ? { deviceLabel: payload.employeeDevice } : {}),
+        pesamUid: matched.uid,
+        name: matched.displayName,
+        role: matched.operatorRole,
+        ...(matched.email ? { email: matched.email } : {}),
       });
-      setCommandNotice(`Dodano pracownika: ${added.name} (${ROLE_LABELS[added.role]}).`);
+      setCommandNotice(
+        `Dodano pracownika z PESAM: ${added.name} (${ROLE_LABELS[added.role]}).`
+      );
       return;
     }
     if (actionType === 'OPEN_SCAN') {
@@ -1352,148 +1452,72 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   // Editing permissions target user
   const targetOperator =
     operators.find((o) => o.id === editingPermOperatorId) ?? activeOperator;
+  const targetUserSettings = allUserSettings[targetOperator.id];
   const targetPerms =
-    allUserSettings[targetOperator.id]?.permissions ??
+    targetUserSettings?.permissions ??
     getDefaultPermissionsForRole(targetOperator.role);
+  const targetVisibleTabs = targetUserSettings?.visibleTabs ?? {
+    settlements: targetOperator.role === 'SZEF',
+  };
+  const targetLocked = Boolean(targetUserSettings?.locked);
 
-  return (
+  const effectiveStageView: OsStageView =
+    !isAdmin && (stageView === 'permissions' || stageView === 'manual')
+      ? 'desktop'
+      : !isAdmin && stageView === 'settlements' && !activeVisibleTabs.settlements
+        ? 'desktop'
+        : stageView;
+
+  const workspaceContent = (
     <div
       className={
         isFullscreen
-          ? 'fixed inset-0 z-50 h-screen w-screen bg-white overflow-hidden flex flex-col lg:flex-row'
+          ? 'fixed inset-0 z-[1000] h-screen w-screen bg-white overflow-hidden flex flex-col lg:flex-row'
           : 'h-full w-full bg-white overflow-hidden flex flex-col lg:flex-row'
       }
     >
       {/* =================================================================== */}
       {/* LEFT MAIN OS CANVAS (Fluid Stage: react-grid-layout Desktop / Views) */}
       {/* =================================================================== */}
-      <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-slate-50/70 overflow-hidden">
-        {/* Clean OS Control Strip */}
-        <div className="shrink-0 bg-white border-b border-slate-200 px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5">
-          <div className="flex flex-wrap items-center gap-3">
-            {isFullscreen && (
-              <div className="inline-flex items-center gap-1.5 pr-2 border-r border-slate-200">
-                <span className="text-xs font-extrabold tracking-wide text-slate-900">QDŁATY</span>
-                <span className="font-mono text-[10px] font-bold px-1 py-0.5 rounded bg-indigo-600 text-white leading-none">
-                  OS
-                </span>
-              </div>
-            )}
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-medium text-slate-500">Profil OS:</span>
-              <select
-                aria-label="Aktywny profil użytkownika QDŁATY OS"
-                value={activeOperator.id}
-                onChange={(e) => onChangeActiveOperator(e.target.value)}
-                className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-              >
-                {operators.map((op) => (
-                  <option key={op.id} value={op.id}>
-                    {op.name} ({ROLE_LABELS[op.role]})
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="flex items-center gap-1 p-0.5 bg-slate-100 rounded-lg">
-              <button
-                type="button"
-                onClick={() => setStageView('desktop')}
-                className={`px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
-                  stageView === 'desktop'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Pulpit OS ({widgets.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setStageView('settlements')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
-                  stageView === 'settlements'
-                    ? 'bg-blue-600 text-white shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                ⚖️ Rozliczenia budów
-              </button>
-              <button
-                type="button"
-                onClick={() => setStageView('permissions')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
-                  stageView === 'permissions'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <Shield className="w-3.5 h-3.5" />
-                Uprawnienia i progi
-              </button>
-              <button
-                type="button"
-                onClick={() => setStageView('manual')}
-                className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-md text-xs font-semibold transition-colors whitespace-nowrap ${
-                  stageView === 'manual'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                <BookOpen className="w-3.5 h-3.5" />
-                Instrukcja OS i paczki
-              </button>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2">
-            {stageView === 'desktop' && (
-              <>
-                <button
-                  type="button"
-                  onClick={() => setShowAddWidgetPicker((v) => !v)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 whitespace-nowrap"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  Dodaj okno
-                </button>
-                <button
-                  type="button"
-                  onClick={onResetActiveWidgets}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-md border border-slate-200 bg-white text-slate-600 hover:text-slate-900 text-xs font-medium whitespace-nowrap"
-                  title="Przywróć domyślny układ pulpitu"
-                >
-                  <RotateCcw className="w-3.5 h-3.5" />
-                  Resetuj układ
-                </button>
-              </>
-            )}
-            <button
-              type="button"
-              onClick={toggleFullscreen}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md border text-xs font-semibold transition-colors whitespace-nowrap ${
-                isFullscreen
-                  ? 'border-indigo-300 bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
-                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 hover:text-slate-950'
-              }`}
-              title={isFullscreen ? 'Wyjdź z pełnego ekranu (Esc)' : 'Rozwiń QDŁATY OS na pełny ekran'}
-            >
-              {isFullscreen ? (
-                <>
-                  <Minimize2 className="w-3.5 h-3.5" />
-                  Wyjdź z pełnego ekranu
-                </>
-              ) : (
-                <>
-                  <Maximize2 className="w-3.5 h-3.5" />
-                  Pełny ekran
-                </>
-              )}
-            </button>
-          </div>
-        </div>
+      <div className="flex-1 min-w-0 min-h-0 flex flex-col bg-slate-50/70 overflow-hidden relative">
+        <OsControlStrip
+          isAdmin={isAdmin}
+          isFullscreen={isFullscreen}
+          onToggleFullscreen={toggleFullscreen}
+          stageView={effectiveStageView}
+          onChangeStageView={setStageView}
+          widgetsCount={widgets.length}
+          activeOperator={activeOperator}
+          loggedInOperator={loggedInOperator}
+          visibleTabs={activeVisibleTabs}
+          locked={isLayoutLocked}
+          hasPersonalChanges={hasPersonalChanges}
+          starterUpdatedNotice={starterUpdatedNotice}
+          pesamUsers={pesamUsers}
+          editingTargetUid={editingTargetUid ?? activeOperator.id}
+          onSelectEditingTarget={onSelectEditingTarget}
+          onSaveStarterDesktop={
+            onSaveStarterDesktop
+              ? () => onSaveStarterDesktop(editingTargetUid ?? activeOperator.id)
+              : undefined
+          }
+          isSavingStarter={isSavingStarterDesktop}
+          onToggleLocked={
+            isAdmin && onUpdateUserLocked
+              ? () => onUpdateUserLocked(activeOperator.id, !isLayoutLocked)
+              : undefined
+          }
+          onRestoreStarterDesktop={onRestoreStarterDesktop}
+          onResetRoleDefaultWidgets={onResetActiveWidgets}
+          showAddWidgetPicker={showAddWidgetPicker}
+          onToggleAddWidgetPicker={() => setShowAddWidgetPicker((v) => !v)}
+          hasLegacyLocalDesktops={hasLegacyLocalDesktops}
+          onImportLegacyLocalDesktops={onImportLegacyLocalDesktops}
+          roleLabels={ROLE_LABELS}
+        />
 
         {/* Add Window Picker Drawer */}
-        {stageView === 'desktop' && showAddWidgetPicker && (
+        {effectiveStageView === 'desktop' && canEditLayout && showAddWidgetPicker && (
           <div className="bg-white border-b border-slate-200 p-4 space-y-3">
             <div className="flex items-center justify-between">
               <h3 className="text-xs font-semibold text-slate-900">
@@ -1525,7 +1549,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
 
         {/* MAIN STAGE BODY */}
         <div className="flex-1 p-4 overflow-y-auto space-y-4">
-          {stageView === 'desktop' && (
+          {effectiveStageView === 'desktop' && (
             <>
               {/* Active AI-Composed Result Stage */}
               {activeResult && (
@@ -1578,8 +1602,10 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
               {/* Quiet OS Summary Strip */}
               <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 px-1">
                 <span>
-                  Przeciągnij dowolne okno za pasek tytułu lub rozciągnij za prawy dolny róg — układ
-                  zapisuje się dla: <strong className="text-slate-900">{activeOperator.name}</strong>
+                  {canEditLayout
+                    ? 'Przeciągnij dowolne okno za pasek tytułu lub rozciągnij za prawy dolny róg — układ zapisuje się dla: '
+                    : 'Układ pulpitu zablokowany przez administratora — aktywny profil: '}
+                  <strong className="text-slate-900">{activeOperator.name}</strong>
                 </span>
                 <span className="font-mono tabular-nums">
                   Dokumenty: {records.length} · Podpisy Tak/Nie: {totalPendingSignatures} · Auto próg:{' '}
@@ -1594,8 +1620,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                     width={Math.max(320, gridWidth)}
                     layout={gridLayoutItems}
                     gridConfig={{ cols: 12, rowHeight: 46, margin: [14, 14], containerPadding: [0, 0] }}
-                    dragConfig={{ enabled: true, handle: '.os-window-drag-handle' }}
-                    resizeConfig={{ enabled: true, handles: ['se', 'e', 's'] }}
+                    dragConfig={{ enabled: canEditLayout, handle: '.os-window-drag-handle' }}
+                    resizeConfig={{ enabled: canEditLayout, handles: ['se', 'e', 's'] }}
                     onLayoutChange={handleGridLayoutChange}
                   >
                     {widgets.map((w, idx) => (
@@ -1603,66 +1629,76 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                         key={w.id}
                         className="rounded-xl border border-slate-200 bg-white flex flex-col overflow-hidden"
                       >
-                        <div className="os-window-drag-handle cursor-grab active:cursor-grabbing flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-100 bg-slate-50/90 select-none">
+                        <div
+                          className={`${
+                            canEditLayout
+                              ? 'os-window-drag-handle cursor-grab active:cursor-grabbing'
+                              : ''
+                          } flex items-center justify-between gap-2 px-3 py-2 border-b border-slate-100 bg-slate-50/90 select-none`}
+                        >
                           <div className="flex items-center gap-1.5 min-w-0">
-                            <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            {canEditLayout && (
+                              <GripVertical className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                            )}
                             <span className="text-xs font-semibold text-slate-900 truncate">
                               {w.title}
                             </span>
                           </div>
-                          <div className="flex items-center gap-1 shrink-0">
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onUpdateActiveWidgets(moveWidgetByOffset(widgets, w.id, -1))
-                              }
-                              disabled={idx === 0}
-                              className="p-1 text-slate-400 hover:text-slate-800 disabled:opacity-30"
-                              title="Przesuń wcześniej"
-                            >
-                              <ArrowUp className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() =>
-                                onUpdateActiveWidgets(moveWidgetByOffset(widgets, w.id, 1))
-                              }
-                              disabled={idx === widgets.length - 1}
-                              className="p-1 text-slate-400 hover:text-slate-800 disabled:opacity-30"
-                              title="Przesuń później"
-                            >
-                              <ArrowDown className="w-3 h-3" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => {
-                                const toggled = toggleWidgetColSpan(widgets, w.id).map((item) =>
-                                  item.id === w.id
-                                    ? {
-                                        ...item,
-                                        gridRect: {
-                                          ...(item.gridRect ?? w.gridRect),
-                                          w: item.colSpan === 2 ? 12 : 6,
-                                        },
-                                      }
-                                    : item
-                                );
-                                onUpdateActiveWidgets(toggled);
-                              }}
-                              className="px-1.5 py-0.5 text-[10px] font-mono text-slate-500 hover:text-slate-900 border border-slate-200 rounded bg-white"
-                              title="Przełącz szerokość 1/2 kolumny"
-                            >
-                              {w.gridRect.w >= 9 ? '12/12' : '6/12'}
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => handleRemoveWidget(w.id)}
-                              className="p-1 text-slate-400 hover:text-red-600"
-                              title="Usuń okno z pulpitu"
-                            >
-                              <X className="w-3.5 h-3.5" />
-                            </button>
-                          </div>
+                          {canEditLayout && (
+                            <div className="flex items-center gap-1 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onUpdateActiveWidgets(moveWidgetByOffset(widgets, w.id, -1))
+                                }
+                                disabled={idx === 0}
+                                className="p-1 text-slate-400 hover:text-slate-800 disabled:opacity-30"
+                                title="Przesuń wcześniej"
+                              >
+                                <ArrowUp className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onUpdateActiveWidgets(moveWidgetByOffset(widgets, w.id, 1))
+                                }
+                                disabled={idx === widgets.length - 1}
+                                className="p-1 text-slate-400 hover:text-slate-800 disabled:opacity-30"
+                                title="Przesuń później"
+                              >
+                                <ArrowDown className="w-3 h-3" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const toggled = toggleWidgetColSpan(widgets, w.id).map((item) =>
+                                    item.id === w.id
+                                      ? {
+                                          ...item,
+                                          gridRect: {
+                                            ...(item.gridRect ?? w.gridRect),
+                                            w: item.colSpan === 2 ? 12 : 6,
+                                          },
+                                        }
+                                      : item
+                                  );
+                                  onUpdateActiveWidgets(toggled);
+                                }}
+                                className="px-1.5 py-0.5 text-[10px] font-mono text-slate-500 hover:text-slate-900 border border-slate-200 rounded bg-white"
+                                title="Przełącz szerokość 1/2 kolumny"
+                              >
+                                {w.gridRect.w >= 9 ? '12/12' : '6/12'}
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveWidget(w.id)}
+                                className="p-1 text-slate-400 hover:text-red-600"
+                                title="Usuń okno z pulpitu"
+                              >
+                                <X className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
+                          )}
                         </div>
                         <div className="flex-1 overflow-y-auto">{renderWidgetBody(w)}</div>
                       </div>
@@ -1686,7 +1722,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           {/* =============================================================== */}
           {/* VIEW 2: UPRAWNIENIA UŻYTKOWNIKÓW + POLITYKA PODPISÓW (0.90)     */}
           {/* =============================================================== */}
-          {stageView === 'settlements' && (
+          {(isAdmin || activeVisibleTabs.settlements) && effectiveStageView === 'settlements' && (
             <SiteSettlementWorkspace
               records={records}
               constructionSites={constructionSites}
@@ -1710,181 +1746,40 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
             />
           )}
 
-          {stageView === 'permissions' && (
-            <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-              {/* Signature Policy Card */}
-              <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-4">
-                <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100">
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-900">
-                      Polityka rozpoznawania podpisów fizycznych
-                    </h3>
-                    <p className="text-xs text-slate-500">
-                      Konfiguracja 3 stref pewności wektorowej (SVG / ICP) i automatycznego
-                      wersjonowania wzorców (v1 oryginał, v2, v3…).
-                    </p>
-                  </div>
-                  <SlidersHorizontal className="w-4 h-4 text-slate-400 shrink-0" />
-                </div>
-
-                <div className="space-y-4">
-                  <label className="block space-y-1.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium text-slate-800">
-                        Próg automatycznego dopasowania (Strefa zielona)
-                      </span>
-                      <span className="font-mono tabular-nums font-bold text-emerald-700">
-                        ≥ {signaturePolicy.autoApproveThreshold.toFixed(2)}
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.75}
-                      max={0.98}
-                      step={0.01}
-                      value={signaturePolicy.autoApproveThreshold}
-                      onChange={(e) => {
-                        const nextAuto = Number(e.target.value);
-                        onUpdateSignaturePolicy({
-                          ...signaturePolicy,
-                          autoApproveThreshold: nextAuto,
-                          reviewMinThreshold: Math.min(
-                            signaturePolicy.reviewMinThreshold,
-                            Number((nextAuto - 0.05).toFixed(2))
-                          ),
-                        });
-                      }}
-                      className="w-full accent-emerald-700"
-                    />
-                    <p className="text-[11px] text-slate-500">
-                      Podpisy z wynikiem równym lub wyższym niż{' '}
-                      {signaturePolicy.autoApproveThreshold.toFixed(2)} są rozpoznawane automatycznie
-                      (np. 0.97 zawsze przechodzi jako zgodne).
-                    </p>
-                  </label>
-
-                  <label className="block space-y-1.5">
-                    <div className="flex items-center justify-between text-xs">
-                      <span className="font-medium text-slate-800">
-                        Dolny próg kolejki decyzyjnej Tak / Nie (Strefa żółta)
-                      </span>
-                      <span className="font-mono tabular-nums font-bold text-amber-700">
-                        {signaturePolicy.reviewMinThreshold.toFixed(2)} –{' '}
-                        {signaturePolicy.autoApproveThreshold.toFixed(2)}
-                      </span>
-                    </div>
-                    <input
-                      type="range"
-                      min={0.45}
-                      max={Number((signaturePolicy.autoApproveThreshold - 0.03).toFixed(2))}
-                      step={0.01}
-                      value={signaturePolicy.reviewMinThreshold}
-                      onChange={(e) =>
-                        onUpdateSignaturePolicy({
-                          ...signaturePolicy,
-                          reviewMinThreshold: Number(e.target.value),
-                        })
-                      }
-                      className="w-full accent-amber-600"
-                    />
-                    <p className="text-[11px] text-slate-500">
-                      Podpisy z tej strefy trafiają jako karta Tak/Nie do osoby z uprawnieniem{' '}
-                      <strong>Zatwierdzanie fizycznych podpisów</strong>.
-                    </p>
-                  </label>
-
-                  <label className="flex items-start gap-2.5 p-3 rounded-lg border border-slate-200 bg-slate-50 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={signaturePolicy.autoAddApprovedAsNewVersion}
-                      onChange={(e) =>
-                        onUpdateSignaturePolicy({
-                          ...signaturePolicy,
-                          autoAddApprovedAsNewVersion: e.target.checked,
-                        })
-                      }
-                      className="mt-0.5 rounded border-slate-300 text-blue-700"
-                    />
-                    <div className="text-xs">
-                      <div className="font-semibold text-slate-900">
-                        Automatycznie dopisuj zatwierdzony podpis jako kolejną wersję (v2, v3…)
-                      </div>
-                      <div className="text-[11px] text-slate-500 mt-0.5">
-                        Oryginał bazowy (v1) pozostaje nienaruszony. Kolejne zatwierdzone warianty
-                        zwiększają skuteczność rozpoznawania podpisów tego pracownika za 0 zł AI.
-                      </div>
-                    </div>
-                  </label>
-                </div>
-              </div>
-
-              {/* Per-User Granular Role Permissions */}
-              <div className="rounded-xl border border-slate-200 bg-white p-4 space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-100">
-                  <div>
-                    <h3 className="text-sm font-semibold text-slate-900">
-                      Uprawnienia użytkowników QDŁATY OS
-                    </h3>
-                    <p className="text-xs text-slate-500">
-                      Wybierz pracownika i ustaw, co może robić w systemie.
-                    </p>
-                  </div>
-                  <select
-                    aria-label="Edytowany użytkownik"
-                    value={targetOperator.id}
-                    onChange={(e) => setEditingPermOperatorId(e.target.value)}
-                    className="rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-900"
-                  >
-                    {operators.map((op) => (
-                      <option key={op.id} value={op.id}>
-                        {op.name} ({ROLE_LABELS[op.role]})
-                      </option>
-                    ))}
-                  </select>
-                </div>
-
-                {!perms.canManagePermissions && (
-                  <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-                    Twoje konto nie ma uprawnienia do zmiany ról — podgląd tylko do odczytu.
-                  </div>
-                )}
-
-                <div className="divide-y divide-slate-100">
-                  {PERMISSION_DESCRIPTORS.map((desc) => {
-                    const checked = Boolean(targetPerms[desc.key]);
-                    return (
-                      <label
-                        key={desc.key}
-                        className="flex items-start justify-between gap-3 py-2.5 cursor-pointer"
-                      >
-                        <div className="min-w-0">
-                          <div className="text-xs font-semibold text-slate-900">{desc.label}</div>
-                          <div className="text-[11px] text-slate-500">{desc.description}</div>
-                        </div>
-                        <input
-                          type="checkbox"
-                          disabled={!perms.canManagePermissions}
-                          checked={checked}
-                          onChange={(e) =>
-                            onUpdateUserPermissions(targetOperator.id, {
-                              ...targetPerms,
-                              [desc.key]: e.target.checked,
-                            })
-                          }
-                          className="mt-1 h-4 w-4 rounded border-slate-300 text-blue-700 disabled:opacity-50"
-                        />
-                      </label>
-                    );
-                  })}
-                </div>
-              </div>
-            </div>
+          {isAdmin && effectiveStageView === 'permissions' && (
+            <OsPermissionsView
+              signaturePolicy={signaturePolicy}
+              onUpdateSignaturePolicy={onUpdateSignaturePolicy}
+              pesamUsers={pesamUsers}
+              operators={operators}
+              targetOperator={targetOperator}
+              onSelectTargetOperator={(uid) => {
+                setEditingPermOperatorId(uid);
+                onSelectEditingTarget?.(uid);
+              }}
+              targetPerms={targetPerms}
+              targetVisibleTabs={targetVisibleTabs}
+              targetLocked={targetLocked}
+              canManagePermissions={isAdmin || perms.canManagePermissions}
+              onUpdateUserPermissions={onUpdateUserPermissions}
+              onUpdateUserVisibleTabs={(uid, nextTabs) =>
+                onUpdateUserVisibleTabs?.(uid, nextTabs)
+              }
+              onUpdateUserLocked={(uid, nextLocked) =>
+                onUpdateUserLocked?.(uid, nextLocked)
+              }
+              onSaveUserSettingsToCloud={
+                onSaveStarterDesktop ? (uid) => onSaveStarterDesktop(uid) : undefined
+              }
+              isSavingUserSettings={isSavingStarterDesktop}
+              roleLabels={ROLE_LABELS}
+            />
           )}
 
           {/* =============================================================== */}
           {/* VIEW 3: INSTRUKCJA OBSŁUGI OS + PACZKI / ŁATKI JSON             */}
           {/* =============================================================== */}
-          {stageView === 'manual' && (
+          {isAdmin && effectiveStageView === 'manual' && (
             <div className="space-y-4">
               {/* Declarative JSON Pack Import / Export */}
               <div className="rounded-xl border border-slate-200 bg-white p-4 flex flex-wrap items-center justify-between gap-3">
@@ -1987,15 +1882,31 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
             </div>
           )}
         </div>
+
+        {/* Mobile AI Drawer Launch Button */}
+        <button
+          type="button"
+          onClick={() => setMobileAiOpen(true)}
+          className="lg:hidden fixed bottom-4 right-4 z-40 inline-flex items-center gap-2 rounded-full bg-indigo-600 px-4 py-2.5 text-xs font-semibold text-white shadow-lg hover:bg-indigo-700"
+        >
+          <Bot className="w-4 h-4" />
+          Asystent AI
+        </button>
       </div>
 
       {/* =================================================================== */}
       {/* RIGHT PERSISTENT QDŁATY OS AI CHAT & BOOKMARKS RAIL (Pinned Full-H) */}
       {/* =================================================================== */}
-      <aside className="w-full lg:w-[390px] xl:w-[420px] shrink-0 h-[44vh] lg:h-full min-h-0 bg-white border-t lg:border-t-0 lg:border-l border-slate-200 flex flex-col overflow-hidden">
+      <aside
+        className={`${
+          mobileAiOpen
+            ? 'fixed inset-x-0 bottom-0 h-[72vh] z-[1010] shadow-2xl flex'
+            : 'hidden lg:flex'
+        } w-full lg:w-[390px] xl:w-[420px] shrink-0 lg:h-full min-h-0 bg-white border-t lg:border-t-0 lg:border-l border-slate-200 flex-col overflow-hidden`}
+      >
         {/* Clean 2-Tab Header (exact visual DNA of Scan Modal right rail) */}
-        <div className="shrink-0 p-3 border-b border-slate-200 bg-white">
-          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg">
+        <div className="shrink-0 p-3 border-b border-slate-200 bg-white flex items-center gap-2">
+          <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-lg flex-1">
             <button
               type="button"
               onClick={() => setRailTab('commands')}
@@ -2020,6 +1931,14 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
               Zakładki ({visibleSavedFunctions.length})
             </button>
           </div>
+          <button
+            type="button"
+            onClick={() => setMobileAiOpen(false)}
+            className="lg:hidden p-1.5 rounded-md text-slate-500 hover:text-slate-900 hover:bg-slate-100"
+            title="Zamknij panel AI"
+          >
+            <X className="w-4 h-4" />
+          </button>
         </div>
 
         {/* Rail Scrollable Body (independently scrolls; bottom input stays locked!) */}
@@ -2427,4 +2346,9 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       </aside>
     </div>
   );
+
+  if (isFullscreen && typeof document !== 'undefined') {
+    return createPortal(workspaceContent, document.body);
+  }
+  return workspaceContent;
 };

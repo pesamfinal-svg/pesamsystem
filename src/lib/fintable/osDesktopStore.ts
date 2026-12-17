@@ -1,0 +1,133 @@
+import type {
+  OperatorPermissions,
+  OperatorProfile,
+  OsDesktopWidgetConfig,
+  OsVisibleTabs,
+  PesamOsUserSummary,
+  SignaturePolicyConfig,
+  StoredOsDesktop,
+} from './types';
+
+export interface MyDesktopResponse {
+  desktop: StoredOsDesktop | null;
+  signaturePolicy: SignaturePolicyConfig | null;
+  isAdmin: boolean;
+  operator: OperatorProfile;
+}
+
+function authHeaders(token: string): Record<string, string> {
+  return {
+    Authorization: `Bearer ${token}`,
+    'Content-Type': 'application/json',
+  };
+}
+
+export async function fetchMyOsDesktop(
+  token: string
+): Promise<MyDesktopResponse | null> {
+  const res = await fetch('/api/fintable/os/desktop', {
+    method: 'GET',
+    headers: authHeaders(token),
+    cache: 'no-store',
+  });
+  if (!res.ok) return null;
+  const json = (await res.json()) as {
+    success?: boolean;
+    desktop?: StoredOsDesktop | null;
+    signaturePolicy?: SignaturePolicyConfig | null;
+    isAdmin?: boolean;
+    operator?: OperatorProfile;
+  };
+  if (!json.success || !json.operator) return null;
+  return {
+    desktop: json.desktop ?? null,
+    signaturePolicy: json.signaturePolicy ?? null,
+    isAdmin: Boolean(json.isAdmin),
+    operator: json.operator,
+  };
+}
+
+export async function saveMyPersonalWidgets(
+  token: string,
+  personalWidgets: OsDesktopWidgetConfig[] | null
+): Promise<StoredOsDesktop | null> {
+  const res = await fetch('/api/fintable/os/desktop', {
+    method: 'PUT',
+    headers: authHeaders(token),
+    body: JSON.stringify(
+      personalWidgets === null
+        ? { resetPersonal: true }
+        : { personalWidgets }
+    ),
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Błąd zapisu układu (${res.status})`);
+  }
+  const json = (await res.json()) as { desktop?: StoredOsDesktop | null };
+  return json.desktop ?? null;
+}
+
+export async function fetchOsUsersList(
+  token: string
+): Promise<PesamOsUserSummary[]> {
+  const res = await fetch('/api/fintable/os/users', {
+    method: 'GET',
+    headers: authHeaders(token),
+    cache: 'no-store',
+  });
+  if (!res.ok) return [];
+  const json = (await res.json()) as {
+    success?: boolean;
+    users?: PesamOsUserSummary[];
+  };
+  return Array.isArray(json.users) ? json.users : [];
+}
+
+export async function fetchDesktopForUser(
+  token: string,
+  uid: string
+): Promise<StoredOsDesktop | null> {
+  const res = await fetch(
+    `/api/fintable/os/desktop/${encodeURIComponent(uid)}`,
+    {
+      method: 'GET',
+      headers: authHeaders(token),
+      cache: 'no-store',
+    }
+  );
+  if (!res.ok) return null;
+  const json = (await res.json()) as {
+    success?: boolean;
+    desktop?: StoredOsDesktop | null;
+  };
+  return json.desktop ?? null;
+}
+
+export async function saveStarterDesktopForUser(
+  token: string,
+  uid: string,
+  payload: {
+    widgets?: OsDesktopWidgetConfig[];
+    permissions?: OperatorPermissions;
+    visibleTabs?: OsVisibleTabs;
+    locked?: boolean;
+    resetPersonalWidgets?: boolean;
+    signaturePolicy?: SignaturePolicyConfig;
+  }
+): Promise<StoredOsDesktop | null> {
+  const res = await fetch(
+    `/api/fintable/os/desktop/${encodeURIComponent(uid)}`,
+    {
+      method: 'PUT',
+      headers: authHeaders(token),
+      body: JSON.stringify(payload),
+    }
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Błąd zapisu pulpitu startowego (${res.status})`);
+  }
+  const json = (await res.json()) as { desktop?: StoredOsDesktop | null };
+  return json.desktop ?? null;
+}
