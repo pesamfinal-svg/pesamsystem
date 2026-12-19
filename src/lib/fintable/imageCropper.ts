@@ -44,6 +44,28 @@ export async function renderPdfFirstPageToDataUrl(pdfDataUrl: string): Promise<s
 }
 
 /**
+ * Rozszerza znormalizowany bbox [ymin, xmin, ymax, xmax] (0..1000) o adaptacyjny margines
+ * proporcjonalny do rozmiaru wycinka (odporność na zdjęcia z różnej odległości i lekkie przesunięcia).
+ */
+export function expandBoundingBoxWithPadding(
+  bbox: BoundingBox,
+  paddingFrac = 0.18
+): BoundingBox {
+  const safePad = Math.max(0, Math.min(0.35, paddingFrac));
+  const [rawYmin, rawXmin, rawYmax, rawXmax] = bbox;
+  const h = Math.max(10, rawYmax - rawYmin);
+  const w = Math.max(10, rawXmax - rawXmin);
+  const padY = Math.round(h * safePad);
+  const padX = Math.round(w * safePad);
+  return [
+    Math.max(0, Math.round(rawYmin - padY)),
+    Math.max(0, Math.round(rawXmin - padX)),
+    Math.min(1000, Math.round(rawYmax + padY)),
+    Math.min(1000, Math.round(rawXmax + padX)),
+  ];
+}
+
+/**
  * Pure client-side CUT function (0 PLN AI, < 20ms):
  * Slices one or multiple normalized [ymin, xmin, ymax, xmax] (0..1000) regions
  * from an image data URL into crisp PNG cutout data URLs.
@@ -64,7 +86,11 @@ export async function cropRegionsFromImageDataUrl(
   const padY = Math.round(natH * paddingRatio);
 
   for (const region of regions) {
-    const [ymin, xmin, ymax, xmax] = region.bbox;
+    const effectiveBbox =
+      region.source === 'SCHEMA_CUT'
+        ? expandBoundingBoxWithPadding(region.bbox, 0.18)
+        : region.bbox;
+    const [ymin, xmin, ymax, xmax] = effectiveBbox;
     const sx = Math.max(0, Math.floor((xmin / 1000) * natW) - padX);
     const sy = Math.max(0, Math.floor((ymin / 1000) * natH) - padY);
     const ex = Math.min(natW, Math.ceil((xmax / 1000) * natW) + padX);

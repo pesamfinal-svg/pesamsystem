@@ -15,6 +15,7 @@ import type {
   ConstructionSite,
   IncomingDocumentRecord,
 } from '@/lib/fintable/types';
+import type { SiteAuditSkill } from '@/lib/fintable/siteAuditSkills';
 
 function fmtPln(v: number): string {
   return `${v.toLocaleString('pl-PL', {
@@ -26,15 +27,17 @@ function fmtPln(v: number): string {
 interface SitesOverviewGridWidgetProps {
   sites: ConstructionSite[];
   records: IncomingDocumentRecord[];
+  auditSkillsBySiteId?: Record<string, SiteAuditSkill[]>;
   selectedSiteId: string | null;
   onSelectSite: (siteId: string) => void;
-  onOpenSiteCreator?: (siteId: string) => void;
+  onOpenSiteCreator?: (siteId: string, tab?: 'rules' | 'manager' | 'aliases') => void;
   onOpenSettlementForSite?: (siteName: string) => void;
 }
 
 export function SitesOverviewGridWidget({
   sites,
   records,
+  auditSkillsBySiteId = {},
   selectedSiteId,
   onSelectSite,
   onOpenSiteCreator,
@@ -58,6 +61,8 @@ export function SitesOverviewGridWidget({
         alerts += r.kontrolaZasadBudowy?.naruszenia?.length ?? 0;
       }
       const activeRules = (site.purchaseRules ?? []).filter((pr) => pr.active).length;
+      const savedSkills = auditSkillsBySiteId[site.id] ?? [];
+      const skillViolations = savedSkills.filter((sk) => sk.lastPassed === false).length;
       return {
         site,
         docCount: siteDocs.length,
@@ -66,9 +71,12 @@ export function SitesOverviewGridWidget({
         openWz,
         alerts,
         activeRules,
+        savedSkillsCount: savedSkills.length,
+        totalRulesCount: activeRules + savedSkills.length,
+        skillViolations,
       };
     });
-  }, [sites, records]);
+  }, [sites, records, auditSkillsBySiteId]);
 
   if (sites.length === 0) {
     return (
@@ -80,7 +88,7 @@ export function SitesOverviewGridWidget({
 
   return (
     <div className="p-4 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
-      {enrichedSites.map(({ site, docCount, gross, net, openWz, alerts, activeRules }) => {
+      {enrichedSites.map(({ site, docCount, gross, net, openWz, alerts, activeRules, savedSkillsCount, totalRulesCount, skillViolations }) => {
         const isSelected = selectedSiteId === site.id;
         return (
           <div
@@ -139,13 +147,36 @@ export function SitesOverviewGridWidget({
                   <div className="text-[10px] text-indigo-700">Otwarte WZ</div>
                   <div className="text-xs font-mono font-bold text-indigo-900">{openWz}</div>
                 </div>
-                <div className="rounded-lg bg-emerald-50/70 border border-emerald-100 py-1 px-1.5">
-                  <div className="text-[10px] text-emerald-700">Zasady</div>
-                  <div className="text-xs font-mono font-bold text-emerald-900 inline-flex items-center gap-0.5 justify-center">
-                    <ShieldCheck className="w-3 h-3" />
-                    {activeRules}
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onSelectSite(site.id);
+                    onOpenSiteCreator?.(site.id, 'rules');
+                  }}
+                  title={`Stałe reguły 0 zł: ${activeRules} · Skille Pobieracza: ${savedSkillsCount}${skillViolations > 0 ? ` · Ostatnie naruszenia: ${skillViolations}` : ''}`}
+                  className={`rounded-lg border py-1 px-1.5 transition cursor-pointer relative ${
+                    skillViolations > 0
+                      ? 'bg-rose-50 border-rose-200 hover:border-rose-400'
+                      : 'bg-emerald-50/70 border-emerald-100 hover:border-emerald-400'
+                  }`}
+                >
+                  <div
+                    className={`text-[10px] font-semibold ${
+                      skillViolations > 0 ? 'text-rose-700' : 'text-emerald-700'
+                    }`}
+                  >
+                    Zasady
                   </div>
-                </div>
+                  <div
+                    className={`text-xs font-mono font-bold inline-flex items-center gap-0.5 justify-center ${
+                      skillViolations > 0 ? 'text-rose-900' : 'text-emerald-900'
+                    }`}
+                  >
+                    <ShieldCheck className="w-3 h-3" />
+                    {totalRulesCount}
+                  </div>
+                </button>
               </div>
             </div>
 

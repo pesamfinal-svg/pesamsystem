@@ -875,6 +875,23 @@ function FinTableWorkspace() {
           return !(sameName && sameScope && sameTemplate && sameDocType);
         }),
       ]);
+      // Synchronizuj zakładkę Lupy do Firestore (`visual_bookmarks` + `os_pipeline_functions`)
+      void (async () => {
+        try {
+          const token = await getFintableAuthToken();
+          if (!token) return;
+          await fetch('/api/fintable/os/pipeline-functions', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ kind: 'BOOKMARK', bookmark }),
+          });
+        } catch {
+          // Cichy fallback — localStorage już ma kopię
+        }
+      })();
       if (alsoAddTemplateRule) {
         const normNip = bookmark.contractorNip ? normalizeNip(bookmark.contractorNip) : '';
         setTemplates((prev) =>
@@ -905,29 +922,98 @@ function FinTableWorkspace() {
         );
       }
     },
-    []
+    [getFintableAuthToken]
   );
 
   const handleUpdateVisualBookmarkRegions = useCallback(
     (bookmarkId: string, regions: { label: string; bbox: BoundingBox }[]) => {
+      let updatedBookmark: VisualCommandBookmark | null = null;
       setVisualBookmarks((prev) =>
-        prev.map((bm) =>
-          bm.id === bookmarkId
-            ? {
-                ...bm,
-                defaultRegions: regions,
-                updatedAtIso: new Date().toISOString(),
-              }
-            : bm
-        )
+        prev.map((bm) => {
+          if (bm.id !== bookmarkId) return bm;
+          updatedBookmark = {
+            ...bm,
+            defaultRegions: regions,
+            updatedAtIso: new Date().toISOString(),
+          };
+          return updatedBookmark;
+        })
       );
+      void (async () => {
+        try {
+          if (!updatedBookmark) return;
+          const token = await getFintableAuthToken();
+          if (!token) return;
+          await fetch('/api/fintable/os/pipeline-functions', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${token}`,
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify({ kind: 'BOOKMARK', bookmark: updatedBookmark }),
+          });
+        } catch {
+          // ignore
+        }
+      })();
     },
-    []
+    [getFintableAuthToken]
   );
 
-  const handleDeleteVisualBookmark = useCallback((bookmarkId: string) => {
-    setVisualBookmarks((prev) => prev.filter((bm) => bm.id !== bookmarkId));
-  }, []);
+  const handleDeleteVisualBookmark = useCallback(
+    (bookmarkId: string) => {
+      setVisualBookmarks((prev) => prev.filter((bm) => bm.id !== bookmarkId));
+      void (async () => {
+        try {
+          const token = await getFintableAuthToken();
+          if (!token) return;
+          await fetch(
+            `/api/fintable/os/pipeline-functions?id=${encodeURIComponent(bookmarkId)}&kind=BOOKMARK`,
+            {
+              method: 'DELETE',
+              headers: { Authorization: `Bearer ${token}` },
+            }
+          );
+        } catch {
+          // ignore
+        }
+      })();
+    },
+    [getFintableAuthToken]
+  );
+
+  // Jednorazowe dociągnięcie zakładek Lupy AI z Firestore (scalenie z localStorage)
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const token = await getFintableAuthToken();
+        if (!token || cancelled) return;
+        const res = await fetch('/api/fintable/os/pipeline-functions', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        if (!res.ok || cancelled) return;
+        const json = (await res.json()) as {
+          success?: boolean;
+          bookmarks?: VisualCommandBookmark[];
+        };
+        if (json.success && Array.isArray(json.bookmarks) && json.bookmarks.length > 0 && !cancelled) {
+          setVisualBookmarks((prev) => {
+            const byId = new Map<string, VisualCommandBookmark>();
+            for (const bm of prev) byId.set(bm.id, bm);
+            for (const bm of json.bookmarks!) byId.set(bm.id, bm);
+            return Array.from(byId.values());
+          });
+        }
+      } catch {
+        // cichy fallback na localStorage
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [getFintableAuthToken]);
 
   const handleAddEmployee = useCallback(
     (empData: Omit<EmployeeProfile, 'id' | 'signatureReferences' | 'createdAtIso'>): EmployeeProfile => {

@@ -12,7 +12,7 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
-import { formatCategoryFullLabel } from '@/lib/fintable/categoryCatalog';
+import { formatCategoryLabelsDeduplicated } from '@/lib/fintable/categoryCatalog';
 import type { ConstructionSite, SiteMatchResult, SitePurchaseRule } from '@/lib/fintable/types';
 
 interface ConstructionSitesViewProps {
@@ -600,9 +600,7 @@ export function ConstructionSitesView({
                                   Kategorie:{' '}
                                   <strong className="font-mono text-slate-700">
                                     {rule.targetCategoryIds.length > 0
-                                      ? rule.targetCategoryIds
-                                          .map((id) => `${id} (${formatCategoryFullLabel(id)})`)
-                                          .join(', ')
+                                      ? formatCategoryLabelsDeduplicated(rule.targetCategoryIds).join(', ')
                                       : 'dowolna'}
                                   </strong>
                                 </span>
@@ -693,9 +691,7 @@ export function ConstructionSitesView({
                             Kategorie:{' '}
                             <strong className="font-mono text-slate-900">
                               {compiledDraft.targetCategoryIds.length > 0
-                                ? compiledDraft.targetCategoryIds
-                                    .map((id) => `${id} (${formatCategoryFullLabel(id)})`)
-                                    .join(', ')
+                                ? formatCategoryLabelsDeduplicated(compiledDraft.targetCategoryIds).join(', ')
                                 : 'dowolna'}
                             </strong>
                           </span>

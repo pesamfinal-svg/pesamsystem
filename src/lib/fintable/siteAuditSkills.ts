@@ -54,6 +54,9 @@ export interface SiteAuditSkill {
   evaluation: SiteAuditEvaluationRule;
   successCount: number;
   lastRunAtIso?: string;
+  lastPassed?: boolean;
+  lastSeverity?: 'OK' | 'WARNING' | 'VIOLATION';
+  lastSummaryPl?: string;
   createdAtIso: string;
   createdByModel?: string;
 }

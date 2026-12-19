@@ -99,6 +99,7 @@ import {
 } from './OsSitesCockpitWidgets';
 import { SiteDetailCreatorModal } from './SiteDetailCreatorModal';
 import type { SitePurchaseRule } from '@/lib/fintable/types';
+import type { SiteAuditSkill } from '@/lib/fintable/siteAuditSkills';
 import {
   OsSlideOutAssistant,
   type OsChatMessageItem,
@@ -398,6 +399,42 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
     constructionSites[0]?.id ?? null
   );
   const [siteCreatorModalSiteId, setSiteCreatorModalSiteId] = useState<string | null>(null);
+  const [auditSkillsRefreshTick, setAuditSkillsRefreshTick] = useState(0);
+  const [allSiteAuditSkills, setAllSiteAuditSkills] = useState<SiteAuditSkill[]>([]);
+
+  useEffect(() => {
+    if (!getAuthToken) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const token = await getAuthToken();
+        if (!token || cancelled) return;
+        const res = await fetch('/api/fintable/sites/audit-skills', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        const json = (await res.json()) as { success?: boolean; skills?: SiteAuditSkill[] };
+        if (json.success && Array.isArray(json.skills) && !cancelled) {
+          setAllSiteAuditSkills(json.skills);
+        }
+      } catch {
+        // cichy fallback
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [getAuthToken, auditSkillsRefreshTick]);
+
+  const auditSkillsBySiteId = useMemo(() => {
+    const map: Record<string, SiteAuditSkill[]> = {};
+    for (const sk of allSiteAuditSkills) {
+      if (!sk.siteId) continue;
+      if (!map[sk.siteId]) map[sk.siteId] = [];
+      map[sk.siteId].push(sk);
+    }
+    return map;
+  }, [allSiteAuditSkills]);
 
   // Agent Wywiadu "Grill" (dostosowanie kart) + kolejka zapisanych zadań dla Admina
   const [grillTargetWidget, setGrillTargetWidget] = useState<OsDesktopWidgetConfig | null>(null);
@@ -1379,6 +1416,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
         <SitesOverviewGridWidget
           sites={constructionSites}
           records={records}
+          auditSkillsBySiteId={auditSkillsBySiteId}
           selectedSiteId={selectedSiteIdOnSitesDesktop}
           onSelectSite={(siteId) => setSelectedSiteIdOnSitesDesktop(siteId)}
           onOpenSiteCreator={(siteId) => setSiteCreatorModalSiteId(siteId)}
@@ -2745,6 +2783,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           setSiteCreatorModalSiteId(null);
           onOpenDocumentInWorkspace(docId);
         }}
+        onSkillsChanged={() => setAuditSkillsRefreshTick((t) => t + 1)}
       />
 
       <OsShareFunctionModal

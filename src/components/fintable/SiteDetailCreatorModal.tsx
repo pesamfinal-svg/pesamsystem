@@ -17,7 +17,7 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
-import { formatCategoryFullLabel } from '@/lib/fintable/categoryCatalog';
+import { formatCategoryLabelsDeduplicated } from '@/lib/fintable/categoryCatalog';
 import type {
   ConstructionSite,
   IncomingDocumentRecord,
@@ -48,6 +48,7 @@ interface SiteDetailCreatorModalProps {
   onAddAlias: (siteId: string, alias: string) => void;
   onRemoveAlias: (siteId: string, alias: string) => void;
   onOpenDocumentInWorkspace?: (documentId: string) => void;
+  onSkillsChanged?: () => void;
 }
 
 type CompiledRuleDraft = Omit<SitePurchaseRule, 'id' | 'active' | 'createdAtIso'>;
@@ -63,6 +64,7 @@ export function SiteDetailCreatorModal({
   onAddAlias,
   onRemoveAlias,
   onOpenDocumentInWorkspace,
+  onSkillsChanged,
 }: SiteDetailCreatorModalProps) {
   const [tab, setTab] = useState<ModalTab>(initialTab);
 
@@ -268,6 +270,7 @@ export function SiteDetailCreatorModal({
       setAuditResult(json.result);
       if (json.savedSkill) {
         setSavedSkills((prev) => [json.savedSkill!, ...prev.filter((s) => s.id !== json.savedSkill!.id)]);
+        onSkillsChanged?.();
       }
     } catch (err) {
       setAuditError(err instanceof Error ? err.message : 'Błąd audytu zasad budowy.');
@@ -299,13 +302,21 @@ export function SiteDetailCreatorModal({
       const json = (await res.json()) as {
         success?: boolean;
         result?: SiteAuditResult;
+        updatedSkill?: SiteAuditSkill;
         error?: string;
       };
       if (!res.ok || !json.success || !json.result) {
         throw new Error(json.error || 'Błąd uruchomienia skilla.');
       }
       setAuditResult(json.result);
-      void loadSkills();
+      if (json.updatedSkill) {
+        setSavedSkills((prev) =>
+          prev.map((s) => (s.id === json.updatedSkill!.id ? json.updatedSkill! : s))
+        );
+      } else {
+        void loadSkills();
+      }
+      onSkillsChanged?.();
     } catch (err) {
       setAuditError(err instanceof Error ? err.message : 'Błąd uruchomienia skilla.');
     } finally {
@@ -323,6 +334,7 @@ export function SiteDetailCreatorModal({
         headers: { Authorization: `Bearer ${token}` },
       });
       setSavedSkills((prev) => prev.filter((s) => s.id !== skillId));
+      onSkillsChanged?.();
     } catch {
       // ignore
     }
@@ -349,6 +361,7 @@ export function SiteDetailCreatorModal({
       if (json.success && json.skill) {
         setSavedSkills((prev) => [json.skill!, ...prev]);
         setAuditResult((prev) => (prev ? { ...prev, skillId: json.skill!.id } : null));
+        onSkillsChanged?.();
       }
     } catch {
       // ignore
@@ -618,7 +631,7 @@ export function SiteDetailCreatorModal({
                     {compiledDraft.targetCategoryIds.length > 0 && (
                       <div className="text-[11px] text-slate-600">
                         <b>Kategorie:</b>{' '}
-                        {compiledDraft.targetCategoryIds.map((id) => formatCategoryFullLabel(id)).join(', ')}
+                        {formatCategoryLabelsDeduplicated(compiledDraft.targetCategoryIds).join(', ')}
                       </div>
                     )}
                     {compiledDraft.keywords.length > 0 && (
@@ -820,13 +833,33 @@ export function SiteDetailCreatorModal({
                         key={sk.id}
                         className="rounded-xl border border-slate-200 bg-white px-3 py-2 flex flex-wrap items-center justify-between gap-2"
                       >
-                        <div className="min-w-0">
-                          <div className="font-bold text-slate-900 truncate">{sk.name}</div>
+                        <div className="min-w-0 space-y-0.5">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="font-bold text-slate-900 truncate">{sk.name}</span>
+                            {typeof sk.lastPassed === 'boolean' && (
+                              <span
+                                className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold border ${
+                                  sk.lastPassed
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                    : sk.lastSeverity === 'VIOLATION'
+                                      ? 'bg-rose-50 border-rose-200 text-rose-800'
+                                      : 'bg-amber-50 border-amber-200 text-amber-800'
+                                }`}
+                              >
+                                {sk.lastPassed ? 'OK' : 'Naruszenie'}
+                              </span>
+                            )}
+                          </div>
                           <div className="text-[10px] font-mono text-slate-500">
                             {sk.querySpec.datePreset} · {sk.querySpec.projection} · {sk.evaluation.kind}
                             {sk.evaluation.thresholdPln !== undefined ? ` (${sk.evaluation.thresholdPln} zł)` : ''}
                             {' · '}uruchomień: {sk.successCount}
                           </div>
+                          {sk.lastSummaryPl && (
+                            <div className="text-[10px] text-slate-600 truncate max-w-md">
+                              Ostatnio: {sk.lastSummaryPl}
+                            </div>
+                          )}
                         </div>
                         <div className="flex items-center gap-1.5 shrink-0">
                           <button

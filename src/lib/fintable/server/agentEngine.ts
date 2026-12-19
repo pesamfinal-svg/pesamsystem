@@ -1,5 +1,5 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import { getVertexAiClient } from '@/lib/ai/ai-models.config';
+import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import fs from 'node:fs';
 import path from 'node:path';
 import {
@@ -4030,17 +4030,17 @@ export async function runModalLoupeDecisionAndInspect(input: {
     decisionModel = 'forced-rescan';
     decisionConfidence = 100;
     decisionRationale =
-      'Wymuszono pełne przeszukanie dokumentu przez gemini-3.5-flash-lite (pominięto zapisany schemat wycinka).';
+      `Wymuszono pełne przeszukanie dokumentu przez ${AI_MODELS.VISION_PRIMARY} (pominięto zapisany schemat wycinka).`;
   } else if (candidatesWithRegions.length === 0) {
     shouldRunVision = true;
     decisionModel = 'no-schema-candidates';
     decisionConfidence = 100;
     decisionRationale =
-      'Brak zapisanych wycinków w schemacie tego dokumentu — uruchamiam skan wizyjny gemini-3.5-flash-lite.';
+      `Brak zapisanych wycinków w schemacie tego dokumentu — uruchamiam skan wizyjny ${AI_MODELS.VISION_PRIMARY}.`;
   } else {
-    // Case 2: Free-text command with saved schema regions -> route via Gemini Decisions API (`gemini-decision-1`)
-    const decisionsAi = createDecisionsGeminiClient();
-    const candidateCriteria: Record<string, string> = {};
+    // Case 2: Free-text command with saved schema regions -> route via active Vertex AI model (`gemini-3.5-flash`)
+    const routingAi = createGeminiClient();
+    const candidateEntries: string[] = [];
     const idToCandidate = new Map<string, VisualSchemaCandidate>();
 
     for (let i = 0; i < Math.min(candidatesWithRegions.length, 40); i++) {
@@ -4049,10 +4049,13 @@ export async function runModalLoupeDecisionAndInspect(input: {
       idToCandidate.set(safeKey, cand);
       const triggersText =
         cand.commandTriggers.length > 0 ? ` Polecenia: ${cand.commandTriggers.join(', ')}.` : '';
-      candidateCriteria[safeKey] = `${cand.name} — ${cand.description}.${triggersText} (${cand.regions.length} wycinków w schemacie)`;
+      candidateEntries.push(
+        `- "${safeKey}": ${cand.name} — ${cand.description}.${triggersText} (${cand.regions.length} wycinków w schemacie)`
+      );
     }
-    candidateCriteria['zzz_no_match'] =
-      'Żaden z powyższych zapisanych wycinków nie odpowiada poleceniu użytkownika; trzeba przeskanować cały obraz dokumentu.';
+    candidateEntries.push(
+      '- "zzz_no_match": Żaden z powyższych zapisanych wycinków nie odpowiada poleceniu użytkownika; trzeba przeskanować cały obraz dokumentu.'
+    );
 
     const contextPayload = {
       polecenieUzytkownika: query,
@@ -4061,51 +4064,69 @@ export async function runModalLoupeDecisionAndInspect(input: {
       dokument: input.documentContext || null,
     };
 
-    const decisionRes = await decisionsAi.decisions.create({
-      model: 'gemini-decision-1',
-      input: [{ type: 'text', text: JSON.stringify(contextPayload) }],
-      questions: {
-        user_requests_full_rescan: {
-          type: 'noul',
-          instructions:
-            'Czy użytkownik w polu polecenieUzytkownika odrzuca poprzedni wycinek (np. mówi "tam nie ma", "pusto", "zły wycinek", "nie ma tego tutaj") LUB wprost prosi o ponowne przeszukanie całego dokumentu/skanu od nowa?',
-          criteria: {
-            true_description:
-              'Użytkownik twierdzi, że na wycinku nic nie ma albo wyraźnie każe przeszukać cały dokument/skan jeszcze raz.',
-            false_description:
-              'Użytkownik zadaje standardowe pytanie lub wskazuje, co chce zobaczyć na dokumencie, bez odrzucania poprzedniego wycinka.',
+    const routeRes = await generateJsonWithRetry(
+      routingAi,
+      {
+        model: AI_MODELS.VISION_PRIMARY,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              {
+                text: `Jesteś routerem Lupy AI w systemie PESAM. Zdecyduj, czy użyć zapisanego wycinka ze schematu (0 zł wizji), czy przeskanować cały obraz dokumentu od nowa.
+
+KONTEKST:
+${JSON.stringify(contextPayload)}
+
+DOSTĘPNE ZAPISANE WYCINKI:
+${candidateEntries.join('\n')}
+
+ZASADY:
+1. user_requests_full_rescan = true, jeśli użytkownik odrzuca poprzedni wycinek ("tam nie ma", "pusto", "zły wycinek") LUB prosi o ponowne przeszukanie całego skanu.
+2. matched_candidate_key = jeden dokładny klucz z listy powyżej (lub "zzz_no_match").
+3. confidence = pewność dopasowania 0..100.
+4. rationale = krótkie uzasadnienie po polsku.`,
+              },
+            ],
+          },
+        ],
+        config: {
+          maxOutputTokens: 512,
+          temperature: 0.05,
+          responseMimeType: 'application/json',
+          responseSchema: {
+            type: Type.OBJECT,
+            properties: {
+              user_requests_full_rescan: { type: Type.BOOLEAN },
+              matched_candidate_key: { type: Type.STRING },
+              confidence: { type: Type.INTEGER },
+              rationale: { type: Type.STRING },
+            },
+            required: ['user_requests_full_rescan', 'matched_candidate_key', 'confidence'],
           },
         },
-        matched_candidate: {
-          type: 'choice',
-          instructions:
-            'Który zapisany wycinek ze schematu najlepiej odpowiada intencji z polecenieUzytkownika? Wybierz zzz_no_match, jeśli użytkownik pyta o inny detal niż dostępne opcje.',
-          criteria: candidateCriteria,
-        },
       },
-    });
+      AI_MODELS.VISION_FALLBACK
+    );
 
-    decisionModel = 'gemini-decision-1';
-    const rescanAns = decisionRes.answers?.user_requests_full_rescan;
-    const matchAns = decisionRes.answers?.matched_candidate;
-
-    const wantsRescan = rescanAns?.type === 'noul' && rescanAns.noul > 0.62;
-    const rescanPct =
-      rescanAns?.type === 'noul' ? Math.round(rescanAns.noul * 100) : 0;
+    const parsedRoute = routeRes.parsed as Record<string, unknown>;
+    decisionModel = routeRes.modelUsed || AI_MODELS.VISION_PRIMARY;
+    const wantsRescan = Boolean(parsedRoute.user_requests_full_rescan);
+    const chosenKey = String(parsedRoute.matched_candidate_key || 'zzz_no_match').trim();
+    const rawConf =
+      typeof parsedRoute.confidence === 'number'
+        ? Math.max(0, Math.min(100, Math.round(parsedRoute.confidence)))
+        : 80;
 
     if (wantsRescan) {
       shouldRunVision = true;
-      decisionConfidence = Math.max(60, rescanPct);
-      decisionRationale = `Model decyzyjny (gemini-decision-1, ${decisionConfidence}%) wykrył prośbę o przeszukanie całego dokumentu — przekazuję obraz do gemini-3.5-flash-lite.`;
-    } else if (
-      matchAns?.type === 'choice' &&
-      matchAns.choice !== 'zzz_no_match' &&
-      matchAns.confidence >= 0.6
-    ) {
-      const matched = idToCandidate.get(matchAns.choice);
+      decisionConfidence = Math.max(60, rawConf);
+      decisionRationale = `Router (${decisionModel}, ${decisionConfidence}%) wykrył prośbę o przeszukanie całego dokumentu — przekazuję obraz do ${AI_MODELS.VISION_PRIMARY}.`;
+    } else if (chosenKey !== 'zzz_no_match' && rawConf >= 60) {
+      const matched = idToCandidate.get(chosenKey);
       if (matched && matched.regions.length > 0) {
-        decisionConfidence = Math.round(matchAns.confidence * 100);
-        decisionRationale = `Model decyzyjny (gemini-decision-1, ${decisionConfidence}%) dopasował polecenie do schematu „${matched.name}” — używam szybkiej funkcji CUT (0 zł wizji).`;
+        decisionConfidence = rawConf;
+        decisionRationale = `Router (${decisionModel}, ${decisionConfidence}%) dopasował polecenie do schematu „${matched.name}” — używam szybkiej funkcji CUT (0 zł wizji).`;
         return {
           route: 'CUT_FROM_SCHEMA',
           decisionModel,
@@ -4130,15 +4151,14 @@ export async function runModalLoupeDecisionAndInspect(input: {
       shouldRunVision = true;
     } else {
       shouldRunVision = true;
-      decisionConfidence =
-        matchAns?.type === 'choice' ? Math.round(matchAns.confidence * 100) : 80;
-      decisionRationale = `Model decyzyjny (gemini-decision-1) nie znalazł gotowego wycinka w schemacie — uruchamiam pełny skan wizyjny gemini-3.5-flash-lite.`;
+      decisionConfidence = rawConf;
+      decisionRationale = `Router (${decisionModel}) nie znalazł gotowego wycinka w schemacie — uruchamiam pełny skan wizyjny ${AI_MODELS.VISION_PRIMARY}.`;
     }
   }
 
   // Case 3: VISION_SCAN_FLASH_LITE — scan full document image for ALL matching regions (1..6 boxes)
   if (!input.imageBase64) {
-    throw new Error('Brak obrazu skanu do przeszukania przez gemini-3.5-flash-lite.');
+    throw new Error(`Brak obrazu skanu do przeszukania przez ${AI_MODELS.VISION_PRIMARY}.`);
   }
 
   const ai = createGeminiClient();
@@ -4191,7 +4211,7 @@ KLUCZOWE ZASADY:
   const res = await generateJsonWithRetry(
     ai,
     {
-      model: 'gemini-3.5-flash-lite',
+      model: AI_MODELS.VISION_PRIMARY,
       contents: { parts: [mediaPart, { text: visionPrompt }] },
       config: {
         maxOutputTokens: 2048,
@@ -4231,7 +4251,7 @@ KLUCZOWE ZASADY:
         },
       },
     },
-    'gemini-4-hydrogen'
+    AI_MODELS.VISION_FALLBACK
   );
 
   const parsed = res.parsed;

@@ -202,9 +202,29 @@ export function formatCategoryName(categoryId: string | undefined | null): strin
 }
 
 export function formatCategoryFullLabel(categoryId: string | undefined | null): string {
-  const sub = getSubcategoryById(categoryId);
+  const trimmed = String(categoryId ?? '').trim();
+  if (trimmed) {
+    const wholeDept = CONSTRUCTION_DEPARTMENTS.find((d) => d.id === trimmed);
+    if (wholeDept) {
+      return `Cały dział: ${wholeDept.id} ${wholeDept.name}`;
+    }
+  }
+  const sub = getSubcategoryById(trimmed);
   const dept = getDepartmentById(sub.departmentId);
   return `${dept.shortName} › ${sub.name}`;
+}
+
+export function formatCategoryLabelsDeduplicated(ids: string[]): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of ids) {
+    const label = formatCategoryFullLabel(id);
+    if (!seen.has(label)) {
+      seen.add(label);
+      out.push(label);
+    }
+  }
+  return out;
 }
 
 export function buildCategoryCatalogPrompt(): string {

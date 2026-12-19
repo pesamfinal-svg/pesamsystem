@@ -303,19 +303,32 @@ export async function POST(req: Request) {
       const result: SiteAuditResult = det ?? (await runSemanticAuditWithLite(output, skill.naturalRuleText || skill.name));
       result.skillId = skill.id;
 
+      const nowIso = new Date().toISOString();
       await adminDb
         .collection(SKILLS_COLLECTION)
         .doc(skill.id)
         .set(
           {
             successCount: Number(skill.successCount ?? 0) + 1,
-            lastRunAtIso: new Date().toISOString(),
+            lastRunAtIso: nowIso,
+            lastPassed: result.passed,
+            lastSeverity: result.severity,
+            lastSummaryPl: result.summaryPl.slice(0, 300),
           },
           { merge: true }
         )
         .catch(() => {});
 
-      return NextResponse.json({ success: true, result }, { headers: NO_STORE });
+      const updatedSkill: SiteAuditSkill = {
+        ...skill,
+        successCount: Number(skill.successCount ?? 0) + 1,
+        lastRunAtIso: nowIso,
+        lastPassed: result.passed,
+        lastSeverity: result.severity,
+        lastSummaryPl: result.summaryPl.slice(0, 300),
+      };
+
+      return NextResponse.json({ success: true, result, updatedSkill }, { headers: NO_STORE });
     }
 
     // 3. Tryb ad-hoc: zamień pytanie na bezpieczny schemat JSON i wykonaj Pobieracza
@@ -342,6 +355,9 @@ export async function POST(req: Request) {
         ...draft,
         successCount: 1,
         lastRunAtIso: nowIso,
+        lastPassed: result.passed,
+        lastSeverity: result.severity,
+        lastSummaryPl: result.summaryPl.slice(0, 300),
         createdAtIso: nowIso,
       };
       await adminDb.collection(SKILLS_COLLECTION).doc(id).set(savedSkill);

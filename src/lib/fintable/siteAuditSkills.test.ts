@@ -5,7 +5,12 @@ import {
   executeSiteDataRetriever,
   validateAndNormalizeSkillSpec,
 } from './siteAuditSkills';
-import type { IncomingDocumentRecord } from './types';
+import {
+  evaluateSitePurchaseRules,
+  formatCategoryFullLabel,
+  formatCategoryLabelsDeduplicated,
+} from './categoryCatalog';
+import type { ConstructionSite, IncomingDocumentRecord } from './types';
 
 function makeDoc(opts: {
   id: string;
@@ -246,4 +251,53 @@ test('evaluateSiteAuditDeterministically handles MAX_TOTAL_NET, FORBID_ANY_MATCH
     'Ocena AI'
   );
   assert.equal(semantic, null);
+});
+
+test('formatCategoryFullLabel supports whole department IDs and evaluateSitePurchaseRules matches whole department', () => {
+  const deptLabel = formatCategoryFullLabel('01');
+  assert.ok(deptLabel.startsWith('Cały dział: 01 '));
+  assert.equal(deptLabel.includes('Nieprzypisane'), false);
+
+  const deduped = formatCategoryLabelsDeduplicated(['01', '01', '02', '02']);
+  assert.equal(deduped.length, 2);
+
+  const site: ConstructionSite = {
+    id: 'site_mag',
+    name: 'MAGAZYN',
+    aliases: [],
+    purchaseRules: [
+      {
+        id: 'r1',
+        naturalText: 'Blokuj dział 02',
+        action: 'FORBID',
+        targetCategoryIds: ['02'],
+        keywords: [],
+        reason: 'Zakaz dla całego działu 02',
+        severity: 'BLOCK',
+        active: true,
+        createdAtIso: '2026-12-19T00:00:00.000Z',
+      },
+    ],
+  };
+
+  const doc = makeDoc({
+    id: 'd_dept',
+    site: 'MAGAZYN',
+    date: '2026-12-19',
+    net: 100,
+    gross: 123,
+    productName: 'Klej budowlany',
+    unitNetPrice: 50,
+  });
+  doc.tabelaPozycji[0].klasyfikacja = {
+    categoryId: '02.01',
+    departmentId: '02',
+    itemType: 'TOWAR',
+    confidence: 0.9,
+    source: 'CATALOG_EXACT',
+  };
+
+  const evaluated = evaluateSitePurchaseRules(doc.tabelaPozycji, site);
+  assert.equal(evaluated.auditSummary.maNaruszenia, true);
+  assert.equal(evaluated.auditSummary.liczbaBlokad, 1);
 });
