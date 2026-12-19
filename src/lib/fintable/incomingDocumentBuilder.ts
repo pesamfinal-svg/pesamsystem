@@ -3,6 +3,12 @@ import {
   evaluateSitePurchaseRules,
   tryDeterministicConstructionCategory,
 } from './categoryCatalog';
+import {
+  buildDeterministicDocumentSummary,
+  detectDocumentShortage,
+  detectMatchingMode,
+  extractDocumentSeries,
+} from './documentEnrichmentJs';
 import { getTemplateLifecycleStatus, getTemplateSchemaVersion } from './incomingRouter';
 import { normalizeNip } from './mathEngine';
 import type {
@@ -183,7 +189,7 @@ export function buildIncomingDocumentRecord(input: {
 
   const passedCount = mathReport.checks.filter((c) => c.passed && c.severity !== 'ERROR').length;
 
-  return {
+  const record: IncomingDocumentRecord = {
     meta: {
       documentId: buildDocumentSlug(document.documentNumber),
       processedAtIso,
@@ -235,4 +241,28 @@ export function buildIncomingDocumentRecord(input: {
     kontrolaZasadBudowy,
     polaDodatkowe,
   };
+
+  // Lekkie, 100% deterministyczne wzbogacenia JS (0 ms, 0 zł AI) — bez dociążania promptu OCR
+  const series = extractDocumentSeries(record.dokument.numer);
+  const shortage = detectDocumentShortage(record);
+  const matchingMode = detectMatchingMode(record);
+  const summaryJs = buildDeterministicDocumentSummary(record);
+
+  if (series && !('seriaDokumentu' in record.polaDodatkowe)) {
+    record.polaDodatkowe.seriaDokumentu = series;
+  }
+  if (!('czyWystapilBrak' in record.polaDodatkowe)) {
+    record.polaDodatkowe.czyWystapilBrak = shortage.hasShortage;
+  }
+  if (shortage.shortageQty > 0 && !('brakIlosc' in record.polaDodatkowe)) {
+    record.polaDodatkowe.brakIlosc = shortage.shortageQty;
+  }
+  if (!('trybParowania' in record.polaDodatkowe)) {
+    record.polaDodatkowe.trybParowania = matchingMode;
+  }
+  if (!('opisSkrótowyJs' in record.polaDodatkowe)) {
+    record.polaDodatkowe.opisSkrótowyJs = summaryJs;
+  }
+
+  return record;
 }

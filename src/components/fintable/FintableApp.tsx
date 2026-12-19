@@ -119,6 +119,7 @@ import type {
   IncomingDocumentRecord,
   OperatorPermissions,
   OperatorProfile,
+  OsDesktopPage,
   OsDesktopWidgetConfig,
   OsDesktopWidgetKind,
   OsVisibleTabs,
@@ -161,9 +162,11 @@ function storedDesktopToUserOsSettings(d: StoredOsDesktop): UserOsSettings {
   return {
     operatorId: d.uid,
     widgets: d.widgets,
+    ...(Array.isArray(d.pages) ? { pages: d.pages } : {}),
     permissions: d.permissions,
     visibleTabs: d.visibleTabs,
     ...(Array.isArray(d.personalWidgets) ? { personalWidgets: d.personalWidgets } : {}),
+    ...(Array.isArray(d.personalPages) ? { personalPages: d.personalPages } : {}),
     ...(d.personalUpdatedAtIso ? { personalUpdatedAtIso: d.personalUpdatedAtIso } : {}),
     locked: Boolean(d.locked),
     starterUpdatedAtIso: d.updatedAtIso,
@@ -1035,23 +1038,31 @@ function FinTableWorkspace() {
     [osTargetOperator, userOsSettingsMap]
   );
 
-  // For non-admins, show personalWidgets if customized; for admin, edit starter widgets directly
+  // For non-admins, show personalWidgets/personalPages if customized; for admin, edit starter directly
   const activeUserOsSettings = useMemo<UserOsSettings>(() => {
-    if (!isAdmin && Array.isArray(rawTargetOsSettings.personalWidgets)) {
-      return {
-        ...rawTargetOsSettings,
-        widgets: rawTargetOsSettings.personalWidgets,
-      };
+    if (!isAdmin) {
+      const hasPw = Array.isArray(rawTargetOsSettings.personalWidgets);
+      const hasPp = Array.isArray(rawTargetOsSettings.personalPages);
+      if (hasPw || hasPp) {
+        return {
+          ...rawTargetOsSettings,
+          ...(hasPw ? { widgets: rawTargetOsSettings.personalWidgets! } : {}),
+          ...(hasPp ? { pages: rawTargetOsSettings.personalPages! } : {}),
+        };
+      }
     }
     return rawTargetOsSettings;
   }, [isAdmin, rawTargetOsSettings]);
 
   const hasPersonalChanges = Boolean(
-    !isAdmin && Array.isArray(rawTargetOsSettings.personalWidgets)
+    !isAdmin &&
+      (Array.isArray(rawTargetOsSettings.personalWidgets) ||
+        Array.isArray(rawTargetOsSettings.personalPages))
   );
   const starterUpdatedNotice = Boolean(
     !isAdmin &&
-      Array.isArray(rawTargetOsSettings.personalWidgets) &&
+      (Array.isArray(rawTargetOsSettings.personalWidgets) ||
+        Array.isArray(rawTargetOsSettings.personalPages)) &&
       rawTargetOsSettings.starterUpdatedAtIso &&
       rawTargetOsSettings.personalUpdatedAtIso &&
       rawTargetOsSettings.starterUpdatedAtIso > rawTargetOsSettings.personalUpdatedAtIso
@@ -1116,13 +1127,69 @@ function FinTableWorkspace() {
     ]
   );
 
+  const handleUpdateActivePages = useCallback(
+    (nextPages: OsDesktopPage[]) => {
+      const flattened = nextPages.flatMap((p) => p.widgets);
+      if (!isAdmin) {
+        if (rawTargetOsSettings.locked) return;
+        const now = new Date().toISOString();
+        setUserOsSettingsMap((prev) => {
+          const current = resolveUserOsSettings(loggedInOperator, prev);
+          return {
+            ...prev,
+            [loggedInOperator.id]: {
+              ...current,
+              personalPages: nextPages,
+              personalWidgets: flattened,
+              personalUpdatedAtIso: now,
+            },
+          };
+        });
+        if (personalSaveTimerRef.current) {
+          clearTimeout(personalSaveTimerRef.current);
+        }
+        personalSaveTimerRef.current = setTimeout(async () => {
+          const token = await getFintableAuthToken();
+          if (!token) return;
+          try {
+            await saveMyPersonalWidgets(token, flattened, nextPages);
+          } catch (err) {
+            console.warn('[FinTable] Nie udało się zapisać nazwanych pulpitów:', err);
+          }
+        }, 450);
+        return;
+      }
+
+      setUserOsSettingsMap((prev) => {
+        const current = resolveUserOsSettings(osTargetOperator, prev);
+        return {
+          ...prev,
+          [osTargetOperator.id]: {
+            ...current,
+            pages: nextPages,
+            widgets: flattened,
+            updatedAtIso: new Date().toISOString(),
+          },
+        };
+      });
+    },
+    [
+      isAdmin,
+      rawTargetOsSettings.locked,
+      loggedInOperator,
+      osTargetOperator,
+      getFintableAuthToken,
+    ]
+  );
+
   const handleResetActiveWidgets = useCallback(() => {
     setUserOsSettingsMap((prev) => {
       const current = resolveUserOsSettings(osTargetOperator, prev);
+      const { pages: _oldPages, ...rest } = current;
       return {
         ...prev,
         [osTargetOperator.id]: {
-          ...current,
+          ...rest,
           widgets: getDefaultOsWidgetsForRole(osTargetOperator.role),
           updatedAtIso: new Date().toISOString(),
         },
@@ -1135,7 +1202,7 @@ function FinTableWorkspace() {
   const handleRestoreStarterDesktop = useCallback(async () => {
     setUserOsSettingsMap((prev) => {
       const current = resolveUserOsSettings(loggedInOperator, prev);
-      const { personalWidgets: _pw, personalUpdatedAtIso: _pu, ...rest } = current;
+      const { personalWidgets: _pw, personalPages: _pp, personalUpdatedAtIso: _pu, ...rest } = current;
       return {
         ...prev,
         [loggedInOperator.id]: rest,
@@ -1144,7 +1211,7 @@ function FinTableWorkspace() {
     const token = await getFintableAuthToken();
     if (token) {
       try {
-        const updated = await saveMyPersonalWidgets(token, null);
+        const updated = await saveMyPersonalWidgets(token, null, null);
         if (updated) {
           setUserOsSettingsMap((prev) => ({
             ...prev,
@@ -1263,6 +1330,7 @@ function FinTableWorkspace() {
         const resolved = resolveUserOsSettings(targetOp, userOsSettingsMap);
         const saved = await saveStarterDesktopForUser(token, targetUid, {
           widgets: resolved.widgets,
+          ...(Array.isArray(resolved.pages) ? { pages: resolved.pages } : {}),
           permissions: resolved.permissions,
           visibleTabs: resolved.visibleTabs ?? {
             settlements: targetOp.role === 'SZEF',
@@ -3333,7 +3401,7 @@ function FinTableWorkspace() {
     <div
       className={
         activeWorkspace === 'os'
-          ? 'h-screen overflow-hidden bg-[#F8FAFC] text-slate-900 flex flex-col'
+          ? 'h-full min-h-0 overflow-hidden bg-[#F8FAFC] text-slate-900 flex flex-col'
           : 'min-h-screen bg-[#F8FAFC] text-slate-900 flex flex-col'
       }
     >
@@ -3350,7 +3418,8 @@ function FinTableWorkspace() {
         }}
       />
 
-      {/* Top Bar Contract: 3 exact zones (Brand — Primary Workspace Switch — Primary CTA) */}
+      {/* Top Bar Contract (ukryty w zintegrowanym trybie QDŁATY OS, który ma jeden spójny pasek) */}
+      {activeWorkspace !== 'os' && (
       <header className="bg-white border-b border-slate-200 px-4 sm:px-6 py-3 flex items-center justify-between gap-4 md:gap-8">
         <a
           href="#top"
@@ -3398,11 +3467,7 @@ function FinTableWorkspace() {
                 setActiveWorkspace('os');
               }}
               title="Otwórz inteligentny pulpit QDŁATY OS (okna, widgety, AI i podpisy)"
-              className={`group relative inline-flex items-center gap-2 px-3.5 sm:px-4 py-1.5 rounded-l-md text-xs sm:text-sm font-bold tracking-tight transition-all whitespace-nowrap shrink-0 border ${
-                activeWorkspace === 'os'
-                  ? 'bg-slate-950 text-white border-indigo-400/70 shadow-sm ring-2 ring-indigo-500/25'
-                  : 'bg-slate-900 text-slate-100 border-slate-700 hover:bg-indigo-950 hover:border-indigo-400/60 shadow-xs'
-              }`}
+              className="group relative inline-flex items-center gap-2 px-3.5 sm:px-4 py-1.5 rounded-l-md text-xs sm:text-sm font-bold tracking-tight transition-all whitespace-nowrap shrink-0 border bg-slate-900 text-slate-100 border-slate-700 hover:bg-indigo-950 hover:border-indigo-400/60 shadow-xs"
             >
               <svg
                 width="16"
@@ -3418,11 +3483,7 @@ function FinTableWorkspace() {
                   width="17"
                   height="15"
                   rx="3"
-                  className={
-                    activeWorkspace === 'os'
-                      ? 'stroke-indigo-300 fill-indigo-950/80'
-                      : 'stroke-indigo-400 fill-slate-800/90'
-                  }
+                  className="stroke-indigo-400 fill-slate-800/90"
                   strokeWidth="1.5"
                 />
                 <rect x="4" y="5" width="7" height="5" rx="1" className="fill-indigo-400" />
@@ -3430,13 +3491,7 @@ function FinTableWorkspace() {
                 <rect x="12.5" y="5" width="3.5" height="10" rx="1" className="fill-emerald-400/90" />
               </svg>
               <span className="tracking-wide">QDŁATY</span>
-              <span
-                className={`font-mono text-[10px] font-bold px-1 py-0.5 rounded leading-none ${
-                  activeWorkspace === 'os'
-                    ? 'bg-indigo-500 text-white'
-                    : 'bg-indigo-500/25 text-indigo-200 border border-indigo-400/30'
-                }`}
-              >
+              <span className="font-mono text-[10px] font-bold px-1 py-0.5 rounded leading-none bg-indigo-500/25 text-indigo-200 border border-indigo-400/30">
                 OS
               </span>
             </button>
@@ -3488,12 +3543,8 @@ function FinTableWorkspace() {
             <button
               type="button"
               onClick={() => {
-                if (activeWorkspace === 'os') {
-                  setOpenOsAppRequest('APP_UPLOAD');
-                } else {
-                  setActiveWorkspace('upload');
-                  setActiveTab('analyzer');
-                }
+                setActiveWorkspace('upload');
+                setActiveTab('analyzer');
                 globalUploadRef.current?.click();
               }}
               className="inline-flex items-center gap-2 px-3.5 sm:px-4 py-2 text-xs font-semibold text-white bg-blue-700 rounded-md hover:bg-blue-800 transition-colors whitespace-nowrap shrink-0"
@@ -3504,6 +3555,7 @@ function FinTableWorkspace() {
           )}
         </div>
       </header>
+      )}
 
       {/* Contextual Workspace Sub-Tabs Bar (hidden in unified QDŁATY OS desktop) */}
       {activeWorkspace !== 'os' && (
@@ -3865,7 +3917,29 @@ function FinTableWorkspace() {
             activeSettings={activeUserOsSettings}
             allUserSettings={userOsSettingsMap}
             onUpdateActiveWidgets={handleUpdateActiveWidgets}
+            onUpdateActivePages={handleUpdateActivePages}
             onResetActiveWidgets={handleResetActiveWidgets}
+            onUploadFileDirect={(file) => {
+              setOpenOsAppRequest('APP_UPLOAD');
+              handleUploadFile(file);
+            }}
+            onDeleteDocument={(docId) => {
+              setIncomingDocuments((prev) => prev.filter((r) => r.meta.documentId !== docId));
+              void deleteDocumentOriginalFile(docId);
+              void (async () => {
+                const token = await getFintableAuthToken();
+                if (!token) return;
+                await fetch('/api/fintable/os/sync-documents', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                  },
+                  body: JSON.stringify({ action: 'DELETE_DOCUMENT', documentId: docId }),
+                }).catch(() => {});
+                window.dispatchEvent(new Event('pesam-acceptances-updated'));
+              })();
+            }}
             onUpdateUserPermissions={handleUpdateOperatorPermissions}
             onUpdateUserVisibleTabs={handleUpdateUserVisibleTabs}
             onUpdateUserLocked={handleUpdateUserLocked}

@@ -1,6 +1,7 @@
 import type {
   OperatorPermissions,
   OperatorProfile,
+  OsDesktopPage,
   OsDesktopWidgetConfig,
   OsVisibleTabs,
   PesamOsUserSummary,
@@ -50,15 +51,19 @@ export async function fetchMyOsDesktop(
 
 export async function saveMyPersonalWidgets(
   token: string,
-  personalWidgets: OsDesktopWidgetConfig[] | null
+  personalWidgets: OsDesktopWidgetConfig[] | null,
+  personalPages?: OsDesktopPage[] | null
 ): Promise<StoredOsDesktop | null> {
   const res = await fetch('/api/fintable/os/desktop', {
     method: 'PUT',
     headers: authHeaders(token),
     body: JSON.stringify(
-      personalWidgets === null
+      personalWidgets === null && personalPages == null
         ? { resetPersonal: true }
-        : { personalWidgets }
+        : {
+            ...(personalWidgets !== null ? { personalWidgets } : {}),
+            ...(personalPages !== undefined ? { personalPages } : {}),
+          }
     ),
   });
   if (!res.ok) {
@@ -110,6 +115,7 @@ export async function saveStarterDesktopForUser(
   uid: string,
   payload: {
     widgets?: OsDesktopWidgetConfig[];
+    pages?: OsDesktopPage[];
     permissions?: OperatorPermissions;
     visibleTabs?: OsVisibleTabs;
     locked?: boolean;

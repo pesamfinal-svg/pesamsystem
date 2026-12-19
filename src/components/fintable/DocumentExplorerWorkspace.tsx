@@ -1,0 +1,1138 @@
+'use client';
+
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  Building2,
+  Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Code2,
+  Copy,
+  Download,
+  Eye,
+  FileSpreadsheet,
+  FileText,
+  FolderKanban,
+  HardHat,
+  Loader2,
+  MessageSquare,
+  PanelLeftClose,
+  PanelLeftOpen,
+  Search,
+  Send,
+  Trash2,
+  Users,
+} from 'lucide-react';
+import {
+  buildDeterministicDocumentSummary,
+  detectDocumentShortage,
+  extractDocumentSeries,
+  getContractorRoleKey,
+  getDocumentOriginStatus,
+  inferContractorBusinessRole,
+} from '@/lib/fintable/documentEnrichmentJs';
+import { getDocumentOriginalFile } from '@/lib/fintable/documentImageStore';
+import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
+import { fmtMoney } from '@/lib/fintable/mathEngine';
+import type {
+  ConstructionSite,
+  ContractorBusinessRole,
+  IncomingDocumentRecord,
+  OperatorPermissions,
+  OperatorProfile,
+} from '@/lib/fintable/types';
+
+export type ExplorerFolderFilter =
+  | 'ALL'
+  | 'AUTO_SIGNED_MANAGER'
+  | 'DRIVER_WAITING_MANAGER'
+  | 'DISPUTES'
+  | 'BIURO_REVIEW'
+  | 'OPEN_WZ';
+
+interface DocumentExplorerWorkspaceProps {
+  records: IncomingDocumentRecord[];
+  constructionSites: ConstructionSite[];
+  activeOperator: OperatorProfile;
+  permissions: OperatorPermissions;
+  initialFolder?: ExplorerFolderFilter;
+  initialDocumentId?: string | null;
+  getAuthToken?: () => Promise<string | null>;
+  onOpenOriginalModal: (record: IncomingDocumentRecord) => void;
+  onOpenDocumentInWorkspace: (documentId: string, lineNo?: number | null) => void;
+  onSignDocument: (documentId: string, signerName: string, note?: string) => void;
+  onSendToAccountingReview: (documentId: string, reason: string) => void;
+  onApproveCorrection: (documentId: string, note?: string) => void;
+  onDeleteDocument?: (documentId: string) => void;
+}
+
+const CONTRACTOR_ROLE_STORAGE_KEY = 'pesam_contractor_roles_v1';
+
+function loadContractorRoles(): Record<string, ContractorBusinessRole> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = localStorage.getItem(CONTRACTOR_ROLE_STORAGE_KEY);
+    return raw ? (JSON.parse(raw) as Record<string, ContractorBusinessRole>) : {};
+  } catch {
+    return {};
+  }
+}
+
+function getContractorRoleBadge(role: ContractorBusinessRole): { label: string; cls: string } {
+  switch (role) {
+    case 'PODWYKONAWCA_USLUG':
+      return { label: 'Podwykonawca', cls: 'bg-purple-50 text-purple-800 border-purple-200' };
+    case 'MIESZANY':
+      return { label: 'Mieszany', cls: 'bg-indigo-50 text-indigo-800 border-indigo-200' };
+    default:
+      return { label: 'Dostawca', cls: 'bg-slate-100 text-slate-700 border-slate-200' };
+  }
+}
+
+export function DocumentExplorerWorkspace({
+  records,
+  constructionSites,
+  activeOperator,
+  permissions,
+  initialFolder = 'ALL',
+  initialDocumentId = null,
+  getAuthToken,
+  onOpenOriginalModal,
+  onOpenDocumentInWorkspace,
+  onSignDocument,
+  onSendToAccountingReview,
+  onApproveCorrection,
+  onDeleteDocument,
+}: DocumentExplorerWorkspaceProps) {
+  const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [activeFolder, setActiveFolder] = useState<ExplorerFolderFilter>(initialFolder);
+  const [selectedSite, setSelectedSite] = useState<string>('ALL');
+  const [selectedContractorKey, setSelectedContractorKey] = useState<string>('ALL');
+  const [contractorTypeFilter, setContractorTypeFilter] = useState<'ALL' | 'DOSTAWCA' | 'PODWYKONAWCA'>('ALL');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [monthFilter, setMonthFilter] = useState('ALL');
+  const [docTypeFilter, setDocTypeFilter] = useState('ALL');
+
+  const [selectedDocId, setSelectedDocId] = useState<string | null>(initialDocumentId);
+  const [rightTab, setRightTab] = useState<'scan' | 'json'>('scan');
+  const [zoom, setZoom] = useState(1);
+  const [previewUrl, setPreviewUrl] = useState<string | null>(null);
+  const [previewMime, setPreviewMime] = useState('');
+  const [loadingPreview, setLoadingPreview] = useState(false);
+
+  const [correctionNote, setCorrectionNote] = useState('');
+  const [showCorrectionInput, setShowCorrectionInput] = useState(false);
+  const [copiedJson, setCopiedJson] = useState(false);
+  const [disputeDocNumbers, setDisputeDocNumbers] = useState<Set<string>>(new Set());
+
+  const [contractorRoleOverrides, setContractorRoleOverrides] = useState<
+    Record<string, ContractorBusinessRole>
+  >(loadContractorRoles);
+
+  useEffect(() => {
+    setActiveFolder(initialFolder);
+  }, [initialFolder]);
+
+  useEffect(() => {
+    if (initialDocumentId) setSelectedDocId(initialDocumentId);
+  }, [initialDocumentId]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(CONTRACTOR_ROLE_STORAGE_KEY, JSON.stringify(contractorRoleOverrides));
+    } catch {
+      // ignore
+    }
+  }, [contractorRoleOverrides]);
+
+  // Pobierz lekką informację o sporach/uwagach z Messengera (/api/acceptances)
+  useEffect(() => {
+    let cancelled = false;
+    const loadDisputes = async () => {
+      if (!getAuthToken) return;
+      try {
+        const token = await getAuthToken();
+        if (!token || cancelled) return;
+        const res = await fetch('/api/acceptances', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        if (!res.ok || cancelled) return;
+        const json = (await res.json()) as {
+          biuroView?: { disputes?: Array<{ docNumber?: string; dispute?: { status?: string } }> } | null;
+        };
+        const nums = new Set<string>();
+        for (const d of json.biuroView?.disputes ?? []) {
+          if (d.docNumber && d.dispute?.status === 'OPEN') {
+            nums.add(d.docNumber.trim().toUpperCase());
+          }
+        }
+        if (!cancelled) setDisputeDocNumbers(nums);
+      } catch {
+        // fallback bez sporów z endpointu
+      }
+    };
+    void loadDisputes();
+    return () => {
+      cancelled = true;
+    };
+  }, [getAuthToken, records.length]);
+
+  const enrichedRecords = useMemo(() => {
+    return records.map((rec) => {
+      const origin = getDocumentOriginStatus(rec);
+      const series =
+        (typeof rec.polaDodatkowe?.seriaDokumentu === 'string'
+          ? rec.polaDodatkowe.seriaDokumentu
+          : null) || extractDocumentSeries(rec.dokument.numer);
+      const shortage = detectDocumentShortage(rec);
+      const summary =
+        (typeof rec.polaDodatkowe?.opisSkrótowyJs === 'string'
+          ? rec.polaDodatkowe.opisSkrótowyJs
+          : null) || buildDeterministicDocumentSummary(rec);
+      const siteLabel = extractSiteLabel(rec);
+      const contractorKey = getContractorRoleKey(rec);
+      const hasOpenDispute = disputeDocNumbers.has(rec.dokument.numer.trim().toUpperCase());
+      const monthKey = String(rec.dokument.dataWystawienia || rec.meta.processedAtIso || '').slice(0, 7);
+      return {
+        rec,
+        origin,
+        series,
+        shortage,
+        summary,
+        siteLabel,
+        contractorKey,
+        hasOpenDispute,
+        monthKey,
+      };
+    });
+  }, [records, disputeDocNumbers]);
+
+  const contractorGroups = useMemo(() => {
+    const map = new Map<string, { key: string; name: string; recs: IncomingDocumentRecord[]; totalGross: number }>();
+    for (const item of enrichedRecords) {
+      const existing = map.get(item.contractorKey);
+      if (existing) {
+        existing.recs.push(item.rec);
+        existing.totalGross += item.rec.podsumowanie.razemBrutto ?? 0;
+      } else {
+        map.set(item.contractorKey, {
+          key: item.contractorKey,
+          name: item.rec.dostawca.nazwa || item.rec.dostawca.nip || 'Kontrahent',
+          recs: [item.rec],
+          totalGross: item.rec.podsumowanie.razemBrutto ?? 0,
+        });
+      }
+    }
+    return Array.from(map.values())
+      .map((g) => ({
+        ...g,
+        role: inferContractorBusinessRole(g.recs, contractorRoleOverrides),
+      }))
+      .sort((a, b) => b.totalGross - a.totalGross);
+  }, [enrichedRecords, contractorRoleOverrides]);
+
+  const contractorRoleByKey = useMemo(
+    () => new Map(contractorGroups.map((g) => [g.key, g.role])),
+    [contractorGroups]
+  );
+
+  const siteGroups = useMemo(() => {
+    const map = new Map<string, { name: string; count: number; totalGross: number }>();
+    for (const s of constructionSites) {
+      map.set(s.name, { name: s.name, count: 0, totalGross: 0 });
+    }
+    for (const item of enrichedRecords) {
+      const cur = map.get(item.siteLabel) ?? { name: item.siteLabel, count: 0, totalGross: 0 };
+      cur.count += 1;
+      cur.totalGross += item.rec.podsumowanie.razemBrutto ?? 0;
+      map.set(item.siteLabel, cur);
+    }
+    return Array.from(map.values())
+      .filter((s) => s.count > 0)
+      .sort((a, b) => b.totalGross - a.totalGross);
+  }, [enrichedRecords, constructionSites]);
+
+  const availableMonths = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of enrichedRecords) {
+      if (/^\d{4}-\d{2}$/.test(item.monthKey)) set.add(item.monthKey);
+    }
+    return Array.from(set).sort((a, b) => b.localeCompare(a));
+  }, [enrichedRecords]);
+
+  const folderCounts = useMemo(() => {
+    return {
+      ALL: enrichedRecords.length,
+      AUTO_SIGNED_MANAGER: enrichedRecords.filter((x) => x.origin.kind === 'AUTO_SIGNED_MANAGER').length,
+      DRIVER_WAITING_MANAGER: enrichedRecords.filter((x) => x.origin.kind === 'DRIVER_WAITING_MANAGER').length,
+      DISPUTES: enrichedRecords.filter((x) => x.hasOpenDispute).length,
+      BIURO_REVIEW: enrichedRecords.filter((x) => x.origin.needsBiuro).length,
+      OPEN_WZ: enrichedRecords.filter(
+        (x) => x.rec.dokument.typ === 'WZ' && x.rec.stanRozliczenia?.status !== 'ROZLICZONA'
+      ).length,
+    };
+  }, [enrichedRecords]);
+
+  const filteredList = useMemo(() => {
+    const q = searchQuery.trim().toLowerCase();
+    return enrichedRecords.filter((item) => {
+      if (activeFolder === 'AUTO_SIGNED_MANAGER' && item.origin.kind !== 'AUTO_SIGNED_MANAGER') return false;
+      if (activeFolder === 'DRIVER_WAITING_MANAGER' && item.origin.kind !== 'DRIVER_WAITING_MANAGER') return false;
+      if (activeFolder === 'DISPUTES' && !item.hasOpenDispute) return false;
+      if (activeFolder === 'BIURO_REVIEW' && !item.origin.needsBiuro) return false;
+      if (
+        activeFolder === 'OPEN_WZ' &&
+        !(item.rec.dokument.typ === 'WZ' && item.rec.stanRozliczenia?.status !== 'ROZLICZONA')
+      ) {
+        return false;
+      }
+
+      if (selectedSite !== 'ALL' && item.siteLabel !== selectedSite) return false;
+      if (selectedContractorKey !== 'ALL' && item.contractorKey !== selectedContractorKey) return false;
+      if (monthFilter !== 'ALL' && item.monthKey !== monthFilter) return false;
+      if (docTypeFilter !== 'ALL' && item.rec.dokument.typ !== docTypeFilter) return false;
+
+      if (contractorTypeFilter !== 'ALL') {
+        const role = contractorRoleByKey.get(item.contractorKey) ?? 'DOSTAWCA_MATERIALOW';
+        if (contractorTypeFilter === 'PODWYKONAWCA' && role === 'DOSTAWCA_MATERIALOW') return false;
+        if (contractorTypeFilter === 'DOSTAWCA' && role === 'PODWYKONAWCA_USLUG') return false;
+      }
+
+      if (q) {
+        const haystack = [
+          item.rec.dokument.numer,
+          item.rec.dostawca.nazwa,
+          item.rec.dostawca.nip,
+          item.siteLabel,
+          item.summary,
+          ...item.rec.tabelaPozycji.map((r) => JSON.stringify(r.zWydruku)),
+        ]
+          .join(' ')
+          .toLowerCase();
+        if (!haystack.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [
+    enrichedRecords,
+    activeFolder,
+    selectedSite,
+    selectedContractorKey,
+    monthFilter,
+    docTypeFilter,
+    contractorTypeFilter,
+    contractorRoleByKey,
+    searchQuery,
+  ]);
+
+  const activeEntry = useMemo(() => {
+    if (selectedDocId) {
+      const found = filteredList.find((x) => x.rec.meta.documentId === selectedDocId);
+      if (found) return found;
+      const anyFound = enrichedRecords.find((x) => x.rec.meta.documentId === selectedDocId);
+      if (anyFound) return anyFound;
+    }
+    return filteredList[0] ?? null;
+  }, [filteredList, enrichedRecords, selectedDocId]);
+
+  // Ładowanie oryginalnego skanu (IndexedDB -> Storage preview endpoint)
+  useEffect(() => {
+    const doc = activeEntry?.rec;
+    if (!doc) {
+      setPreviewUrl(null);
+      return;
+    }
+    let active = true;
+    let objectUrl: string | null = null;
+    setZoom(1);
+
+    (async () => {
+      setLoadingPreview(true);
+      try {
+        const local = await getDocumentOriginalFile(doc.meta.documentId);
+        if (local?.dataUrl && active) {
+          setPreviewUrl(local.dataUrl);
+          setPreviewMime(local.mimeType || 'image/jpeg');
+          setLoadingPreview(false);
+          return;
+        }
+        const storagePath =
+          typeof doc.polaDodatkowe?.storagePath === 'string'
+            ? doc.polaDodatkowe.storagePath
+            : null;
+        if (storagePath && storagePath.startsWith('biuro_originals/')) {
+          const token = getAuthToken ? await getAuthToken() : null;
+          const res = await fetch(
+            `/api/shared/document-preview?path=${encodeURIComponent(storagePath)}`,
+            token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+          );
+          if (res.ok && active) {
+            const blob = await res.blob();
+            objectUrl = URL.createObjectURL(blob);
+            setPreviewUrl(objectUrl);
+            setPreviewMime(blob.type || 'image/jpeg');
+            setLoadingPreview(false);
+            return;
+          }
+        }
+        if (active) {
+          setPreviewUrl(null);
+          setLoadingPreview(false);
+        }
+      } catch {
+        if (active) {
+          setPreviewUrl(null);
+          setLoadingPreview(false);
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+      if (objectUrl) URL.revokeObjectURL(objectUrl);
+    };
+  }, [activeEntry?.rec.meta.documentId, getAuthToken]);
+
+  const toggleContractorRole = (key: string, current: ContractorBusinessRole) => {
+    const next: ContractorBusinessRole =
+      current === 'DOSTAWCA_MATERIALOW'
+        ? 'PODWYKONAWCA_USLUG'
+        : current === 'PODWYKONAWCA_USLUG'
+          ? 'MIESZANY'
+          : 'DOSTAWCA_MATERIALOW';
+    setContractorRoleOverrides((prev) => ({ ...prev, [key]: next }));
+  };
+
+  const handleCopyJson = async () => {
+    if (!activeEntry) return;
+    try {
+      await navigator.clipboard.writeText(JSON.stringify(activeEntry.rec, null, 2));
+      setCopiedJson(true);
+      setTimeout(() => setCopiedJson(false), 1800);
+    } catch {
+      // ignore
+    }
+  };
+
+  const handleDownloadJson = () => {
+    if (!activeEntry) return;
+    const blob = new Blob([JSON.stringify(activeEntry.rec, null, 2)], { type: 'application/json' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `${activeEntry.rec.meta.documentId}.json`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const queueFolders: Array<{ id: ExplorerFolderFilter; label: string; count: number; dot: string }> = [
+    { id: 'ALL', label: 'Wszystkie dokumenty', count: folderCounts.ALL, dot: 'bg-slate-400' },
+    { id: 'BIURO_REVIEW', label: 'Do księgowej / Biura', count: folderCounts.BIURO_REVIEW, dot: 'bg-amber-500' },
+    { id: 'DRIVER_WAITING_MANAGER', label: 'Od kierowcy → Kierownik', count: folderCounts.DRIVER_WAITING_MANAGER, dot: 'bg-sky-500' },
+    { id: 'AUTO_SIGNED_MANAGER', label: 'Auto-podpis kierownika', count: folderCounts.AUTO_SIGNED_MANAGER, dot: 'bg-emerald-500' },
+    { id: 'DISPUTES', label: 'Uwagi i spory', count: folderCounts.DISPUTES, dot: 'bg-rose-500' },
+    { id: 'OPEN_WZ', label: 'Otwarte WZ bez FV', count: folderCounts.OPEN_WZ, dot: 'bg-indigo-500' },
+  ];
+
+  const activeDoc = activeEntry?.rec ?? null;
+  const activeRole = activeEntry
+    ? contractorRoleByKey.get(activeEntry.contractorKey) ?? 'DOSTAWCA_MATERIALOW'
+    : 'DOSTAWCA_MATERIALOW';
+
+  return (
+    <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden flex flex-col lg:flex-row min-h-[680px] lg:h-[calc(100vh-150px)]">
+      {/* ================================================================= */}
+      {/* KOLUMNA 1: LEWY ZWIJANY PANEL FOLDERÓW (Kolejki / Budowy / Firmy) */}
+      {/* ================================================================= */}
+      {sidebarOpen ? (
+        <aside className="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200 bg-slate-50/70 flex flex-col overflow-y-auto">
+          <div className="px-3 py-2.5 border-b border-slate-200 flex items-center justify-between">
+            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
+              <FolderKanban className="w-3.5 h-3.5 text-blue-600" />
+              Foldery obiegu
+            </span>
+            <button
+              type="button"
+              onClick={() => setSidebarOpen(false)}
+              className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 cursor-pointer"
+              title="Zwiń lewą kolumnę"
+            >
+              <PanelLeftClose className="w-3.5 h-3.5" />
+            </button>
+          </div>
+
+          <div className="p-2 space-y-4 text-xs">
+            {/* Kolejki obiegu */}
+            <div className="space-y-0.5">
+              {queueFolders.map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => {
+                    setActiveFolder(f.id);
+                    setSelectedSite('ALL');
+                    setSelectedContractorKey('ALL');
+                  }}
+                  className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 transition cursor-pointer ${
+                    activeFolder === f.id && selectedSite === 'ALL' && selectedContractorKey === 'ALL'
+                      ? 'bg-blue-600 text-white font-semibold'
+                      : 'text-slate-700 hover:bg-slate-200/60'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0 truncate">
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        activeFolder === f.id && selectedSite === 'ALL' && selectedContractorKey === 'ALL'
+                          ? 'bg-white'
+                          : f.dot
+                      }`}
+                    />
+                    <span className="truncate">{f.label}</span>
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums opacity-85 shrink-0">
+                    {f.count}
+                  </span>
+                </button>
+              ))}
+            </div>
+
+            {/* Budowy */}
+            <div className="space-y-1">
+              <div className="px-2 text-[10px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1">
+                <HardHat className="w-3 h-3" />
+                Budowy ({siteGroups.length})
+              </div>
+              <div className="space-y-0.5 max-h-44 overflow-y-auto">
+                {siteGroups.map((s) => (
+                  <button
+                    key={s.name}
+                    type="button"
+                    onClick={() => {
+                      setSelectedSite(selectedSite === s.name ? 'ALL' : s.name);
+                      setActiveFolder('ALL');
+                    }}
+                    className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition cursor-pointer ${
+                      selectedSite === s.name
+                        ? 'bg-slate-900 text-white font-semibold'
+                        : 'text-slate-700 hover:bg-slate-200/60'
+                    }`}
+                  >
+                    <span className="truncate">{s.name}</span>
+                    <span className="font-mono text-[10px] tabular-nums opacity-80 shrink-0">
+                      {s.count}
+                    </span>
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Kontrahenci: Dostawcy / Podwykonawcy */}
+            <div className="space-y-1.5">
+              <div className="px-2 flex items-center justify-between">
+                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1">
+                  <Building2 className="w-3 h-3" />
+                  Kontrahenci
+                </span>
+              </div>
+              <div className="grid grid-cols-3 gap-0.5 bg-slate-200/70 p-0.5 rounded-lg text-[10px] font-semibold">
+                {(['ALL', 'DOSTAWCA', 'PODWYKONAWCA'] as const).map((t) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setContractorTypeFilter(t)}
+                    className={`py-1 rounded-md cursor-pointer ${
+                      contractorTypeFilter === t ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    {t === 'ALL' ? 'Wszyscy' : t === 'DOSTAWCA' ? 'Dost.' : 'Podw.'}
+                  </button>
+                ))}
+              </div>
+              <div className="space-y-0.5 max-h-52 overflow-y-auto">
+                {contractorGroups
+                  .filter((g) => {
+                    if (contractorTypeFilter === 'PODWYKONAWCA') return g.role !== 'DOSTAWCA_MATERIALOW';
+                    if (contractorTypeFilter === 'DOSTAWCA') return g.role !== 'PODWYKONAWCA_USLUG';
+                    return true;
+                  })
+                  .slice(0, 20)
+                  .map((g) => (
+                    <button
+                      key={g.key}
+                      type="button"
+                      onClick={() => {
+                        setSelectedContractorKey(selectedContractorKey === g.key ? 'ALL' : g.key);
+                        setActiveFolder('ALL');
+                      }}
+                      className={`w-full px-2.5 py-1.5 rounded-lg text-left transition cursor-pointer ${
+                        selectedContractorKey === g.key
+                          ? 'bg-slate-900 text-white font-semibold'
+                          : 'text-slate-700 hover:bg-slate-200/60'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-1.5">
+                        <span className="truncate">{g.name}</span>
+                        <span className="font-mono text-[10px] opacity-75 shrink-0">
+                          {g.recs.length}
+                        </span>
+                      </div>
+                      <div className="text-[10px] opacity-70 truncate">
+                        {getContractorRoleBadge(g.role).label} · {fmtMoney(g.totalGross)} zł
+                      </div>
+                    </button>
+                  ))}
+              </div>
+            </div>
+          </div>
+        </aside>
+      ) : (
+        <div className="shrink-0 border-r border-slate-200 bg-slate-50 p-1.5 flex lg:flex-col items-center">
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(true)}
+            className="p-2 rounded-lg text-slate-600 hover:bg-white hover:text-slate-900 cursor-pointer"
+            title="Rozwiń kolumnę folderów"
+          >
+            <PanelLeftOpen className="w-4 h-4" />
+          </button>
+        </div>
+      )}
+
+      {/* ================================================================= */}
+      {/* KOLUMNA 2: ŚRODKOWA LISTA DOKUMENTÓW + FILTRY                     */}
+      {/* ================================================================= */}
+      <section className="w-full lg:w-[360px] xl:w-[400px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col min-h-0 bg-white">
+        <div className="p-3 border-b border-slate-200 space-y-2 shrink-0">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={searchQuery}
+              onChange={(e) => setSearchQuery(e.target.value)}
+              placeholder="Szukaj nr, firmy, kodu towaru, materiału..."
+              className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+            />
+          </div>
+          <div className="flex items-center gap-1.5">
+            <select
+              aria-label="Filtr miesiąca"
+              value={monthFilter}
+              onChange={(e) => setMonthFilter(e.target.value)}
+              className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
+            >
+              <option value="ALL">Wszystkie miesiące</option>
+              {availableMonths.map((m) => (
+                <option key={m} value={m}>
+                  {m}
+                </option>
+              ))}
+            </select>
+            <select
+              aria-label="Filtr typu dokumentu"
+              value={docTypeFilter}
+              onChange={(e) => setDocTypeFilter(e.target.value)}
+              className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
+            >
+              <option value="ALL">Wszystkie typy</option>
+              <option value="WZ">WZ</option>
+              <option value="FAKTURA_VAT">Faktura VAT</option>
+              <option value="FAKTURA_ZALICZKOWA">Zaliczkowa</option>
+              <option value="PARAGON">Paragon</option>
+              <option value="KOREKTA">Korekta</option>
+            </select>
+          </div>
+          <div className="text-[11px] text-slate-500 flex items-center justify-between">
+            <span>
+              Wyników: <strong className="text-slate-900">{filteredList.length}</strong>
+            </span>
+            {(selectedSite !== 'ALL' || selectedContractorKey !== 'ALL') && (
+              <button
+                type="button"
+                onClick={() => {
+                  setSelectedSite('ALL');
+                  setSelectedContractorKey('ALL');
+                }}
+                className="text-blue-700 font-semibold hover:underline cursor-pointer"
+              >
+                Wyczyść filtr
+              </button>
+            )}
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+          {filteredList.length === 0 ? (
+            <div className="p-8 text-center text-xs text-slate-500">
+              Brak dokumentów spełniających wybrane filtry.
+            </div>
+          ) : (
+            filteredList.map((item) => {
+              const isSelected = activeDoc?.meta.documentId === item.rec.meta.documentId;
+              return (
+                <button
+                  key={item.rec.meta.documentId}
+                  type="button"
+                  onClick={() => setSelectedDocId(item.rec.meta.documentId)}
+                  className={`w-full p-3 text-left transition cursor-pointer space-y-1.5 ${
+                    isSelected ? 'bg-blue-50/80 border-l-4 border-l-blue-600' : 'hover:bg-slate-50'
+                  }`}
+                >
+                  <div className="flex items-start justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="flex items-center gap-1.5 flex-wrap">
+                        <span className="text-xs font-bold text-slate-900 truncate">
+                          {item.rec.dokument.numer}
+                        </span>
+                        {item.series && (
+                          <span className="px-1.5 py-0.2 rounded bg-slate-100 border border-slate-200 font-mono text-[10px] font-semibold text-slate-600">
+                            {item.series}
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[11px] font-medium text-slate-700 truncate">
+                        {item.rec.dostawca.nazwa}
+                      </div>
+                    </div>
+                    <div className="text-right shrink-0">
+                      <div className="text-xs font-mono font-bold tabular-nums text-slate-900">
+                        {fmtMoney(item.rec.podsumowanie.razemBrutto ?? 0)} zł
+                      </div>
+                      <div className="text-[10px] text-slate-500 font-mono">
+                        {item.rec.dokument.dataWystawienia || item.monthKey}
+                      </div>
+                    </div>
+                  </div>
+
+                  {/* Deterministyczny 1-zdaniowy skrót JS (0 zł AI) */}
+                  <div className="text-[11px] text-slate-500 line-clamp-1">{item.summary}</div>
+
+                  <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                    <span
+                      className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${item.origin.badgeClass}`}
+                    >
+                      {item.origin.shortLabel}
+                    </span>
+                    <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[10px] font-medium truncate max-w-[140px]">
+                      {item.siteLabel}
+                    </span>
+                    {item.shortage.hasShortage && (
+                      <span className="px-1.5 py-0.5 rounded border border-rose-200 bg-rose-50 text-rose-800 text-[10px] font-bold">
+                        Brak: {item.shortage.shortageQty || item.shortage.shortageValue}
+                      </span>
+                    )}
+                    {item.hasOpenDispute && (
+                      <span className="px-1.5 py-0.5 rounded border border-rose-300 bg-rose-600 text-white text-[10px] font-bold">
+                        Spór
+                      </span>
+                    )}
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </section>
+
+      {/* ================================================================= */}
+      {/* KOLUMNA 3: PRAWA POŁOWA — SKAN + MESSENGER / DRZEWKO JSON          */}
+      {/* ================================================================= */}
+      <section className="flex-1 min-w-0 flex flex-col bg-slate-50/40 min-h-0">
+        {!activeDoc || !activeEntry ? (
+          <div className="flex-1 flex flex-col items-center justify-center p-10 text-center text-xs text-slate-500 gap-2">
+            <FileText className="w-9 h-9 text-slate-300" />
+            <div>Wybierz dokument z listy, aby zobaczyć oryginał, obieg podpisów i drzewko JSON.</div>
+          </div>
+        ) : (
+          <>
+            {/* Nagłówek wybranego dokumentu */}
+            <div className="shrink-0 px-4 py-2.5 bg-white border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <h3 className="text-sm font-extrabold text-slate-900 truncate">
+                    {activeDoc.dokument.numer}
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={() => toggleContractorRole(activeEntry.contractorKey, activeRole)}
+                    title="Kliknij, aby przełączyć typ kontrahenta: Dostawca / Podwykonawca / Mieszany"
+                    className={`px-2 py-0.5 rounded-full border text-[10px] font-bold cursor-pointer ${
+                      getContractorRoleBadge(activeRole).cls
+                    }`}
+                  >
+                    {getContractorRoleBadge(activeRole).label} ↻
+                  </button>
+                </div>
+                <div className="text-[11px] text-slate-500 truncate">
+                  {activeDoc.dostawca.nazwa} · NIP {activeDoc.dostawca.nip} · Budowa: {activeEntry.siteLabel}
+                </div>
+              </div>
+
+              <div className="flex items-center gap-1.5 shrink-0">
+                <div className="flex items-center gap-0.5 p-0.5 bg-slate-100 rounded-lg text-[11px] font-semibold">
+                  <button
+                    type="button"
+                    onClick={() => setRightTab('scan')}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md cursor-pointer ${
+                      rightTab === 'scan' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    <Eye className="w-3.5 h-3.5" />
+                    Skan i Obieg
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRightTab('json')}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-md cursor-pointer ${
+                      rightTab === 'json' ? 'bg-white text-slate-900 shadow-xs' : 'text-slate-600'
+                    }`}
+                  >
+                    <Code2 className="w-3.5 h-3.5" />
+                    Drzewko JSON
+                  </button>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => onOpenDocumentInWorkspace(activeDoc.meta.documentId)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-semibold cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  Fiszki
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onOpenOriginalModal(activeDoc)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-semibold cursor-pointer"
+                  title="Otwórz w pełnym oknie z Lupą AI"
+                >
+                  Lupa AI
+                </button>
+              </div>
+            </div>
+
+            {rightTab === 'scan' ? (
+              <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
+                {/* Podgląd oryginału z zoomem */}
+                <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                  <div className="px-3 py-1.5 border-b border-slate-100 bg-slate-50 flex items-center justify-between text-[11px]">
+                    <span className="font-semibold text-slate-600">Oryginał dokumentu</span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.2).toFixed(1))))}
+                        className="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 cursor-pointer"
+                      >
+                        −
+                      </button>
+                      <span className="font-mono w-10 text-center">{Math.round(zoom * 100)}%</span>
+                      <button
+                        type="button"
+                        onClick={() => setZoom((z) => Math.min(2.6, Number((z + 0.2).toFixed(1))))}
+                        className="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 cursor-pointer"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                  <div
+                    className="h-[340px] overflow-auto bg-slate-100 flex items-center justify-center p-2"
+                    onWheel={(e) => {
+                      if (e.ctrlKey || e.metaKey) {
+                        e.preventDefault();
+                        setZoom((z) =>
+                          Math.max(0.6, Math.min(2.6, Number((z + (e.deltaY < 0 ? 0.15 : -0.15)).toFixed(2))))
+                        );
+                      }
+                    }}
+                  >
+                    {loadingPreview ? (
+                      <div className="flex items-center gap-2 text-xs text-slate-500">
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        Ładowanie oryginału...
+                      </div>
+                    ) : previewUrl ? (
+                      previewMime.includes('pdf') ? (
+                        <iframe
+                          src={previewUrl}
+                          title={activeDoc.dokument.numer}
+                          className="w-full h-full border-0 rounded bg-white"
+                        />
+                      ) : (
+                        <img
+                          src={previewUrl}
+                          alt={activeDoc.dokument.numer}
+                          style={{ transform: `scale(${zoom})`, transformOrigin: 'top center' }}
+                          className="max-w-full rounded shadow-sm bg-white transition-transform"
+                        />
+                      )
+                    ) : (
+                      <div className="text-center text-xs text-slate-500 space-y-1.5">
+                        <FileText className="w-8 h-8 text-slate-300 mx-auto" />
+                        <div>Brak lokalnego pliku obrazu — zobacz pozycje w zakładce „Drzewko JSON”.</div>
+                      </div>
+                    )}
+                  </div>
+                </div>
+
+                {/* Wątek Obiegu i Messengera (Kierowca -> Kierownik -> Księgowa) */}
+                <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-3 text-xs">
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="font-bold text-slate-900 flex items-center gap-1.5">
+                      <MessageSquare className="w-4 h-4 text-blue-600" />
+                      Status obiegu i potwierdzenia
+                    </div>
+                    <span
+                      className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${activeEntry.origin.badgeClass}`}
+                    >
+                      {activeEntry.origin.label}
+                    </span>
+                  </div>
+
+                  {/* Oś czasu zdarzeń */}
+                  <div className="space-y-2 text-[11px]">
+                    {activeDoc.obiegPodpisow?.wprowadzil && (
+                      <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                        <div className="font-semibold text-slate-900 flex items-center gap-1.5">
+                          <Users className="w-3.5 h-3.5 text-slate-500" />
+                          Wprowadził: {activeDoc.obiegPodpisow.wprowadzil.osoba} (
+                          {activeDoc.obiegPodpisow.wprowadzil.rola})
+                        </div>
+                        <div className="text-slate-500 mt-0.5">
+                          {activeDoc.obiegPodpisow.powodStatusu} ·{' '}
+                          {activeDoc.obiegPodpisow.wprowadzil.czasIso.slice(0, 16).replace('T', ' ')}
+                        </div>
+                      </div>
+                    )}
+
+                    {typeof activeDoc.polaDodatkowe?.driverNoteComment === 'string' &&
+                      activeDoc.polaDodatkowe.driverNoteComment.trim() && (
+                        <div className="p-2.5 rounded-lg bg-sky-50 border border-sky-200 text-sky-950">
+                          <div className="font-semibold">Notatka kierowcy z terenu:</div>
+                          <div className="mt-0.5">{activeDoc.polaDodatkowe.driverNoteComment}</div>
+                        </div>
+                      )}
+
+                    {activeDoc.obiegKorekty?.status === 'DO_WERYFIKACJI_KSIEGOWEJ' && (
+                      <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                        <div>
+                          <div className="font-semibold">Wysłane do księgowej</div>
+                          <div>{activeDoc.obiegKorekty.requestReason || 'Do weryfikacji'}</div>
+                        </div>
+                      </div>
+                    )}
+
+                    {activeEntry.shortage.hasShortage && (
+                      <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-950 flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                        <div>
+                          <div className="font-semibold">Wykryto kolumnę „Brak” (częściowe wydanie)</div>
+                          <div>
+                            Brakująca ilość: {activeEntry.shortage.shortageQty}
+                            {activeEntry.shortage.shortageValue > 0
+                              ? ` · wartość: ${fmtMoney(activeEntry.shortage.shortageValue)} zł`
+                              : ''}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
+                    {activeEntry.origin.isSigned && (
+                      <div className="p-2.5 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-950 flex items-center gap-2">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <div>
+                          <strong>Podpisany cyfrowo</strong>
+                          {activeDoc.obiegPodpisow?.podpisal
+                            ? ` przez ${activeDoc.obiegPodpisow.podpisal}`
+                            : ''}
+                          {activeDoc.obiegPodpisow?.podpisanoIso
+                            ? ` · ${activeDoc.obiegPodpisow.podpisanoIso.slice(0, 16).replace('T', ' ')}`
+                            : ''}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* Przyciski szybkiej decyzji */}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-100">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {!activeEntry.origin.isSigned && permissions.canSignDocuments && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSignDocument(activeDoc.meta.documentId, activeOperator.name)
+                          }
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white font-semibold cursor-pointer"
+                        >
+                          <Check className="w-3.5 h-3.5" />
+                          Podpisz odbiór
+                        </button>
+                      )}
+
+                      {activeDoc.obiegKorekty?.status === 'DO_WERYFIKACJI_KSIEGOWEJ' &&
+                        permissions.canApproveCorrections && (
+                          <button
+                            type="button"
+                            onClick={() => onApproveCorrection(activeDoc.meta.documentId)}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-semibold cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            Zatwierdź korektę
+                          </button>
+                        )}
+
+                      {permissions.canSendToAccountingReview && (
+                        <button
+                          type="button"
+                          onClick={() => setShowCorrectionInput((v) => !v)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 font-semibold cursor-pointer"
+                        >
+                          <Send className="w-3.5 h-3.5" />
+                          Przekaż do księgowej
+                        </button>
+                      )}
+                    </div>
+
+                    {permissions.canDeleteDocuments && onDeleteDocument && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (window.confirm(`Usunąć dokument ${activeDoc.dokument.numer}?`)) {
+                            onDeleteDocument(activeDoc.meta.documentId);
+                          }
+                        }}
+                        className="p-1.5 rounded-lg border border-red-200 text-red-600 hover:bg-red-50 cursor-pointer"
+                        title="Usuń dokument"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+
+                  {showCorrectionInput && (
+                    <form
+                      onSubmit={(e) => {
+                        e.preventDefault();
+                        onSendToAccountingReview(
+                          activeDoc.meta.documentId,
+                          correctionNote.trim() || 'Wysłano do weryfikacji księgowej'
+                        );
+                        setCorrectionNote('');
+                        setShowCorrectionInput(false);
+                      }}
+                      className="flex items-center gap-2 pt-1"
+                    >
+                      <input
+                        type="text"
+                        value={correctionNote}
+                        onChange={(e) => setCorrectionNote(e.target.value)}
+                        placeholder="Np. błąd w cenie / nowy schemat / brak rabatu..."
+                        className="flex-1 rounded-lg border border-amber-300 bg-amber-50/40 px-3 py-1.5 text-xs focus:outline-none"
+                      />
+                      <button
+                        type="submit"
+                        className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-xs font-semibold cursor-pointer"
+                      >
+                        Wyślij
+                      </button>
+                    </form>
+                  )}
+                </div>
+              </div>
+            ) : (
+              /* ZAKŁADKA: DRZEWKO JSON (dla zaawansowanych — podgląd nowych pól z dokumentów) */
+              <div className="flex-1 min-h-0 flex flex-col bg-slate-950 text-slate-100">
+                <div className="shrink-0 px-4 py-2 border-b border-slate-800 flex items-center justify-between text-xs">
+                  <span className="font-mono text-slate-400">
+                    {activeDoc.meta.documentId}.json · {activeDoc.tabelaPozycji.length} poz.
+                  </span>
+                  <div className="flex items-center gap-1.5">
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyJson()}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                    >
+                      <Copy className="w-3.5 h-3.5" />
+                      {copiedJson ? 'Skopiowano!' : 'Kopiuj JSON'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={handleDownloadJson}
+                      className="inline-flex items-center gap-1 px-2.5 py-1 rounded bg-blue-700 hover:bg-blue-600 text-white cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      Pobierz
+                    </button>
+                  </div>
+                </div>
+                <div className="flex-1 overflow-auto p-4 font-mono text-[11px] leading-relaxed">
+                  <JsonTreeBranch label="meta" value={activeDoc.meta} defaultOpen={false} />
+                  <JsonTreeBranch label="dostawca" value={activeDoc.dostawca} defaultOpen />
+                  <JsonTreeBranch label="dokument" value={activeDoc.dokument} defaultOpen />
+                  <JsonTreeBranch label="podsumowanie" value={activeDoc.podsumowanie} defaultOpen />
+                  <JsonTreeBranch
+                    label={`tabelaPozycji (${activeDoc.tabelaPozycji.length})`}
+                    value={activeDoc.tabelaPozycji}
+                    defaultOpen
+                  />
+                  <JsonTreeBranch
+                    label="obiegPodpisow"
+                    value={activeDoc.obiegPodpisow ?? null}
+                    defaultOpen
+                  />
+                  <JsonTreeBranch
+                    label="stanRozliczenia"
+                    value={activeDoc.stanRozliczenia ?? null}
+                    defaultOpen={false}
+                  />
+                  <JsonTreeBranch
+                    label="audytMatematyczny"
+                    value={activeDoc.audytMatematyczny}
+                    defaultOpen={false}
+                  />
+                  <JsonTreeBranch
+                    label="polaDodatkowe"
+                    value={activeDoc.polaDodatkowe}
+                    defaultOpen
+                  />
+                </div>
+              </div>
+            )}
+          </>
+        )}
+      </section>
+    </div>
+  );
+}
+
+function JsonTreeBranch({
+  label,
+  value,
+  defaultOpen = false,
+}: {
+  label: string;
+  value: unknown;
+  defaultOpen?: boolean;
+}) {
+  const [open, setOpen] = useState(defaultOpen);
+  return (
+    <div className="border-b border-slate-800/80 py-1.5">
+      <button
+        type="button"
+        onClick={() => setOpen((v) => !v)}
+        className="w-full flex items-center gap-1.5 text-left text-indigo-300 hover:text-indigo-200 font-semibold cursor-pointer"
+      >
+        {open ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
+        <span>{label}</span>
+      </button>
+      {open && (
+        <pre className="mt-1 pl-5 text-slate-200 whitespace-pre-wrap break-words">
+          {JSON.stringify(value, null, 2)}
+        </pre>
+      )}
+    </div>
+  );
+}

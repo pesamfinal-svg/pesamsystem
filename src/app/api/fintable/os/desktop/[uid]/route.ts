@@ -4,6 +4,7 @@ import { adminDb } from '@/lib/firebase/admin';
 import { resolveServerOsActor } from '@/lib/fintable/server/osAuthServer';
 import type {
   OperatorPermissions,
+  OsDesktopPage,
   OsDesktopWidgetConfig,
   OsVisibleTabs,
   SignaturePolicyConfig,
@@ -82,6 +83,7 @@ export async function PUT(
   try {
     const body = (await req.json()) as {
       widgets?: OsDesktopWidgetConfig[];
+      pages?: OsDesktopPage[];
       permissions?: OperatorPermissions;
       visibleTabs?: OsVisibleTabs;
       locked?: boolean;
@@ -110,6 +112,7 @@ export async function PUT(
 
     if (
       !Array.isArray(body.widgets) &&
+      !Array.isArray(body.pages) &&
       !body.permissions &&
       !body.visibleTabs &&
       typeof body.locked !== 'boolean'
@@ -125,6 +128,11 @@ export async function PUT(
       widgets: Array.isArray(body.widgets)
         ? body.widgets
         : existing?.widgets ?? [],
+      ...(Array.isArray(body.pages)
+        ? { pages: body.pages }
+        : Array.isArray(existing?.pages)
+          ? { pages: existing.pages }
+          : {}),
       permissions: body.permissions ?? existing?.permissions ?? ({} as OperatorPermissions),
       visibleTabs: body.visibleTabs ?? existing?.visibleTabs ?? { settlements: false },
       locked:
@@ -141,12 +149,18 @@ export async function PUT(
               : {}),
           }
         : {}),
+      ...(existing?.personalPages && !body.resetPersonalWidgets
+        ? {
+            personalPages: existing.personalPages,
+          }
+        : {}),
     };
 
     await docRef.set(nextDoc);
-    if (body.resetPersonalWidgets && existing?.personalWidgets) {
+    if (body.resetPersonalWidgets && (existing?.personalWidgets || existing?.personalPages)) {
       await docRef.update({
         personalWidgets: FieldValue.delete(),
+        personalPages: FieldValue.delete(),
         personalUpdatedAtIso: FieldValue.delete(),
       });
     }

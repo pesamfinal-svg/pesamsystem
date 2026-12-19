@@ -1,0 +1,194 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  buildDeterministicDocumentSummary,
+  detectDocumentShortage,
+  detectMatchingMode,
+  extractDocumentSeries,
+  getDocumentOriginStatus,
+  inferContractorBusinessRole,
+} from './documentEnrichmentJs';
+import {
+  getDefaultOsPagesForRole,
+  getDefaultPermissionsForRole,
+  isWidgetAllowedForOperator,
+  resolveOsDesktopPages,
+  resolveUserOsSettings,
+} from './osDesktopEngine';
+import type { IncomingDocumentRecord, OperatorProfile } from './types';
+
+function makeWzRecord(overrides?: Partial<IncomingDocumentRecord>): IncomingDocumentRecord {
+  return {
+    meta: {
+      documentId: 'doc_wz_1621',
+      processedAtIso: '2026-12-10T10:00:00.000Z',
+      templateId: 'tpl_ogrodnik_wz',
+      templateName: 'Ogrodnik WZ',
+      templateVersion: 1,
+      templateLifecycleStatus: 'ACTIVE',
+      routingPath: 'FAST_PATH',
+      modelStrategy: 'economical',
+      matcherDiagnostics: {
+        nipMatched: true,
+        matchedNip: '8722386467',
+        supplierSource: 'NIP_EXACT',
+        docTypeStatus: 'MATCHED',
+        headerFingerprintMatched: true,
+      },
+    },
+    dostawca: { nazwa: 'Ogrodnik Ruciak Sp.J.', nip: '8722386467' },
+    nabywca: { nazwa: 'PESAM', nip: '8720004013' },
+    dokument: {
+      typ: 'WZ',
+      numer: 'WZP/1621/2026/D',
+      dataWystawienia: '2026-12-10',
+      waluta: 'PLN',
+    },
+    tabelaPozycji: [
+      {
+        lp: 1,
+        zWydruku: {
+          Kod: '60685',
+          'Nazwa towaru': 'PACA PCV 270MM Z GĄBKĄ',
+          Ilość: 2,
+          'Wartość netto': 45,
+          Brak: 9,
+        },
+        wirtualneWyliczone: {},
+      },
+      {
+        lp: 2,
+        zWydruku: {
+          Kod: '76505',
+          'Nazwa towaru': 'KOŁEK ROZPOROWY 8X120',
+          Ilość: 1,
+          'Wartość netto': 22.5,
+          Brak: 0,
+        },
+        wirtualneWyliczone: {},
+      },
+    ],
+    podsumowanie: { razemNetto: 67.5, razemVat: 15.53, razemBrutto: 83.03, koszykiVat: [] },
+    audytMatematyczny: {
+      status: 'SPÓJNY_MATEMATYCZNIE',
+      zdaneTesty: 3,
+      wszystkieTesty: 3,
+      uzyteSkille: [],
+      podsumowanie: 'OK',
+    },
+    polaDodatkowe: { przypisanaBudowa: 'MAGAZYN' },
+    ...overrides,
+  };
+}
+
+test('extractDocumentSeries, detectDocumentShortage, detectMatchingMode and deterministic summary', () => {
+  const wz = makeWzRecord();
+  assert.equal(extractDocumentSeries(wz.dokument.numer), 'WZP');
+  assert.equal(extractDocumentSeries('FA/3063/2026/D'), 'FA');
+  assert.equal(extractDocumentSeries('12345'), null);
+
+  const shortage = detectDocumentShortage(wz);
+  assert.equal(shortage.hasShortage, true);
+  assert.equal(shortage.shortageQty, 9);
+
+  assert.equal(detectMatchingMode(wz), 'EXACT_VALUE_AND_CODE');
+
+  const unpricedWz = makeWzRecord({
+    tabelaPozycji: [
+      { lp: 1, zWydruku: { 'Nazwa towaru': 'CEGŁA', Ilość: 10 }, wirtualneWyliczone: {} },
+    ],
+    podsumowanie: { razemNetto: null, razemVat: null, razemBrutto: null, koszykiVat: [] },
+  });
+  assert.equal(detectMatchingMode(unpricedWz), 'QUANTITY_ONLY');
+
+  const summary = buildDeterministicDocumentSummary(wz);
+  assert.ok(summary.includes('2 poz.'));
+  assert.ok(summary.includes('PACA PCV'));
+});
+
+test('inferContractorBusinessRole detects subcontractor vs supplier and respects manual override', () => {
+  const serviceDoc = makeWzRecord({
+    dostawca: { nazwa: 'EKIPA TYNKARSKA XYZ', nip: '1112223344' },
+    tabelaPozycji: [
+      {
+        lp: 1,
+        zWydruku: { 'Nazwa towaru': 'Usługa budowlana - tynkowanie ścian', Ilość: 100 },
+        wirtualneWyliczone: {},
+        klasyfikacja: {
+          categoryId: '99.01',
+          departmentId: '99',
+          itemType: 'USLUGA',
+          confidence: 0.99,
+          source: 'MANUAL',
+        },
+      },
+    ],
+  });
+  assert.equal(inferContractorBusinessRole([serviceDoc]), 'PODWYKONAWCA_USLUG');
+  assert.equal(
+    inferContractorBusinessRole([serviceDoc], { 'nip:1112223344': 'DOSTAWCA_MATERIALOW' }),
+    'DOSTAWCA_MATERIALOW'
+  );
+  assert.equal(inferContractorBusinessRole([makeWzRecord()]), 'DOSTAWCA_MATERIALOW');
+});
+
+test('getDocumentOriginStatus distinguishes auto-signed manager, driver waiting, and biuro review', () => {
+  const autoSigned = makeWzRecord({
+    obiegPodpisow: {
+      status: 'PODPISANY_AUTOMATYCZNIE',
+      wprowadzil: { osoba: 'Jan', rola: 'KIEROWNIK', czasIso: '2026-12-10T10:00:00Z' },
+      powodStatusu: 'Auto',
+    },
+  });
+  assert.equal(getDocumentOriginStatus(autoSigned).kind, 'AUTO_SIGNED_MANAGER');
+
+  const fromDriver = makeWzRecord({
+    polaDodatkowe: { zrodloTerenowe: 'DRIVER_APP' },
+  });
+  assert.equal(getDocumentOriginStatus(fromDriver).kind, 'DRIVER_WAITING_MANAGER');
+
+  const needsSchema = makeWzRecord({
+    polaDodatkowe: { zrodloTerenowe: 'DRIVER_APP', needsSchemaBuilding: true },
+  });
+  assert.equal(getDocumentOriginStatus(needsSchema).kind, 'BIURO_NEEDS_REVIEW');
+  assert.equal(getDocumentOriginStatus(needsSchema).needsBiuro, true);
+});
+
+test('Multi-screen OS pages and permission-based catalog filtering', () => {
+  const bossPages = getDefaultOsPagesForRole('SZEF');
+  assert.equal(bossPages.length, 2);
+  assert.equal(bossPages[0].name, 'Codzienna praca');
+  assert.equal(bossPages[1].name, 'Koszty i wykresy');
+  assert.equal(
+    bossPages.some((p) => p.widgets.some((w) => w.kind === 'APP_ANDROID_APK')),
+    false
+  );
+
+  // Migration preserves legacy CUSTOM_FUNCTION widgets
+  const op: OperatorProfile = { id: 'u1', name: 'Jan', role: 'KIEROWNIK' };
+  const legacySettings = {
+    ...resolveUserOsSettings(op, {}),
+    widgets: [
+      {
+        id: 'w_custom_1',
+        kind: 'CUSTOM_FUNCTION' as const,
+        title: 'Moja funkcja',
+        colSpan: 1 as const,
+        sortBy: 'date' as const,
+        sortDir: 'desc' as const,
+        customFunctionId: 'fn_1',
+      },
+    ],
+  };
+  const migrated = resolveOsDesktopPages(legacySettings, 'KIEROWNIK');
+  assert.equal(migrated[1].widgets.some((w) => w.customFunctionId === 'fn_1'), true);
+
+  // Regular worker cannot see templates, math skills, settlements, or APK
+  const workerPerms = getDefaultPermissionsForRole('PRACOWNIK');
+  assert.equal(isWidgetAllowedForOperator('APP_TEMPLATES', workerPerms, false), false);
+  assert.equal(isWidgetAllowedForOperator('APP_MATH_SKILLS', workerPerms, false), false);
+  assert.equal(isWidgetAllowedForOperator('APP_SETTLEMENTS', workerPerms, false, { settlements: false }), false);
+  assert.equal(isWidgetAllowedForOperator('APP_ANDROID_APK', workerPerms, false), false);
+  assert.equal(isWidgetAllowedForOperator('APP_DOCUMENT_EXPLORER', workerPerms, false), true);
+  assert.equal(isWidgetAllowedForOperator('APP_MONTHLY_REPORT', workerPerms, true), true);
+});

@@ -10,6 +10,7 @@ import {
   buildTemplateGuidancePrompt,
   getStageThinkingLevel,
   inferExactVatRateFromRow,
+  resolveEffectiveDriftFromVerifiedHeaders,
   sanitizeCustomFieldKey,
   selectStage2Model,
   shouldReuseContractorMathProfile,
@@ -781,6 +782,78 @@ test('Resilience against unusual Polish WZ formats: quantity-only, net-only, gra
   assert.equal(postDiscountWz.lineItems[0].customFields?.['Rabat % (info)'], '15%');
   assert.equal(postDiscountWz.lineItems[0].vatRateLabel, '23%');
   assert.equal(verifyDocumentMath(postDiscountWz).isVerified, true);
+});
+
+test('buildLineAndSummaryResponseSchema orders line item properties strictly left-to-right matching printed template columns', () => {
+  const customOrderTemplate = {
+    ...PRESET_CONTRACTOR_TEMPLATES[0],
+    columns: [
+      { sourceHeader: 'Lp.', canonicalField: 'lineNo' as const, dataType: 'integer' as const, required: true, verbalRule: '' },
+      { sourceHeader: 'Kod', canonicalField: 'codePkwiu' as const, dataType: 'string' as const, required: false, verbalRule: '' },
+      { sourceHeader: 'Nazwa', canonicalField: 'productName' as const, dataType: 'string' as const, required: true, verbalRule: '' },
+      { sourceHeader: 'VAT', canonicalField: 'vatRate' as const, dataType: 'string' as const, required: true, verbalRule: '' },
+      { sourceHeader: 'Wartość brutto', canonicalField: 'grossValue' as const, dataType: 'currency' as const, required: true, verbalRule: '' },
+      { sourceHeader: 'Ilość', canonicalField: 'quantity' as const, dataType: 'decimal' as const, required: true, verbalRule: '' },
+      { sourceHeader: 'j.m.', canonicalField: 'unit' as const, dataType: 'string' as const, required: true, verbalRule: '' },
+      { sourceHeader: 'Cena netto', canonicalField: 'unitNetPrice' as const, dataType: 'currency' as const, required: true, verbalRule: '' },
+      { sourceHeader: 'Wartość netto', canonicalField: 'netValue' as const, dataType: 'currency' as const, required: true, verbalRule: '' },
+      { sourceHeader: 'Marża (fx)', canonicalField: 'custom' as const, dataType: 'currency' as const, required: false, verbalRule: '', columnSource: 'VIRTUAL' as const },
+    ],
+  };
+
+  const schema = buildLineAndSummaryResponseSchema(customOrderTemplate) as unknown as {
+    properties: {
+      lineItems: {
+        items: {
+          properties: Record<string, unknown>;
+        };
+      };
+    };
+  };
+
+  const keys = Object.keys(schema.properties.lineItems.items.properties);
+  assert.deepEqual(keys, [
+    'lineNo',
+    'codePkwiu',
+    'productName',
+    'vatRateLabel',
+    'grossValue',
+    'quantity',
+    'unit',
+    'unitNetPrice',
+    'netValue',
+    'bbox',
+  ]);
+});
+
+test('resolveEffectiveDriftFromVerifiedHeaders prevents duplicate v2 DRAFT when Stage 1 hallucinated drift', () => {
+  const existing = {
+    ...PRESET_CONTRACTOR_TEMPLATES[0],
+    columns: [
+      { sourceHeader: 'Lp.', canonicalField: 'lineNo' as const, dataType: 'integer' as const, required: true, verbalRule: '' },
+      { sourceHeader: 'Nazwa', canonicalField: 'productName' as const, dataType: 'string' as const, required: true, verbalRule: '' },
+      { sourceHeader: 'Ilość', canonicalField: 'quantity' as const, dataType: 'decimal' as const, required: true, verbalRule: '' },
+      { sourceHeader: 'Wartość netto', canonicalField: 'netValue' as const, dataType: 'currency' as const, required: true, verbalRule: '' },
+    ],
+  };
+
+  // False alarm from Stage 1 Flash-Lite: gemini-4-hydrogen confirmed identical headers
+  assert.equal(
+    resolveEffectiveDriftFromVerifiedHeaders(existing, ['Lp.', 'Nazwa', 'Ilość', 'Wartość netto']),
+    false
+  );
+
+  // Real drift: gemini-4-hydrogen confirmed an extra "Rabat %" column
+  assert.equal(
+    resolveEffectiveDriftFromVerifiedHeaders(existing, ['Lp.', 'Nazwa', 'Ilość', 'Rabat %', 'Wartość netto']),
+    true
+  );
+
+  // No drifted template at all
+  assert.equal(
+    resolveEffectiveDriftFromVerifiedHeaders(null, ['Lp.', 'Nazwa']),
+    false
+  );
 });
 
 

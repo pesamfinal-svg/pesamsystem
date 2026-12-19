@@ -24,8 +24,10 @@ import type {
   OperatorPermissions,
   OperatorProfile,
   OperatorRole,
+  OsDesktopPage,
   OsDesktopWidgetConfig,
   OsDesktopWidgetKind,
+  OsVisibleTabs,
   OsWidgetGridRect,
   OsWidgetSortField,
   PhysicalSignatureVerification,
@@ -94,9 +96,18 @@ export function isSystemAppKind(kind: OsDesktopWidgetKind): boolean {
   return kind.startsWith('APP_');
 }
 
+export type WidgetTier = 'HERO' | 'PRIMARY_APP' | 'SECONDARY_APP' | 'WIDGET';
+export type WidgetRequiredPermission =
+  | keyof OperatorPermissions
+  | 'ADMIN_ONLY'
+  | 'SETTLEMENTS_TAB'
+  | 'MONTHLY_REPORTS_TAB';
+
 export const BUILTIN_WIDGET_CATALOG: {
   kind: Exclude<OsDesktopWidgetKind, 'CUSTOM_FUNCTION'>;
   category: 'APP' | 'WIDGET';
+  tier?: WidgetTier;
+  requiredPermission?: WidgetRequiredPermission;
   defaultTileMode: 'ICON' | 'EXPANDED';
   defaultTitle: string;
   description: string;
@@ -104,19 +115,64 @@ export const BUILTIN_WIDGET_CATALOG: {
   defaultSortBy: OsWidgetSortField;
 }[] = [
   {
+    kind: 'HERO_UPLOAD_DROPZONE',
+    category: 'WIDGET',
+    tier: 'HERO',
+    requiredPermission: 'canUploadDocuments',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Wgraj dokument (Dropzone)',
+    description: 'Strefa szybkiego przeciągania PDF, skanów i zdjęć WZ/FV z licznikiem ostatnich plików.',
+    defaultColSpan: 2,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'LIVE_QUEUES_BAR',
+    category: 'WIDGET',
+    tier: 'HERO',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Kolejki dnia na żywo',
+    description: '4 klikalne kolejki: do księgowej, od kierowcy (czeka na kierownika), podpisy Tak/Nie i otwarte WZ ↔ FV.',
+    defaultColSpan: 2,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'APP_DOCUMENT_EXPLORER',
+    category: 'APP',
+    tier: 'PRIMARY_APP',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Przeglądarka i Obieg Dokumentów',
+    description: '3-kolumnowy eksplorator z folderami obiegu/budów, podglądem skanu, Messengerem i drzewkiem JSON.',
+    defaultColSpan: 1,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'APP_MONTHLY_REPORT',
+    category: 'APP',
+    tier: 'PRIMARY_APP',
+    requiredPermission: 'MONTHLY_REPORTS_TAB',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Raport Miesięczny Szefa',
+    description: 'Interaktywny raport zamknięcia miesiąca (budowa / podwykonawca), podpis cyfrowy, PDF A4 i czat AI.',
+    defaultColSpan: 1,
+    defaultSortBy: 'date',
+  },
+  {
     kind: 'APP_UPLOAD',
     category: 'APP',
+    tier: 'SECONDARY_APP',
+    requiredPermission: 'canUploadDocuments',
     defaultTileMode: 'ICON',
-    defaultTitle: 'Wgraj dokument',
-    description: 'Analizator PDF i skanów z kartką dokumentu oraz kolorowymi fiszkami.',
+    defaultTitle: 'Analizator OCR i Fiszki',
+    description: 'Pełny analizator PDF i skanów z kartką dokumentu oraz kolorowymi fiszkami.',
     defaultColSpan: 1,
     defaultSortBy: 'date',
   },
   {
     kind: 'APP_DATABASE',
     category: 'APP',
+    tier: 'SECONDARY_APP',
     defaultTileMode: 'ICON',
-    defaultTitle: 'Baza dokumentów',
+    defaultTitle: 'Baza dokumentów (tabele)',
     description: 'Spływające dokumenty, rejestr, rozliczenia, koszty i katalog pozycji.',
     defaultColSpan: 1,
     defaultSortBy: 'date',
@@ -124,8 +180,10 @@ export const BUILTIN_WIDGET_CATALOG: {
   {
     kind: 'APP_SETTLEMENTS',
     category: 'APP',
+    tier: 'PRIMARY_APP',
+    requiredPermission: 'SETTLEMENTS_TAB',
     defaultTileMode: 'ICON',
-    defaultTitle: 'Rozliczenia budów',
+    defaultTitle: 'Rozliczenia budów (WZ ↔ FV)',
     description: 'Parowanie dokumentów WZ z fakturami VAT, rabaty i otwarte pozycje.',
     defaultColSpan: 1,
     defaultSortBy: 'date',
@@ -133,6 +191,7 @@ export const BUILTIN_WIDGET_CATALOG: {
   {
     kind: 'APP_EMPLOYEES',
     category: 'APP',
+    tier: 'SECONDARY_APP',
     defaultTileMode: 'ICON',
     defaultTitle: 'Pracownicy i Podpisy',
     description: 'Kartoteka pracowników, wzory podpisów SVG (v1, v2…) i akceptacje.',
@@ -142,8 +201,9 @@ export const BUILTIN_WIDGET_CATALOG: {
   {
     kind: 'APP_SITES',
     category: 'APP',
+    tier: 'SECONDARY_APP',
     defaultTileMode: 'ICON',
-    defaultTitle: 'Budowy i Aliasy',
+    defaultTitle: 'Budowy i Zasady',
     description: 'Lista inwestycji, aliasy dopasowania oraz zasady zakupowe szefa.',
     defaultColSpan: 1,
     defaultSortBy: 'name',
@@ -151,6 +211,8 @@ export const BUILTIN_WIDGET_CATALOG: {
   {
     kind: 'APP_TEMPLATES',
     category: 'APP',
+    tier: 'SECONDARY_APP',
+    requiredPermission: 'canManageTemplates',
     defaultTileMode: 'ICON',
     defaultTitle: 'Wzorce Kontrahentów',
     description: 'Szablony OCR dostawców, reguły matematyczne i mapowanie kolumn.',
@@ -160,6 +222,8 @@ export const BUILTIN_WIDGET_CATALOG: {
   {
     kind: 'APP_MATH_SKILLS',
     category: 'APP',
+    tier: 'SECONDARY_APP',
+    requiredPermission: 'canManageTemplates',
     defaultTileMode: 'ICON',
     defaultTitle: 'Matematyka i Skille',
     description: 'Zamrożone reguły audytu matematycznego big.js i weryfikacja VAT.',
@@ -169,6 +233,8 @@ export const BUILTIN_WIDGET_CATALOG: {
   {
     kind: 'APP_ANDROID_APK',
     category: 'APP',
+    tier: 'SECONDARY_APP',
+    requiredPermission: 'ADMIN_ONLY',
     defaultTileMode: 'ICON',
     defaultTitle: 'Aplikacja Android (APK)',
     description: 'Pobierz aktualną wersję PESAM PLAC (.apk) lub wgraj nowe wydanie.',
@@ -178,6 +244,7 @@ export const BUILTIN_WIDGET_CATALOG: {
   {
     kind: 'INCOMING_FEED',
     category: 'WIDGET',
+    tier: 'WIDGET',
     defaultTileMode: 'EXPANDED',
     defaultTitle: 'Spływające dokumenty',
     description: 'Pełna lista WZ i faktur z sortowaniem, skanem i otwieraniem fiszek.',
@@ -187,6 +254,8 @@ export const BUILTIN_WIDGET_CATALOG: {
   {
     kind: 'SIGNATURE_APPROVALS',
     category: 'WIDGET',
+    tier: 'WIDGET',
+    requiredPermission: 'canApproveSignatures',
     defaultTileMode: 'EXPANDED',
     defaultTitle: 'Weryfikacja podpisów fizycznych (Tak / Nie)',
     description:
@@ -197,15 +266,17 @@ export const BUILTIN_WIDGET_CATALOG: {
   {
     kind: 'APPROVAL_CORRECTIONS',
     category: 'WIDGET',
+    tier: 'WIDGET',
     defaultTileMode: 'EXPANDED',
     defaultTitle: 'Obieg podpisów i korekt księgowych',
     description: 'Dokumenty wysłane do weryfikacji księgowej oraz WZ czekające na podpis.',
-    defaultColSpan: 1,
+    defaultColSpan: 2,
     defaultSortBy: 'date',
   },
   {
     kind: 'SITE_COSTS',
     category: 'WIDGET',
+    tier: 'WIDGET',
     defaultTileMode: 'EXPANDED',
     defaultTitle: 'Koszty według budów',
     description: 'Zestawienie netto/brutto, wykres rankingowy oraz alerty dla każdej inwestycji.',
@@ -215,15 +286,17 @@ export const BUILTIN_WIDGET_CATALOG: {
   {
     kind: 'SUPPLIER_COSTS',
     category: 'WIDGET',
+    tier: 'WIDGET',
     defaultTileMode: 'EXPANDED',
-    defaultTitle: 'Wydatki u dostawców',
-    description: 'Podsumowanie zakupów i wykres porównawczy w hurtowniach.',
+    defaultTitle: 'Wydatki u dostawców i podwykonawców',
+    description: 'Podsumowanie zakupów i wykres porównawczy w hurtowniach i usługach.',
     defaultColSpan: 1,
     defaultSortBy: 'gross',
   },
   {
     kind: 'ITEM_CATALOG',
     category: 'WIDGET',
+    tier: 'WIDGET',
     defaultTileMode: 'EXPANDED',
     defaultTitle: 'Katalog pozycji i cen',
     description: 'Wyszukiwarka materiałów, kodów GTIN i cen jednostkowych ze wszystkich dokumentów.',
@@ -233,6 +306,7 @@ export const BUILTIN_WIDGET_CATALOG: {
   {
     kind: 'RULE_ALERTS',
     category: 'WIDGET',
+    tier: 'WIDGET',
     defaultTileMode: 'EXPANDED',
     defaultTitle: 'Alerty zasad budowy',
     description: 'Pozycje naruszające wytyczne zakupowe przypisane do budów.',
@@ -240,6 +314,30 @@ export const BUILTIN_WIDGET_CATALOG: {
     defaultSortBy: 'date',
   },
 ];
+
+export function isWidgetAllowedForOperator(
+  kind: OsDesktopWidgetKind,
+  permissions: OperatorPermissions,
+  isAdmin: boolean,
+  visibleTabs?: OsVisibleTabs
+): boolean {
+  if (kind === 'CUSTOM_FUNCTION') return true;
+  const meta = BUILTIN_WIDGET_CATALOG.find((c) => c.kind === kind);
+  if (!meta) return true;
+  if (!meta.requiredPermission) return true;
+  if (isAdmin) return true;
+
+  switch (meta.requiredPermission) {
+    case 'ADMIN_ONLY':
+      return false;
+    case 'SETTLEMENTS_TAB':
+      return Boolean(visibleTabs?.settlements);
+    case 'MONTHLY_REPORTS_TAB':
+      return Boolean(visibleTabs?.monthlyReports || visibleTabs?.settlements);
+    default:
+      return Boolean(permissions[meta.requiredPermission]);
+  }
+}
 
 export function getDefaultPermissionsForRole(role: OperatorRole): OperatorPermissions {
   switch (role) {
@@ -405,6 +503,104 @@ export function getDefaultOsWidgetsForRole(role: OperatorRole): OsDesktopWidgetC
         },
       ];
   }
+}
+
+function makeExpandedWidget(
+  id: string,
+  kind: Exclude<OsDesktopWidgetKind, 'CUSTOM_FUNCTION'>,
+  colSpan: 1 | 2
+): OsDesktopWidgetConfig {
+  const meta = BUILTIN_WIDGET_CATALOG.find((c) => c.kind === kind);
+  return {
+    id,
+    kind,
+    title: meta?.defaultTitle ?? kind,
+    colSpan,
+    sortBy: meta?.defaultSortBy ?? 'date',
+    sortDir: 'desc',
+    tileMode: 'EXPANDED',
+  };
+}
+
+/**
+ * Domyślne nazwane pulpity (styl Android) dla każdej roli — bez APP_ANDROID_APK (przeniesionego do menu użytkownika)
+ * i z czytelnym rozdzieleniem pracy dziennej od wykresów i raportów.
+ */
+export function getDefaultOsPagesForRole(role: OperatorRole): OsDesktopPage[] {
+  const heroAndQueues: OsDesktopWidgetConfig[] = [
+    makeExpandedWidget('w_hero_dropzone', 'HERO_UPLOAD_DROPZONE', 2),
+    makeExpandedWidget('w_hero_queues', 'LIVE_QUEUES_BAR', 2),
+  ];
+
+  const primaryWorkApps: OsDesktopWidgetConfig[] = [
+    makeAppShortcutWidget('app_explorer', 'APP_DOCUMENT_EXPLORER'),
+    ...(role === 'SZEF' || role === 'BIURO'
+      ? [makeAppShortcutWidget('app_settlements', 'APP_SETTLEMENTS')]
+      : []),
+    ...(role === 'SZEF' || role === 'BIURO'
+      ? [makeAppShortcutWidget('app_monthly_report', 'APP_MONTHLY_REPORT')]
+      : []),
+  ];
+
+  const secondaryCarts: OsDesktopWidgetConfig[] = [
+    makeAppShortcutWidget('app_sites', 'APP_SITES'),
+    makeAppShortcutWidget('app_employees', 'APP_EMPLOYEES'),
+    ...(role === 'SZEF' || role === 'BIURO'
+      ? [makeAppShortcutWidget('app_templates', 'APP_TEMPLATES')]
+      : []),
+    ...(role === 'SZEF' ? [makeAppShortcutWidget('app_math_skills', 'APP_MATH_SKILLS')] : []),
+  ];
+
+  return [
+    {
+      id: 'page_daily',
+      name: 'Codzienna praca',
+      widgets: [...heroAndQueues, ...primaryWorkApps, ...secondaryCarts],
+    },
+    {
+      id: 'page_analytics',
+      name: 'Koszty i wykresy',
+      widgets: [
+        makeExpandedWidget('w_an_sites', 'SITE_COSTS', 1),
+        makeExpandedWidget('w_an_suppliers', 'SUPPLIER_COSTS', 1),
+        makeExpandedWidget('w_an_approvals', 'APPROVAL_CORRECTIONS', 2),
+        ...(role === 'SZEF' || role === 'BIURO' || role === 'KIEROWNIK'
+          ? [makeExpandedWidget('w_an_signatures', 'SIGNATURE_APPROVALS', 1)]
+          : []),
+        makeExpandedWidget('w_an_alerts', 'RULE_ALERTS', 1),
+      ],
+    },
+  ];
+}
+
+/**
+ * Zwraca aktywne nazwane pulpity użytkownika, płynnie migrując starsze konta z płaską listą `widgets`.
+ */
+export function resolveOsDesktopPages(
+  settings: UserOsSettings,
+  role: OperatorRole
+): OsDesktopPage[] {
+  if (Array.isArray(settings.pages) && settings.pages.length > 0) {
+    return settings.pages.map((p, idx) => ({
+      id: p.id || `page_${idx + 1}`,
+      name: (p.name || `Pulpit ${idx + 1}`).trim(),
+      widgets: Array.isArray(p.widgets) ? p.widgets : [],
+    }));
+  }
+
+  // Migracja: zachowaj niestandardowe widżety / funkcje AI przypięte w starszym widoku,
+  // odrzucając przeniesiony kafelek APP_ANDROID_APK
+  const defaults = getDefaultOsPagesForRole(role);
+  const legacyCustom = (settings.widgets ?? []).filter(
+    (w) => w.kind === 'CUSTOM_FUNCTION'
+  );
+  if (legacyCustom.length > 0) {
+    defaults[1] = {
+      ...defaults[1],
+      widgets: [...defaults[1].widgets, ...legacyCustom],
+    };
+  }
+  return defaults;
 }
 
 export function resolveUserOsSettings(

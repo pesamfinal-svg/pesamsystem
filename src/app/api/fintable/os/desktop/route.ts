@@ -7,6 +7,7 @@ import {
 } from '@/lib/fintable/osDesktopEngine';
 import { resolveServerOsActor } from '@/lib/fintable/server/osAuthServer';
 import type {
+  OsDesktopPage,
   OsDesktopWidgetConfig,
   SignaturePolicyConfig,
   StoredOsDesktop,
@@ -60,6 +61,7 @@ export async function PUT(req: Request) {
   try {
     const body = (await req.json()) as {
       personalWidgets?: OsDesktopWidgetConfig[] | null;
+      personalPages?: OsDesktopPage[] | null;
       resetPersonal?: boolean;
     };
 
@@ -81,7 +83,8 @@ export async function PUT(req: Request) {
 
     const now = new Date().toISOString();
     const resetPersonal =
-      body.resetPersonal === true || body.personalWidgets === null;
+      body.resetPersonal === true ||
+      (body.personalWidgets === null && body.personalPages == null);
 
     if (!existing) {
       const initialDoc: StoredOsDesktop = {
@@ -98,6 +101,12 @@ export async function PUT(req: Request) {
               personalUpdatedAtIso: now,
             }
           : {}),
+        ...(!resetPersonal && Array.isArray(body.personalPages)
+          ? {
+              personalPages: body.personalPages,
+              personalUpdatedAtIso: now,
+            }
+          : {}),
       };
       await docRef.set(initialDoc);
       return NextResponse.json(
@@ -109,30 +118,38 @@ export async function PUT(req: Request) {
     if (resetPersonal) {
       await docRef.update({
         personalWidgets: FieldValue.delete(),
+        personalPages: FieldValue.delete(),
         personalUpdatedAtIso: FieldValue.delete(),
       });
-      const { personalWidgets: _pw, personalUpdatedAtIso: _pu, ...rest } = existing;
+      const {
+        personalWidgets: _pw,
+        personalPages: _pp,
+        personalUpdatedAtIso: _pu,
+        ...rest
+      } = existing;
       return NextResponse.json(
         { success: true, desktop: rest },
         { headers: NO_STORE_HEADERS }
       );
     }
 
-    if (!Array.isArray(body.personalWidgets)) {
+    if (!Array.isArray(body.personalWidgets) && !Array.isArray(body.personalPages)) {
       return NextResponse.json(
-        { success: false, error: 'Nieprawidłowa lista okien pulpitu.' },
+        { success: false, error: 'Nieprawidłowa lista okien lub pulpitów.' },
         { status: 400, headers: NO_STORE_HEADERS }
       );
     }
 
-    await docRef.update({
-      personalWidgets: body.personalWidgets,
-      personalUpdatedAtIso: now,
-    });
+    const patch: Record<string, unknown> = { personalUpdatedAtIso: now };
+    if (Array.isArray(body.personalWidgets)) patch.personalWidgets = body.personalWidgets;
+    if (Array.isArray(body.personalPages)) patch.personalPages = body.personalPages;
+
+    await docRef.update(patch);
 
     const updated: StoredOsDesktop = {
       ...existing,
-      personalWidgets: body.personalWidgets,
+      ...(Array.isArray(body.personalWidgets) ? { personalWidgets: body.personalWidgets } : {}),
+      ...(Array.isArray(body.personalPages) ? { personalPages: body.personalPages } : {}),
       personalUpdatedAtIso: now,
     };
 

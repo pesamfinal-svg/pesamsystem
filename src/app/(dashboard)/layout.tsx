@@ -3,10 +3,12 @@
 
 import { useAuth } from "@/lib/auth/AuthContext";
 import { useRouter, usePathname } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
+import { ChevronDown, LogOut, Smartphone, Download, Shield } from "lucide-react";
 import { hasPermission, PermissionKey } from "@/lib/auth/permissions";
 import { WarehouseChatWidget } from "@/components/ai/WarehouseChatWidget";
+import AndroidApkReleaseModal from "@/components/shared/AndroidApkReleaseModal";
 
 // ZMIANA: requiredPermission może teraz być pojedynczym kluczem lub tablicą kluczy
 type MenuItem = {
@@ -23,6 +25,28 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     const [isChatOpen, setIsChatOpen] = useState(false);
     const [acceptanceBadgeCount, setAcceptanceBadgeCount] = useState<number>(0);
     const [isRefreshingHeader, setIsRefreshingHeader] = useState(false);
+    const [userMenuOpen, setUserMenuOpen] = useState(false);
+    const [showApkModal, setShowApkModal] = useState(false);
+    const [showPwaInfo, setShowPwaInfo] = useState(false);
+    const userMenuRef = useRef<HTMLDivElement | null>(null);
+
+    useEffect(() => {
+        if (!userMenuOpen) return;
+        const onClickOutside = (e: MouseEvent) => {
+            if (userMenuRef.current && !userMenuRef.current.contains(e.target as Node)) {
+                setUserMenuOpen(false);
+            }
+        };
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.key === "Escape") setUserMenuOpen(false);
+        };
+        document.addEventListener("mousedown", onClickOutside);
+        document.addEventListener("keydown", onKeyDown);
+        return () => {
+            document.removeEventListener("mousedown", onClickOutside);
+            document.removeEventListener("keydown", onKeyDown);
+        };
+    }, [userMenuOpen]);
 
     useEffect(() => {
         if (!loading && !user) router.push("/login");
@@ -255,16 +279,156 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                                 🤖 Chat z AI
                             </button>
                         )}
-                        <span className="text-sm text-slate-600">Zalogowany: <b>{user.firstName} {user.lastName}</b></span>
-                        <button onClick={handleLogout} className="px-4 py-2 bg-red-50 text-red-600 rounded-md hover:bg-red-100 text-sm font-bold transition">
-                            Wyloguj
-                        </button>
+
+                        <div className="relative" ref={userMenuRef}>
+                            <button
+                                type="button"
+                                onClick={() => setUserMenuOpen((v) => !v)}
+                                aria-expanded={userMenuOpen}
+                                aria-haspopup="menu"
+                                className="inline-flex items-center gap-2.5 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 px-2.5 py-1.5 transition cursor-pointer"
+                            >
+                                <span className="w-8 h-8 rounded-lg bg-slate-900 text-white text-xs font-extrabold flex items-center justify-center shrink-0">
+                                    {(user.firstName?.[0] || "")}{(user.lastName?.[0] || "") || "U"}
+                                </span>
+                                <span className="hidden sm:flex flex-col items-start leading-tight text-left">
+                                    <span className="text-xs font-bold text-slate-900 whitespace-nowrap">
+                                        {user.firstName} {user.lastName}
+                                    </span>
+                                    <span className="text-[10px] font-medium text-slate-500 whitespace-nowrap">
+                                        {user.roleName || user.roleId}
+                                    </span>
+                                </span>
+                                <ChevronDown className={`w-3.5 h-3.5 text-slate-400 transition-transform ${userMenuOpen ? "rotate-180" : ""}`} />
+                            </button>
+
+                            {userMenuOpen && (
+                                <div
+                                    role="menu"
+                                    className="absolute right-0 mt-2 w-64 rounded-xl border border-slate-200 bg-white shadow-xl z-50 overflow-hidden py-1"
+                                >
+                                    <div className="px-3.5 py-2.5 border-b border-slate-100 bg-slate-50/70">
+                                        <div className="text-xs font-bold text-slate-900 truncate">
+                                            {user.firstName} {user.lastName}
+                                        </div>
+                                        <div className="text-[11px] text-slate-500 truncate">{user.email}</div>
+                                        <div className="mt-1 inline-flex items-center gap-1 rounded bg-blue-50 border border-blue-200 px-1.5 py-0.5 text-[10px] font-semibold text-blue-800">
+                                            <Shield className="w-3 h-3" />
+                                            {user.roleName || user.roleId}
+                                        </div>
+                                    </div>
+
+                                    <div className="py-1">
+                                        <button
+                                            type="button"
+                                            role="menuitem"
+                                            onClick={() => {
+                                                setUserMenuOpen(false);
+                                                setShowApkModal(true);
+                                            }}
+                                            className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-emerald-50 hover:text-emerald-900 flex items-center gap-2.5 transition cursor-pointer"
+                                        >
+                                            <Download className="w-4 h-4 text-emerald-600 shrink-0" />
+                                            <span>Aplikacja Android (APK)</span>
+                                        </button>
+
+                                        <button
+                                            type="button"
+                                            role="menuitem"
+                                            onClick={() => {
+                                                setUserMenuOpen(false);
+                                                setShowPwaInfo(true);
+                                            }}
+                                            className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-amber-50 hover:text-amber-900 flex items-center gap-2.5 transition cursor-pointer"
+                                        >
+                                            <Smartphone className="w-4 h-4 text-amber-600 shrink-0" />
+                                            <span>Instalacja na telefonie (PWA)</span>
+                                        </button>
+                                    </div>
+
+                                    <div className="border-t border-slate-100 pt-1">
+                                        <button
+                                            type="button"
+                                            role="menuitem"
+                                            onClick={() => {
+                                                setUserMenuOpen(false);
+                                                void handleLogout();
+                                            }}
+                                            className="w-full px-3.5 py-2 text-left text-xs font-semibold text-red-600 hover:bg-red-50 flex items-center gap-2.5 transition cursor-pointer"
+                                        >
+                                            <LogOut className="w-4 h-4 shrink-0" />
+                                            <span>Wyloguj się</span>
+                                        </button>
+                                    </div>
+                                </div>
+                            )}
+                        </div>
                     </div>
                 </header>
-                <main className="flex-1 overflow-auto">
+                <main className="flex-1 overflow-auto min-h-0">
                     {children}
                 </main>
                 <WarehouseChatWidget isOpen={isChatOpen} onClose={() => setIsChatOpen(false)} />
+                <AndroidApkReleaseModal open={showApkModal} onClose={() => setShowApkModal(false)} />
+
+                {showPwaInfo && (
+                    <div
+                        className="fixed inset-0 z-[1100] bg-slate-900/60 flex items-center justify-center p-4"
+                        onClick={() => setShowPwaInfo(false)}
+                    >
+                        <div
+                            className="bg-white rounded-2xl border border-slate-200 max-w-md w-full p-5 shadow-2xl space-y-3"
+                            onClick={(e) => e.stopPropagation()}
+                        >
+                            <div className="flex items-center justify-between">
+                                <h3 className="text-sm font-extrabold text-slate-900 flex items-center gap-2">
+                                    <Smartphone className="w-4 h-4 text-amber-600" />
+                                    Aplikacje mobilne PESAM (PWA)
+                                </h3>
+                                <button
+                                    type="button"
+                                    onClick={() => setShowPwaInfo(false)}
+                                    className="text-slate-400 hover:text-slate-700 text-lg leading-none cursor-pointer"
+                                >
+                                    ×
+                                </button>
+                            </div>
+                            <div className="text-xs text-slate-700 space-y-2 leading-relaxed">
+                                <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                                    <div className="font-bold text-slate-900">1. Plac & Resztki (magazynierzy / kierowcy)</div>
+                                    <div className="font-mono text-[11px] text-blue-700">/plac</div>
+                                </div>
+                                <div className="p-2.5 rounded-lg bg-slate-50 border border-slate-200">
+                                    <div className="font-bold text-slate-900">2. Dyktafon Budowy (kierownicy)</div>
+                                    <div className="font-mono text-[11px] text-blue-700">/voice-order</div>
+                                </div>
+                                <p className="text-[11px] text-slate-600">
+                                    <strong>Android (Chrome):</strong> Menu (⋮) → „Dodaj do ekranu głównego”.<br />
+                                    <strong>iOS (Safari):</strong> Udostępnij → „Do ekranu początkowego”.
+                                </p>
+                            </div>
+                            <div className="flex justify-end gap-2 pt-1">
+                                <button
+                                    type="button"
+                                    onClick={() => {
+                                        setShowPwaInfo(false);
+                                        setShowApkModal(true);
+                                    }}
+                                    className="px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold cursor-pointer"
+                                >
+                                    Pobierz APK (Android)
+                                </button>
+                                <button
+                                    type="button"
+                                    onClick={() => setShowPwaInfo(false)}
+                                    className="px-3 py-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+                                >
+                                    Zamknij
+                                </button>
+                            </div>
+                        </div>
+                    </div>
+                )}
             </div>
         </div>
     );

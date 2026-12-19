@@ -1110,6 +1110,10 @@ export interface DocumentCorrectionWorkflow {
 }
 
 export type OsDesktopWidgetKind =
+  | 'HERO_UPLOAD_DROPZONE'
+  | 'LIVE_QUEUES_BAR'
+  | 'APP_DOCUMENT_EXPLORER'
+  | 'APP_MONTHLY_REPORT'
   | 'APP_UPLOAD'
   | 'APP_DATABASE'
   | 'APP_SETTLEMENTS'
@@ -1153,16 +1157,67 @@ export interface OsDesktopWidgetConfig {
   gridRect?: OsWidgetGridRect;
 }
 
+export type ContractorBusinessRole =
+  | 'DOSTAWCA_MATERIALOW'
+  | 'PODWYKONAWCA_USLUG'
+  | 'MIESZANY';
+
+export interface OsDesktopPage {
+  id: string;
+  name: string;
+  widgets: OsDesktopWidgetConfig[];
+}
+
+export interface MonthlyReportAdjustment {
+  id: string;
+  label: string;
+  amountNet: number;
+  note?: string;
+}
+
+export interface MonthlyExecutiveReportSnapshot {
+  id: string;
+  monthKey: string;
+  siteName: string;
+  contractorFilter?: string;
+  contractorRoleFilter?: ContractorBusinessRole | 'ALL';
+  status: 'DRAFT' | 'SIGNED_DIGITAL';
+  executiveNotes: string;
+  excludedDocumentIds: Record<string, string>;
+  manualAdjustments: MonthlyReportAdjustment[];
+  totals: {
+    invoicedNet: number;
+    invoicedGross: number;
+    openWzNet: number;
+    openWzGross: number;
+    receiptsGross: number;
+    discountSavedNet: number;
+    manualAdjustmentsNet: number;
+    finalTotalNet: number;
+    docCount: number;
+    unsignedCount: number;
+    alertsCount: number;
+  };
+  signedByName?: string;
+  signedByUid?: string;
+  signedAtIso?: string;
+  signatureSvgPath?: string;
+  updatedAtIso: string;
+}
+
 export interface OsVisibleTabs {
   settlements: boolean;
+  monthlyReports?: boolean;
 }
 
 export interface UserOsSettings {
   operatorId: string;
   widgets: OsDesktopWidgetConfig[];
+  pages?: OsDesktopPage[];
   permissions: OperatorPermissions;
   visibleTabs?: OsVisibleTabs;
   personalWidgets?: OsDesktopWidgetConfig[];
+  personalPages?: OsDesktopPage[];
   personalUpdatedAtIso?: string;
   locked?: boolean;
   starterUpdatedAtIso?: string;
@@ -1174,9 +1229,11 @@ export interface UserOsSettings {
 export interface StoredOsDesktop {
   uid: string;
   widgets: OsDesktopWidgetConfig[];
+  pages?: OsDesktopPage[];
   permissions: OperatorPermissions;
   visibleTabs: OsVisibleTabs;
   personalWidgets?: OsDesktopWidgetConfig[];
+  personalPages?: OsDesktopPage[];
   personalUpdatedAtIso?: string;
   locked: boolean;
   updatedByUid: string;

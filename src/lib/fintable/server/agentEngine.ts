@@ -14,6 +14,7 @@ import {
 import { materializeVirtualLineFields } from '@/lib/fintable/formulaEvaluator';
 import { buildIncomingDocumentRecord } from '@/lib/fintable/incomingDocumentBuilder';
 import {
+  checkHeaderFingerprint,
   getTemplateLifecycleStatus,
   getTemplateSchemaVersion,
   routeIncomingDocument,
@@ -1076,6 +1077,17 @@ function safeJsonParse(rawText: string): Record<string, unknown> {
   return JSON.parse(str || '{}') as Record<string, unknown>;
 }
 
+export function resolveEffectiveDriftFromVerifiedHeaders(
+  driftedFromTemplate: ContractorTemplate | null | undefined,
+  verifiedRawHeaders: string[]
+): boolean {
+  if (!driftedFromTemplate) return false;
+  const printedHeaders = driftedFromTemplate.columns
+    .filter((c) => c.columnSource !== 'VIRTUAL')
+    .map((c) => c.sourceHeader);
+  return !checkHeaderFingerprint(verifiedRawHeaders, printedHeaders).matches;
+}
+
 export function buildLineAndSummaryResponseSchema(
   matchedTemplate?: ContractorTemplate | null,
   skeleton?: TableSkeleton | null
@@ -1084,57 +1096,87 @@ export function buildLineAndSummaryResponseSchema(
     // Only PRINTED columns are included in Flash's response schema — VIRTUAL columns are computed in JS afterwards
     const printedCols = matchedTemplate.columns.filter((c) => c.columnSource !== 'VIRTUAL');
     const colFields = new Set(printedCols.map((c) => c.canonicalField));
-    const lineProps: Record<string, unknown> = {
-      lineNo: { type: Type.INTEGER },
-      productName: { type: Type.STRING },
-      quantity: { type: Type.NUMBER },
-      unit: { type: Type.STRING },
-    };
-    const requiredLineFields: string[] = ['lineNo', 'productName', 'quantity', 'unit'];
+    const lineProps: Record<string, unknown> = {};
+    const requiredLineFields: string[] = [];
 
-    if (colFields.has('codePkwiu')) {
-      lineProps.codePkwiu = { type: Type.STRING };
+    const addLineProp = (key: string, schema: unknown, isRequired: boolean) => {
+      if (!(key in lineProps)) {
+        lineProps[key] = schema;
+      }
+      if (isRequired && !requiredLineFields.includes(key)) {
+        requiredLineFields.push(key);
+      }
+    };
+
+    // Emit properties strictly left-to-right matching printed column order on the document
+    for (const col of printedCols) {
+      switch (col.canonicalField) {
+        case 'lineNo':
+          addLineProp('lineNo', { type: Type.INTEGER }, true);
+          break;
+        case 'productName':
+          addLineProp('productName', { type: Type.STRING }, true);
+          break;
+        case 'codePkwiu':
+          addLineProp('codePkwiu', { type: Type.STRING }, false);
+          break;
+        case 'quantity':
+          addLineProp('quantity', { type: Type.NUMBER }, true);
+          break;
+        case 'unit':
+          addLineProp('unit', { type: Type.STRING }, true);
+          break;
+        case 'vatRate':
+          addLineProp('vatRateLabel', { type: Type.STRING }, true);
+          break;
+        case 'unitNetPrice':
+          addLineProp('unitNetPrice', { type: Type.NUMBER }, true);
+          break;
+        case 'unitGrossPrice':
+          addLineProp('unitGrossPrice', { type: Type.NUMBER }, true);
+          break;
+        case 'discountPercent':
+          addLineProp('discountPercent', { type: Type.NUMBER }, false);
+          break;
+        case 'netValue':
+          addLineProp('netValue', { type: Type.NUMBER }, true);
+          break;
+        case 'vatValue':
+          addLineProp('vatValue', { type: Type.NUMBER }, true);
+          break;
+        case 'grossValue':
+          addLineProp('grossValue', { type: Type.NUMBER }, true);
+          break;
+        case 'custom':
+          addLineProp(
+            'extraFields',
+            {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  header: { type: Type.STRING },
+                  value: { type: Type.STRING },
+                },
+                required: ['header', 'value'],
+              },
+            },
+            true
+          );
+          break;
+      }
     }
-    if (colFields.has('vatRate')) {
-      lineProps.vatRateLabel = { type: Type.STRING };
-      requiredLineFields.push('vatRateLabel');
-    }
-    if (colFields.has('unitNetPrice')) {
-      lineProps.unitNetPrice = { type: Type.NUMBER };
-      requiredLineFields.push('unitNetPrice');
-    }
-    if (colFields.has('unitGrossPrice')) {
-      lineProps.unitGrossPrice = { type: Type.NUMBER };
-      requiredLineFields.push('unitGrossPrice');
-    }
-    if (colFields.has('discountPercent') || matchedTemplate.extractionRules.discountHandling === 'LINE_PERCENT') {
-      lineProps.discountPercent = { type: Type.NUMBER };
-    }
-    if (colFields.has('netValue')) {
-      lineProps.netValue = { type: Type.NUMBER };
-      requiredLineFields.push('netValue');
-    }
-    if (colFields.has('vatValue')) {
-      lineProps.vatValue = { type: Type.NUMBER };
-      requiredLineFields.push('vatValue');
-    }
-    if (colFields.has('grossValue')) {
-      lineProps.grossValue = { type: Type.NUMBER };
-      requiredLineFields.push('grossValue');
-    }
-    if (colFields.has('custom')) {
-      lineProps.extraFields = {
-        type: Type.ARRAY,
-        items: {
-          type: Type.OBJECT,
-          properties: {
-            header: { type: Type.STRING },
-            value: { type: Type.STRING },
-          },
-          required: ['header', 'value'],
-        },
-      };
-      requiredLineFields.push('extraFields');
+
+    // Ensure core baseline fields always exist even if omitted in a legacy template mapping
+    addLineProp('lineNo', { type: Type.INTEGER }, true);
+    addLineProp('productName', { type: Type.STRING }, true);
+    addLineProp('quantity', { type: Type.NUMBER }, true);
+    addLineProp('unit', { type: Type.STRING }, true);
+    if (
+      colFields.has('discountPercent') ||
+      matchedTemplate.extractionRules.discountHandling === 'LINE_PERCENT'
+    ) {
+      addLineProp('discountPercent', { type: Type.NUMBER }, false);
     }
     lineProps.bbox = { type: Type.ARRAY, items: { type: Type.INTEGER } };
 
@@ -1654,24 +1696,8 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
     skeleton.documentType = routing.resolvedDocType;
   }
 
-  let matchedTemplate = routing.matchedTemplate;
+  const matchedTemplate = routing.matchedTemplate;
   const driftedFromTemplate = routing.driftedFromTemplate;
-  if (input.fastPathOnly && !matchedTemplate) {
-    // On mobile phone photos, tolerate minor Stage-1 OCR header drift or DRAFT status
-    // whenever a template for the exact same (contractorNip + documentType) already exists!
-    const exactNipDocFallback =
-      driftedFromTemplate ??
-      (skeleton.seller.nip.length === 10
-        ? input.knownTemplates.find(
-            (t) =>
-              normalizeNip(t.contractorNip) === skeleton.seller.nip &&
-              t.documentType === skeleton.documentType
-          ) ?? null
-        : null);
-    if (exactNipDocFallback) {
-      matchedTemplate = exactNipDocFallback;
-    }
-  }
   const otherTypesForSameNip =
     !matchedTemplate && !driftedFromTemplate && skeleton.seller.nip.length >= 6
       ? input.knownTemplates.filter((t) => normalizeNip(t.contractorNip) === skeleton.seller.nip)
@@ -1696,14 +1722,10 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
   }
 
   // Only ACTIVE templates with matching headerFingerprint unlock the fast Flash-Lite path!
-  // Exception: when fastPathOnly=true (mobile app /plac/ingest), any matched NIP+docType template
-  // (including DRAFT or minor phone-photo header drift) unlocks Flash-Lite so the user gets instant amounts!
-  const mobileTemplateFastPath = Boolean(input.fastPathOnly && matchedTemplate);
+  // Both WWW and mobile (/plac/ingest with fastPathOnly=true) follow the exact same routing decision.
   const { model: stage2Model, isLiteTemplateFastPath } =
-    routing.allowFastPath || mobileTemplateFastPath
-      ? mobileTemplateFastPath
-        ? { model: 'gemini-3.5-flash-lite' as const, isLiteTemplateFastPath: true }
-        : selectStage2Model(strategy, matchedTemplate)
+    routing.allowFastPath
+      ? selectStage2Model(strategy, matchedTemplate)
       : { model: 'gemini-4-hydrogen' as const, isLiteTemplateFastPath: false };
 
   const customRuleCount = matchedTemplate?.extractionRules.customMetadataRules?.length ?? 0;
@@ -2954,7 +2976,10 @@ Dane dokumentu:
     branchTaken: chosenBranch,
     circuitBreakerEscalated: circuitBreakerTriggered,
   });
-  const isNewVersionFromDrift = Boolean(driftedFromTemplate);
+  const isNewVersionFromDrift = resolveEffectiveDriftFromVerifiedHeaders(
+    driftedFromTemplate,
+    normalizedDoc.rawHeaders
+  );
   const generatedTemplate = synthesizeContractorTemplate(
     normalizedDoc,
     driftedFromTemplate ?? matchedTemplate,
