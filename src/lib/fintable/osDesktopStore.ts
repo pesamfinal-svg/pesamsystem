@@ -69,54 +69,6 @@ export async function saveMyPersonalWidgets(
   return json.desktop ?? null;
 }
 
-export async function fetchSharedOsFunctions(
-  token: string
-): Promise<WorkspaceFunction[]> {
-  const res = await fetch('/api/fintable/os/functions', {
-    method: 'GET',
-    headers: authHeaders(token),
-    cache: 'no-store',
-  });
-  if (!res.ok) return [];
-  const json = (await res.json()) as {
-    success?: boolean;
-    functions?: WorkspaceFunction[];
-  };
-  return Array.isArray(json.functions) ? json.functions : [];
-}
-
-export async function upsertSharedOsFunction(
-  token: string,
-  fn: WorkspaceFunction,
-  pinForUids?: string[]
-): Promise<WorkspaceFunction | null> {
-  const res = await fetch('/api/fintable/os/functions', {
-    method: 'POST',
-    headers: authHeaders(token),
-    body: JSON.stringify({ fn, ...(pinForUids?.length ? { pinForUids } : {}) }),
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || `Błąd zapisu funkcji (${res.status})`);
-  }
-  const json = (await res.json()) as { fn?: WorkspaceFunction };
-  return json.fn ?? null;
-}
-
-export async function deleteSharedOsFunction(
-  token: string,
-  fnId: string
-): Promise<void> {
-  const res = await fetch(`/api/fintable/os/functions?id=${encodeURIComponent(fnId)}`, {
-    method: 'DELETE',
-    headers: authHeaders(token),
-  });
-  if (!res.ok) {
-    const err = (await res.json().catch(() => ({}))) as { error?: string };
-    throw new Error(err.error || `Błąd usuwania funkcji (${res.status})`);
-  }
-}
-
 export async function fetchOsUsersList(
   token: string
 ): Promise<PesamOsUserSummary[]> {
