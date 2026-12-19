@@ -12,7 +12,11 @@ import { NextResponse } from 'next/server';
 import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { normalizeNip } from '@/lib/fintable/mathEngine';
-import { refreshSiteDossierInFirestore } from '@/lib/fintable/server/siteDossierServer';
+import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
+import {
+  appendSiteKnowledgeBlockInFirestore,
+  refreshSiteDossierInFirestore,
+} from '@/lib/fintable/server/siteDossierServer';
 import type {
   IncomingDocumentRecord,
   SettlementSchema,
@@ -438,6 +442,28 @@ export async function POST(req: Request) {
     if (body.action === 'UPSERT_DOCUMENT' && body.document?.meta?.documentId) {
       const safeId = sanitizeId(body.document.meta.documentId);
       await adminDb.collection('fintable_documents').doc(safeId).set(body.document, { merge: true });
+      const docSite = extractSiteLabel(body.document);
+      if (docSite && docSite !== 'Nieprzypisana') {
+        const docTs = new Date().toISOString();
+        const docDate = String(body.document.dokument?.dataWystawienia || docTs).slice(0, 7);
+        await appendSiteKnowledgeBlockInFirestore(docSite, {
+          timestampIso: docTs,
+          monthKey: /^\d{4}-\d{2}$/.test(docDate) ? docDate : docTs.slice(0, 7),
+          eventType: 'DOC_ASSIGNED',
+          actor: auth.actor.name || auth.actor.email || 'Biuro',
+          summaryPl: `Zapisano dokument ${body.document.dokument?.typ || 'DOK'} ${body.document.dokument?.numer || safeId} od ${body.document.dostawca?.nazwa || 'Dostawca'} (${Number(body.document.podsumowanie?.razemNetto ?? 0).toFixed(2)} zł netto).`,
+          refs: {
+            documentIds: [safeId],
+            documentNumbers: [body.document.dokument?.numer || safeId],
+          },
+          payload: {
+            docType: body.document.dokument?.typ,
+            supplierName: body.document.dostawca?.nazwa,
+            totalNet: Number(body.document.podsumowanie?.razemNetto ?? 0),
+          },
+        }).catch(() => {});
+        await refreshSiteDossierInFirestore(docSite).catch(() => {});
+      }
       return NextResponse.json({ success: true, id: safeId }, { headers: NO_STORE_HEADERS });
     }
 
@@ -537,6 +563,28 @@ export async function POST(req: Request) {
           (body.settlementReport as { meta?: { siteName?: string } }).meta?.siteName || ''
         ).trim();
         if (settledSiteName) {
+          const repMeta = (body.settlementReport as {
+            meta?: { monthKey?: string; supplierName?: string; invoiceNumbers?: string[]; wzNumbersMatched?: string[] };
+            bilans?: { sumaFakturNetto?: number; zaoszczedzonyRabatNetto?: number };
+          });
+          const invNums = repMeta.meta?.invoiceNumbers ?? [];
+          const wzNums = repMeta.meta?.wzNumbersMatched ?? [];
+          await appendSiteKnowledgeBlockInFirestore(settledSiteName, {
+            timestampIso: nowIso,
+            monthKey: repMeta.meta?.monthKey || nowIso.slice(0, 7),
+            eventType: 'WZ_FV_SETTLED',
+            actor: auth.actor.name || auth.actor.email || 'Biuro',
+            summaryPl: `Rozliczono FV [${invNums.join(', ') || 'brak'}] ↔ WZ [${wzNums.join(', ') || 'brak'}] (${Number(repMeta.bilans?.sumaFakturNetto ?? 0).toFixed(2)} zł netto, rabat: ${Number(repMeta.bilans?.zaoszczedzonyRabatNetto ?? 0).toFixed(2)} zł).`,
+            refs: {
+              settlementReportId: safeReportId,
+              documentNumbers: [...invNums, ...wzNums],
+            },
+            payload: {
+              supplierName: repMeta.meta?.supplierName || '',
+              sumaFakturNetto: Number(repMeta.bilans?.sumaFakturNetto ?? 0),
+              rabatNetto: Number(repMeta.bilans?.zaoszczedzonyRabatNetto ?? 0),
+            },
+          }).catch(() => {});
           await refreshSiteDossierInFirestore(settledSiteName).catch((e) =>
             console.warn('[sync-documents APPROVE_SETTLEMENT] Dossier refresh skipped:', e)
           );

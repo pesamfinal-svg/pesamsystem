@@ -9,9 +9,19 @@ import {
   appendAiReportToDossier,
   appendCustomEntryToDossier,
   mergeWithDefaultTaxonomy,
+  normalizePolishKey,
   rebuildSiteDossier,
   toSiteDossierId,
 } from '@/lib/fintable/siteDossierEngine';
+import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
+import {
+  bootstrapHistoricalKnowledgeChain,
+  buildChainHead,
+  createNextSiteKnowledgeBlock,
+  verifySiteKnowledgeChain,
+  type SiteChainVerificationResult,
+  type SiteKnowledgeBlockInput,
+} from '@/lib/fintable/siteKnowledgeChain';
 import type {
   ConstructionSite,
   GeneratedExecutiveReport,
@@ -20,11 +30,17 @@ import type {
   SiteDossierCustomEntry,
   SiteDossierRecord,
   SiteDossierTaxonomyEntry,
+  SiteKnowledgeBlock,
 } from '@/lib/fintable/types';
 
 export const SITE_DOSSIERS_COLLECTION = 'site_dossiers';
+export const SITE_DOSSIER_LEDGER_SUBCOL = 'ledger';
 export const SITE_TAXONOMY_COLLECTION = 'site_dossier_taxonomy';
 const TAXONOMY_DOC_ID = 'default';
+
+function seqDocId(seq: number): string {
+  return String(Math.max(1, seq)).padStart(6, '0');
+}
 
 export async function getSiteDossierTaxonomy(): Promise<SiteDossierTaxonomyEntry[]> {
   try {
@@ -65,6 +81,156 @@ export async function getSiteDossierFromFirestore(
   const snap = await adminDb.collection(SITE_DOSSIERS_COLLECTION).doc(id).get();
   if (!snap.exists) return null;
   return { ...(snap.data() as SiteDossierRecord), id: snap.id };
+}
+
+export async function getSiteKnowledgeLedgerFromFirestore(
+  siteName: string,
+  limit = 200
+): Promise<{
+  blocks: SiteKnowledgeBlock[];
+  verification: SiteChainVerificationResult;
+}> {
+  const dossierId = toSiteDossierId(siteName);
+  try {
+    const snap = await adminDb
+      .collection(SITE_DOSSIERS_COLLECTION)
+      .doc(dossierId)
+      .collection(SITE_DOSSIER_LEDGER_SUBCOL)
+      .orderBy('seq', 'asc')
+      .limit(Math.max(1, Math.min(500, limit)))
+      .get();
+    const blocks = snap.docs.map((d) => d.data() as SiteKnowledgeBlock);
+    return {
+      blocks,
+      verification: verifySiteKnowledgeChain(blocks),
+    };
+  } catch {
+    return { blocks: [], verification: { valid: true, checkedBlocks: 0 } };
+  }
+}
+
+/**
+ * Transakcyjnie dopisuje niekasowalny blok SHA-256 do podkolekcji `site_dossiers/{id}/ledger`
+ * oraz aktualizuje głowicę `lancuchWiedzy` (ostatnie 50 bloków) w głównym JSON-ie Teczki Budowy.
+ */
+export async function appendSiteKnowledgeBlockInFirestore(
+  siteName: string,
+  input: SiteKnowledgeBlockInput
+): Promise<SiteKnowledgeBlock | null> {
+  const trimmedName = String(siteName || '').trim();
+  if (!trimmedName || trimmedName === 'Nieprzypisana') return null;
+
+  const dossierId = toSiteDossierId(trimmedName);
+  const dossierRef = adminDb.collection(SITE_DOSSIERS_COLLECTION).doc(dossierId);
+  const ledgerRef = dossierRef.collection(SITE_DOSSIER_LEDGER_SUBCOL);
+
+  return adminDb.runTransaction(async (tx) => {
+    const snap = await tx.get(dossierRef);
+    const existing = snap.exists ? (snap.data() as Partial<SiteDossierRecord>) : null;
+    const prevHead = existing?.lancuchWiedzy;
+
+    let prevRef: Pick<SiteKnowledgeBlock, 'seq' | 'blockHash'> | null =
+      prevHead && prevHead.lastSeq > 0 && prevHead.lastBlockHash
+        ? { seq: prevHead.lastSeq, blockHash: prevHead.lastBlockHash }
+        : null;
+    let genesisHash = prevHead?.genesisHash || '';
+    let recentBlocks: SiteKnowledgeBlock[] = Array.isArray(prevHead?.ostatnieBloki)
+      ? [...prevHead!.ostatnieBloki]
+      : [];
+    let totalBlocks = prevHead?.totalBlocks || 0;
+
+    if (!prevRef) {
+      const genesisTs = input.timestampIso || new Date().toISOString();
+      const genesis = createNextSiteKnowledgeBlock(null, {
+        timestampIso: genesisTs,
+        monthKey: genesisTs.slice(0, 7),
+        eventType: 'SITE_GENESIS',
+        actor: 'SYSTEM',
+        summaryPl: `Utworzono niezmienny Łańcuch Wiedzy (SHA-256) dla budowy: ${trimmedName}.`,
+        refs: {},
+        payload: { siteName: trimmedName },
+      });
+      tx.set(ledgerRef.doc(seqDocId(genesis.seq)), genesis);
+      prevRef = genesis;
+      genesisHash = genesis.blockHash;
+      recentBlocks = [genesis];
+      totalBlocks = 1;
+    }
+
+    const nextBlock = createNextSiteKnowledgeBlock(prevRef, input);
+    tx.set(ledgerRef.doc(seqDocId(nextBlock.seq)), nextBlock);
+
+    const updatedRecent = [...recentBlocks, nextBlock].slice(-50);
+    const updatedHead = {
+      totalBlocks: totalBlocks + 1,
+      lastSeq: nextBlock.seq,
+      genesisHash: genesisHash || nextBlock.blockHash,
+      lastBlockHash: nextBlock.blockHash,
+      chainVerified: prevHead ? prevHead.chainVerified !== false : true,
+      ostatnieBloki: updatedRecent,
+    };
+
+    tx.set(
+      dossierRef,
+      {
+        id: dossierId,
+        meta: {
+          siteName: trimmedName,
+          updatedAtIso: new Date().toISOString(),
+        },
+        lancuchWiedzy: updatedHead,
+      },
+      { merge: true }
+    );
+
+    return nextBlock;
+  });
+}
+
+async function writeBootstrapChainIfEmpty(params: {
+  dossierId: string;
+  siteName: string;
+  documents: IncomingDocumentRecord[];
+  settlements: SettlementReportRecord[];
+  aiReports: GeneratedExecutiveReport[];
+}): Promise<SiteKnowledgeBlock[] | null> {
+  const ledgerRef = adminDb
+    .collection(SITE_DOSSIERS_COLLECTION)
+    .doc(params.dossierId)
+    .collection(SITE_DOSSIER_LEDGER_SUBCOL);
+
+  const probe = await ledgerRef.limit(1).get().catch(() => null);
+  if (probe && !probe.empty) return null;
+
+  const targetNorm = normalizePolishKey(params.siteName);
+  const siteDocs = params.documents.filter(
+    (d) => normalizePolishKey(extractSiteLabel(d)) === targetNorm
+  );
+  const siteSettlements = params.settlements.filter(
+    (s) => normalizePolishKey(s.meta?.siteName || '') === targetNorm
+  );
+  const siteAiReports = params.aiReports.filter((r) =>
+    (r.siteNames ?? []).some((sn) => normalizePolishKey(sn) === targetNorm)
+  );
+
+  const blocks = bootstrapHistoricalKnowledgeChain({
+    siteName: params.siteName,
+    documents: siteDocs,
+    settlements: siteSettlements,
+    aiReports: siteAiReports,
+  });
+
+  // Batch-zapis bloków historycznych poza transakcją (paczki po 400 — bez ryzyka limitu transakcji)
+  for (let i = 0; i < blocks.length; i += 400) {
+    const chunk = blocks.slice(i, i + 400);
+    const batch = adminDb.batch();
+    for (const block of chunk) {
+      batch.set(ledgerRef.doc(seqDocId(block.seq)), block);
+    }
+    await batch.commit();
+  }
+
+  return blocks;
 }
 
 export async function refreshSiteDossierInFirestore(
@@ -176,6 +342,19 @@ export async function refreshSiteDossierInFirestore(
     resolvedCustomKey = res.resolvedKey;
     matchedExistingTaxonomy = res.matchedExisting;
     await saveSiteDossierTaxonomy(nextTaxonomy).catch(() => {});
+  }
+
+  if (!dossier.lancuchWiedzy || dossier.lancuchWiedzy.totalBlocks === 0) {
+    const bootstrapped = await writeBootstrapChainIfEmpty({
+      dossierId,
+      siteName: trimmedName,
+      documents,
+      settlements,
+      aiReports,
+    }).catch(() => null);
+    if (bootstrapped && bootstrapped.length > 0) {
+      dossier.lancuchWiedzy = buildChainHead(bootstrapped);
+    }
   }
 
   await adminDb

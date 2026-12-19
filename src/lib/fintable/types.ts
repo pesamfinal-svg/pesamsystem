@@ -1872,6 +1872,77 @@ export interface SiteDossierAiInsightEntry {
   modelUsed: string;
 }
 
+export type SiteKnowledgeEventType =
+  | 'SITE_GENESIS'
+  | 'DOC_ASSIGNED'
+  | 'DOC_SIGNED'
+  | 'WZ_FV_SETTLED'
+  | 'SETTLEMENT_ROUTED'
+  | 'SETTLEMENT_STAMPED'
+  | 'AI_REPORT_GENERATED'
+  | 'CUSTOM_ENTRY_ADDED'
+  | 'SITE_EXPENSE_RECORDED'
+  | 'DOSSIER_REBUILT';
+
+export interface SiteKnowledgeBlock {
+  seq: number;
+  timestampIso: string;
+  monthKey: string;
+  eventType: SiteKnowledgeEventType;
+  actor: string;
+  summaryPl: string;
+  refs: {
+    documentIds?: string[];
+    documentNumbers?: string[];
+    settlementReportId?: string;
+    aiReportId?: string;
+    taxonomyKey?: string;
+  };
+  payload: Record<string, unknown>;
+  prevHash: string;
+  blockHash: string;
+}
+
+export interface SiteDossierDocumentRef {
+  documentId: string;
+  docType: DocumentType;
+  documentNumber: string;
+  issueDate: string;
+  monthKey: string;
+  supplierName: string;
+  supplierNip: string;
+  totalNet: number | null;
+  totalGross: number | null;
+  signed: boolean;
+  signedBy: string | null;
+  settlementStatus: DocumentSettlementStatus;
+  linkedDocNumbers: string[];
+}
+
+export interface SiteDossierPairingLink {
+  settlementReportId: string;
+  createdAtIso: string;
+  monthKey: string;
+  supplierName: string;
+  invoiceNumbers: string[];
+  matchedWzNumbers: string[];
+  unmatchedWzNumbers: string[];
+  sumaFvNetto: number;
+  sumaWzNetto: number;
+  rabatNetto: number;
+  etapAkceptacji: SettlementApprovalStage;
+  pieczatki: Array<{ rola: string; osoba: string; decyzja: string; czasIso: string }>;
+}
+
+export interface SiteDossierChainHead {
+  totalBlocks: number;
+  lastSeq: number;
+  genesisHash: string;
+  lastBlockHash: string;
+  chainVerified: boolean;
+  ostatnieBloki: SiteKnowledgeBlock[];
+}
+
 export interface SiteDossierRecord {
   id: string;
   formatVersion: 'QDLATY_SITE_DOSSIER_V1';
@@ -1913,6 +1984,9 @@ export interface SiteDossierRecord {
   };
   wiedzaZRaportowAi: SiteDossierAiInsightEntry[];
   sekcjeDodatkowe: Record<string, SiteDossierCustomSection>;
+  rejestrDokumentow?: SiteDossierDocumentRef[];
+  grafParowan?: SiteDossierPairingLink[];
+  lancuchWiedzy?: SiteDossierChainHead;
 }
 
 

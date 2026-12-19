@@ -6,8 +6,10 @@ import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import {
+  appendSiteKnowledgeBlockInFirestore,
   getSiteDossierFromFirestore,
   getSiteDossierTaxonomy,
+  getSiteKnowledgeLedgerFromFirestore,
   refreshSiteDossierInFirestore,
   SITE_DOSSIERS_COLLECTION,
 } from '@/lib/fintable/server/siteDossierServer';
@@ -26,6 +28,7 @@ export async function GET(req: Request) {
   try {
     const { searchParams } = new URL(req.url);
     const siteName = String(searchParams.get('siteName') || '').trim();
+    const includeLedger = searchParams.get('includeLedger') === '1';
     const taxonomy = await getSiteDossierTaxonomy();
 
     if (siteName) {
@@ -33,6 +36,19 @@ export async function GET(req: Request) {
       if (!dossier) {
         const built = await refreshSiteDossierInFirestore(siteName);
         dossier = built.dossier;
+      }
+      if (includeLedger) {
+        const ledgerRes = await getSiteKnowledgeLedgerFromFirestore(siteName, 250);
+        return NextResponse.json(
+          {
+            success: true,
+            dossier,
+            taxonomy,
+            ledger: ledgerRes.blocks,
+            chainVerification: ledgerRes.verification,
+          },
+          { headers: NO_STORE_HEADERS }
+        );
       }
       return NextResponse.json(
         { success: true, dossier, taxonomy },
@@ -114,6 +130,23 @@ export async function POST(req: Request) {
         },
       });
 
+      const nowIso = new Date().toISOString();
+      await appendSiteKnowledgeBlockInFirestore(siteName, {
+        timestampIso: nowIso,
+        monthKey: body.monthKey || nowIso.slice(0, 7),
+        eventType: 'CUSTOM_ENTRY_ADDED',
+        actor: auth.actor.name || auth.actor.email || 'Użytkownik',
+        summaryPl: `Dodano wpis [${res.resolvedCustomKey}]: ${title}.`,
+        refs: {
+          ...(res.resolvedCustomKey ? { taxonomyKey: res.resolvedCustomKey } : {}),
+          ...(Array.isArray(body.evidenceDocs) && body.evidenceDocs.length > 0
+            ? { documentNumbers: body.evidenceDocs }
+            : {}),
+        },
+        payload: { title, summary: summary.slice(0, 300) },
+      }).catch(() => {});
+
+      const ledgerRes = await getSiteKnowledgeLedgerFromFirestore(siteName, 250);
       return NextResponse.json(
         {
           success: true,
@@ -121,6 +154,8 @@ export async function POST(req: Request) {
           taxonomy: res.taxonomy,
           resolvedKey: res.resolvedCustomKey,
           matchedExistingTaxonomy: res.matchedExistingTaxonomy,
+          ledger: ledgerRes.blocks,
+          chainVerification: ledgerRes.verification,
         },
         { headers: NO_STORE_HEADERS }
       );
@@ -128,8 +163,15 @@ export async function POST(req: Request) {
 
     // Domyślna akcja: REBUILD
     const res = await refreshSiteDossierInFirestore(siteName);
+    const ledgerRes = await getSiteKnowledgeLedgerFromFirestore(siteName, 250);
     return NextResponse.json(
-      { success: true, dossier: res.dossier, taxonomy: res.taxonomy },
+      {
+        success: true,
+        dossier: res.dossier,
+        taxonomy: res.taxonomy,
+        ledger: ledgerRes.blocks,
+        chainVerification: ledgerRes.verification,
+      },
       { headers: NO_STORE_HEADERS }
     );
   } catch (err) {

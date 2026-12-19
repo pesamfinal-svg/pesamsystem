@@ -23,6 +23,7 @@ import {
   type SiteExpenseLike,
 } from '@/lib/fintable/reportToolsEngine';
 import {
+  appendSiteKnowledgeBlockInFirestore,
   getSiteDossierFromFirestore,
   refreshSiteDossierInFirestore,
 } from '@/lib/fintable/server/siteDossierServer';
@@ -626,6 +627,19 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON:
       ? finalReport.blocks.find((b) => b.type === 'CALLOUT_ALERT')
       : undefined;
     for (const sn of siteNames.slice(0, 5)) {
+      await appendSiteKnowledgeBlockInFirestore(sn, {
+        timestampIso: finalReport.generatedAtIso,
+        monthKey: finalReport.monthKey || finalReport.generatedAtIso.slice(0, 7),
+        eventType: 'AI_REPORT_GENERATED',
+        actor: auth.actor.name || auth.actor.email || 'Agent Raportowiec',
+        summaryPl: `Wygenerowano raport AI „${finalReport.title}”${adHocPrompt ? ` (ad-hoc: „${adHocPrompt.slice(0, 90)}”)` : ''}.`,
+        refs: { aiReportId: finalReport.id },
+        payload: {
+          modelUsed: finalReport.modelUsed,
+          blocksCount: finalReport.blocks.length,
+          ...(adHocPrompt ? { adHocPrompt } : {}),
+        },
+      }).catch(() => {});
       await refreshSiteDossierInFirestore(sn, {
         extraAiReport: finalReport,
         ...(adHocPrompt

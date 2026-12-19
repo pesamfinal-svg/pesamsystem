@@ -9,7 +9,10 @@ import nodemailer from 'nodemailer';
 import { adminDb } from '@/lib/firebase/admin';
 import { getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
-import { refreshSiteDossierInFirestore } from '@/lib/fintable/server/siteDossierServer';
+import {
+  appendSiteKnowledgeBlockInFirestore,
+  refreshSiteDossierInFirestore,
+} from '@/lib/fintable/server/siteDossierServer';
 import type {
   SettlementApprovalStage,
   SettlementReportRecord,
@@ -159,6 +162,22 @@ export async function POST(req: Request) {
           },
         };
         await docRef.set(updated, { merge: true });
+        if (updated.meta?.siteName) {
+          await appendSiteKnowledgeBlockInFirestore(updated.meta.siteName, {
+            timestampIso: nowIso,
+            monthKey: updated.meta.monthKey || nowIso.slice(0, 7),
+            eventType: 'SETTLEMENT_ROUTED',
+            actor: routedByName,
+            summaryPl: `Przekazano rozliczenie (${updated.meta.supplierName}) do: ${assignedToName} (${assignedToRole || 'DYREKTOR'}).`,
+            refs: { settlementReportId: safeId },
+            payload: {
+              assignedToUid,
+              assignedToName,
+              assignedToRole: assignedToRole || 'DYREKTOR',
+              ...(note ? { note } : {}),
+            },
+          }).catch(() => {});
+        }
         updatedReports.push(updated);
       }
 
@@ -288,6 +307,20 @@ export async function POST(req: Request) {
 
       await docRef.set(updated, { merge: true });
       if (updated.meta?.siteName) {
+        await appendSiteKnowledgeBlockInFirestore(updated.meta.siteName, {
+          timestampIso: nowIso,
+          monthKey: updated.meta.monthKey || nowIso.slice(0, 7),
+          eventType: 'SETTLEMENT_STAMPED',
+          actor: `${newStamp.osoba} (${newStamp.rola})`,
+          summaryPl: `Pieczątka ${newStamp.rola}: ${newStamp.decyzja}${newStamp.komentarz ? ` — „${newStamp.komentarz}”` : ''}.`,
+          refs: { settlementReportId: safeId },
+          payload: {
+            rola: newStamp.rola,
+            decyzja: newStamp.decyzja,
+            etap: nextStage,
+            ...(newStamp.komentarz ? { komentarz: newStamp.komentarz } : {}),
+          },
+        }).catch(() => {});
         await refreshSiteDossierInFirestore(updated.meta.siteName).catch(() => {});
       }
       return NextResponse.json({ success: true, report: updated }, { headers: NO_STORE_HEADERS });

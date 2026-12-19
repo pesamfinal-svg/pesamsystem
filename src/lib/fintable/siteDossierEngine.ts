@@ -20,8 +20,10 @@ import type {
   SettlementReportRecord,
   SiteDossierAiInsightEntry,
   SiteDossierCustomEntry,
+  SiteDossierDocumentRef,
   SiteDossierMaterialIndexEntry,
   SiteDossierMonthEntry,
+  SiteDossierPairingLink,
   SiteDossierRecord,
   SiteDossierSupplierEntry,
   SiteDossierTaxonomyEntry,
@@ -589,6 +591,56 @@ export function rebuildSiteDossier(params: {
       ? Math.round((signedInvoicesTotal / allInvoicesDocsCount) * 100)
       : 100;
 
+  // Pełny rejestr dokumentów przypisanych do budowy (WZ, FV, paragony, korekty)
+  const rejestrDokumentow: SiteDossierDocumentRef[] = siteDocs
+    .map((d) => {
+      const issueDate = String(d.dokument?.dataWystawienia || d.meta?.processedAtIso || '').slice(0, 10);
+      const sig = extractDocSignatureStatus(d);
+      return {
+        documentId: d.meta.documentId,
+        docType: d.dokument.typ,
+        documentNumber: d.dokument.numer || d.meta.documentId,
+        issueDate,
+        monthKey: issueDate.slice(0, 7),
+        supplierName: d.dostawca?.nazwa || 'Nieznany dostawca',
+        supplierNip: d.dostawca?.nip || '',
+        totalNet: d.podsumowanie?.razemNetto ?? null,
+        totalGross: d.podsumowanie?.razemBrutto ?? null,
+        signed: sig.signed,
+        signedBy: sig.signedBy,
+        settlementStatus: d.stanRozliczenia?.status || 'OTWARTA',
+        linkedDocNumbers: Array.isArray(d.stanRozliczenia?.powiazaneDokumenty)
+          ? d.stanRozliczenia!.powiazaneDokumenty
+          : [],
+      };
+    })
+    .sort((a, b) => b.issueDate.localeCompare(a.issueDate));
+
+  // Graf parowań WZ ↔ FV z wszystkich rozliczeń tej budowy
+  const grafParowan: SiteDossierPairingLink[] = siteSettlements
+    .map((s) => ({
+      settlementReportId: s.id,
+      createdAtIso: s.createdAtIso,
+      monthKey:
+        (s.meta.monthKey && /^\d{4}-\d{2}$/.test(s.meta.monthKey) ? s.meta.monthKey : '') ||
+        String(s.createdAtIso || nowIso).slice(0, 7),
+      supplierName: s.meta.supplierName || 'Nieznany dostawca',
+      invoiceNumbers: s.meta.invoiceNumbers ?? [],
+      matchedWzNumbers: s.meta.wzNumbersMatched ?? [],
+      unmatchedWzNumbers: s.meta.wzNumbersUnmatched ?? [],
+      sumaFvNetto: Number(s.bilans?.sumaFakturNetto ?? 0),
+      sumaWzNetto: Number(s.bilans?.sumaSparowanychWzNetto ?? 0),
+      rabatNetto: Number(s.bilans?.zaoszczedzonyRabatNetto ?? 0),
+      etapAkceptacji: s.obiegAkceptacji?.etap || 'DO_AKCEPTACJI_BIURA',
+      pieczatki: (s.obiegAkceptacji?.pieczatki ?? []).map((p) => ({
+        rola: p.rola,
+        osoba: p.osoba,
+        decyzja: p.decyzja,
+        czasIso: p.czasIso,
+      })),
+    }))
+    .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
+
   let dossier: SiteDossierRecord = {
     id: toSiteDossierId(params.siteName),
     formatVersion: 'QDLATY_SITE_DOSSIER_V1',
@@ -627,6 +679,11 @@ export function rebuildSiteDossier(params: {
     },
     wiedzaZRaportowAi: params.existingDossier?.wiedzaZRaportowAi ?? [],
     sekcjeDodatkowe: params.existingDossier?.sekcjeDodatkowe ?? {},
+    rejestrDokumentow,
+    grafParowan,
+    ...(params.existingDossier?.lancuchWiedzy
+      ? { lancuchWiedzy: params.existingDossier.lancuchWiedzy }
+      : {}),
   };
 
   for (const aiRep of siteAiReports) {

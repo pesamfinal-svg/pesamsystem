@@ -2,26 +2,51 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   Code2,
   Download,
+  Link2,
   Loader2,
   Plus,
   RefreshCw,
+  ShieldCheck,
   X,
 } from 'lucide-react';
 import { useAuth } from '@/lib/auth/AuthContext';
 import type {
   SiteDossierRecord,
   SiteDossierTaxonomyEntry,
+  SiteKnowledgeBlock,
+  SiteKnowledgeEventType,
 } from '@/lib/fintable/types';
+
+interface ChainVerificationState {
+  valid: boolean;
+  checkedBlocks: number;
+  brokenAtSeq?: number;
+  error?: string;
+}
 
 interface SiteDossierModalProps {
   siteName: string;
   onClose: () => void;
 }
 
-type DossierTab = 'MONTHS' | 'SUPPLIERS' | 'MATERIALS' | 'AI' | 'CUSTOM' | 'JSON';
+type DossierTab = 'DOCS' | 'CHAIN' | 'MONTHS' | 'SUPPLIERS' | 'MATERIALS' | 'AI' | 'CUSTOM' | 'JSON';
+
+const EVENT_TYPE_LABELS: Record<SiteKnowledgeEventType, string> = {
+  SITE_GENESIS: 'GENESIS',
+  DOC_ASSIGNED: 'DOKUMENT',
+  DOC_SIGNED: 'PODPIS',
+  WZ_FV_SETTLED: 'PAROWANIE WZ↔FV',
+  SETTLEMENT_ROUTED: 'WYSŁANO DO',
+  SETTLEMENT_STAMPED: 'PIECZĄTKA',
+  AI_REPORT_GENERATED: 'RAPORT AI',
+  CUSTOM_ENTRY_ADDED: 'WPIS DODATKOWY',
+  SITE_EXPENSE_RECORDED: 'WYDATEK',
+  DOSSIER_REBUILT: 'PRZELICZENIE',
+};
 
 function fmtPln(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(v)) return '—';
@@ -38,11 +63,15 @@ export const SiteDossierModal: React.FC<SiteDossierModalProps> = ({
   const { firebaseUser } = useAuth();
   const [dossier, setDossier] = useState<SiteDossierRecord | null>(null);
   const [taxonomy, setTaxonomy] = useState<SiteDossierTaxonomyEntry[]>([]);
+  const [ledger, setLedger] = useState<SiteKnowledgeBlock[]>([]);
+  const [chainVerification, setChainVerification] = useState<ChainVerificationState | null>(null);
+  const [docFilter, setDocFilter] = useState<'ALL' | 'WZ' | 'FV' | 'UNSIGNED' | 'OPEN_WZ'>('ALL');
+  const [chainEventFilter, setChainEventFilter] = useState<string>('ALL');
   const [loading, setLoading] = useState(true);
   const [rebuilding, setRebuilding] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
-  const [tab, setTab] = useState<DossierTab>('MONTHS');
+  const [tab, setTab] = useState<DossierTab>('DOCS');
 
   // Formularz dodawania wpisu z rejestrem taksonomii (wybierz najpierw z istniejących)
   const [selectedSectionKey, setSelectedSectionKey] = useState<string>('material_checks');
@@ -59,7 +88,7 @@ export const SiteDossierModal: React.FC<SiteDossierModalProps> = ({
     try {
       const token = firebaseUser ? await firebaseUser.getIdToken() : null;
       const res = await fetch(
-        `/api/fintable/os/site-dossiers?siteName=${encodeURIComponent(siteName)}`,
+        `/api/fintable/os/site-dossiers?siteName=${encodeURIComponent(siteName)}&includeLedger=1`,
         {
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
         }
@@ -68,12 +97,16 @@ export const SiteDossierModal: React.FC<SiteDossierModalProps> = ({
         success?: boolean;
         dossier?: SiteDossierRecord;
         taxonomy?: SiteDossierTaxonomyEntry[];
+        ledger?: SiteKnowledgeBlock[];
+        chainVerification?: ChainVerificationState;
         error?: string;
       };
       if (!res.ok || !json.success || !json.dossier) {
         throw new Error(json.error || 'Nie udało się załadować Teczki JSON Budowy.');
       }
       setDossier(json.dossier);
+      if (Array.isArray(json.ledger)) setLedger(json.ledger);
+      if (json.chainVerification) setChainVerification(json.chainVerification);
       if (Array.isArray(json.taxonomy)) {
         setTaxonomy(json.taxonomy);
         if (json.taxonomy.length > 0 && !json.taxonomy.some((t) => t.key === selectedSectionKey)) {
@@ -108,6 +141,8 @@ export const SiteDossierModal: React.FC<SiteDossierModalProps> = ({
         success?: boolean;
         dossier?: SiteDossierRecord;
         taxonomy?: SiteDossierTaxonomyEntry[];
+        ledger?: SiteKnowledgeBlock[];
+        chainVerification?: ChainVerificationState;
         error?: string;
       };
       if (!res.ok || !json.success || !json.dossier) {
@@ -115,7 +150,9 @@ export const SiteDossierModal: React.FC<SiteDossierModalProps> = ({
       }
       setDossier(json.dossier);
       if (Array.isArray(json.taxonomy)) setTaxonomy(json.taxonomy);
-      setNoticeMsg('Przeliczono i zaktualizowano Teczkę JSON Budowy z pełnej historii.');
+      if (Array.isArray(json.ledger)) setLedger(json.ledger);
+      if (json.chainVerification) setChainVerification(json.chainVerification);
+      setNoticeMsg('Przeliczono i zaktualizowano Teczkę JSON Budowy oraz Łańcuch Wiedzy.');
       setTimeout(() => setNoticeMsg(null), 5000);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Błąd przeliczania.');
@@ -152,6 +189,8 @@ export const SiteDossierModal: React.FC<SiteDossierModalProps> = ({
         success?: boolean;
         dossier?: SiteDossierRecord;
         taxonomy?: SiteDossierTaxonomyEntry[];
+        ledger?: SiteKnowledgeBlock[];
+        chainVerification?: ChainVerificationState;
         resolvedKey?: string;
         matchedExistingTaxonomy?: boolean;
         error?: string;
@@ -161,6 +200,8 @@ export const SiteDossierModal: React.FC<SiteDossierModalProps> = ({
       }
       setDossier(json.dossier);
       if (Array.isArray(json.taxonomy)) setTaxonomy(json.taxonomy);
+      if (Array.isArray(json.ledger)) setLedger(json.ledger);
+      if (json.chainVerification) setChainVerification(json.chainVerification);
       if (json.resolvedKey) setSelectedSectionKey(json.resolvedKey);
       setCreatingNewSection(false);
       setNewSectionLabel('');
@@ -302,6 +343,8 @@ export const SiteDossierModal: React.FC<SiteDossierModalProps> = ({
               <div className="flex flex-wrap gap-1.5 border-b border-slate-200 pb-2">
                 {(
                   [
+                    { id: 'DOCS', label: `Dokumenty i Parowania (${(dossier.rejestrDokumentow ?? []).length})` },
+                    { id: 'CHAIN', label: `⛓️ Łańcuch Wiedzy (${ledger.length || dossier.lancuchWiedzy?.totalBlocks || 0})` },
                     { id: 'MONTHS', label: `Miesiące (${monthEntries.length})` },
                     { id: 'SUPPLIERS', label: `Dostawcy (${dossier.dostawcy.length})` },
                     { id: 'MATERIALS', label: `Indeks materiałów (${dossier.indeksMaterialow.length})` },
@@ -324,6 +367,252 @@ export const SiteDossierModal: React.FC<SiteDossierModalProps> = ({
                   </button>
                 ))}
               </div>
+
+              {tab === 'DOCS' && (() => {
+                const pairings = dossier.grafParowan ?? [];
+                const allDocRefs = dossier.rejestrDokumentow ?? [];
+                const filteredDocs = allDocRefs.filter((d) => {
+                  if (docFilter === 'WZ') return d.docType === 'WZ';
+                  if (docFilter === 'FV') return d.docType === 'FAKTURA_VAT' || d.docType === 'FAKTURA_ZALICZKOWA';
+                  if (docFilter === 'UNSIGNED') return !d.signed;
+                  if (docFilter === 'OPEN_WZ') return d.docType === 'WZ' && d.settlementStatus !== 'ROZLICZONA';
+                  return true;
+                });
+
+                return (
+                  <div className="space-y-4">
+                    {/* Graf parowań WZ ↔ FV */}
+                    <div className="space-y-2">
+                      <h4 className="text-xs font-black uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
+                        <Link2 className="h-3.5 w-3.5 text-indigo-600" />
+                        Graf parowań WZ ↔ FV ({pairings.length})
+                      </h4>
+                      {pairings.length === 0 ? (
+                        <div className="text-xs text-slate-500 rounded-xl border border-dashed border-slate-200 p-4 text-center">
+                          Brak zapisanych rozliczeń WZ ↔ FV dla tej budowy.
+                        </div>
+                      ) : (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                          {pairings.map((p) => (
+                            <div
+                              key={p.settlementReportId}
+                              className="rounded-xl border border-indigo-200 bg-indigo-50/30 p-3 space-y-1.5 text-xs"
+                            >
+                              <div className="flex items-center justify-between gap-2">
+                                <span className="font-black text-slate-900">{p.supplierName}</span>
+                                <span className="font-mono text-[10px] font-bold px-2 py-0.5 rounded bg-white border border-slate-200">
+                                  {p.monthKey}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px]">
+                                <span className="px-1.5 py-0.5 rounded bg-indigo-100 text-indigo-900 font-bold">
+                                  FV: {p.invoiceNumbers.join(', ') || '—'}
+                                </span>
+                                <span className="text-slate-400">↔</span>
+                                <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 font-bold">
+                                  WZ: {p.matchedWzNumbers.join(', ') || 'brak'}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap items-center justify-between gap-1 text-[11px]">
+                                <span className="font-mono text-slate-700">
+                                  FV: <b>{fmtPln(p.sumaFvNetto)}</b> · Rabat: <b className="text-emerald-700">{fmtPln(p.rabatNetto)}</b>
+                                </span>
+                                <span className="text-[10px] font-bold text-slate-500">
+                                  Pieczątek: {p.pieczatki.length}
+                                </span>
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+
+                    {/* Pełny rejestr dokumentów */}
+                    <div className="space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <h4 className="text-xs font-black uppercase tracking-wider text-slate-600">
+                          Rejestr wszystkich dokumentów budowy ({filteredDocs.length})
+                        </h4>
+                        <div className="flex flex-wrap gap-1">
+                          {(
+                            [
+                              { id: 'ALL', label: 'Wszystkie' },
+                              { id: 'WZ', label: 'WZ' },
+                              { id: 'FV', label: 'Faktury' },
+                              { id: 'UNSIGNED', label: 'Niepodpisane' },
+                              { id: 'OPEN_WZ', label: 'Otwarte WZ' },
+                            ] as const
+                          ).map((f) => (
+                            <button
+                              key={f.id}
+                              type="button"
+                              onClick={() => setDocFilter(f.id)}
+                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer ${
+                                docFilter === f.id
+                                  ? 'bg-slate-900 text-white border-slate-900'
+                                  : 'bg-white text-slate-700 border-slate-300'
+                              }`}
+                            >
+                              {f.label}
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                      <div className="overflow-x-auto rounded-xl border border-slate-200">
+                        <table className="w-full text-xs">
+                          <thead className="bg-slate-50 text-slate-600">
+                            <tr>
+                              <th className="px-3 py-2 text-left">Dokument</th>
+                              <th className="px-3 py-2 text-left">Data</th>
+                              <th className="px-3 py-2 text-left">Dostawca</th>
+                              <th className="px-3 py-2 text-right">Netto</th>
+                              <th className="px-3 py-2 text-center">Podpis</th>
+                              <th className="px-3 py-2 text-left">Status / Powiązania</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-slate-100">
+                            {filteredDocs.length === 0 ? (
+                              <tr>
+                                <td colSpan={6} className="px-3 py-6 text-center text-slate-500">
+                                  Brak dokumentów pasujących do filtra.
+                                </td>
+                              </tr>
+                            ) : (
+                              filteredDocs.map((d) => (
+                                <tr key={d.documentId}>
+                                  <td className="px-3 py-2 font-mono font-bold text-slate-900">
+                                    {d.documentNumber}{' '}
+                                    <span className="text-[10px] font-normal text-slate-500">({d.docType})</span>
+                                  </td>
+                                  <td className="px-3 py-2 font-mono text-slate-600">{d.issueDate}</td>
+                                  <td className="px-3 py-2 text-slate-800">{d.supplierName}</td>
+                                  <td className="px-3 py-2 text-right font-mono">{fmtPln(d.totalNet)}</td>
+                                  <td className="px-3 py-2 text-center">
+                                    {d.signed ? (
+                                      <span className="rounded-full bg-emerald-100 text-emerald-800 px-2 py-0.5 text-[10px] font-bold">
+                                        ✓ {d.signedBy || 'OK'}
+                                      </span>
+                                    ) : (
+                                      <span className="rounded-full bg-amber-100 text-amber-900 px-2 py-0.5 text-[10px] font-bold">
+                                        Brak
+                                      </span>
+                                    )}
+                                  </td>
+                                  <td className="px-3 py-2 text-[11px]">
+                                    <span className="font-bold text-slate-700">{d.settlementStatus}</span>
+                                    {d.linkedDocNumbers.length > 0 && (
+                                      <span className="ml-1.5 font-mono text-indigo-700">
+                                        ↔ {d.linkedDocNumbers.join(', ')}
+                                      </span>
+                                    )}
+                                  </td>
+                                </tr>
+                              ))
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })()}
+
+              {tab === 'CHAIN' && (() => {
+                const displayBlocks = [...(ledger.length > 0 ? ledger : dossier.lancuchWiedzy?.ostatnieBloki ?? [])]
+                  .reverse()
+                  .filter((b) => chainEventFilter === 'ALL' || b.eventType === chainEventFilter);
+                const verified = chainVerification ? chainVerification.valid : dossier.lancuchWiedzy?.chainVerified !== false;
+                const checkedCount = chainVerification?.checkedBlocks ?? dossier.lancuchWiedzy?.totalBlocks ?? 0;
+
+                return (
+                  <div className="space-y-3">
+                    <div
+                      className={`rounded-xl border px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs ${
+                        verified
+                          ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+                          : 'border-rose-300 bg-rose-50 text-rose-950'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2 font-black">
+                        {verified ? (
+                          <ShieldCheck className="h-4 w-4 text-emerald-700" />
+                        ) : (
+                          <AlertTriangle className="h-4 w-4 text-rose-700" />
+                        )}
+                        <span>
+                          {verified
+                            ? `Łańcuch SHA-256 zweryfikowany (${checkedCount} bloków bez modyfikacji wstecz)`
+                            : `UWAGA: naruszona integralność łańcucha w bloku #${chainVerification?.brokenAtSeq ?? '?'}`}
+                        </span>
+                      </div>
+                      <select
+                        value={chainEventFilter}
+                        onChange={(e) => setChainEventFilter(e.target.value)}
+                        className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-[11px] font-bold text-slate-800"
+                      >
+                        <option value="ALL">Wszystkie zdarzenia</option>
+                        {(Object.keys(EVENT_TYPE_LABELS) as SiteKnowledgeEventType[]).map((k) => (
+                          <option key={k} value={k}>
+                            {EVENT_TYPE_LABELS[k]}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    {dossier.lancuchWiedzy && (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[10px] font-mono text-slate-600">
+                        <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-1.5 truncate">
+                          GENESIS: <b className="text-slate-900">{dossier.lancuchWiedzy.genesisHash}</b>
+                        </div>
+                        <div className="rounded-lg bg-slate-50 border border-slate-200 px-3 py-1.5 truncate">
+                          HEAD #{dossier.lancuchWiedzy.lastSeq}: <b className="text-slate-900">{dossier.lancuchWiedzy.lastBlockHash}</b>
+                        </div>
+                      </div>
+                    )}
+
+                    <div className="space-y-2">
+                      {displayBlocks.length === 0 ? (
+                        <div className="text-xs text-slate-500 text-center py-6">
+                          Brak bloków w łańcuchu — kliknij „Przelicz z historii”, aby zainicjować Łańcuch Wiedzy z istniejących dokumentów.
+                        </div>
+                      ) : (
+                        displayBlocks.map((b) => (
+                          <div
+                            key={b.seq}
+                            className="rounded-xl border border-slate-200 bg-white p-3 space-y-1 text-xs"
+                          >
+                            <div className="flex flex-wrap items-center justify-between gap-2">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="font-mono font-black px-2 py-0.5 rounded bg-slate-900 text-white text-[10px]">
+                                  #{b.seq}
+                                </span>
+                                <span className="px-2 py-0.5 rounded-full bg-indigo-100 text-indigo-900 text-[10px] font-bold">
+                                  {EVENT_TYPE_LABELS[b.eventType] || b.eventType}
+                                </span>
+                                <span className="font-bold text-slate-800">{b.actor}</span>
+                              </div>
+                              <span className="font-mono text-[10px] text-slate-500">
+                                {b.timestampIso.replace('T', ' ').slice(0, 16)}
+                              </span>
+                            </div>
+                            <div className="text-slate-700 leading-relaxed">{b.summaryPl}</div>
+                            <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-[10px] font-mono text-slate-400">
+                              <span className="truncate">
+                                prev: {b.prevHash.slice(0, 14)}… → hash: <b className="text-emerald-700">{b.blockHash.slice(0, 14)}…</b>
+                              </span>
+                              {b.refs?.documentNumbers && b.refs.documentNumbers.length > 0 && (
+                                <span className="text-indigo-700 font-bold">
+                                  Dok: {b.refs.documentNumbers.slice(0, 4).join(', ')}
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                        ))
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
               {tab === 'MONTHS' && (
                 <div className="space-y-2">
