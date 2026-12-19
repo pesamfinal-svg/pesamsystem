@@ -8,7 +8,7 @@ import {
   normalizeNip10,
   routeIncomingDocument,
 } from './incomingRouter';
-import { PRESET_CONTRACTOR_TEMPLATES } from './presetTemplates';
+import { mergeWithPresetTemplates, PRESET_CONTRACTOR_TEMPLATES } from './presetTemplates';
 import type { ContractorTemplate, DocumentTypeSignature } from './types';
 
 const OGRODNIK_SIGNATURE: DocumentTypeSignature = {
@@ -189,4 +189,48 @@ test('Corpus 9: DRAFT template does NOT unlock FAST_PATH until approved or promo
   assert.equal(decision.matchedTemplate?.id, draftTemplate.id);
   assert.equal(decision.allowFastPath, false);
   assert.equal(decision.diagnostics.headerFingerprintMatched, true);
+});
+
+test('Corpus 10: OCR header abbreviations & merged "Ilość jm." still match Ogrodnik Ruciak ACTIVE template without false drift', () => {
+  const presets = mergeWithPresetTemplates([]);
+  const ocrHeadersAbbreviated = [
+    'Lp.',
+    'Kod',
+    'Nazwa towaru',
+    'Ilość jm.',
+    'Cena netto',
+    'Wart. w cenach sprzed. netto',
+    'Cena brutto',
+    'Wart. w cenach sprzed. brutto',
+    'Odchyl. VAT',
+  ];
+
+  const decision = routeIncomingDocument({
+    sellerNip: '8722386467',
+    buyerNip: '8720004013',
+    sellerName: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    rawHeaderLine: 'WYDANIE - PRZELEW nr: WZP/1671/2026/D',
+    documentNumber: 'WZP/1671/2026/D',
+    detectedDocType: 'WZ',
+    rawHeaders: ocrHeadersAbbreviated,
+    knownTemplates: presets,
+  });
+
+  assert.equal(decision.allowFastPath, true);
+  assert.equal(decision.matchedTemplate?.id, 'tpl_8722386467_INNY');
+  assert.equal(decision.driftedFromTemplate, null);
+  assert.equal(decision.diagnostics.headerFingerprintMatched, true);
+  assert.equal(decision.diagnostics.docTypeMatchedVia, 'PREFIX_OCR');
+});
+
+test('Corpus 11: swapped NETTO vs BRUTTO column polarity is still rejected as layout drift', () => {
+  const baseHeaders = OGRODNIK_TEMPLATE.columns
+    .filter((c) => c.columnSource !== 'VIRTUAL')
+    .map((c) => c.sourceHeader);
+  const swapped = [...baseHeaders];
+  swapped[5] = 'Cena sprzed. brutto';
+  swapped[7] = 'Cena sprzed. netto';
+
+  const fp = checkHeaderFingerprint(swapped, baseHeaders);
+  assert.equal(fp.matches, false);
 });

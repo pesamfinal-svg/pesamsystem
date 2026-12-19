@@ -224,3 +224,71 @@ export const PRESET_CONTRACTOR_TEMPLATES: ContractorTemplate[] = [
     source: 'builtin',
   },
 ];
+
+/**
+ * Merges persisted templates (Firestore or localStorage) with built-in PRESET_CONTRACTOR_TEMPLATES.
+ * Upgrades legacy copies of preset templates that lack layoutBlueprint, classificationProfile,
+ * virtual columns, or auditSkillIds, and appends any missing presets not in deletedIds.
+ */
+export function mergeWithPresetTemplates(
+  existing: ContractorTemplate[],
+  deletedIds?: ReadonlySet<string>
+): ContractorTemplate[] {
+  const deleted = deletedIds ?? new Set<string>();
+  const presetById = new Map(PRESET_CONTRACTOR_TEMPLATES.map((p) => [p.id, p]));
+  const merged = existing.map((tpl) => {
+    const preset = presetById.get(tpl.id);
+    if (!preset) return tpl;
+    const needsBlueprint = Boolean(
+      preset.extractionRules.layoutBlueprint && !tpl.extractionRules.layoutBlueprint
+    );
+    const needsClassification = Boolean(
+      preset.extractionRules.classificationProfile && !tpl.extractionRules.classificationProfile
+    );
+    const needsDocTypeUpgrade = tpl.documentType === 'INNY' && preset.documentType !== 'INNY';
+    const needsVirtualColsUpgrade =
+      preset.columns.some((c) => c.columnSource === 'VIRTUAL') &&
+      !tpl.columns.some((c) => c.columnSource === 'VIRTUAL');
+    const needsAuditSkillsUpgrade = Boolean(
+      preset.mathProfile?.auditSkillIds?.length && !tpl.mathProfile?.auditSkillIds?.length
+    );
+    if (
+      needsBlueprint ||
+      needsClassification ||
+      needsDocTypeUpgrade ||
+      needsVirtualColsUpgrade ||
+      needsAuditSkillsUpgrade
+    ) {
+      return {
+        ...tpl,
+        documentType: needsDocTypeUpgrade ? preset.documentType : tpl.documentType,
+        templateName: needsDocTypeUpgrade ? preset.templateName : tpl.templateName,
+        ...(needsVirtualColsUpgrade ? { columns: preset.columns } : {}),
+        ...(needsAuditSkillsUpgrade && tpl.mathProfile && preset.mathProfile
+          ? {
+              mathProfile: {
+                ...tpl.mathProfile,
+                auditSkillIds: preset.mathProfile.auditSkillIds,
+                usesCustomFallbackFormula: preset.mathProfile.usesCustomFallbackFormula ?? false,
+              },
+            }
+          : {}),
+        extractionRules: {
+          ...tpl.extractionRules,
+          ...(needsBlueprint ? { layoutBlueprint: preset.extractionRules.layoutBlueprint } : {}),
+          ...(needsClassification
+            ? { classificationProfile: preset.extractionRules.classificationProfile }
+            : {}),
+        },
+      };
+    }
+    return tpl;
+  });
+  const byId = new Map(merged.map((t) => [t.id, t]));
+  for (const preset of PRESET_CONTRACTOR_TEMPLATES) {
+    if (!byId.has(preset.id) && !deleted.has(preset.id)) {
+      merged.push(preset);
+    }
+  }
+  return merged;
+}

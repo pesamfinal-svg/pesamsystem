@@ -6,6 +6,7 @@ import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { runFinancialDocumentAgent } from '@/lib/fintable/server/agentEngine';
 import { verifyDocumentMath, normalizeNip } from '@/lib/fintable/mathEngine';
 import { synthesizeContractorTemplate } from '@/lib/fintable/templateSynthesizer';
+import { mergeWithPresetTemplates } from '@/lib/fintable/presetTemplates';
 import { buildIncomingDocumentRecord } from '@/lib/fintable/incomingDocumentBuilder';
 import { getTodayWarsaw, getYearMonth } from '@/lib/shared/date-utils';
 import { createPendingSiteExpense, detectRepairIntentFromNote } from '@/lib/shared/site-expense-sync';
@@ -142,7 +143,7 @@ async function loadActiveSites(): Promise<ConstructionSite[]> {
 async function loadKnownTemplates(): Promise<ContractorTemplate[]> {
   try {
     const snap = await adminDb.collection('contractorTemplates').limit(200).get();
-    return snap.docs.map((d) => {
+    const firestoreTemplates: ContractorTemplate[] = snap.docs.map((d) => {
       const data = d.data() as Record<string, unknown>;
       const rules = (data.extractionRules || {}) as Record<string, unknown>;
       const clsProfile = rules.classificationProfile as { documentType?: string } | undefined;
@@ -214,9 +215,10 @@ async function loadKnownTemplates(): Promise<ContractorTemplate[]> {
         source: 'firestore',
       };
     });
+    return mergeWithPresetTemplates(firestoreTemplates);
   } catch (err) {
     console.warn('[plac/ingest] Failed to load contractorTemplates:', err);
-    return [];
+    return mergeWithPresetTemplates([]);
   }
 }
 
@@ -1107,7 +1109,7 @@ export async function POST(req: Request) {
                   );
               }
 
-              // Zapisz wygenerowany roboczy wzorzec (DRAFT) w contractorTemplates dla Biura
+              // Zapisz lub zaktualizuj wzorzec w contractorTemplates (w tym promocję DRAFT -> ACTIVE po weryfikacji!)
               const tpl = fullRes.generatedTemplate;
               const tplNip = normalizeNip(tpl?.contractorNip || fullRes.document.seller.nip || '');
               if (tpl && tplNip.length === 10 && tpl.columns.length > 0) {
@@ -1117,7 +1119,22 @@ export async function POST(req: Request) {
                   .doc(safeTplId)
                   .get()
                   .catch(() => null);
-                if (!existingTpl?.exists) {
+                const existingData = existingTpl?.exists
+                  ? (existingTpl.data() as Record<string, unknown>)
+                  : null;
+                const existingVersioning = (
+                  (existingData?.extractionRules as Record<string, unknown> | undefined)?.versioning ??
+                  {}
+                ) as { lifecycleStatus?: string; verifiedDocumentCount?: number };
+                const newStatus = tpl.extractionRules?.versioning?.lifecycleStatus ?? 'DRAFT';
+                const newVerifiedCount = tpl.extractionRules?.versioning?.verifiedDocumentCount ?? 1;
+                const shouldUpsertTemplate =
+                  !existingTpl?.exists ||
+                  (existingVersioning.lifecycleStatus === 'DRAFT' &&
+                    (newStatus === 'ACTIVE' ||
+                      newVerifiedCount > Number(existingVersioning.verifiedDocumentCount ?? 0)));
+
+                if (shouldUpsertTemplate) {
                   await adminDb
                     .collection('contractorTemplates')
                     .doc(safeTplId)
@@ -1137,8 +1154,8 @@ export async function POST(req: Request) {
                           ...tpl.extractionRules,
                           ...(tpl.mathProfile ? { mathProfile: tpl.mathProfile } : {}),
                         },
-                        sampleCount: 1,
-                        createdAt: FieldValue.serverTimestamp(),
+                        sampleCount: Math.max(Number(existingData?.sampleCount ?? 0) + 1, tpl.sampleCount ?? 1),
+                        ...(!existingTpl?.exists ? { createdAt: FieldValue.serverTimestamp() } : {}),
                         updatedAt: FieldValue.serverTimestamp(),
                       }),
                       { merge: true }

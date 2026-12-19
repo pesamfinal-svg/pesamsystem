@@ -145,9 +145,100 @@ export function computeHeaderFingerprint(rawHeaders: string[]): string {
     .join('|');
 }
 
+const HEADER_FILLER_TOKENS = new Set(['W', 'NA', 'Z', 'DO', 'ZA', 'CENACH', 'CENA', 'CENIE', 'OD', 'PO']);
+const UNIT_HEADER_SYNONYMS = new Set(['JM', 'J M', 'JEDN', 'JEDNOSTKA', 'JEDNOSTKA MIARY', 'J MIARY']);
+const LP_HEADER_SYNONYMS = new Set(['LP', 'L P', 'NR', 'POZ', 'POS']);
+const CODE_HEADER_SYNONYMS = new Set(['KOD', 'KOD TOWARU', 'INDEKS', 'SYMBOL', 'NR KAT', 'KATALOG']);
+const AUXILIARY_OPTIONAL_HEADERS = new Set([
+  'LP',
+  'L P',
+  'KOD',
+  'KOD TOWARU',
+  'INDEKS',
+  'SYMBOL',
+  'JM',
+  'J M',
+  'JEDN',
+  'JEDNOSTKA',
+  'PKWIU',
+]);
+
+function hasGrossPolarity(norm: string): boolean {
+  return /\bBRUTTO\b|\bBRUT\b/.test(norm);
+}
+
+function hasNetPolarity(norm: string): boolean {
+  return /\bNETTO\b|\bNET\b/.test(norm);
+}
+
+function hasDiscountPolarity(norm: string): boolean {
+  return /\bRABAT\b|\bUPUST\b|\bZNIZK/.test(norm);
+}
+
+function isSameSynonymGroup(a: string, b: string): boolean {
+  return (
+    (UNIT_HEADER_SYNONYMS.has(a) && UNIT_HEADER_SYNONYMS.has(b)) ||
+    (LP_HEADER_SYNONYMS.has(a) && LP_HEADER_SYNONYMS.has(b)) ||
+    (CODE_HEADER_SYNONYMS.has(a) && CODE_HEADER_SYNONYMS.has(b))
+  );
+}
+
+function headerTokensMatch(a: string, b: string): boolean {
+  const tokA = a.split(' ').filter((t) => t.length > 0 && !HEADER_FILLER_TOKENS.has(t));
+  const tokB = b.split(' ').filter((t) => t.length > 0 && !HEADER_FILLER_TOKENS.has(t));
+  if (tokA.length === 0 || tokB.length === 0) return false;
+  const [shorter, longer] = tokA.length <= tokB.length ? [tokA, tokB] : [tokB, tokA];
+  let matched = 0;
+  for (const s of shorter) {
+    const hit = longer.some(
+      (l) =>
+        l === s ||
+        (s.length >= 3 && l.startsWith(s)) ||
+        (l.length >= 3 && s.startsWith(l)) ||
+        (Math.max(s.length, l.length) >= 4 && levenshtein(s, l) <= 1)
+    );
+    if (hit) matched++;
+  }
+  return matched === shorter.length;
+}
+
+function singleHeaderMatches(incHeader: string, tplHeader: string): boolean {
+  if (incHeader === tplHeader) return true;
+  if (isSameSynonymGroup(incHeader, tplHeader)) return true;
+
+  // Hard financial polarity guards: NETTO never matches BRUTTO, RABAT never matches non-discount
+  if (hasNetPolarity(incHeader) !== hasNetPolarity(tplHeader) && (hasGrossPolarity(incHeader) || hasGrossPolarity(tplHeader))) {
+    return false;
+  }
+  if (hasGrossPolarity(incHeader) !== hasGrossPolarity(tplHeader) && (hasNetPolarity(incHeader) || hasNetPolarity(tplHeader))) {
+    return false;
+  }
+  if (hasDiscountPolarity(incHeader) !== hasDiscountPolarity(tplHeader)) {
+    return false;
+  }
+
+  const maxLen = Math.max(incHeader.length, tplHeader.length);
+  const maxDist =
+    maxLen <= 3
+      ? normalizeOcrConfusables(incHeader) === normalizeOcrConfusables(tplHeader)
+        ? 1
+        : 0
+      : Math.min(3, Math.floor(maxLen * 0.25));
+  if (levenshtein(incHeader, tplHeader) <= maxDist) {
+    return true;
+  }
+
+  // Tolerate multi-word OCR abbreviations like "Wart. w cenach sprzed. netto" vs "Wartość w cenach sprzed. netto"
+  if (incHeader.includes(' ') || tplHeader.includes(' ')) {
+    return headerTokensMatch(incHeader, tplHeader);
+  }
+  return false;
+}
+
 /**
  * Checks whether incoming printed headers match a template's printed headers.
- * Detects column additions (e.g., new "Rabat %" column), removals, or renamings (layout drift).
+ * Detects column additions (e.g., new "Rabat %" column), removals, or renamings (layout drift),
+ * while tolerating benign OCR abbreviations and merged adjacent columns (e.g. "Ilość jm.").
  */
 export function checkHeaderFingerprint(
   incomingHeaders: string[],
@@ -160,24 +251,83 @@ export function checkHeaderFingerprint(
     return { matches: true };
   }
 
-  if (inc.length !== tpl.length) {
-    return {
-      matches: false,
-      reason: `Zmiana liczby kolumn (${inc.length} zamiast ${tpl.length})`,
-    };
+  // Exact column count: check pairwise with OCR-resilient semantic matcher
+  if (inc.length === tpl.length) {
+    for (let i = 0; i < inc.length; i++) {
+      if (!singleHeaderMatches(inc[i], tpl[i])) {
+        return {
+          matches: false,
+          reason: `Rozjazd kolumny #${i + 1}: "${inc[i]}" vs "${tpl[i]}"`,
+        };
+      }
+    }
+    return { matches: true };
   }
 
-  for (let i = 0; i < inc.length; i++) {
-    const maxLen = Math.max(inc[i].length, tpl[i].length);
-    const maxDist = maxLen <= 3 ? (normalizeOcrConfusables(inc[i]) === normalizeOcrConfusables(tpl[i]) ? 1 : 0) : Math.min(2, Math.floor(maxLen * 0.2));
-    if (levenshtein(inc[i], tpl[i]) > maxDist) {
+  // Incoming has FEWER columns by 1-2: allow ONLY if OCR merged adjacent headers (e.g. "Ilość jm.")
+  // or skipped a non-financial auxiliary column (Lp / Kod / jm.) while preserving exact column order.
+  if (inc.length < tpl.length && tpl.length - inc.length <= 2) {
+    let i = 0;
+    let j = 0;
+    while (i < inc.length && j < tpl.length) {
+      if (singleHeaderMatches(inc[i], tpl[j])) {
+        i++;
+        j++;
+        continue;
+      }
+      // Check if incoming merged two adjacent template headers (e.g. "ILOSC JM" == "ILOSC" + "JM")
+      if (j + 1 < tpl.length && singleHeaderMatches(inc[i], `${tpl[j]} ${tpl[j + 1]}`)) {
+        i++;
+        j += 2;
+        continue;
+      }
+      // Check if template column is an optional auxiliary header skipped by Mini-Triage
+      if (AUXILIARY_OPTIONAL_HEADERS.has(tpl[j])) {
+        j++;
+        continue;
+      }
       return {
         matches: false,
-        reason: `Rozjazd kolumny #${i + 1}: "${inc[i]}" vs "${tpl[i]}"`,
+        reason: `Zmiana liczby kolumn (${inc.length} zamiast ${tpl.length})`,
       };
     }
+    while (j < tpl.length && AUXILIARY_OPTIONAL_HEADERS.has(tpl[j])) {
+      j++;
+    }
+    if (i === inc.length && j === tpl.length) {
+      return { matches: true };
+    }
   }
-  return { matches: true };
+
+  // Incoming has MORE columns by 1: allow ONLY if template had a merged header split by OCR
+  if (inc.length > tpl.length && inc.length - tpl.length === 1) {
+    let i = 0;
+    let j = 0;
+    while (i < inc.length && j < tpl.length) {
+      if (singleHeaderMatches(inc[i], tpl[j])) {
+        i++;
+        j++;
+        continue;
+      }
+      if (i + 1 < inc.length && singleHeaderMatches(`${inc[i]} ${inc[i + 1]}`, tpl[j])) {
+        i += 2;
+        j++;
+        continue;
+      }
+      return {
+        matches: false,
+        reason: `Zmiana liczby kolumn (${inc.length} zamiast ${tpl.length})`,
+      };
+    }
+    if (i === inc.length && j === tpl.length) {
+      return { matches: true };
+    }
+  }
+
+  return {
+    matches: false,
+    reason: `Zmiana liczby kolumn (${inc.length} zamiast ${tpl.length})`,
+  };
 }
 
 export interface DocTypeMatchDecision {
@@ -360,7 +510,9 @@ export function getTemplateDocumentSignature(template: ContractorTemplate): Docu
   const numberPrefixes: string[] = [];
 
   for (const p of phrases) {
-    const prefix = extractDocumentNumberPrefix(p.replace(/^.*?\bnr[:\s]*/i, ''));
+    const prefix = extractDocumentNumberPrefix(
+      p.replace(/^.*?(?:\bnr|\bnumeru|\bprefiks(?:\s+numeru)?)[:\s]*/i, '')
+    );
     if (prefix) numberPrefixes.push(prefix);
     const cleanedTitle = p.replace(/\bnr[:\s].*$/i, '').trim();
     if (cleanedTitle.length >= 4) titlePatterns.push(cleanedTitle);

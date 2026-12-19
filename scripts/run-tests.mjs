@@ -12,6 +12,7 @@ fs.rmSync(outDir, { recursive: true, force: true });
 
 const testEntries = [
   'src/lib/plac/ksef-no-paper.test.ts',
+  'src/lib/fintable/incomingRouter.test.ts',
   'src/lib/fintable/settlementEngine.test.ts',
   'src/lib/fintable/osAccess.test.ts',
   'src/lib/fintable/workspaceFunctions.test.ts',
