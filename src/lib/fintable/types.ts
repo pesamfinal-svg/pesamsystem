@@ -1513,5 +1513,100 @@ export interface SettlementChatMessage {
   clarificationChips?: string[];
 }
 
+export type SettlementApprovalStage =
+  | 'DO_AKCEPTACJI_BIURA'
+  | 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA'
+  | 'PODPISANE_DYREKTOR_DO_PREZESA'
+  | 'ZATWIERDZONE_PREZES';
+
+export interface SettlementVirtualStamp {
+  rola: 'BIURO' | 'DYREKTOR' | 'PREZES';
+  osoba: string;
+  czasIso: string;
+  decyzja: 'ZAAKCEPTOWANO' | 'UWAGI';
+  komentarz?: string;
+}
+
+export interface SettlementUnmatchedWzSummary {
+  wzDocumentId: string;
+  wzNumber: string;
+  issueDate: string;
+  totalNet: number;
+  itemCount: number;
+  ocenaAi: string;
+}
+
+export interface SettlementReportRecord {
+  id: string;
+  formatVersion: 'QDLATY_SETTLEMENT_REPORT_V1';
+  createdAtIso: string;
+  updatedAtIso: string;
+  meta: {
+    runId: string;
+    siteName: string;
+    supplierNip: string;
+    supplierName: string;
+    schemaId: string;
+    schemaVersion: number;
+    schemaName: string;
+    executorModel: string;
+    invoiceIds: string[];
+    invoiceNumbers: string[];
+    wzIdsMatched: string[];
+    wzNumbersMatched: string[];
+    wzIdsUnmatched: string[];
+    wzNumbersUnmatched: string[];
+  };
+  kategoryzacja: {
+    statusOgolny: 'GOTOWE' | 'CZESCIOWE' | 'ALERTY';
+    liczbaFaktur: number;
+    liczbaWzSparowanych: number;
+    liczbaWzNiepolaczonych: number;
+    liczbaPozycjiFv: number;
+    liczbaPozycjiSparowanych: number;
+    liczbaPozycjiZRabatem: number;
+    liczbaProblemow: number;
+    liczbaResztekWz: number;
+    kategorieMaterialow: Array<{
+      kategoria: string;
+      sumaNetto: number;
+      liczbaPozycji: number;
+    }>;
+  };
+  schematMatematyczny: {
+    schema: SettlementSchema;
+    funkcjeMatematyczne: Array<{
+      code: string;
+      formula: string;
+      label: string;
+    }>;
+  };
+  bilans: {
+    sumaFakturNetto: number;
+    sumaSparowanychWzNetto: number;
+    zaoszczedzonyRabatNetto: number;
+    sredniRabatProcent: number | null;
+    roznicaNetto: number;
+  };
+  powiazaniaPozycji: SettlementLineMatch[];
+  pozostaleNiepolaczone: {
+    brakujaceWzDokumenty: SettlementMissingWzAlert[];
+    pozycjeFvBezWz: SettlementLineMatch[];
+    pozostalePozycjeWz: SettlementOpenWzRemainder[];
+    caleNiepolaczoneWz: SettlementUnmatchedWzSummary[];
+  };
+  ocenaAi: {
+    podsumowaniePl: string;
+    czyCzegosBrakuje: boolean;
+    wnioskiPl: string[];
+    rekomendacjaPl: string;
+  };
+  sladWykonania: SettlementTraceStep[];
+  obiegAkceptacji: {
+    etap: SettlementApprovalStage;
+    pieczatki: SettlementVirtualStamp[];
+  };
+}
+
 
 

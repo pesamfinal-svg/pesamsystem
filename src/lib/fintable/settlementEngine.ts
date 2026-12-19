@@ -15,15 +15,19 @@ import type {
   BoundingBox,
   IncomingDocumentLineRow,
   IncomingDocumentRecord,
+  SettlementApprovalStage,
   SettlementLearnedAlias,
   SettlementLineMatch,
   SettlementLineStatus,
   SettlementMissingWzAlert,
   SettlementOpenWzRemainder,
+  SettlementReportRecord,
   SettlementRunResult,
   SettlementSchema,
   SettlementSemanticPairHint,
   SettlementTraceStep,
+  SettlementUnmatchedWzSummary,
+  SettlementVirtualStamp,
   SettlementWzSourceRef,
 } from './types';
 
@@ -989,4 +993,260 @@ export function applyApprovedSettlementToRecords(
     }
     return rec;
   });
+}
+
+export function describeSettlementSchemaMathFunctions(schema: SettlementSchema): Array<{
+  code: string;
+  formula: string;
+  label: string;
+}> {
+  const fns: Array<{ code: string; formula: string; label: string }> = [
+    {
+      code: 'LINK_DOCS',
+      formula:
+        schema.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS'
+          ? 'FV.nrWZ ∈ {WZ.numer}'
+          : schema.documentLinking === 'HYBRID'
+            ? `FV.nrWZ ∪ Pula(Budowa, Dostawca, ±${schema.dateWindowDays} dni)`
+            : `Pula(Budowa, Dostawca, ±${schema.dateWindowDays} dni)`,
+      label:
+        schema.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS'
+          ? 'Łączenie po jawnych numerach WZ na fakturze'
+          : 'Łączenie z puli otwartych WZ tej samej budowy',
+    },
+    {
+      code: 'QTY_SUM',
+      formula: schema.itemMatching.allowMultiWzAggregation
+        ? '∑(Ilość_WZ[1..n]) == Ilość_FV'
+        : 'Ilość_WZ == Ilość_FV (1:1)',
+      label: schema.itemMatching.allowMultiWzAggregation
+        ? 'Sumowanie ilości z wielu WZ do jednej pozycji FV'
+        : 'Parowanie ilościowe 1 do 1',
+    },
+    {
+      code: 'PRICE_CHECK',
+      formula:
+        schema.pricePolicy.mode === 'WZ_CAN_BE_HIGHER'
+          ? 'Cena_FV ≤ Cena_WZ ⇒ Rabat = ∑WZ − ∑FV (OK); Cena_FV > Cena_WZ ⇒ ALERT'
+          : schema.pricePolicy.mode === 'ALLOW_VARIANCE_PCT'
+            ? `|Cena_FV − Cena_WZ| ≤ ${schema.pricePolicy.maxVariancePct ?? 2}%`
+            : `|Cena_FV − Cena_WZ| ≤ ${schema.pricePolicy.tolerancePln.toFixed(2)} zł`,
+      label:
+        schema.pricePolicy.mode === 'WZ_CAN_BE_HIGHER'
+          ? 'Rabat na FV względem WZ jest dozwolony i liczony jako oszczędność'
+          : schema.pricePolicy.mode === 'ALLOW_VARIANCE_PCT'
+            ? 'Kontrola odchyłki procentowej ceny'
+            : 'Ścisła zgodność cenowa 1:1',
+    },
+    {
+      code: 'NAME_ALIAS',
+      formula: `${schema.itemMatching.matchByCodeFirst ? 'Kod → ' : ''}Alias(${schema.learnedItemAliases.length}) → Nazwa${schema.itemMatching.useSmallModelSemanticFallback ? ' → Flash-Lite' : ''}`,
+      label: 'Kolejność dopasowania nazw towarów (JS za 0 zł + fallback AI)',
+    },
+  ];
+  if (schema.completenessPolicy.separateTransportAndPallets) {
+    fns.push({
+      code: 'TRANSPORT',
+      formula: 'Pozycja ∈ {transport, HDS, paleta, kaucja} ⇒ osobny wiersz (bez błędu braku WZ)',
+      label: 'Wydzielenie usług transportowych i palet',
+    });
+  }
+  return fns;
+}
+
+/**
+ * Buduje pełny, skategoryzowany raport JSON z rozliczenia (analogiczny do JSON-a WZ/Faktury),
+ * gotowy do zapisu w Firestore (`settlement_reports`), audytu przez modele AI oraz obiegu
+ * akceptacji z wirtualnymi pieczątkami: Biuro (Monika) → Dyrektor → Prezes.
+ */
+export function buildSettlementReportRecord(params: {
+  run: SettlementRunResult;
+  schema: SettlementSchema;
+  invoices: IncomingDocumentRecord[];
+  allSupplierWzDocs: IncomingDocumentRecord[];
+  biuroStamp?: SettlementVirtualStamp | null;
+}): SettlementReportRecord {
+  const { run, schema, invoices, allSupplierWzDocs, biuroStamp } = params;
+  const nowIso = new Date().toISOString();
+
+  const matchedWzSet = new Set(run.wzIdsMatched);
+  const invById = new Map(invoices.map((i) => [i.meta.documentId, i]));
+  const wzById = new Map(allSupplierWzDocs.map((w) => [w.meta.documentId, w]));
+
+  const invoiceNumbers = run.invoiceIds.map((id) => invById.get(id)?.dokument.numer || id);
+  const wzNumbersMatched = run.wzIdsMatched.map((id) => wzById.get(id)?.dokument.numer || id);
+
+  // WZ, które w ogóle nie zostały użyte w tym rozliczeniu (pozostają niepołączone)
+  const unmatchedWzDocs = allSupplierWzDocs.filter(
+    (w) => !matchedWzSet.has(w.meta.documentId) && w.stanRozliczenia?.status !== 'ROZLICZONA'
+  );
+
+  const caleNiepolaczoneWz: SettlementUnmatchedWzSummary[] = unmatchedWzDocs.map((w) => {
+    const itemsCount = extractLineDescriptors(w, false).length;
+    const net = round2(w.podsumowanie?.razemNetto ?? 0);
+    const hasExtraOnInv = run.summary.extraInvoiceLinesCount > 0;
+    const ocenaAi = hasExtraOnInv
+      ? `WZ ${w.dokument.numer} nie połączyła się automatycznie z żadną pozycją faktury, ale na fakturze są pozycje bez WZ — sprawdź, czy towary nie mają całkiem innych nazw lub jednostek (możesz dopisać alias).`
+      : `WZ ${w.dokument.numer} (${net.toFixed(2)} zł netto, ${itemsCount} poz.) nie jest objęta tą fakturą — prawdopodobnie dostawca zafakturuje ją na kolejnej fakturze zbiorczej (zostaje otwarta na budowie).`;
+    return {
+      wzDocumentId: w.meta.documentId,
+      wzNumber: w.dokument.numer,
+      issueDate: w.dokument.dataWystawienia,
+      totalNet: net,
+      itemCount: itemsCount,
+      ocenaAi,
+    };
+  });
+
+  // Kategoryzacja wydatków wg kategorii materiałowej z pozycji faktur
+  const catMap = new Map<string, { sumaNetto: number; liczbaPozycji: number }>();
+  for (const inv of invoices) {
+    const descriptors = extractLineDescriptors(inv, false);
+    const descByLp = new Map(descriptors.map((d) => [d.lp, d]));
+    const rows = Array.isArray(inv.tabelaPozycji) ? inv.tabelaPozycji : [];
+    for (const row of rows) {
+      const cat = String(
+        row.klasyfikacja?.departmentId ||
+          row.klasyfikacja?.categoryId ||
+          'Materiały budowlane (ogólne)'
+      ).trim();
+      const val = Number(descByLp.get(row.lp)?.netValue ?? 0);
+      const prev = catMap.get(cat) || { sumaNetto: 0, liczbaPozycji: 0 };
+      prev.sumaNetto = round2(prev.sumaNetto + (Number.isFinite(val) ? val : 0));
+      prev.liczbaPozycji += 1;
+      catMap.set(cat, prev);
+    }
+  }
+  const kategorieMaterialow = Array.from(catMap.entries())
+    .map(([kategoria, v]) => ({ kategoria, ...v }))
+    .sort((a, b) => b.sumaNetto - a.sumaNetto);
+
+  const pozycjeFvBezWz = run.lineMatches.filter((m) => m.status === 'EXTRA_ON_INVOICE_NO_WZ');
+  const totalIssues =
+    run.summary.priceAlertCount + run.summary.extraInvoiceLinesCount + run.summary.missingWzDocsCount;
+
+  const statusOgolny: SettlementReportRecord['kategoryzacja']['statusOgolny'] =
+    totalIssues > 0
+      ? 'ALERTY'
+      : run.summary.openWzRemaindersCount > 0 || caleNiepolaczoneWz.length > 0
+        ? 'CZESCIOWE'
+        : 'GOTOWE';
+
+  const wnioskiPl: string[] = [];
+  if (run.summary.matchedLinesCount > 0) {
+    wnioskiPl.push(
+      `Połączono ${run.summary.matchedLinesCount} z ${run.lineMatches.length} pozycji faktury z ${wzNumbersMatched.length} dokumentami WZ (${wzNumbersMatched.join(', ') || 'brak'}).`
+    );
+  }
+  if (run.summary.totalDiscountSavedNet > 0.01) {
+    wnioskiPl.push(
+      `Dostawca udzielił rabatu na fakturze względem WZ: oszczędność ${run.summary.totalDiscountSavedNet.toFixed(2)} zł netto${
+        run.summary.averageDiscountPct !== null ? ` (${run.summary.averageDiscountPct.toFixed(1)}%)` : ''
+      } — zgodne ze schematem.`
+    );
+  }
+  if (run.missingWzAlerts.length > 0) {
+    wnioskiPl.push(
+      `Brakuje ${run.missingWzAlerts.length} dokumentów WZ wskazanych na fakturze (${run.missingWzAlerts.map((a) => a.missingWzNumber).join(', ')}) — trzeba dosłać skan z budowy.`
+    );
+  }
+  if (pozycjeFvBezWz.length > 0) {
+    wnioskiPl.push(
+      `${pozycjeFvBezWz.length} pozycji na fakturze nie ma pokrycia w wgranych WZ — prawdopodobnie brakuje skanu WZ z budowy lub towar figuruje pod inną nazwą.`
+    );
+  }
+  if (run.summary.priceAlertCount > 0) {
+    wnioskiPl.push(
+      `Wykryto ${run.summary.priceAlertCount} pozycji, gdzie cena na fakturze jest wyższa niż na WZ lub nie zgadza się ilość — wymaga wyjaśnienia z dostawcą.`
+    );
+  }
+  if (caleNiepolaczoneWz.length > 0) {
+    wnioskiPl.push(
+      `${caleNiepolaczoneWz.length} dokumentów WZ (${caleNiepolaczoneWz.map((w) => w.wzNumber).join(', ')}) pozostało niepołączonych — nie wchodzą w tę fakturę i przechodzą jako otwarte na kolejną fakturę.`
+    );
+  } else if (run.openWzRemainders.length > 0) {
+    wnioskiPl.push(
+      `Zostało ${run.openWzRemainders.length} częściowo rozliczonych pozycji na WZ — przejdą automatycznie na kolejną fakturę.`
+    );
+  }
+
+  const czyCzegosBrakuje = totalIssues > 0;
+  const podsumowaniePl = czyCzegosBrakuje
+    ? `Wykryto ${totalIssues} nieścisłości (brakujące WZ lub rozbieżności cen/ilości) — sprawdź zaznaczone na czerwono pozycje przed akceptacją.`
+    : caleNiepolaczoneWz.length > 0 || run.openWzRemainders.length > 0
+      ? `Faktura w 100% pokrywa się ze sparowanymi WZ. Pozostałe ${caleNiepolaczoneWz.length} całe WZ / ${run.openWzRemainders.length} pozycji czekają na kolejną fakturę.`
+      : `Wszystkie pozycje faktury i WZ spinają się w 100% bez braków — rozliczenie gotowe do akceptacji Biura i przekazania do Dyrektora.`;
+
+  const rekomendacjaPl = czyCzegosBrakuje
+    ? 'Zweryfikuj brakujące WZ z kierownikiem budowy lub poproś dostawcę o korektę ceny przed wysłaniem do Dyrektora.'
+    : 'Możesz zaakceptować rozliczenie pieczątką Biura i przekazać je do podpisu Dyrektora.';
+
+  const etap: SettlementApprovalStage = biuroStamp
+    ? 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA'
+    : 'DO_AKCEPTACJI_BIURA';
+
+  const safeSupplier = normalizeNip(run.supplierNip) || 'supplier';
+  return {
+    id: `sr_${safeSupplier}_${Date.now().toString(36)}`,
+    formatVersion: 'QDLATY_SETTLEMENT_REPORT_V1',
+    createdAtIso: nowIso,
+    updatedAtIso: nowIso,
+    meta: {
+      runId: run.runId,
+      siteName: run.siteName,
+      supplierNip: run.supplierNip,
+      supplierName: run.supplierName,
+      schemaId: schema.id,
+      schemaVersion: schema.version,
+      schemaName: schema.schemaName,
+      executorModel: run.executorModel,
+      invoiceIds: run.invoiceIds,
+      invoiceNumbers,
+      wzIdsMatched: run.wzIdsMatched,
+      wzNumbersMatched,
+      wzIdsUnmatched: caleNiepolaczoneWz.map((w) => w.wzDocumentId),
+      wzNumbersUnmatched: caleNiepolaczoneWz.map((w) => w.wzNumber),
+    },
+    kategoryzacja: {
+      statusOgolny,
+      liczbaFaktur: run.invoiceIds.length,
+      liczbaWzSparowanych: run.wzIdsMatched.length,
+      liczbaWzNiepolaczonych: caleNiepolaczoneWz.length,
+      liczbaPozycjiFv: run.lineMatches.length,
+      liczbaPozycjiSparowanych: run.summary.matchedLinesCount,
+      liczbaPozycjiZRabatem: run.summary.discountLinesCount,
+      liczbaProblemow: totalIssues,
+      liczbaResztekWz: run.summary.openWzRemaindersCount,
+      kategorieMaterialow,
+    },
+    schematMatematyczny: {
+      schema,
+      funkcjeMatematyczne: describeSettlementSchemaMathFunctions(schema),
+    },
+    bilans: {
+      sumaFakturNetto: run.summary.totalInvoiceNet,
+      sumaSparowanychWzNetto: run.summary.totalWzMatchedNet,
+      zaoszczedzonyRabatNetto: run.summary.totalDiscountSavedNet,
+      sredniRabatProcent: run.summary.averageDiscountPct,
+      roznicaNetto: round2(run.summary.totalWzMatchedNet - run.summary.totalInvoiceNet),
+    },
+    powiazaniaPozycji: run.lineMatches,
+    pozostaleNiepolaczone: {
+      brakujaceWzDokumenty: run.missingWzAlerts,
+      pozycjeFvBezWz,
+      pozostalePozycjeWz: run.openWzRemainders,
+      caleNiepolaczoneWz,
+    },
+    ocenaAi: {
+      podsumowaniePl,
+      czyCzegosBrakuje,
+      wnioskiPl,
+      rekomendacjaPl,
+    },
+    sladWykonania: run.trace,
+    obiegAkceptacji: {
+      etap,
+      pieczatki: biuroStamp ? [biuroStamp] : [],
+    },
+  };
 }

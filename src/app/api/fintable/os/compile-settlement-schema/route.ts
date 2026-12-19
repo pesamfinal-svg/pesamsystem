@@ -9,15 +9,19 @@
 //    zada pytanie, poprosi o wyjaśnienie rozbieżności lub modyfikację zasad schematu.
 
 import { NextResponse } from 'next/server';
-import { GoogleGenAI } from '@google/genai';
+import { GoogleGenAI, Type, type Content, type FunctionDeclaration } from '@google/genai';
+import { adminDb } from '@/lib/firebase/admin';
 import { getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
+import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import {
   DEFAULT_TRANSPORT_KEYWORDS,
   DEFAULT_WZ_REF_PATTERNS,
   buildDefaultPresetSchema,
   extractLineDescriptors,
   extractWzNumbersFromDocument,
+  normalizeSettlementText,
+  runDeterministicSettlement,
 } from '@/lib/fintable/settlementEngine';
 import { normalizeNip } from '@/lib/fintable/mathEngine';
 import type {
@@ -88,25 +92,497 @@ function extractJsonObject(raw: string): Record<string, unknown> | null {
   }
 }
 
-async function generateWithHydrogenFallback(prompt: string): Promise<{ text: string; modelUsed: string }> {
+interface BrainStepEvent {
+  id: string;
+  tool: string;
+  category: 'DATA' | 'TOOL' | 'MODEL' | 'JS_ENGINE' | 'SCHEMA';
+  title: string;
+  detail: string;
+  status: 'running' | 'done' | 'warning' | 'error';
+  model?: string;
+  durationMs?: number;
+  payload?: unknown;
+  timestampIso: string;
+}
+
+const ARCHITECT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
+  {
+    name: 'simulate_settlement_schema',
+    description:
+      'Uruchamia deterministyczny silnik JS (0 zł) na WSZYSTKICH fakturach i WZ tego dostawcy dla wybranego roboczego schematu, aby przetestować na żywo ile pozycji się spina, jakie są rabaty, alerty i resztki WZ.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        documentLinking: {
+          type: Type.STRING,
+          description: 'BY_SITE_POOL | BY_EXPLICIT_WZ_NUMBERS | HYBRID',
+        },
+        pricePolicyMode: {
+          type: Type.STRING,
+          description: 'WZ_CAN_BE_HIGHER | STRICT_1_TO_1 | ALLOW_VARIANCE_PCT',
+        },
+        allowMultiWzAggregation: { type: Type.BOOLEAN },
+        matchByCodeFirst: { type: Type.BOOLEAN },
+        separateTransportAndPallets: { type: Type.BOOLEAN },
+        dateWindowDays: { type: Type.NUMBER },
+        extraAliases: {
+          type: Type.ARRAY,
+          description: 'Opcjonalne pary aliasów nazw do przetestowania w symulacji',
+          items: {
+            type: Type.OBJECT,
+            properties: {
+              wzSample: { type: Type.STRING },
+              invoiceSample: { type: Type.STRING },
+              unitMultiplier: { type: Type.NUMBER },
+            },
+          },
+        },
+      },
+    },
+  },
+  {
+    name: 'get_full_document_json',
+    description:
+      'Pobiera PEŁNĄ listę wszystkich pozycji towarowych i metadanych konkretnego dokumentu (faktury lub WZ) po documentId bez ucinania do 8 pozycji.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        documentId: { type: Type.STRING, description: 'ID dokumentu (meta.documentId)' },
+      },
+      required: ['documentId'],
+    },
+  },
+  {
+    name: 'search_documents_across_sites',
+    description:
+      'Przeszukuje WSZYSTKIE budowy (w tym MAGAZYN) dla tego dostawcy w bazie Firestore, aby sprawdzić czy brakująca WZ lub faktura nie trafiła przypadkiem na inną budowę.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        query: {
+          type: Type.STRING,
+          description: 'Opcjonalny fragment nazwy towaru lub numeru dokumentu (np. KOŁEK lub WZP/1671)',
+        },
+        docType: {
+          type: Type.STRING,
+          description: 'Opcjonalnie: WZ lub FAKTURA_VAT',
+        },
+      },
+    },
+  },
+  {
+    name: 'inspect_supplier_price_history',
+    description:
+      'Sprawdza historyczne raporty rozliczeń i faktury tego dostawcy w Firestore, aby poznać typowe rabaty (WZ vs FV) i wcześniejsze decyzje Biura.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        productKeyword: {
+          type: Type.STRING,
+          description: 'Opcjonalne słowo kluczowe nazwy produktu do sprawdzenia w historii',
+        },
+      },
+    },
+  },
+];
+
+interface ArchitectToolContext {
+  siteName: string;
+  supplierNip: string;
+  supplierName: string;
+  invoices: IncomingDocumentRecord[];
+  wzDocs: IncomingDocumentRecord[];
+  existingSchema?: SettlementSchema | null;
+}
+
+async function runArchitectToolCall(
+  name: string,
+  args: Record<string, unknown>,
+  ctx: ArchitectToolContext,
+  emitStep?: (step: BrainStepEvent) => void
+): Promise<Record<string, unknown>> {
+  const callId = `tool_${name}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`;
+  const t0 = Date.now();
+  const normNip = normalizeNip(ctx.supplierNip) || ctx.supplierNip;
+
+  emitStep?.({
+    id: callId,
+    tool: name,
+    category: name === 'simulate_settlement_schema' ? 'JS_ENGINE' : 'TOOL',
+    title:
+      name === 'simulate_settlement_schema'
+        ? 'Symulacja roboczego schematu w silniku JS (0 zł)'
+        : name === 'search_documents_across_sites'
+          ? 'Agent wyszukiwania: przeszukuję dokumenty ze wszystkich budów'
+          : name === 'get_full_document_json'
+            ? `Pobieram pełny JSON dokumentu (${String(args.documentId || '')})`
+            : 'Sprawdzam historię cen i rabatów dostawcy w Firestore',
+    detail: `Wywołanie narzędzia ${name} z argumentami: ${JSON.stringify(args).slice(0, 180)}`,
+    status: 'running',
+    timestampIso: new Date().toISOString(),
+  });
+
+  try {
+    let result: Record<string, unknown> = {};
+
+    if (name === 'simulate_settlement_schema') {
+      const extraAliasesRaw = Array.isArray(args.extraAliases) ? args.extraAliases : [];
+      const baseSchema = sanitizeCompiledSchema(
+        {
+          documentLinking: args.documentLinking,
+          dateWindowDays: args.dateWindowDays,
+          itemMatching: {
+            allowMultiWzAggregation: args.allowMultiWzAggregation,
+            matchByCodeFirst: args.matchByCodeFirst,
+          },
+          pricePolicy: {
+            mode: args.pricePolicyMode,
+          },
+          completenessPolicy: {
+            separateTransportAndPallets: args.separateTransportAndPallets,
+          },
+        },
+        ctx.supplierNip,
+        ctx.supplierName,
+        ctx.existingSchema
+      );
+      const testAliases = extraAliasesRaw
+        .filter(
+          (a): a is { wzSample: string; invoiceSample: string; unitMultiplier?: number } =>
+            Boolean(a && typeof (a as { wzSample?: unknown }).wzSample === 'string' && typeof (a as { invoiceSample?: unknown }).invoiceSample === 'string')
+        )
+        .map((a) => ({
+          wzNameNormalized: normalizeSettlementText(a.wzSample),
+          invoiceNameNormalized: normalizeSettlementText(a.invoiceSample),
+          wzSample: a.wzSample,
+          invoiceSample: a.invoiceSample,
+          ...(typeof a.unitMultiplier === 'number' && a.unitMultiplier !== 1
+            ? { unitMultiplier: a.unitMultiplier }
+            : {}),
+          createdAtIso: new Date().toISOString(),
+        }));
+      const simSchema: SettlementSchema = {
+        ...baseSchema,
+        learnedItemAliases: [...baseSchema.learnedItemAliases, ...testAliases],
+      };
+
+      const sim = runDeterministicSettlement({
+        siteName: ctx.siteName,
+        supplierNip: ctx.supplierNip,
+        supplierName: ctx.supplierName,
+        invoices: ctx.invoices,
+        wzDocs: ctx.wzDocs,
+        schema: simSchema,
+        executorModel: 'JS Dry-Run (0 zł)',
+      });
+
+      result = {
+        summary: sim.summary,
+        wzMatchedCount: sim.wzIdsMatched.length,
+        unmatchedInvoiceLines: sim.lineMatches
+          .filter((m) => m.status !== 'MATCHED_OK' && m.status !== 'MATCHED_WITH_DISCOUNT')
+          .slice(0, 15)
+          .map((m) => ({
+            invoiceNumber: m.invoiceNumber,
+            lp: m.invoiceLineLp,
+            name: m.invoiceProductName,
+            qty: m.invoiceQuantity,
+            unit: m.invoiceUnit,
+            net: m.invoiceNetValue,
+            status: m.status,
+            explanation: m.explanationPl,
+          })),
+        missingWzAlerts: sim.missingWzAlerts.slice(0, 10),
+        openWzRemainders: sim.openWzRemainders.slice(0, 15).map((r) => ({
+          wzNumber: r.wzNumber,
+          name: r.productName,
+          remainingQty: r.remainingQuantity,
+          unit: r.unit,
+          remainingNet: r.remainingNetValue,
+        })),
+      };
+
+      emitStep?.({
+        id: callId,
+        tool: name,
+        category: 'JS_ENGINE',
+        title: `Symulacja JS zakończona: ${sim.summary.matchedLinesCount}/${sim.lineMatches.length} poz. spiętych`,
+        detail: `Rabat: ${sim.summary.totalDiscountSavedNet.toFixed(2)} zł · Alerty cenowe: ${sim.summary.priceAlertCount} · Brak na WZ: ${sim.summary.extraInvoiceLinesCount} · Resztki WZ: ${sim.summary.openWzRemaindersCount}`,
+        status:
+          sim.summary.priceAlertCount > 0 || sim.summary.extraInvoiceLinesCount > 0
+            ? 'warning'
+            : 'done',
+        model: 'JS Deterministyczny (0 zł)',
+        durationMs: Math.max(1, Date.now() - t0),
+        payload: result,
+        timestampIso: new Date().toISOString(),
+      });
+      return result;
+    }
+
+    if (name === 'get_full_document_json') {
+      const targetId = String(args.documentId || '').trim();
+      let doc =
+        ctx.invoices.find((d) => d.meta.documentId === targetId) ||
+        ctx.wzDocs.find((d) => d.meta.documentId === targetId) ||
+        null;
+      if (!doc && targetId) {
+        const snap = await adminDb.collection('fintable_documents').doc(targetId).get().catch(() => null);
+        if (snap?.exists) doc = snap.data() as IncomingDocumentRecord;
+      }
+      if (!doc) {
+        result = { found: false, error: `Nie znaleziono dokumentu o ID ${targetId}.` };
+      } else {
+        const lines = extractLineDescriptors(doc, false);
+        result = {
+          found: true,
+          documentId: doc.meta.documentId,
+          typ: doc.dokument.typ,
+          numer: doc.dokument.numer,
+          dataWystawienia: doc.dokument.dataWystawienia,
+          dostawca: doc.dostawca,
+          podsumowanie: doc.podsumowanie,
+          polaDodatkowe: doc.polaDodatkowe,
+          totalItems: lines.length,
+          items: lines.slice(0, 60).map((l) => ({
+            lp: l.lp,
+            code: l.code || undefined,
+            name: l.productName,
+            qty: l.quantity,
+            unit: l.unit,
+            unitNet: l.unitNetPrice,
+            net: l.netValue,
+          })),
+        };
+      }
+      emitStep?.({
+        id: callId,
+        tool: name,
+        category: 'TOOL',
+        title: result.found
+          ? `Pobrano pełny JSON: ${String(result.numer || targetId)} (${String(result.totalItems || 0)} poz.)`
+          : `Nie znaleziono dokumentu ${targetId}`,
+        detail: result.found
+          ? `Wszystkie pozycje i pola dodatkowe przekazane do Mózgu.`
+          : String(result.error || 'Brak dokumentu'),
+        status: result.found ? 'done' : 'warning',
+        durationMs: Math.max(1, Date.now() - t0),
+        payload: result,
+        timestampIso: new Date().toISOString(),
+      });
+      return result;
+    }
+
+    if (name === 'search_documents_across_sites') {
+      const q = String(args.query || '').trim().toLowerCase();
+      const docTypeFilter = String(args.docType || '').trim().toUpperCase();
+      const snap = await adminDb
+        .collection('fintable_documents')
+        .where('dostawca.nip', '==', normNip)
+        .limit(80)
+        .get()
+        .catch(() => null);
+
+      const matches: Array<Record<string, unknown>> = [];
+      for (const d of snap?.docs || []) {
+        const rec = d.data() as IncomingDocumentRecord;
+        if (docTypeFilter && rec.dokument?.typ !== docTypeFilter) continue;
+        const lines = extractLineDescriptors(rec, false);
+        const hay = `${rec.dokument?.numer || ''} ${JSON.stringify(rec.polaDodatkowe || {})} ${lines.map((l) => l.productName).join(' ')}`.toLowerCase();
+        if (q && !hay.includes(q)) continue;
+        matches.push({
+          documentId: rec.meta?.documentId || d.id,
+          typ: rec.dokument?.typ,
+          numer: rec.dokument?.numer,
+          data: rec.dokument?.dataWystawienia,
+          budowa: extractSiteLabel(rec) || 'Nieprzypisana',
+          statusRozliczenia: rec.stanRozliczenia?.status || 'OTWARTA',
+          razemNetto: rec.podsumowanie?.razemNetto ?? 0,
+          itemCount: lines.length,
+          sampleItems: lines.slice(0, 6).map((l) => `${l.productName} (${l.quantity} ${l.unit})`),
+        });
+      }
+      result = {
+        searchedNip: normNip,
+        query: q || '(wszystkie)',
+        totalFoundAcrossAllSites: matches.length,
+        documents: matches.slice(0, 20),
+      };
+      emitStep?.({
+        id: callId,
+        tool: name,
+        category: 'TOOL',
+        title: `Przeszukano wszystkie budowy dla NIP ${normNip}: znaleziono ${matches.length} dok.`,
+        detail:
+          matches.length > 0
+            ? `Budowy: ${Array.from(new Set(matches.map((m) => String(m.budowa)))).join(', ')}`
+            : 'Brak dodatkowych dokumentów spełniających kryteria.',
+        status: 'done',
+        durationMs: Math.max(1, Date.now() - t0),
+        payload: result,
+        timestampIso: new Date().toISOString(),
+      });
+      return result;
+    }
+
+    if (name === 'inspect_supplier_price_history') {
+      const kw = String(args.productKeyword || '').trim().toLowerCase();
+      const repSnap = await adminDb
+        .collection('settlement_reports')
+        .where('meta.supplierNip', '==', normNip)
+        .limit(15)
+        .get()
+        .catch(() => null);
+      const reports = (repSnap?.docs || []).map((d) => {
+        const r = d.data() as Record<string, unknown>;
+        const bilans = (r.bilans || {}) as Record<string, unknown>;
+        const meta = (r.meta || {}) as Record<string, unknown>;
+        return {
+          reportId: d.id,
+          siteName: meta.siteName,
+          schemaName: meta.schemaName,
+          sumaFakturNetto: bilans.sumaFakturNetto,
+          zaoszczedzonyRabatNetto: bilans.zaoszczedzonyRabatNetto,
+          sredniRabatProcent: bilans.sredniRabatProcent,
+        };
+      });
+      result = {
+        supplierNip: normNip,
+        productKeyword: kw || null,
+        historicalSettlementReportsCount: reports.length,
+        historicalReports: reports,
+      };
+      emitStep?.({
+        id: callId,
+        tool: name,
+        category: 'TOOL',
+        title: `Historia rozliczeń dostawcy: ${reports.length} zapisanych raportów`,
+        detail:
+          reports.length > 0
+            ? `Znaleziono ${reports.length} wcześniejszych rozliczeń w bazie.`
+            : 'Pierwsze rozliczenie tego dostawcy — brak wcześniejszych raportów w historii.',
+        status: 'done',
+        durationMs: Math.max(1, Date.now() - t0),
+        payload: result,
+        timestampIso: new Date().toISOString(),
+      });
+      return result;
+    }
+
+    result = { error: `Nieznane narzędzie: ${name}` };
+    return result;
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Błąd wykonania narzędzia.';
+    emitStep?.({
+      id: callId,
+      tool: name,
+      category: 'TOOL',
+      title: `Błąd narzędzia ${name}`,
+      detail: errMsg,
+      status: 'warning',
+      durationMs: Math.max(1, Date.now() - t0),
+      timestampIso: new Date().toISOString(),
+    });
+    return { error: errMsg };
+  }
+}
+
+async function generateWithHydrogenFallback(
+  prompt: string,
+  toolCtx: ArchitectToolContext,
+  emitStep?: (step: BrainStepEvent) => void
+): Promise<{ text: string; modelUsed: string }> {
   const ai = createGeminiClient();
   const candidates = ['gemini-4-hydrogen', 'gemini-3.1-pro-preview', 'gemini-3.5-flash'];
   let lastError: unknown = null;
 
-  for (const model of candidates) {
+  for (let idx = 0; idx < candidates.length; idx++) {
+    const model = candidates[idx];
+    const stepId = `model_${idx}_${model}`;
+    const t0 = Date.now();
+    emitStep?.({
+      id: stepId,
+      tool: 'ai.models.generateContent',
+      category: 'MODEL',
+      title: idx === 0 ? `Wywołuję mózg AI (${model}) z 4 narzędziami` : `Fallback na model zapasowy (${model})`,
+      detail:
+        idx === 0
+          ? `Mózg ma dostęp do: simulate_settlement_schema, search_documents_across_sites, get_full_document_json, inspect_supplier_price_history.`
+          : `Poprzedni model nie odpowiedział — próbuję ${model}...`,
+      status: 'running',
+      model,
+      timestampIso: new Date().toISOString(),
+    });
     try {
-      const res = await ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          temperature: 0.2,
-          responseMimeType: 'application/json',
-        },
-      });
-      const text = res.text?.trim() || '';
-      if (text) return { text, modelUsed: model };
+      const contents: Content[] = [{ role: 'user', parts: [{ text: prompt }] }];
+      let finalText = '';
+      let toolCallsExecuted = 0;
+
+      for (let turn = 0; turn < 5; turn++) {
+        const res = await ai.models.generateContent({
+          model,
+          contents,
+          config: {
+            temperature: 0.2,
+            tools: [{ functionDeclarations: ARCHITECT_TOOL_DECLARATIONS }],
+          },
+        });
+
+        const calls = res.functionCalls;
+        if (calls && calls.length > 0 && turn < 4) {
+          const modelContent = res.candidates?.[0]?.content;
+          if (modelContent) {
+            contents.push(modelContent);
+          }
+          const responseParts: Array<{ functionResponse: { name: string; response: Record<string, unknown> } }> = [];
+          for (const call of calls) {
+            toolCallsExecuted++;
+            const toolName = call.name || '';
+            const toolArgs = (call.args || {}) as Record<string, unknown>;
+            const toolOutput = await runArchitectToolCall(toolName, toolArgs, toolCtx, emitStep);
+            responseParts.push({
+              functionResponse: {
+                name: toolName,
+                response: toolOutput,
+              },
+            });
+          }
+          contents.push({ role: 'user', parts: responseParts });
+          continue;
+        }
+
+        finalText = res.text?.trim() || '';
+        if (finalText) break;
+      }
+
+      if (finalText) {
+        emitStep?.({
+          id: stepId,
+          tool: 'ai.models.generateContent',
+          category: 'MODEL',
+          title: `Odpowiedź z ${model}${toolCallsExecuted > 0 ? ` (po ${toolCallsExecuted} wywołaniach narzędzi)` : ''}`,
+          detail: `Otrzymano końcowy JSON (${finalText.length} znaków).`,
+          status: 'done',
+          model,
+          durationMs: Math.max(1, Date.now() - t0),
+          timestampIso: new Date().toISOString(),
+        });
+        return { text: finalText, modelUsed: model };
+      }
+      throw new Error(`Model ${model} zwrócił pustą odpowiedź.`);
     } catch (err) {
       lastError = err;
+      emitStep?.({
+        id: stepId,
+        tool: 'ai.models.generateContent',
+        category: 'MODEL',
+        title: `Model ${model} niedostępny / błąd`,
+        detail: err instanceof Error ? err.message.slice(0, 220) : 'Nieudane wywołanie modelu.',
+        status: idx < candidates.length - 1 ? 'warning' : 'error',
+        model,
+        durationMs: Math.max(1, Date.now() - t0),
+        timestampIso: new Date().toISOString(),
+      });
     }
   }
   throw lastError instanceof Error ? lastError : new Error('Nie udało się wywołać modelu Gemini 4.');
@@ -241,6 +717,7 @@ export async function POST(req: Request) {
   try {
     const body = (await req.json()) as {
       mode?: 'DESIGN_SCHEMA' | 'ASK_EXPERT';
+      stream?: boolean;
       siteName?: string;
       supplierNip?: string;
       supplierName?: string;
@@ -253,6 +730,7 @@ export async function POST(req: Request) {
     };
 
     const mode = body.mode === 'ASK_EXPERT' ? 'ASK_EXPERT' : 'DESIGN_SCHEMA';
+    const wantStream = body.stream === true;
     const siteName = String(body.siteName || 'Budowa').trim();
     const supplierNip = normalizeNip(String(body.supplierNip || '')) || String(body.supplierNip || '');
     const supplierName = String(body.supplierName || 'Dostawca').trim();
@@ -260,17 +738,64 @@ export async function POST(req: Request) {
     const invoices = Array.isArray(body.invoices) ? body.invoices : [];
     const wzDocs = Array.isArray(body.wzDocs) ? body.wzDocs : [];
 
-    // Quick heuristic check: do invoices already contain printed WZ numbers?
-    const probeSchema = buildDefaultPresetSchema({
-      supplierNip,
-      supplierName,
-      preset: 'CMB_EXPLICIT_WZ',
-    });
-    const detectedWzRefsOnInvoices = invoices.flatMap((inv) =>
-      extractWzNumbersFromDocument(inv, probeSchema)
-    );
+    const executePipeline = async (emitStep: (step: BrainStepEvent) => void) => {
+      const tContext = Date.now();
+      const invSummary = summarizeDocsForPrompt(invoices, 5);
+      const wzSummary = summarizeDocsForPrompt(wzDocs, 8);
+      const totalInvItems = invoices.reduce((acc, d) => acc + extractLineDescriptors(d, false).length, 0);
+      const totalWzItems = wzDocs.reduce((acc, d) => acc + extractLineDescriptors(d, false).length, 0);
 
-    const prompt = `Jesteś Głównym Architektem Rozliczeń Budowlanych (WZ ↔ Faktura) w systemie QDŁATY OS (firma PESAM).
+      emitStep({
+        id: 'load_context',
+        tool: 'load_settlement_context',
+        category: 'DATA',
+        title: `Pobrano kontekst dostawcy: ${supplierName}`,
+        detail: `Budowa: ${siteName} · NIP: ${supplierNip || 'brak'} · Faktury: ${invoices.length} (${totalInvItems} poz.) · WZ: ${wzDocs.length} (${totalWzItems} poz.)${body.existingSchema ? ` · Aktywny schemat v${body.existingSchema.version}` : ' · Brak zapisanego schematu'}`,
+        status: 'done',
+        durationMs: Math.max(1, Date.now() - tContext),
+        payload: {
+          tryb: mode,
+          budowa: siteName,
+          dostawca: { nazwa: supplierName, nip: supplierNip },
+          wskazowkaUzytkownika: userPrompt || '(automatyczna analiza pierwszego uruchomienia)',
+          faktury: invSummary,
+          dokumentyWz: wzSummary,
+          aktywnySchemat: body.existingSchema || null,
+        },
+        timestampIso: new Date().toISOString(),
+      });
+
+      // Quick heuristic check: do invoices already contain printed WZ numbers?
+      const tWzProbe = Date.now();
+      const probeSchema = buildDefaultPresetSchema({
+        supplierNip,
+        supplierName,
+        preset: 'CMB_EXPLICIT_WZ',
+      });
+      const detectedWzRefsOnInvoices = invoices.flatMap((inv) =>
+        extractWzNumbersFromDocument(inv, probeSchema)
+      );
+
+      emitStep({
+        id: 'probe_wz_refs',
+        tool: 'extractWzNumbersFromDocument',
+        category: 'TOOL',
+        title: 'Skanowanie numerów WZ wewnątrz JSON-ów faktur',
+        detail:
+          detectedWzRefsOnInvoices.length > 0
+            ? `Wykryto jawne numery WZ na fakturach (${detectedWzRefsOnInvoices.length}): ${detectedWzRefsOnInvoices.join(', ')}`
+            : 'Brak jawnych numerów WZ w treści faktur — prawdopodobne parowanie z puli budowy (BY_SITE_POOL) lub 1:1 wg pozycji.',
+        status: 'done',
+        durationMs: Math.max(1, Date.now() - tWzProbe),
+        payload: {
+          wykryteNumeryWzNaFakturach: detectedWzRefsOnInvoices,
+          sprawdzoneFaktury: invoices.map((i) => i.dokument.numer),
+          dostepneWz: wzDocs.map((w) => w.dokument.numer),
+        },
+        timestampIso: new Date().toISOString(),
+      });
+
+      const prompt = `Jesteś Głównym Architektem Rozliczeń Budowlanych (WZ ↔ Faktura) w systemie QDŁATY OS (firma PESAM).
 Tryb pracy: ${mode}
 Budowa: ${siteName}
 Dostawca: ${supplierName} (NIP: ${supplierNip})
@@ -281,10 +806,10 @@ AKTUALNY SCHEMAT DOSTAWCY (jeśli istnieje):
 ${JSON.stringify(body.existingSchema || null)}
 
 PRÓBKA FAKTUR (JSON):
-${JSON.stringify(summarizeDocsForPrompt(invoices, 5))}
+${JSON.stringify(invSummary)}
 
 PRÓBKA WZ (JSON):
-${JSON.stringify(summarizeDocsForPrompt(wzDocs, 8))}
+${JSON.stringify(wzSummary)}
 
 ${
   body.lastRunResult
@@ -307,7 +832,13 @@ WIADOMOŚĆ / WSKAZÓWKA UŻYTKOWNIKA:
 ${userPrompt || '(Użytkownik właśnie kliknął Rozlicz po raz pierwszy dla tego dostawcy — przeanalizuj dokumenty i zaproponuj schemat lub zadaj krótkie pytania doprecyzowujące!)'}
 
 ZADANIE:
-Zwróć wyłącznie poprawny obiekt JSON o następującej strukturze:
+Masz do dyspozycji narzędzia (Function Calling):
+- \`simulate_settlement_schema\` — ZALECANE: zanim oddasz końcowy schemat, uruchom symulację w JS (0 zł), aby zweryfikować czy Twój schemat spina pozycje i poprawić go jeśli wykryjesz braki!
+- \`search_documents_across_sites\` — użyj, jeśli na fakturze są pozycje bez WZ (sprawdź czy brakująca WZ nie leży na MAGAZYN lub innej budowie).
+- \`get_full_document_json\` — użyj, jeśli dokument ma > 8 pozycji i potrzebujesz pełnej listy.
+- \`inspect_supplier_price_history\` — użyj, jeśli chcesz sprawdzić historyczne rabaty tego dostawcy.
+
+Gdy zakończysz sprawdzanie narzędziami, zwróć wyłącznie poprawny obiekt JSON o następującej strukturze:
 {
   "replyPl": "Krótka, konkretna odpowiedź po polsku dla użytkownika. Jeśli brakuje wskazówek, zadaj 1-2 celne pytania (np. czy faktura zawiera numery WZ, czy cena na WZ może być wyższa niż na FV). Jeśli użytkownik podał wytyczne — potwierdź jak skompilowano schemat i jakie funkcje uruchomi Flash.",
   "needsClarification": true/false,
@@ -353,35 +884,68 @@ Zwróć wyłącznie poprawny obiekt JSON o następującej strukturze:
 }
 Uwaga: pole "overridePairHints" dołącz tylko w trybie ASK_EXPERT, jeśli użytkownik prosi o konkretne ręczne sparowanie spornych pozycji. Pole "proposedSchema" dołącz zawsze w DESIGN_SCHEMA (lub w ASK_EXPERT gdy użytkownik zmienia zasadę dostawcy).`;
 
-    const { text, modelUsed } = await generateWithHydrogenFallback(prompt);
-    const parsed = extractJsonObject(text);
-    if (!parsed) {
-      throw new Error('Model nie zwrócił poprawnego JSON ze schematem rozliczenia.');
-    }
-
-    const proposedSchema = parsed.proposedSchema
-      ? sanitizeCompiledSchema(
-          parsed.proposedSchema as Record<string, unknown>,
+      const { text, modelUsed } = await generateWithHydrogenFallback(
+        prompt,
+        {
+          siteName,
           supplierNip,
           supplierName,
-          body.existingSchema,
-          modelUsed
-        )
-      : undefined;
+          invoices,
+          wzDocs,
+          existingSchema: body.existingSchema,
+        },
+        emitStep
+      );
 
-    const overridePairHints: SettlementSemanticPairHint[] = Array.isArray(parsed.overridePairHints)
-      ? (parsed.overridePairHints as SettlementSemanticPairHint[]).filter(
-          (h) =>
-            h &&
-            typeof h.invoiceDocumentId === 'string' &&
-            typeof h.wzDocumentId === 'string' &&
-            typeof h.invoiceLineLp === 'number' &&
-            typeof h.wzLineLp === 'number'
-        )
-      : [];
+      const tParse = Date.now();
+      const parsed = extractJsonObject(text);
+      if (!parsed) {
+        throw new Error('Model nie zwrócił poprawnego JSON ze schematem rozliczenia.');
+      }
 
-    return NextResponse.json(
-      {
+      const proposedSchema = parsed.proposedSchema
+        ? sanitizeCompiledSchema(
+            parsed.proposedSchema as Record<string, unknown>,
+            supplierNip,
+            supplierName,
+            body.existingSchema,
+            modelUsed
+          )
+        : undefined;
+
+      const overridePairHints: SettlementSemanticPairHint[] = Array.isArray(parsed.overridePairHints)
+        ? (parsed.overridePairHints as SettlementSemanticPairHint[]).filter(
+            (h) =>
+              h &&
+              typeof h.invoiceDocumentId === 'string' &&
+              typeof h.wzDocumentId === 'string' &&
+              typeof h.invoiceLineLp === 'number' &&
+              typeof h.wzLineLp === 'number'
+          )
+        : [];
+
+      emitStep({
+        id: 'compile_schema',
+        tool: 'sanitizeCompiledSchema',
+        category: 'SCHEMA',
+        title: proposedSchema
+          ? `Skompilowano schemat: ${proposedSchema.schemaName}`
+          : 'Zakończono analizę odpowiedzi eksperta',
+        detail: proposedSchema
+          ? `Łączenie: ${proposedSchema.documentLinking} · Ceny: ${proposedSchema.pricePolicy.mode} · Okno dat: ${proposedSchema.dateWindowDays} dni · Transport osobno: ${proposedSchema.completenessPolicy.separateTransportAndPallets ? 'TAK' : 'NIE'}${overridePairHints.length > 0 ? ` · Ręczne pary: ${overridePairHints.length}` : ''}`
+          : `Odpowiedź gotowa${overridePairHints.length > 0 ? ` · Wygenerowano ${overridePairHints.length} podpowiedzi parowania` : ''}.`,
+        status: 'done',
+        model: modelUsed,
+        durationMs: Math.max(1, Date.now() - tParse),
+        payload: {
+          odpowiedzPl: parsed.replyPl,
+          proponowanySchemat: proposedSchema || null,
+          podpowiedziParowania: overridePairHints,
+        },
+        timestampIso: new Date().toISOString(),
+      });
+
+      return {
         success: true,
         modelUsed,
         replyPl:
@@ -394,9 +958,53 @@ Uwaga: pole "overridePairHints" dołącz tylko w trybie ASK_EXPERT, jeśli użyt
           : [],
         proposedSchema,
         overridePairHints,
-      },
-      { headers: NO_STORE_HEADERS }
-    );
+      };
+    };
+
+    if (wantStream) {
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        async start(controller) {
+          const writeEvent = (payload: unknown) => {
+            try {
+              controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
+            } catch {
+              // stream closed
+            }
+          };
+          try {
+            const result = await executePipeline((step) => writeEvent({ type: 'step', step }));
+            writeEvent({ type: 'result', data: result });
+          } catch (err) {
+            console.error('[API /api/fintable/os/compile-settlement-schema STREAM] Error:', err);
+            writeEvent({
+              type: 'error',
+              error:
+                err instanceof Error
+                  ? err.message
+                  : 'Nie udało się skompilować schematu rozliczenia (Gemini 4).',
+            });
+          } finally {
+            try {
+              controller.close();
+            } catch {
+              // already closed
+            }
+          }
+        },
+      });
+      return new Response(stream, {
+        headers: {
+          'Content-Type': 'application/x-ndjson; charset=utf-8',
+          'Cache-Control': 'no-cache, no-transform',
+          Connection: 'keep-alive',
+          'X-Accel-Buffering': 'no',
+        },
+      });
+    }
+
+    const result = await executePipeline(() => {});
+    return NextResponse.json(result, { headers: NO_STORE_HEADERS });
   } catch (err) {
     console.error('[API /api/fintable/os/compile-settlement-schema POST] Error:', err);
     return NextResponse.json(

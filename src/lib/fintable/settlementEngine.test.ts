@@ -3,6 +3,7 @@ import test from 'node:test';
 import {
   applyApprovedSettlementToRecords,
   buildDefaultPresetSchema,
+  buildSettlementReportRecord,
   extractWzNumbersFromDocument,
   runDeterministicSettlement,
 } from './settlementEngine';
@@ -218,4 +219,78 @@ test('CMB: parowanie po jawnych numerach WZ z faktury + wykrycie brakującej WZ 
   assert.equal(result.lineMatches[0].status, 'MATCHED_WITH_DISCOUNT');
   assert.equal(result.lineMatches[1].status, 'TRANSPORT_OR_PALLET');
   assert.equal(result.summary.overallStatus, 'HAS_ALERTS');
+});
+
+test('buildSettlementReportRecord generuje skategoryzowany JSON z niepołączonymi WZ, oceną AI i pieczątką Biura', () => {
+  const schema = buildDefaultPresetSchema({
+    supplierNip: '8722386467',
+    supplierName: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    preset: 'OGRODNIK_SITE_POOL',
+  });
+
+  const wzMatched = makeDoc({
+    id: 'wz_1',
+    typ: 'WZ',
+    numer: 'WZP/1671/2026/D',
+    data: '2026-11-27',
+    supplierName: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    supplierNip: '8722386467',
+    siteName: 'MAGAZYN',
+    items: [{ lp: 1, name: 'KOŁEK DO STYROPIANU 50MM', qty: 10, unit: 'szt', unitNet: 0.6, net: 6 }],
+  });
+
+  const wzUnmatched = makeDoc({
+    id: 'wz_2',
+    typ: 'WZ',
+    numer: 'WZP/1699/2026/D',
+    data: '2026-11-29',
+    supplierName: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    supplierNip: '8722386467',
+    siteName: 'MAGAZYN',
+    items: [{ lp: 1, name: 'PIANKA MONTAŻOWA 750ML', qty: 5, unit: 'szt', unitNet: 20, net: 100 }],
+  });
+
+  const fv = makeDoc({
+    id: 'fv_1',
+    typ: 'FAKTURA_VAT',
+    numer: 'FA/3063/2026/D',
+    data: '2026-11-30',
+    supplierName: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    supplierNip: '8722386467',
+    siteName: 'MAGAZYN',
+    items: [{ lp: 1, name: 'KOŁEK DO STYROPIANU 50MM', qty: 10, unit: 'szt', unitNet: 0.54, net: 5.4 }],
+  });
+
+  const run = runDeterministicSettlement({
+    siteName: 'MAGAZYN',
+    supplierNip: '8722386467',
+    supplierName: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    invoices: [fv],
+    wzDocs: [wzMatched, wzUnmatched],
+    schema,
+  });
+
+  const report = buildSettlementReportRecord({
+    run,
+    schema,
+    invoices: [fv],
+    allSupplierWzDocs: [wzMatched, wzUnmatched],
+    biuroStamp: {
+      rola: 'BIURO',
+      osoba: 'Monika',
+      czasIso: '2026-12-19T21:50:00.000Z',
+      decyzja: 'ZAAKCEPTOWANO',
+      komentarz: 'Rabat 10% zgodny z umową',
+    },
+  });
+
+  assert.equal(report.formatVersion, 'QDLATY_SETTLEMENT_REPORT_V1');
+  assert.equal(report.kategoryzacja.statusOgolny, 'CZESCIOWE');
+  assert.equal(report.pozostaleNiepolaczone.caleNiepolaczoneWz.length, 1);
+  assert.equal(report.pozostaleNiepolaczone.caleNiepolaczoneWz[0].wzNumber, 'WZP/1699/2026/D');
+  assert.equal(report.bilans.zaoszczedzonyRabatNetto, 0.6);
+  assert.equal(report.ocenaAi.czyCzegosBrakuje, false);
+  assert.equal(report.obiegAkceptacji.etap, 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA');
+  assert.equal(report.obiegAkceptacji.pieczatki[0].rola, 'BIURO');
+  assert.equal(report.obiegAkceptacji.pieczatki[0].osoba, 'Monika');
 });

@@ -351,6 +351,7 @@ export async function POST(req: Request) {
       schema?: SettlementSchema;
       schemaId?: string;
       settledDocuments?: IncomingDocumentRecord[];
+      settlementReport?: Record<string, unknown>;
     };
 
     const deleteSingleDocumentById = async (rawId: string): Promise<boolean> => {
@@ -515,11 +516,30 @@ export async function POST(req: Request) {
         }
       }
 
+      let savedReportId: string | null = null;
+      if (body.settlementReport && typeof body.settlementReport === 'object') {
+        const rawReportId = String((body.settlementReport as { id?: string }).id || `sr_${Date.now().toString(36)}`);
+        const safeReportId = sanitizeId(rawReportId);
+        await adminDb
+          .collection('settlement_reports')
+          .doc(safeReportId)
+          .set(
+            {
+              ...body.settlementReport,
+              id: safeReportId,
+              updatedAtIso: nowIso,
+            },
+            { merge: true }
+          );
+        savedReportId = safeReportId;
+      }
+
       return NextResponse.json(
         {
           success: true,
           updatedCount: body.settledDocuments.length,
           purgeSignalsCount,
+          savedReportId,
         },
         { headers: NO_STORE_HEADERS }
       );

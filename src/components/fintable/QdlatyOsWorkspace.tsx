@@ -114,7 +114,7 @@ import { MonthlyExecutiveReportWorkspace } from './MonthlyExecutiveReportWorkspa
 import { OsGrillInterviewModal } from './OsGrillInterviewModal';
 import { OsFeatureRequestsModal } from './OsFeatureRequestsModal';
 import { getDocumentOriginStatus } from '@/lib/fintable/documentEnrichmentJs';
-import type { SettlementRunResult, SettlementSchema } from '@/lib/fintable/types';
+import type { SettlementReportRecord, SettlementRunResult, SettlementSchema } from '@/lib/fintable/types';
 
 interface QdlatyOsWorkspaceProps {
   records: IncomingDocumentRecord[];
@@ -173,7 +173,11 @@ interface QdlatyOsWorkspaceProps {
   settlementSchemas?: SettlementSchema[];
   getAuthToken?: () => Promise<string | null>;
   onSaveSettlementSchema?: (schema: SettlementSchema) => void;
-  onApproveSettlement?: (updatedRecords: IncomingDocumentRecord[], run: SettlementRunResult) => Promise<void>;
+  onApproveSettlement?: (
+    updatedRecords: IncomingDocumentRecord[],
+    run: SettlementRunResult,
+    settlementReport?: SettlementReportRecord
+  ) => Promise<void>;
   onSyncFromFirestore?: () => Promise<void>;
   isSyncingFirestore?: boolean;
   renderUploadApp?: () => React.ReactNode;
@@ -2549,9 +2553,9 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
               initialSiteName={settlementInitialSite}
               getAuthToken={getAuthToken || (async () => null)}
               onSaveSchema={(schema) => onSaveSettlementSchema?.(schema)}
-              onApproveSettlement={async (updated, run) => {
+              onApproveSettlement={async (updated, run, settlementReport) => {
                 if (onApproveSettlement) {
-                  await onApproveSettlement(updated, run);
+                  await onApproveSettlement(updated, run, settlementReport);
                 }
               }}
               onSyncFromFirestore={async () => {

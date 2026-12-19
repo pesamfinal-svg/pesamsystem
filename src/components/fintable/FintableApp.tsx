@@ -128,6 +128,7 @@ import type {
   PhysicalSignatureVerification,
   ProductCategoryMemoryEntry,
   QdlatyOsJsonPack,
+  SettlementReportRecord,
   SettlementRunResult,
   SettlementSchema,
   SignaturePolicyConfig,
@@ -839,7 +840,11 @@ function FinTableWorkspace() {
   );
 
   const handleApproveSettlement = useCallback(
-    async (updatedRecords: IncomingDocumentRecord[], run: SettlementRunResult) => {
+    async (
+      updatedRecords: IncomingDocumentRecord[],
+      run: SettlementRunResult,
+      settlementReport?: SettlementReportRecord
+    ) => {
       setIncomingDocuments(updatedRecords);
       const token = await getFintableAuthToken();
       if (!token) return;
@@ -854,6 +859,7 @@ function FinTableWorkspace() {
         body: JSON.stringify({
           action: 'APPROVE_SETTLEMENT',
           settledDocuments,
+          ...(settlementReport ? { settlementReport } : {}),
         }),
       });
     },
