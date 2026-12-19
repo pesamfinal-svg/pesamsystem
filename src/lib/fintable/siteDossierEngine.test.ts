@@ -1,0 +1,192 @@
+import assert from 'node:assert/strict';
+import test from 'node:test';
+import {
+  appendAiReportToDossier,
+  appendCustomEntryToDossier,
+  DEFAULT_SITE_DOSSIER_TAXONOMY,
+  rebuildSiteDossier,
+  resolveOrRegisterTaxonomyKey,
+  toSiteDossierId,
+} from './siteDossierEngine';
+import type { GeneratedExecutiveReport, IncomingDocumentRecord, SettlementReportRecord } from './types';
+
+function makeSettlement(site: string, monthKey: string, net: number, product: string): SettlementReportRecord {
+  return {
+    id: `sr_${site}_${monthKey}`,
+    formatVersion: 'QDLATY_SETTLEMENT_REPORT_V1',
+    createdAtIso: `${monthKey}-10T10:00:00.000Z`,
+    updatedAtIso: `${monthKey}-10T10:00:00.000Z`,
+    meta: {
+      runId: 'run_1',
+      monthKey,
+      siteName: site,
+      supplierNip: '1234567890',
+      supplierName: 'Ogrodnik Ruciak',
+      schemaId: 's1',
+      schemaVersion: 1,
+      schemaName: 'Ogrodnik',
+      executorModel: 'JS',
+      invoiceIds: ['inv_1'],
+      invoiceNumbers: ['FA/1/2026'],
+      wzIdsMatched: ['wz_1'],
+      wzNumbersMatched: ['WZP/1/2026'],
+      wzIdsUnmatched: [],
+      wzNumbersUnmatched: [],
+    },
+    kategoryzacja: {
+      statusOgolny: 'GOTOWE',
+      liczbaFaktur: 1,
+      liczbaWzSparowanych: 1,
+      liczbaWzNiepolaczonych: 0,
+      liczbaPozycjiFv: 1,
+      liczbaPozycjiSparowanych: 1,
+      liczbaPozycjiZRabatem: 1,
+      liczbaProblemow: 0,
+      liczbaResztekWz: 0,
+      kategorieMaterialow: [{ kategoria: 'Sucha zabudowa', sumaNetto: net, liczbaPozycji: 1 }],
+    },
+    schematMatematyczny: {
+      schema: {} as SettlementReportRecord['schematMatematyczny']['schema'],
+      funkcjeMatematyczne: [],
+    },
+    bilans: {
+      sumaFakturNetto: net,
+      sumaSparowanychWzNetto: net + 50,
+      zaoszczedzonyRabatNetto: 50,
+      sredniRabatProcent: 5,
+      roznicaNetto: 50,
+    },
+    powiazaniaPozycji: [
+      {
+        id: 'lm_1',
+        invoiceDocumentId: 'inv_1',
+        invoiceNumber: 'FA/1/2026',
+        invoiceLineLp: 1,
+        invoiceProductName: product,
+        invoiceQuantity: 20,
+        invoiceUnit: 'szt.',
+        invoiceUnitNetPrice: net / 20,
+        invoiceNetValue: net,
+        wzSources: [],
+        matchedQuantityTotal: 20,
+        wzWeightedUnitNetPrice: (net + 50) / 20,
+        wzTotalNetMatched: net + 50,
+        discountNetPln: 50,
+        discountPct: 5,
+        matchMethod: 'NAME_EXACT',
+        matchConfidence: 1,
+        status: 'MATCHED_WITH_DISCOUNT',
+        explanationPl: 'OK',
+      },
+    ],
+    pozostaleNiepolaczone: {
+      brakujaceWzDokumenty: [],
+      pozycjeFvBezWz: [],
+      pozostalePozycjeWz: [],
+      caleNiepolaczoneWz: [],
+    },
+    ocenaAi: { podsumowaniePl: 'OK', czyCzegosBrakuje: false, wnioskiPl: [], rekomendacjaPl: 'OK' },
+    sladWykonania: [],
+    obiegAkceptacji: {
+      etap: 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA',
+      pieczatki: [{ rola: 'BIURO', osoba: 'Monika', czasIso: `${monthKey}-10T11:00:00.000Z`, decyzja: 'ZAAKCEPTOWANO' }],
+    },
+  };
+}
+
+test('resolveOrRegisterTaxonomyKey reuses existing canonical section instead of creating duplicates', () => {
+  // Dopasowanie po aliasie / tokenach do istniejącego material_checks
+  const r1 = resolveOrRegisterTaxonomyKey({
+    taxonomy: DEFAULT_SITE_DOSSIER_TAXONOMY,
+    candidateKeyOrLabel: 'Sprawdzenie regipsy płyty GK',
+  });
+  assert.equal(r1.matchedExisting, true);
+  assert.equal(r1.entry.key, 'material_checks');
+
+  // Całkowicie nowa domena (brak podobieństwa) -> tworzy jedną kanoniczną sekcję i rejestruje w słowniku
+  const r2 = resolveOrRegisterTaxonomyKey({
+    taxonomy: r1.updatedTaxonomy,
+    candidateKeyOrLabel: 'Audyt BHP i kaski',
+    description: 'Kontrole BHP na placu budowy',
+    createdBy: 'Dyrektor',
+  });
+  assert.equal(r2.matchedExisting, false);
+  assert.equal(r2.entry.key, 'audyt_bhp_i_kaski');
+
+  // Kolejne podobne zapytanie musi już trafić do nowo zarejestrowanego klucza
+  const r3 = resolveOrRegisterTaxonomyKey({
+    taxonomy: r2.updatedTaxonomy,
+    candidateKeyOrLabel: 'audyt bhp',
+  });
+  assert.equal(r3.matchedExisting, true);
+  assert.equal(r3.entry.key, 'audyt_bhp_i_kaski');
+});
+
+test('rebuildSiteDossier aggregates months, suppliers, material index, AI insights and preserves custom sections', () => {
+  const sDec = makeSettlement('TUCHÓW', '2026-12', 1000, 'Płyta G-K Rigips 12.5');
+  const doc = {
+    meta: { documentId: 'inv_1', processedAtIso: '2026-12-08T10:00:00.000Z' },
+    dokument: { typ: 'FAKTURA_VAT', numer: 'FA/1/2026', dataWystawienia: '2026-12-08', waluta: 'PLN' },
+    dostawca: { nazwa: 'Ogrodnik Ruciak', nip: '1234567890' },
+    podsumowanie: { razemNetto: 1000, razemVat: 230, razemBrutto: 1230, koszykiVat: [] },
+    obiegPodpisow: {
+      status: 'PODPISANY_RECZNIE',
+      wprowadzil: { osoba: 'Biuro', rola: 'BIURO', czasIso: '2026-12-08T10:00:00.000Z' },
+      podpisal: 'Jan Kierownik',
+      powodStatusu: 'OK',
+    },
+    polaDodatkowe: { przypisanaBudowa: 'TUCHÓW' },
+  } as unknown as IncomingDocumentRecord;
+
+  let dossier = rebuildSiteDossier({
+    siteName: 'TUCHÓW',
+    settlements: [sDec],
+    documents: [doc],
+    expenses: [{ id: 'e1', siteName: 'TUCHÓW', date: '2026-12-09', title: 'Paliwo', amount: 150 }],
+  });
+
+  assert.equal(dossier.id, toSiteDossierId('TUCHÓW'));
+  assert.equal(dossier.bilansCalkowity.sumaFakturNetto, 1000);
+  assert.equal(dossier.bilansCalkowity.zaoszczedzonyRabatNetto, 50);
+  assert.equal(dossier.bilansCalkowity.sumaDrobnychWydatkow, 150);
+  assert.equal(dossier.bilansCalkowity.procentPodpisanychFaktur, 100);
+  assert.ok(dossier.miesiace['2026-12']);
+  assert.equal(dossier.indeksMaterialow[0].productName, 'Płyta G-K Rigips 12.5');
+
+  const added = appendCustomEntryToDossier({
+    dossier,
+    taxonomy: DEFAULT_SITE_DOSSIER_TAXONOMY,
+    sectionKeyOrLabel: 'regipsy',
+    entry: {
+      source: 'AI_REPORT',
+      title: 'Sprawdzenie regipsów (Grudzień)',
+      summary: 'Kupiono 20 szt. Płyty G-K Rigips od Ogrodnik Ruciak.',
+      evidenceDocs: ['FA/1/2026'],
+    },
+  });
+  assert.equal(added.resolvedKey, 'material_checks');
+  assert.equal(added.dossier.sekcjeDodatkowe.material_checks.entries.length, 1);
+
+  const aiRep: GeneratedExecutiveReport = {
+    id: 'exec_1',
+    generatedAtIso: '2026-12-19T22:00:00.000Z',
+    modelUsed: 'gemini-4-hydrogen',
+    title: 'Raport Grudzień TUCHÓW',
+    monthKey: '2026-12',
+    siteNames: ['TUCHÓW'],
+    reportIds: [sDec.id],
+    blocks: [
+      {
+        id: 'b1',
+        type: 'NARRATIVE',
+        title: 'Podsumowanie',
+        summary: 'Wszystko spójne, 100% faktur podpisanych.',
+        recommendation: 'Zatwierdzić.',
+      },
+    ],
+    agentTrace: [],
+  };
+  dossier = appendAiReportToDossier(added.dossier, aiRep);
+  assert.equal(dossier.wiedzaZRaportowAi.length, 1);
+  assert.equal(dossier.wiedzaZRaportowAi[0].reportId, 'exec_1');
+});

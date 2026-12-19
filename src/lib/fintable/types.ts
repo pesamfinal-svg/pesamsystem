@@ -1761,6 +1761,7 @@ export type ExecutiveReportBlock =
 
 export interface ReportAgentToolTrace {
   tool:
+    | 'READ_SITE_DOSSIER'
     | 'AUDIT_SIGNATURES'
     | 'AGGREGATE_COSTS'
     | 'RETRIEVE_SITE_DOCS'
@@ -1789,6 +1790,129 @@ export interface GeneratedExecutiveReport {
   adHocPrompt?: string | null;
   blocks: ExecutiveReportBlock[];
   agentTrace: ReportAgentToolTrace[];
+}
+
+// ============================================================================
+// ŻYWA TECZKA JSON BUDOWY (`site_dossiers`) + REJESTR TAKSONOMII (`site_dossier_taxonomy`)
+// ============================================================================
+
+export interface SiteDossierTaxonomyEntry {
+  key: string; // kanoniczny klucz snake_case, np. "material_checks"
+  label: string; // nazwa czytelna po polsku, np. "Kontrole i zapytania materiałowe"
+  description: string;
+  aliases: string[]; // znormalizowane synonimy kierujące do tego samego klucza
+  isSystemDefault?: boolean;
+  createdAtIso: string;
+  createdBy?: string;
+}
+
+export interface SiteDossierCustomEntry {
+  id: string;
+  createdAtIso: string;
+  source: 'AI_REPORT' | 'USER_MANUAL' | 'SYSTEM_AUDIT';
+  title: string;
+  summary: string;
+  monthKey?: string;
+  evidenceDocs?: string[];
+  valueNumber?: number | null;
+  createdBy?: string;
+}
+
+export interface SiteDossierCustomSection {
+  taxonomyKey: string;
+  label: string;
+  updatedAtIso: string;
+  entries: SiteDossierCustomEntry[];
+}
+
+export interface SiteDossierMonthEntry {
+  monthKey: string;
+  sumaFakturNetto: number;
+  sumaSparowanychWzNetto: number;
+  zaoszczedzonyRabatNetto: number;
+  liczbaRozliczen: number;
+  liczbaAlertow: number;
+  etapAkceptacji: SettlementApprovalStage | 'BRAK';
+  settlementReportIds: string[];
+  podpisaneFaktury: number;
+  wszystkieFaktury: number;
+  pieczatki: Array<{ rola: string; osoba: string; decyzja: string; czasIso: string }>;
+}
+
+export interface SiteDossierSupplierEntry {
+  supplierNip: string;
+  supplierName: string;
+  sumaFakturNetto: number;
+  zaoszczedzonyRabatNetto: number;
+  liczbaRozliczen: number;
+  liczbaFaktur: number;
+  ostatniZakupDate?: string;
+}
+
+export interface SiteDossierMaterialIndexEntry {
+  normalizedName: string;
+  productName: string;
+  totalQuantity: number;
+  unit: string;
+  totalNet: number;
+  occurrences: number;
+  suppliers: string[];
+  lastDate?: string;
+  lastDocumentNumber?: string;
+}
+
+export interface SiteDossierAiInsightEntry {
+  reportId: string;
+  generatedAtIso: string;
+  monthKey?: string;
+  title: string;
+  adHocPrompt?: string | null;
+  summary: string;
+  recommendation?: string;
+  modelUsed: string;
+}
+
+export interface SiteDossierRecord {
+  id: string;
+  formatVersion: 'QDLATY_SITE_DOSSIER_V1';
+  meta: {
+    siteId?: string;
+    siteName: string;
+    aliases: string[];
+    managerName?: string;
+    firstActivityDate?: string;
+    lastActivityDate?: string;
+    updatedAtIso: string;
+  };
+  bilansCalkowity: {
+    sumaFakturNetto: number;
+    sumaSparowanychWzNetto: number;
+    zaoszczedzonyRabatNetto: number;
+    sredniRabatProcent: number | null;
+    sumaDrobnychWydatkow: number;
+    liczbaRozliczen: number;
+    liczbaFaktur: number;
+    liczbaWz: number;
+    otwarteAlerty: number;
+    procentPodpisanychFaktur: number;
+  };
+  miesiace: Record<string, SiteDossierMonthEntry>;
+  dostawcy: SiteDossierSupplierEntry[];
+  kategorieMaterialow: Array<{
+    kategoria: string;
+    sumaNetto: number;
+    liczbaPozycji: number;
+    udzialProcent: number;
+  }>;
+  indeksMaterialow: SiteDossierMaterialIndexEntry[];
+  stanPodpisowIObiegu: {
+    podpisaneFaktury: number;
+    niepodpisaneFaktury: number;
+    unsignedDocNumbers: string[];
+    lastAuditIso: string;
+  };
+  wiedzaZRaportowAi: SiteDossierAiInsightEntry[];
+  sekcjeDodatkowe: Record<string, SiteDossierCustomSection>;
 }
 
 

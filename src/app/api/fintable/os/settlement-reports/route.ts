@@ -9,6 +9,7 @@ import nodemailer from 'nodemailer';
 import { adminDb } from '@/lib/firebase/admin';
 import { getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
+import { refreshSiteDossierInFirestore } from '@/lib/fintable/server/siteDossierServer';
 import type {
   SettlementApprovalStage,
   SettlementReportRecord,
@@ -286,6 +287,9 @@ export async function POST(req: Request) {
       };
 
       await docRef.set(updated, { merge: true });
+      if (updated.meta?.siteName) {
+        await refreshSiteDossierInFirestore(updated.meta.siteName).catch(() => {});
+      }
       return NextResponse.json({ success: true, report: updated }, { headers: NO_STORE_HEADERS });
     }
 

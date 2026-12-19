@@ -1,6 +1,7 @@
 'use client';
 import React, { useState } from 'react';
 import {
+  BookOpen,
   Building,
   Check,
   Edit3,
@@ -13,6 +14,7 @@ import {
   X,
 } from 'lucide-react';
 import { formatCategoryLabelsDeduplicated } from '@/lib/fintable/categoryCatalog';
+import { SiteDossierModal } from './SiteDossierModal';
 import type { ConstructionSite, SiteMatchResult, SitePurchaseRule } from '@/lib/fintable/types';
 
 interface ConstructionSitesViewProps {
@@ -58,6 +60,7 @@ export function ConstructionSitesView({
 
   // Inline site editing state
   const [editingSiteId, setEditingSiteId] = useState<string | null>(null);
+  const [dossierSiteName, setDossierSiteName] = useState<string | null>(null);
   const [editForm, setEditForm] = useState<{
     name: string;
     addressHint: string;
@@ -491,6 +494,14 @@ export function ConstructionSitesView({
                       <div className="flex items-center gap-1">
                         <button
                           type="button"
+                          onClick={() => setDossierSiteName(site.name)}
+                          className="inline-flex items-center gap-1 rounded border border-indigo-200 bg-indigo-50 px-2.5 py-1 text-xs font-semibold text-indigo-800 hover:bg-indigo-100 cursor-pointer"
+                        >
+                          <BookOpen className="h-3.5 w-3.5" />
+                          Teczka JSON
+                        </button>
+                        <button
+                          type="button"
                           onClick={() => startEditSite(site)}
                           className="inline-flex items-center gap-1 rounded border border-slate-200 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 hover:bg-slate-50"
                         >
@@ -732,6 +743,12 @@ export function ConstructionSitesView({
           </div>
         )}
       </section>
+      {dossierSiteName && (
+        <SiteDossierModal
+          siteName={dossierSiteName}
+          onClose={() => setDossierSiteName(null)}
+        />
+      )}
     </div>
   );
 }

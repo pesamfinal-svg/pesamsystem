@@ -12,6 +12,7 @@ import { NextResponse } from 'next/server';
 import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { normalizeNip } from '@/lib/fintable/mathEngine';
+import { refreshSiteDossierInFirestore } from '@/lib/fintable/server/siteDossierServer';
 import type {
   IncomingDocumentRecord,
   SettlementSchema,
@@ -532,6 +533,14 @@ export async function POST(req: Request) {
             { merge: true }
           );
         savedReportId = safeReportId;
+        const settledSiteName = String(
+          (body.settlementReport as { meta?: { siteName?: string } }).meta?.siteName || ''
+        ).trim();
+        if (settledSiteName) {
+          await refreshSiteDossierInFirestore(settledSiteName).catch((e) =>
+            console.warn('[sync-documents APPROVE_SETTLEMENT] Dossier refresh skipped:', e)
+          );
+        }
       }
 
       return NextResponse.json(

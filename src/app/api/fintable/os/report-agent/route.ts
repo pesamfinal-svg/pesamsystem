@@ -22,6 +22,10 @@ import {
   toolSummarizeSiteExpenses,
   type SiteExpenseLike,
 } from '@/lib/fintable/reportToolsEngine';
+import {
+  getSiteDossierFromFirestore,
+  refreshSiteDossierInFirestore,
+} from '@/lib/fintable/server/siteDossierServer';
 import type { SiteRetrieverOutput } from '@/lib/fintable/siteAuditSkills';
 import type {
   ExecutiveReportBlock,
@@ -297,6 +301,26 @@ Zwróć wyłącznie JSON:
     }
 
     // 4. FAZA 2: Wykonanie Deterministyczne (0 zł AI)
+    const tDossier = Date.now();
+    const existingDossiers = (
+      await Promise.all(
+        siteNames.slice(0, 5).map((sn) => getSiteDossierFromFirestore(sn).catch(() => null))
+      )
+    ).filter((d): d is NonNullable<typeof d> => d !== null);
+
+    if (existingDossiers.length > 0) {
+      agentTrace.push({
+        tool: 'READ_SITE_DOSSIER',
+        title: 'Odczyt Żywej Teczki JSON Budowy',
+        detail: `Załadowano teczki dla ${existingDossiers.length} budów (${existingDossiers
+          .map((d) => `${d.meta.siteName}: ${d.indeksMaterialow.length} mat., ${Object.keys(d.miesiace).length} mies.`)
+          .join(' · ')})`,
+        matchedCount: existingDossiers.length,
+        durationMs: Math.max(1, Date.now() - tDossier),
+        status: 'OK',
+      });
+    }
+
     const needsDocs = plan.runSignaturesAudit || plan.pobieraczQueries.length > 0;
     const [docsSnap, expensesSnap] = await Promise.all([
       needsDocs ? adminDb.collection('fintable_documents').limit(450).get().catch(() => null) : Promise.resolve(null),
@@ -435,6 +459,17 @@ Zwróć wyłącznie JSON:
         pozycje: (f.output.lineItems ?? []).slice(0, 25),
       })),
       drobneWydatkiZPlacu: expensesFindings,
+      teczkiBudow: existingDossiers.map((d) => ({
+        budowa: d.meta.siteName,
+        bilansCalkowity: d.bilansCalkowity,
+        liczbaMiesiecy: Object.keys(d.miesiace).length,
+        ostatnieWnioskiAi: d.wiedzaZRaportowAi.slice(0, 3),
+        sekcjeDodatkowe: Object.values(d.sekcjeDodatkowe || {}).map((s) => ({
+          klucz: s.taxonomyKey,
+          nazwa: s.label,
+          liczbaWpisow: s.entries.length,
+        })),
+      })),
     };
 
     const composerPrompt = `Jesteś Agentem Raportowcem w systemie PESAM / QDŁATY OS.
@@ -584,6 +619,39 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON:
         .doc(sanitizeId(finalReport.id))
         .set(finalReport, { merge: true })
         .catch(() => {});
+    }
+
+    // Zaktualizuj Żywą Teczkę JSON każdej budowy objętej raportem (0 zł, fail-soft)
+    const adHocCallout = adHocPrompt
+      ? finalReport.blocks.find((b) => b.type === 'CALLOUT_ALERT')
+      : undefined;
+    for (const sn of siteNames.slice(0, 5)) {
+      await refreshSiteDossierInFirestore(sn, {
+        extraAiReport: finalReport,
+        ...(adHocPrompt
+          ? {
+              customEntry: {
+                sectionKeyOrLabel:
+                  pobieraczFindings.length > 0 ? 'material_checks' : adHocPrompt.slice(0, 48),
+                allowCreateNewSection: false,
+                entry: {
+                  source: 'AI_REPORT',
+                  title: `Raport AI (ad-hoc): ${adHocPrompt.slice(0, 90)}`,
+                  summary:
+                    adHocCallout && adHocCallout.type === 'CALLOUT_ALERT'
+                      ? adHocCallout.message
+                      : `Wykonano sprawdzenie ad-hoc w raporcie „${finalReport.title}”.`,
+                  monthKey,
+                  evidenceDocs:
+                    adHocCallout && adHocCallout.type === 'CALLOUT_ALERT'
+                      ? adHocCallout.evidenceDocs
+                      : undefined,
+                  createdBy: auth.actor.name || auth.actor.email || 'Agent Raportowiec',
+                },
+              },
+            }
+          : {}),
+      }).catch(() => {});
     }
 
     return NextResponse.json(
