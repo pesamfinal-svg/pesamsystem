@@ -9,6 +9,13 @@ import { synthesizeContractorTemplate } from '@/lib/fintable/templateSynthesizer
 import { buildIncomingDocumentRecord } from '@/lib/fintable/incomingDocumentBuilder';
 import { getTodayWarsaw, getYearMonth } from '@/lib/shared/date-utils';
 import { createPendingSiteExpense, detectRepairIntentFromNote } from '@/lib/shared/site-expense-sync';
+import {
+  getIngestTask,
+  markIngestTaskAttemptError,
+  markIngestTaskCompleted,
+  markIngestTaskProcessing,
+  sanitizeTaskId,
+} from '@/lib/shared/ingest-tasks-server';
 import type { CanonicalIngestPayload } from '@/types/shared/canonicalDocument';
 import type {
   AgentAnalysisResult,
@@ -700,6 +707,8 @@ async function persistDocuments(opts: {
 
 export async function POST(req: Request) {
   const startedAt = Date.now();
+  let activeTaskId = '';
+  let activeReprocessTrigger = 'INITIAL_CAPTURE';
   try {
     const authResult = await verifyApiRequestAuth(req);
     if (!authResult.ok) {
@@ -716,6 +725,12 @@ export async function POST(req: Request) {
 
     const formData = await req.formData();
     const previewOnly = formData.get('previewOnly') === 'true';
+    const rawTaskId = (formData.get('taskId') as string | null)?.trim() || '';
+    const taskId = sanitizeTaskId(rawTaskId);
+    const reprocessTrigger =
+      (formData.get('reprocessTrigger') as string | null)?.trim() || 'INITIAL_CAPTURE';
+    activeTaskId = !previewOnly ? taskId : '';
+    activeReprocessTrigger = reprocessTrigger;
     const explicitSiteId = (formData.get('explicitSiteId') as string | null)?.trim() || null;
     const explicitSiteName = (formData.get('explicitSiteName') as string | null)?.trim() || null;
     const explicitDocType = (formData.get('explicitDocType') as string | null)?.trim() || null;
@@ -737,7 +752,64 @@ export async function POST(req: Request) {
       .concat(formData.getAll('file'))
       .filter((f): f is File => f instanceof File && f.size > 0);
 
+    // Idempotentność: jeśli zadanie `taskId` zakończyło się już wcześniej, zwróć zapisany wynik bez ponownego OCR
+    if (!previewOnly && taskId && reprocessTrigger !== 'BIURO_CLOUD_REPROCESS') {
+      const existingTask = await getIngestTask(taskId).catch(() => null);
+      if (
+        existingTask &&
+        (existingTask.status === 'COMPLETED' || existingTask.status === 'NEEDS_BIURO_REVIEW') &&
+        existingTask.cachedIngestResponse
+      ) {
+        return NextResponse.json({
+          ...existingTask.cachedIngestResponse,
+          idempotent_replay: true,
+        });
+      }
+    }
+
     const uploader = await resolveUploaderAndManager(submittedByUid, explicitSiteId, driverName);
+
+    // Storage-First: przed uruchomieniem ciężkiego OCR zapisz surowy plik w Storage i podepnij do `ingest_tasks/{taskId}`
+    let preUploadedStorageInfo: { storagePath: string; fileName: string; mimeType: string } | null = null;
+    if (!previewOnly && files.length > 0 && taskId) {
+      preUploadedStorageInfo = await uploadPrimaryFileToStorage(
+        files,
+        explicitDocType,
+        explicitEventDate,
+        explicitWzRef || taskId
+      );
+      await markIngestTaskProcessing(taskId, {
+        source: reprocessTrigger === 'BIURO_CLOUD_REPROCESS' ? undefined : 'ANDROID_APP',
+        mode: explicitDocType === 'WZ' ? 'WZ' : 'FAKTURA',
+        submittedByUid: uploader.uid,
+        submittedByName: uploader.fullName,
+        siteId: explicitSiteId,
+        siteName: explicitSiteName,
+        eventDate: explicitEventDate,
+        wzRef: explicitWzRef,
+        driverSubmissionMode,
+        driverNoteComment,
+        pageCount: files.length,
+        fileNames: files.map((f) => f.name),
+        stagedFiles: preUploadedStorageInfo ? [preUploadedStorageInfo] : [],
+        trigger: reprocessTrigger,
+        stage: 'OCR_PIPELINE',
+      }).catch(() => {});
+    } else if (!previewOnly && taskId) {
+      await markIngestTaskProcessing(taskId, {
+        mode: explicitDocType === 'WZ' ? 'WZ' : 'FAKTURA',
+        submittedByUid: uploader.uid,
+        submittedByName: uploader.fullName,
+        siteId: explicitSiteId,
+        siteName: explicitSiteName,
+        eventDate: explicitEventDate,
+        wzRef: explicitWzRef,
+        driverSubmissionMode,
+        driverNoteComment,
+        trigger: reprocessTrigger,
+        stage: 'OCR_PIPELINE',
+      }).catch(() => {});
+    }
 
     let payloads: CanonicalIngestPayload[] = [];
     const extractedDocs: ExtractedFinancialDocument[] = [];
@@ -1155,12 +1227,14 @@ export async function POST(req: Request) {
     }
 
     // Final submission (after DOC_PREVIEW confirmation or offline queue sync)
-    const storageInfo = await uploadPrimaryFileToStorage(
-      files,
-      explicitDocType,
-      explicitEventDate,
-      payloads[0]?.document?.number || explicitWzRef
-    );
+    const storageInfo =
+      preUploadedStorageInfo ??
+      (await uploadPrimaryFileToStorage(
+        files,
+        explicitDocType,
+        explicitEventDate,
+        payloads[0]?.document?.number || explicitWzRef
+      ));
     const persisted = await persistDocuments({
       payloads,
       extractedDocs,
@@ -1176,7 +1250,7 @@ export async function POST(req: Request) {
       driverAudioTranscript,
     });
 
-    return NextResponse.json({
+    const responsePayload: Record<string, unknown> = {
       success: true,
       deferred_to_biuro_schema: anyDeferredSchema,
       auto_signed: uploader.isAssignedSiteManager,
@@ -1189,12 +1263,39 @@ export async function POST(req: Request) {
       },
       recovery_queue_id: persisted.queuedForBiuroCount > 0 ? persisted.createdAuditIds[0] : null,
       extracted_numbers: persisted.extractedNumbers,
-    });
+    };
+
+    if (activeTaskId) {
+      await markIngestTaskCompleted(activeTaskId, {
+        status: persisted.queuedForBiuroCount > 0 ? 'NEEDS_BIURO_REVIEW' : 'COMPLETED',
+        trigger: activeReprocessTrigger,
+        resultDocumentId: persisted.createdDocIds[0] || null,
+        resultAuditId: persisted.createdAuditIds[0] || null,
+        extractedDocNumber: persisted.extractedNumbers[0] || null,
+        contractorName: payloads[0]?.document?.seller?.name || null,
+        totalGross:
+          typeof payloads[0]?.totals?.total_gross === 'number'
+            ? payloads[0].totals.total_gross
+            : null,
+        durationMs: Date.now() - startedAt,
+        cachedIngestResponse: responsePayload,
+      }).catch(() => {});
+    }
+
+    return NextResponse.json(responsePayload);
   } catch (error) {
     console.error('[/api/plac/ingest] Error:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Błąd przetwarzania dokumentu.' },
-      { status: 500 }
-    );
+    const errMsg = error instanceof Error ? error.message : 'Błąd przetwarzania dokumentu.';
+    if (activeTaskId) {
+      await markIngestTaskAttemptError(activeTaskId, {
+        status: 'FAILED',
+        trigger: activeReprocessTrigger,
+        stage: 'OCR_PIPELINE',
+        errorMessage: errMsg,
+        httpStatus: 500,
+        durationMs: Date.now() - startedAt,
+      }).catch(() => {});
+    }
+    return NextResponse.json({ error: errMsg }, { status: 500 });
   }
 }

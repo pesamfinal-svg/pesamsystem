@@ -23,6 +23,9 @@ interface PendingMeldunekDao {
     @Query("UPDATE pending_meldunki SET status = :status, attempts = :attempts, lastError = :lastError WHERE id = :id")
     suspend fun updateStatus(id: String, status: String, attempts: Int, lastError: String?)
 
+    @Query("UPDATE pending_meldunki SET taskRegisteredOnServer = 1 WHERE id = :id")
+    suspend fun markTaskRegistered(id: String)
+
     @Query("DELETE FROM pending_meldunki WHERE id = :id")
     suspend fun deleteById(id: String)
 }

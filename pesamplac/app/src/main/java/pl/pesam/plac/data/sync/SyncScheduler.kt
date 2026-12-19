@@ -7,6 +7,7 @@ import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
 import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.WorkManager
+import androidx.work.workDataOf
 import java.util.concurrent.TimeUnit
 
 object SyncScheduler {
@@ -29,6 +30,30 @@ object SyncScheduler {
             .build()
         WorkManager.getInstance(context).enqueueUniqueWork(
             WORK_MELDUNKI,
+            ExistingWorkPolicy.REPLACE,
+            req
+        )
+    }
+
+    fun enqueueRemotePushRetry(
+        context: Context,
+        taskId: String,
+        siteName: String,
+        docKind: String
+    ) {
+        val req = OneTimeWorkRequestBuilder<MeldunekSyncWorker>()
+            .setInputData(
+                workDataOf(
+                    "trigger" to "BIURO_REMOTE_PUSH_WAKEUP",
+                    "targetTaskId" to taskId,
+                    "siteName" to siteName,
+                    "docKind" to docKind
+                )
+            )
+            .setConstraints(connectedConstraints())
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            "pesam_push_retry_$taskId",
             ExistingWorkPolicy.REPLACE,
             req
         )

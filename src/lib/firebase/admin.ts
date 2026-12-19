@@ -3,6 +3,7 @@ import { initializeApp, getApps, cert, ServiceAccount } from "firebase-admin/app
 import { getFirestore } from "firebase-admin/firestore";
 import { getAuth } from "firebase-admin/auth";
 import { getStorage } from "firebase-admin/storage"; // <--- 1. NOWY IMPORT DLA STORAGE
+import { getMessaging } from "firebase-admin/messaging";
 
 // Dodano .trim() do zmiennych, aby uciąć ukryte spacje i entery z Windowsa!
 const serviceAccount: ServiceAccount = {
@@ -23,3 +24,4 @@ try {
 }
 export const adminAuth = getAuth(adminApp);
 export const adminStorage = getStorage(adminApp); // <--- 2. NOWY EKSPORT DLA STORAGE
+export const adminMessaging = getMessaging(adminApp);

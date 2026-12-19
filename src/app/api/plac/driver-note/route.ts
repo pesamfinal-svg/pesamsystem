@@ -4,6 +4,12 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { adminDb } from '@/lib/firebase/admin';
 import { getTodayWarsaw } from '@/lib/shared/date-utils';
 import { createPendingSiteExpense, detectRepairIntentFromNote } from '@/lib/shared/site-expense-sync';
+import {
+  markIngestTaskAttemptError,
+  markIngestTaskCompleted,
+  markIngestTaskProcessing,
+  sanitizeTaskId,
+} from '@/lib/shared/ingest-tasks-server';
 
 export async function GET() {
   try {
@@ -25,6 +31,8 @@ export async function GET() {
 }
 
 export async function POST(req: Request) {
+  const startedAt = Date.now();
+  let activeTaskId = '';
   try {
     const contentType = req.headers.get('content-type') || '';
     let body: Record<string, unknown> = {};
@@ -64,12 +72,28 @@ export async function POST(req: Request) {
       ? body.repair_item_names.map(String)
       : [];
     const preParsedItems = Array.isArray(body.pre_parsed_items) ? body.pre_parsed_items : [];
+    const taskId = sanitizeTaskId(String(body.taskId || body.task_id || ''));
+    activeTaskId = taskId;
 
     if (!rawText && preParsedItems.length === 0) {
       return NextResponse.json(
         { error: 'Wymagana treść meldunku lub lista pozycji.' },
         { status: 400 }
       );
+    }
+
+    if (activeTaskId) {
+      await markIngestTaskProcessing(activeTaskId, {
+        source: 'ANDROID_APP',
+        mode: 'NOTATKA_GLOSOWA',
+        submittedByName: driverName,
+        siteId,
+        siteName,
+        eventDate,
+        wzRef,
+        driverNoteComment: purposeNote || rawText,
+        stage: 'DB_PERSIST',
+      }).catch(() => {});
     }
 
     const dedupSource = `${driverName}|${eventDate}|${siteId || ''}|${vendorHint || ''}|${purchaseMode}|${rawText}`;
@@ -82,6 +106,15 @@ export async function POST(req: Request) {
       .get();
 
     if (!existing.empty) {
+      if (activeTaskId) {
+        await markIngestTaskCompleted(activeTaskId, {
+          status: 'COMPLETED',
+          resultDocumentId: existing.docs[0].id,
+          extractedDocNumber: wzRef,
+          contractorName: vendorHint,
+          durationMs: Date.now() - startedAt,
+        }).catch(() => {});
+      }
       return NextResponse.json({
         success: true,
         deduplicated: true,
@@ -137,13 +170,30 @@ export async function POST(req: Request) {
       });
     }
 
+    if (activeTaskId) {
+      await markIngestTaskCompleted(activeTaskId, {
+        status: 'COMPLETED',
+        resultDocumentId: docRef.id,
+        extractedDocNumber: wzRef,
+        contractorName: vendorHint,
+        durationMs: Date.now() - startedAt,
+      }).catch(() => {});
+    }
+
     return NextResponse.json({ success: true, id: docRef.id });
   } catch (error) {
     console.error('[POST /api/plac/driver-note] Error:', error);
-    return NextResponse.json(
-      { error: error instanceof Error ? error.message : 'Błąd zapisu meldunku.' },
-      { status: 500 }
-    );
+    const errMsg = error instanceof Error ? error.message : 'Błąd zapisu meldunku.';
+    if (activeTaskId) {
+      await markIngestTaskAttemptError(activeTaskId, {
+        status: 'FAILED',
+        stage: 'DB_PERSIST',
+        errorMessage: errMsg,
+        httpStatus: 500,
+        durationMs: Date.now() - startedAt,
+      }).catch(() => {});
+    }
+    return NextResponse.json({ error: errMsg }, { status: 500 });
   }
 }
 

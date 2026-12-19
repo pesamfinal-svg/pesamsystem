@@ -16,6 +16,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -27,6 +28,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
+import pl.pesam.plac.data.sync.PesamFirebaseMessagingService
 import pl.pesam.plac.domain.PlacRoute
 import pl.pesam.plac.ui.components.PlacVoiceHubSheet
 import pl.pesam.plac.ui.components.SettingsDialog
@@ -51,16 +53,20 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val container = (application as PesamApplication).container
+        val openSyncFromPush = intent?.getBooleanExtra(
+            PesamFirebaseMessagingService.EXTRA_OPEN_SYNC_QUEUE,
+            false
+        ) == true
         setContent {
             PesamPlacTheme {
-                PesamPlacRoot(container = container)
+                PesamPlacRoot(container = container, initialOpenSyncQueue = openSyncFromPush)
             }
         }
     }
 }
 
 @Composable
-private fun PesamPlacRoot(container: AppContainer) {
+private fun PesamPlacRoot(container: AppContainer, initialOpenSyncQueue: Boolean = false) {
     val mainVm: MainViewModel = viewModel(factory = MainViewModel.Factory(container))
     val meldunekVm: MeldunekViewModel = viewModel(factory = MeldunekViewModel.Factory(container))
     val modulesVm: ModulesViewModel = viewModel(factory = ModulesViewModel.Factory(container))
@@ -87,8 +93,14 @@ private fun PesamPlacRoot(container: AppContainer) {
     val updateError by mainVm.updateError.collectAsState()
 
     var showVoiceHub by remember { mutableStateOf(false) }
-    var showSyncQueue by remember { mutableStateOf(false) }
+    var showSyncQueue by remember { mutableStateOf(initialOpenSyncQueue) }
     var showSettings by remember { mutableStateOf(false) }
+
+    LaunchedEffect(authState.user?.uid) {
+        if (authState.user != null) {
+            container.repository.syncFcmToken()
+        }
+    }
 
     if (authState.isLoading && authState.user == null) {
         Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {

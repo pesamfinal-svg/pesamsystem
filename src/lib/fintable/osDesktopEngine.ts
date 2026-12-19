@@ -24,11 +24,13 @@ import type {
   OperatorPermissions,
   OperatorProfile,
   OperatorRole,
+  OsDesktopDomainCategory,
   OsDesktopPage,
   OsDesktopWidgetConfig,
   OsDesktopWidgetKind,
   OsVisibleTabs,
   OsWidgetGridRect,
+  OsWidgetInstanceSettings,
   OsWidgetSortField,
   PhysicalSignatureVerification,
   SignaturePolicyConfig,
@@ -103,213 +105,418 @@ export type WidgetRequiredPermission =
   | 'SETTLEMENTS_TAB'
   | 'MONTHLY_REPORTS_TAB';
 
-export const BUILTIN_WIDGET_CATALOG: {
+export const OS_DESKTOP_LAYOUT_VERSION = 2;
+
+export const OS_DOMAIN_META: Record<
+  OsDesktopDomainCategory,
+  { label: string; shortLabel: string; description: string }
+> = {
+  INGEST: {
+    label: 'Wgrywanie i Potok',
+    shortLabel: 'Wgrywanie',
+    description: 'Dodawanie dokumentów, licznik wgrań, kolejka zadań z Androida i wyjątki odczytu.',
+  },
+  DOCUMENTS: {
+    label: 'Dokumenty i Obieg',
+    shortLabel: 'Dokumenty',
+    description: 'Wyszukiwanie, segregacja po budowach/typach/kontrahentach, podpisy i korekty.',
+  },
+  SITES: {
+    label: 'Budowy i Zasady',
+    shortLabel: 'Budowy',
+    description: 'Przegląd inwestycji, kierownicy, aliasy, zasady zakupowe (rules) i rozliczenia WZ ↔ FV.',
+  },
+  ANALYTICS: {
+    label: 'Koszty i Raporty',
+    shortLabel: 'Raporty',
+    description: 'Raport miesięczny szefa, wykresy wydatków oraz zapisane raporty AI.',
+  },
+  SYSTEM_CONFIG: {
+    label: 'Kartoteki i OCR',
+    shortLabel: 'Kartoteki',
+    description: 'Wzorce dostawców, pracownicy i wzory podpisów, analizator fiszek oraz reguły audytu.',
+  },
+};
+
+export interface BuiltinWidgetCatalogEntry {
   kind: Exclude<OsDesktopWidgetKind, 'CUSTOM_FUNCTION'>;
   category: 'APP' | 'WIDGET';
+  domain: OsDesktopDomainCategory;
   tier?: WidgetTier;
   requiredPermission?: WidgetRequiredPermission;
   defaultTileMode: 'ICON' | 'EXPANDED';
   defaultTitle: string;
   description: string;
+  purposeLabel: string;
+  dataControlledLabel: string;
+  allowMultipleInstances?: boolean;
+  configurableFields?: Array<'datePreset' | 'siteFilter' | 'sourceFilter' | 'docTypes' | 'groupBy' | 'staleThresholdMinutes'>;
   defaultColSpan: 1 | 2;
   defaultSortBy: OsWidgetSortField;
-}[] = [
+}
+
+export const BUILTIN_WIDGET_CATALOG: BuiltinWidgetCatalogEntry[] = [
+  // ── 1. WGRYWANIE I POTOK ──
   {
     kind: 'HERO_UPLOAD_DROPZONE',
     category: 'WIDGET',
+    domain: 'INGEST',
     tier: 'HERO',
     requiredPermission: 'canUploadDocuments',
     defaultTileMode: 'EXPANDED',
-    defaultTitle: 'Wgraj dokument (Dropzone)',
-    description: 'Strefa szybkiego przeciągania PDF, skanów i zdjęć WZ/FV z licznikiem ostatnich plików.',
+    defaultTitle: 'Strefa wgrywania dokumentów',
+    description: 'Przeciągnij jeden lub wiele plików PDF/JPG z opcjonalnym przypisaniem budowy.',
+    purposeLabel: 'Szybkie wprowadzenie WZ/FV z dysku do obiegu z rejestracją zadania.',
+    dataControlledLabel: 'Pliki wsadowe, opcjonalna budowa docelowa',
+    configurableFields: ['siteFilter'],
     defaultColSpan: 2,
     defaultSortBy: 'date',
   },
   {
+    kind: 'INGEST_COUNTER_KPI',
+    category: 'WIDGET',
+    domain: 'INGEST',
+    tier: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Licznik i bilans wgrań',
+    description: 'Ile dokumentów wgrano dziś / w 7 dni / w miesiącu z podziałem na Android vs Web i typ.',
+    purposeLabel: 'Szybki obraz ruchu dokumentów i tego, ile wymaga uwagi Biura.',
+    dataControlledLabel: 'Okres czasu, kanał (Android / Web), typ dokumentu',
+    allowMultipleInstances: true,
+    configurableFields: ['datePreset', 'sourceFilter', 'siteFilter'],
+    defaultColSpan: 2,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'MOBILE_TASK_MONITOR',
+    category: 'WIDGET',
+    domain: 'INGEST',
+    tier: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Monitor zadań (Android / Web)',
+    description: 'Rejestr taskId ze statusem, historią wszystkich prób i przyciskiem „Pobierz dane”.',
+    purposeLabel: 'Kontrola czy dokumenty wysłane z telefonów kierowców dotarły do końca.',
+    dataControlledLabel: 'Status zadania, historia prób, próg alarmu, źródło',
+    allowMultipleInstances: true,
+    configurableFields: ['sourceFilter', 'siteFilter', 'staleThresholdMinutes'],
+    defaultColSpan: 2,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'OCR_EXCEPTIONS_QUEUE',
+    category: 'WIDGET',
+    domain: 'INGEST',
+    tier: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Wyjątki odczytu (do Fiszek)',
+    description: 'Nowe wzorce dostawców, błędy kwot i niepewne przypisania budowy po wgraniu.',
+    purposeLabel: 'Wyłapanie tylko tych świeżych dokumentów, które wymagają ręcznego sprawdzenia.',
+    dataControlledLabel: 'Budowa, źródło (Android / Web)',
+    allowMultipleInstances: true,
+    configurableFields: ['siteFilter', 'sourceFilter'],
+    defaultColSpan: 2,
+    defaultSortBy: 'date',
+  },
+
+  // ── 2. DOKUMENTY I OBIEG ──
+  {
     kind: 'LIVE_QUEUES_BAR',
     category: 'WIDGET',
+    domain: 'DOCUMENTS',
     tier: 'HERO',
     defaultTileMode: 'EXPANDED',
-    defaultTitle: 'Kolejki dnia na żywo',
-    description: '4 klikalne kolejki: do księgowej, od kierowcy (czeka na kierownika), podpisy Tak/Nie i otwarte WZ ↔ FV.',
+    defaultTitle: 'Kolejki decyzyjne dnia',
+    description: '4 klikalne liczniki: do księgowej, od kierowcy, podpisy Tak/Nie i otwarte WZ ↔ FV.',
+    purposeLabel: 'Natychmiastowe przefiltrowanie dokumentów czekających na decyzję człowieka.',
+    dataControlledLabel: 'Status obiegu, spory, otwarte WZ',
     defaultColSpan: 2,
     defaultSortBy: 'date',
   },
   {
     kind: 'APP_DOCUMENT_EXPLORER',
     category: 'APP',
+    domain: 'DOCUMENTS',
     tier: 'PRIMARY_APP',
-    defaultTileMode: 'ICON',
-    defaultTitle: 'Przeglądarka i Obieg Dokumentów',
-    description: '3-kolumnowy eksplorator z folderami obiegu/budów, podglądem skanu, Messengerem i drzewkiem JSON.',
-    defaultColSpan: 1,
-    defaultSortBy: 'date',
-  },
-  {
-    kind: 'APP_MONTHLY_REPORT',
-    category: 'APP',
-    tier: 'PRIMARY_APP',
-    requiredPermission: 'MONTHLY_REPORTS_TAB',
-    defaultTileMode: 'ICON',
-    defaultTitle: 'Raport Miesięczny Szefa',
-    description: 'Interaktywny raport zamknięcia miesiąca (budowa / podwykonawca), podpis cyfrowy, PDF A4 i czat AI.',
-    defaultColSpan: 1,
-    defaultSortBy: 'date',
-  },
-  {
-    kind: 'APP_UPLOAD',
-    category: 'APP',
-    tier: 'SECONDARY_APP',
-    requiredPermission: 'canUploadDocuments',
-    defaultTileMode: 'ICON',
-    defaultTitle: 'Analizator OCR i Fiszki',
-    description: 'Pełny analizator PDF i skanów z kartką dokumentu oraz kolorowymi fiszkami.',
-    defaultColSpan: 1,
-    defaultSortBy: 'date',
-  },
-  {
-    kind: 'APP_DATABASE',
-    category: 'APP',
-    tier: 'SECONDARY_APP',
-    defaultTileMode: 'ICON',
-    defaultTitle: 'Baza dokumentów (tabele)',
-    description: 'Spływające dokumenty, rejestr, rozliczenia, koszty i katalog pozycji.',
-    defaultColSpan: 1,
-    defaultSortBy: 'date',
-  },
-  {
-    kind: 'APP_SETTLEMENTS',
-    category: 'APP',
-    tier: 'PRIMARY_APP',
-    requiredPermission: 'SETTLEMENTS_TAB',
-    defaultTileMode: 'ICON',
-    defaultTitle: 'Rozliczenia budów (WZ ↔ FV)',
-    description: 'Parowanie dokumentów WZ z fakturami VAT, rabaty i otwarte pozycje.',
-    defaultColSpan: 1,
-    defaultSortBy: 'date',
-  },
-  {
-    kind: 'APP_EMPLOYEES',
-    category: 'APP',
-    tier: 'SECONDARY_APP',
-    defaultTileMode: 'ICON',
-    defaultTitle: 'Pracownicy i Podpisy',
-    description: 'Kartoteka pracowników, wzory podpisów SVG (v1, v2…) i akceptacje.',
-    defaultColSpan: 1,
-    defaultSortBy: 'name',
-  },
-  {
-    kind: 'APP_SITES',
-    category: 'APP',
-    tier: 'SECONDARY_APP',
-    defaultTileMode: 'ICON',
-    defaultTitle: 'Budowy i Zasady',
-    description: 'Lista inwestycji, aliasy dopasowania oraz zasady zakupowe szefa.',
-    defaultColSpan: 1,
-    defaultSortBy: 'name',
-  },
-  {
-    kind: 'APP_TEMPLATES',
-    category: 'APP',
-    tier: 'SECONDARY_APP',
-    requiredPermission: 'canManageTemplates',
-    defaultTileMode: 'ICON',
-    defaultTitle: 'Wzorce Kontrahentów',
-    description: 'Szablony OCR dostawców, reguły matematyczne i mapowanie kolumn.',
-    defaultColSpan: 1,
-    defaultSortBy: 'name',
-  },
-  {
-    kind: 'APP_MATH_SKILLS',
-    category: 'APP',
-    tier: 'SECONDARY_APP',
-    requiredPermission: 'canManageTemplates',
-    defaultTileMode: 'ICON',
-    defaultTitle: 'Matematyka i Skille',
-    description: 'Zamrożone reguły audytu matematycznego big.js i weryfikacja VAT.',
-    defaultColSpan: 1,
-    defaultSortBy: 'name',
-  },
-  {
-    kind: 'APP_ANDROID_APK',
-    category: 'APP',
-    tier: 'SECONDARY_APP',
-    requiredPermission: 'ADMIN_ONLY',
-    defaultTileMode: 'ICON',
-    defaultTitle: 'Aplikacja Android (APK)',
-    description: 'Pobierz aktualną wersję PESAM PLAC (.apk) lub wgraj nowe wydanie.',
-    defaultColSpan: 1,
-    defaultSortBy: 'date',
-  },
-  {
-    kind: 'INCOMING_FEED',
-    category: 'WIDGET',
-    tier: 'WIDGET',
     defaultTileMode: 'EXPANDED',
-    defaultTitle: 'Spływające dokumenty',
-    description: 'Pełna lista WZ i faktur z sortowaniem, skanem i otwieraniem fiszek.',
+    defaultTitle: 'Centrum Dokumentów i Obieg',
+    description: 'Segregacja po budowach, typach, kontrahentach i miesiącach, podgląd skanu i wyszukiwarka pozycji.',
+    purposeLabel: 'Jedno miejsce do szukania, filtrowania, podpisywania i dyskusji o dokumentach.',
+    dataControlledLabel: 'Budowa, typ, kontrahent, miesiąc, źródło, rozliczenie, towary',
+    allowMultipleInstances: true,
+    configurableFields: ['siteFilter', 'sourceFilter', 'groupBy', 'datePreset'],
     defaultColSpan: 2,
     defaultSortBy: 'date',
   },
   {
+    kind: 'ITEM_CATALOG',
+    category: 'WIDGET',
+    domain: 'DOCUMENTS',
+    tier: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Wyszukiwarka materiałów i cen',
+    description: 'Szukaj konkretnych towarów, kodów GTIN i cen jednostkowych ze wszystkich WZ/FV.',
+    purposeLabel: 'Szybka odpowiedź: kiedy, na jakiej fakturze i po ile kupiliśmy dany materiał.',
+    dataControlledLabel: 'Nazwa towaru, GTIN, kategoria, budowa',
+    allowMultipleInstances: true,
+    configurableFields: ['siteFilter', 'datePreset'],
+    defaultColSpan: 2,
+    defaultSortBy: 'gross',
+  },
+  {
     kind: 'SIGNATURE_APPROVALS',
     category: 'WIDGET',
+    domain: 'DOCUMENTS',
     tier: 'WIDGET',
     requiredPermission: 'canApproveSignatures',
     defaultTileMode: 'EXPANDED',
-    defaultTitle: 'Weryfikacja podpisów fizycznych (Tak / Nie)',
-    description:
-      'Kolejka podpisów odręcznych wymagających decyzji i dopisywania kolejnych wersji wzorca (v2, v3…).',
+    defaultTitle: 'Podpisy ze skanów (Tak / Nie)',
+    description: 'Odręczne podpisy ze strefy niepewności do szybkiej decyzji i nauki wzorca.',
+    purposeLabel: 'Potwierdzenie kto fizycznie odebrał towar na budowie.',
+    dataControlledLabel: 'Wycinki podpisów oczekujące na decyzję',
     defaultColSpan: 1,
     defaultSortBy: 'date',
   },
   {
     kind: 'APPROVAL_CORRECTIONS',
     category: 'WIDGET',
+    domain: 'DOCUMENTS',
     tier: 'WIDGET',
     defaultTileMode: 'EXPANDED',
-    defaultTitle: 'Obieg podpisów i korekt księgowych',
-    description: 'Dokumenty wysłane do weryfikacji księgowej oraz WZ czekające na podpis.',
+    defaultTitle: 'Korekty księgowe i odbiory',
+    description: 'Lista dokumentów wysłanych do poprawy księgowej lub czekających na podpis.',
+    purposeLabel: 'Domknięcie poprawek kwot i akceptacji bez szukania po całym rejestrze.',
+    dataControlledLabel: 'Budowa, status korekty/podpisu',
+    allowMultipleInstances: true,
+    configurableFields: ['siteFilter'],
     defaultColSpan: 2,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'INCOMING_FEED',
+    category: 'WIDGET',
+    domain: 'DOCUMENTS',
+    tier: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Szybka lista dokumentów',
+    description: 'Kompaktowa lista WZ i faktur z filtrem typu, sortowaniem i otwieraniem skanu.',
+    purposeLabel: 'Lekki podgląd ostatnich pozycji na dowolnym pulpicie.',
+    dataControlledLabel: 'Budowa, typ, okres, źródło',
+    allowMultipleInstances: true,
+    configurableFields: ['siteFilter', 'datePreset', 'sourceFilter', 'docTypes'],
+    defaultColSpan: 2,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'APP_DATABASE',
+    category: 'APP',
+    domain: 'DOCUMENTS',
+    tier: 'SECONDARY_APP',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Widok tabelaryczny (Archiwum)',
+    description: 'Klasyczne tabele rejestru, kosztów oraz eksport zbiorczy CSV.',
+    purposeLabel: 'Zestawienia tabelaryczne i eksport danych do Excela.',
+    dataControlledLabel: 'Pełne tabele dokumentów i pozycji',
+    defaultColSpan: 1,
+    defaultSortBy: 'date',
+  },
+
+  // ── 3. BUDOWY I ZASADY ──
+  {
+    kind: 'SITES_OVERVIEW_GRID',
+    category: 'WIDGET',
+    domain: 'SITES',
+    tier: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Przegląd budów (karty)',
+    description: 'Wszystkie inwestycje: kierownik, suma kosztów, otwarte WZ, liczba zasad i alertów.',
+    purposeLabel: 'Wybór i szybka ocena stanu każdej budowy z jednego widoku.',
+    dataControlledLabel: 'Budowy, kierownicy, koszty, statusy WZ',
+    defaultColSpan: 2,
+    defaultSortBy: 'name',
+  },
+  {
+    kind: 'SITE_SETTINGS_AND_RULES',
+    category: 'WIDGET',
+    domain: 'SITES',
+    tier: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Ustawienia budowy i zasady (Rules)',
+    description: 'Kierownik budowy, aliasy rozpoznawania oraz zasady zakupowe szefa po polsku.',
+    purposeLabel: 'Zarządzanie regułami zakupowymi i parametrami wybranej inwestycji.',
+    dataControlledLabel: 'Kierownik, aliasy OCR, zasady zakupowe',
+    defaultColSpan: 2,
+    defaultSortBy: 'name',
+  },
+  {
+    kind: 'RULE_ALERTS',
+    category: 'WIDGET',
+    domain: 'SITES',
+    tier: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Alerty naruszeń zasad budowy',
+    description: 'Pozycje zakupowe naruszające wytyczne (rules) przypisane do danej budowy.',
+    purposeLabel: 'Natychmiastowe wyłapanie niedozwolonych zakupów na budowach.',
+    dataControlledLabel: 'Budowa, ostrzeżenia i blokady zasad',
+    allowMultipleInstances: true,
+    configurableFields: ['siteFilter'],
+    defaultColSpan: 1,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'SITE_SETTLEMENT_STATUS',
+    category: 'WIDGET',
+    domain: 'SITES',
+    tier: 'WIDGET',
+    requiredPermission: 'SETTLEMENTS_TAB',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Stan rozliczeń WZ ↔ FV',
+    description: 'Podsumowanie otwartych dostaw WZ i wypracowanych rabatów dla wybranej budowy.',
+    purposeLabel: 'Sprawdzenie ile WZ czeka jeszcze na fakturę i uruchomienie parowania.',
+    dataControlledLabel: 'Budowa, otwarte WZ, rabaty netto',
+    defaultColSpan: 1,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'APP_SETTLEMENTS',
+    category: 'APP',
+    domain: 'SITES',
+    tier: 'PRIMARY_APP',
+    requiredPermission: 'SETTLEMENTS_TAB',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Silnik rozliczeń (WZ ↔ FV)',
+    description: 'Pełny ekran parowania dokumentów WZ z fakturami VAT i rabatami dostawców.',
+    purposeLabel: 'Szczegółowe rozliczanie dostaw z fakturami dla danej budowy.',
+    dataControlledLabel: 'Pozycje WZ, faktury VAT, schematy dostawców',
+    defaultColSpan: 1,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'APP_SITES',
+    category: 'APP',
+    domain: 'SITES',
+    tier: 'SECONDARY_APP',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Pełna lista budów (edycja)',
+    description: 'Oddzielny widok do dodawania nowych budów i testowania dopasowania aliasów.',
+    purposeLabel: 'Administracja słownikiem wszystkich inwestycji.',
+    dataControlledLabel: 'Nazwy budów, aliasy, reguły',
+    defaultColSpan: 1,
+    defaultSortBy: 'name',
+  },
+
+  // ── 4. KOSZTY I RAPORTY ──
+  {
+    kind: 'APP_MONTHLY_REPORT',
+    category: 'APP',
+    domain: 'ANALYTICS',
+    tier: 'PRIMARY_APP',
+    requiredPermission: 'MONTHLY_REPORTS_TAB',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Raport Miesięczny Szefa',
+    description: 'Interaktywne zamknięcie miesiąca (budowa / podwykonawca), podpis cyfrowy i PDF A4.',
+    purposeLabel: 'Gotowe rozliczenie finansowe miesiąca do zatwierdzenia i druku.',
+    dataControlledLabel: 'Miesiąc, budowa, kontrahent, korekty ręczne',
+    defaultColSpan: 1,
     defaultSortBy: 'date',
   },
   {
     kind: 'SITE_COSTS',
     category: 'WIDGET',
+    domain: 'ANALYTICS',
     tier: 'WIDGET',
     defaultTileMode: 'EXPANDED',
     defaultTitle: 'Koszty według budów',
-    description: 'Zestawienie netto/brutto, wykres rankingowy oraz alerty dla każdej inwestycji.',
+    description: 'Ranking inwestycji netto/brutto, wykres porównawczy i przejście do rozliczenia.',
+    purposeLabel: 'Porównanie wydatków między inwestycjami w wybranym okresie.',
+    dataControlledLabel: 'Okres, typ dokumentu, budowa',
+    allowMultipleInstances: true,
+    configurableFields: ['datePreset', 'docTypes'],
     defaultColSpan: 1,
     defaultSortBy: 'gross',
   },
   {
     kind: 'SUPPLIER_COSTS',
     category: 'WIDGET',
+    domain: 'ANALYTICS',
     tier: 'WIDGET',
     defaultTileMode: 'EXPANDED',
     defaultTitle: 'Wydatki u dostawców i podwykonawców',
-    description: 'Podsumowanie zakupów i wykres porównawczy w hurtowniach i usługach.',
+    description: 'Zestawienie zakupów w hurtowniach i u podwykonawców z wykresem porównawczym.',
+    purposeLabel: 'Kontrola u kogo firma wydaje najwięcej pieniędzy.',
+    dataControlledLabel: 'Okres, budowa, typ dokumentu',
+    allowMultipleInstances: true,
+    configurableFields: ['datePreset', 'siteFilter', 'docTypes'],
     defaultColSpan: 1,
     defaultSortBy: 'gross',
   },
+
+  // ── 5. KARTOTEKI I OCR ──
   {
-    kind: 'ITEM_CATALOG',
-    category: 'WIDGET',
-    tier: 'WIDGET',
-    defaultTileMode: 'EXPANDED',
-    defaultTitle: 'Katalog pozycji i cen',
-    description: 'Wyszukiwarka materiałów, kodów GTIN i cen jednostkowych ze wszystkich dokumentów.',
-    defaultColSpan: 2,
-    defaultSortBy: 'gross',
+    kind: 'APP_TEMPLATES',
+    category: 'APP',
+    domain: 'SYSTEM_CONFIG',
+    tier: 'SECONDARY_APP',
+    requiredPermission: 'canManageTemplates',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Wzorce Kontrahentów (OCR)',
+    description: 'Szablony odczytu dostawców, reguły i mapowanie kolumn z faktur/WZ.',
+    purposeLabel: 'Zarządzanie nauczonymi szablonami hurtowni.',
+    dataControlledLabel: 'Szablony dostawców, wersje schematów',
+    defaultColSpan: 1,
+    defaultSortBy: 'name',
   },
   {
-    kind: 'RULE_ALERTS',
-    category: 'WIDGET',
-    tier: 'WIDGET',
-    defaultTileMode: 'EXPANDED',
-    defaultTitle: 'Alerty zasad budowy',
-    description: 'Pozycje naruszające wytyczne zakupowe przypisane do budów.',
+    kind: 'APP_EMPLOYEES',
+    category: 'APP',
+    domain: 'SYSTEM_CONFIG',
+    tier: 'SECONDARY_APP',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Pracownicy i Wzory Podpisów',
+    description: 'Kartoteka osób i wzorce podpisów odręcznych (v1, v2…) do automatycznego rozpoznawania.',
+    purposeLabel: 'Utrzymanie bazy wzorów podpisów odbiorców.',
+    dataControlledLabel: 'Profile pracowników, warianty podpisów',
+    defaultColSpan: 1,
+    defaultSortBy: 'name',
+  },
+  {
+    kind: 'APP_UPLOAD',
+    category: 'APP',
+    domain: 'SYSTEM_CONFIG',
+    tier: 'SECONDARY_APP',
+    requiredPermission: 'canUploadDocuments',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Analizator Fiszek OCR',
+    description: 'Pełny podgląd pojedynczego skanu z fiszkami odczytu i szczegółowym audytem pól.',
+    purposeLabel: 'Diagnostyka i ręczna korekta odczytu problematycznych skanów.',
+    dataControlledLabel: 'Pojedynczy dokument i jego pola',
+    defaultColSpan: 1,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'APP_MATH_SKILLS',
+    category: 'APP',
+    domain: 'SYSTEM_CONFIG',
+    tier: 'SECONDARY_APP',
+    requiredPermission: 'canManageTemplates',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Reguły Audytu Matematycznego',
+    description: 'Podgląd zamrożonych reguł weryfikacji cen, rabatów i stawek VAT.',
+    purposeLabel: 'Transparentny podgląd zasad pilnujących poprawności rachunków.',
+    dataControlledLabel: 'Lista reguł audytu VAT i kwot',
+    defaultColSpan: 1,
+    defaultSortBy: 'name',
+  },
+  {
+    kind: 'APP_ANDROID_APK',
+    category: 'APP',
+    domain: 'SYSTEM_CONFIG',
+    tier: 'SECONDARY_APP',
+    requiredPermission: 'ADMIN_ONLY',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Aplikacja Android (APK)',
+    description: 'Pobierz aktualną wersję PESAM PLAC (.apk) lub wgraj nowe wydanie.',
+    purposeLabel: 'Dystrybucja aplikacji mobilnej dla kierowców.',
+    dataControlledLabel: 'Wydanie APK',
     defaultColSpan: 1,
     defaultSortBy: 'date',
   },
@@ -523,64 +730,174 @@ function makeExpandedWidget(
 }
 
 /**
- * Domyślne nazwane pulpity (styl Android) dla każdej roli — bez APP_ANDROID_APK (przeniesionego do menu użytkownika)
- * i z czytelnym rozdzieleniem pracy dziennej od wykresów i raportów.
+ * Predefiniowane szablony pulpitów domenowych przy kliknięciu „+ Nowy pulpit”.
+ */
+export const DESKTOP_PAGE_TEMPLATES: {
+  id: string;
+  name: string;
+  description: string;
+  domain: OsDesktopDomainCategory;
+  buildWidgets: (role: OperatorRole) => OsDesktopWidgetConfig[];
+}[] = [
+  {
+    id: 'tpl_ingest',
+    name: 'Wgrywanie i Potok',
+    description: 'Strefa wrzucania plików, licznik wgrań, monitor zadań Android/Web i wyjątki odczytu.',
+    domain: 'INGEST',
+    buildWidgets: () => [
+      makeExpandedWidget('w_ing_dropzone', 'HERO_UPLOAD_DROPZONE', 2),
+      makeExpandedWidget('w_ing_counter', 'INGEST_COUNTER_KPI', 2),
+      makeExpandedWidget('w_ing_tasks', 'MOBILE_TASK_MONITOR', 2),
+      makeExpandedWidget('w_ing_exc', 'OCR_EXCEPTIONS_QUEUE', 2),
+    ],
+  },
+  {
+    id: 'tpl_documents',
+    name: 'Dokumenty i Obieg',
+    description: 'Kolejki dnia, Centrum Dokumentów z segregacją i wyszukiwarka materiałów.',
+    domain: 'DOCUMENTS',
+    buildWidgets: (role) => [
+      makeExpandedWidget('w_doc_queues', 'LIVE_QUEUES_BAR', 2),
+      makeExpandedWidget('w_doc_explorer', 'APP_DOCUMENT_EXPLORER', 2),
+      makeExpandedWidget('w_doc_catalog', 'ITEM_CATALOG', 2),
+      ...(role === 'SZEF' || role === 'BIURO' || role === 'KIEROWNIK'
+        ? [makeExpandedWidget('w_doc_sig', 'SIGNATURE_APPROVALS', 2)]
+        : []),
+    ],
+  },
+  {
+    id: 'tpl_sites',
+    name: 'Budowy i Zasady',
+    description: 'Przegląd inwestycji, ustawienia i rules budowy, alerty naruszeń i stan WZ ↔ FV.',
+    domain: 'SITES',
+    buildWidgets: (role) => [
+      makeExpandedWidget('w_site_overview', 'SITES_OVERVIEW_GRID', 2),
+      makeExpandedWidget('w_site_rules', 'SITE_SETTINGS_AND_RULES', 2),
+      makeExpandedWidget('w_site_alerts', 'RULE_ALERTS', 1),
+      ...(role === 'SZEF' || role === 'BIURO'
+        ? [makeExpandedWidget('w_site_settlement', 'SITE_SETTLEMENT_STATUS', 1)]
+        : []),
+    ],
+  },
+  {
+    id: 'tpl_analytics',
+    name: 'Koszty i Raporty',
+    description: 'Raport miesięczny szefa oraz wykresy wydatków według budów i dostawców.',
+    domain: 'ANALYTICS',
+    buildWidgets: (role) => [
+      ...(role === 'SZEF' || role === 'BIURO'
+        ? [makeAppShortcutWidget('app_monthly_report', 'APP_MONTHLY_REPORT')]
+        : []),
+      makeExpandedWidget('w_an_sites', 'SITE_COSTS', 1),
+      makeExpandedWidget('w_an_suppliers', 'SUPPLIER_COSTS', 1),
+    ],
+  },
+  {
+    id: 'tpl_registry',
+    name: 'Kartoteki i OCR',
+    description: 'Wzorce dostawców, pracownicy i podpisy, analizator fiszek oraz reguły audytu.',
+    domain: 'SYSTEM_CONFIG',
+    buildWidgets: (role) => [
+      ...(role === 'SZEF' || role === 'BIURO'
+        ? [makeAppShortcutWidget('app_templates', 'APP_TEMPLATES')]
+        : []),
+      makeAppShortcutWidget('app_employees', 'APP_EMPLOYEES'),
+      makeAppShortcutWidget('app_upload', 'APP_UPLOAD'),
+      ...(role === 'SZEF' || role === 'BIURO'
+        ? [makeAppShortcutWidget('app_math_skills', 'APP_MATH_SKILLS')]
+        : []),
+    ],
+  },
+];
+
+/**
+ * Domyślne 5 logicznych pulpitów domenowych (`layoutVersion: 2`):
+ * 1. Wgrywanie i Potok
+ * 2. Dokumenty i Obieg
+ * 3. Budowy i Zasady
+ * 4. Koszty i Raporty
+ * 5. Kartoteki i OCR (tylko dla SZEF / BIURO)
  */
 export function getDefaultOsPagesForRole(role: OperatorRole): OsDesktopPage[] {
-  const heroAndQueues: OsDesktopWidgetConfig[] = [
-    makeExpandedWidget('w_hero_dropzone', 'HERO_UPLOAD_DROPZONE', 2),
-    makeExpandedWidget('w_hero_queues', 'LIVE_QUEUES_BAR', 2),
-  ];
-
-  const primaryWorkApps: OsDesktopWidgetConfig[] = [
-    makeAppShortcutWidget('app_explorer', 'APP_DOCUMENT_EXPLORER'),
-    ...(role === 'SZEF' || role === 'BIURO'
-      ? [makeAppShortcutWidget('app_settlements', 'APP_SETTLEMENTS')]
-      : []),
-    ...(role === 'SZEF' || role === 'BIURO'
-      ? [makeAppShortcutWidget('app_monthly_report', 'APP_MONTHLY_REPORT')]
-      : []),
-  ];
-
-  const secondaryCarts: OsDesktopWidgetConfig[] = [
-    makeAppShortcutWidget('app_sites', 'APP_SITES'),
-    makeAppShortcutWidget('app_employees', 'APP_EMPLOYEES'),
-    ...(role === 'SZEF' || role === 'BIURO'
-      ? [makeAppShortcutWidget('app_templates', 'APP_TEMPLATES')]
-      : []),
-    ...(role === 'SZEF' ? [makeAppShortcutWidget('app_math_skills', 'APP_MATH_SKILLS')] : []),
-  ];
-
-  return [
+  const isOffice = role === 'SZEF' || role === 'BIURO';
+  const pages: OsDesktopPage[] = [
     {
-      id: 'page_daily',
-      name: 'Codzienna praca',
-      widgets: [...heroAndQueues, ...primaryWorkApps, ...secondaryCarts],
+      id: 'page_ingest',
+      name: 'Wgrywanie i Potok',
+      widgets: [
+        makeExpandedWidget('w_ing_dropzone', 'HERO_UPLOAD_DROPZONE', 2),
+        makeExpandedWidget('w_ing_counter', 'INGEST_COUNTER_KPI', 2),
+        makeExpandedWidget('w_ing_tasks', 'MOBILE_TASK_MONITOR', 2),
+        makeExpandedWidget('w_ing_exc', 'OCR_EXCEPTIONS_QUEUE', 2),
+      ],
+    },
+    {
+      id: 'page_documents',
+      name: 'Dokumenty i Obieg',
+      widgets: [
+        makeExpandedWidget('w_doc_queues', 'LIVE_QUEUES_BAR', 2),
+        makeExpandedWidget('w_doc_explorer', 'APP_DOCUMENT_EXPLORER', 2),
+        makeExpandedWidget('w_doc_catalog', 'ITEM_CATALOG', 2),
+        ...(isOffice || role === 'KIEROWNIK'
+          ? [makeExpandedWidget('w_doc_sig', 'SIGNATURE_APPROVALS', 2)]
+          : []),
+      ],
+    },
+    {
+      id: 'page_sites',
+      name: 'Budowy i Zasady',
+      widgets: [
+        makeExpandedWidget('w_site_overview', 'SITES_OVERVIEW_GRID', 2),
+        makeExpandedWidget('w_site_rules', 'SITE_SETTINGS_AND_RULES', 2),
+        makeExpandedWidget('w_site_alerts', 'RULE_ALERTS', isOffice ? 1 : 2),
+        ...(isOffice
+          ? [makeExpandedWidget('w_site_settlement', 'SITE_SETTLEMENT_STATUS', 1)]
+          : []),
+      ],
     },
     {
       id: 'page_analytics',
-      name: 'Koszty i wykresy',
+      name: 'Koszty i Raporty',
       widgets: [
+        ...(isOffice
+          ? [makeAppShortcutWidget('app_monthly_report', 'APP_MONTHLY_REPORT')]
+          : []),
         makeExpandedWidget('w_an_sites', 'SITE_COSTS', 1),
         makeExpandedWidget('w_an_suppliers', 'SUPPLIER_COSTS', 1),
-        makeExpandedWidget('w_an_approvals', 'APPROVAL_CORRECTIONS', 2),
-        ...(role === 'SZEF' || role === 'BIURO' || role === 'KIEROWNIK'
-          ? [makeExpandedWidget('w_an_signatures', 'SIGNATURE_APPROVALS', 1)]
-          : []),
-        makeExpandedWidget('w_an_alerts', 'RULE_ALERTS', 1),
       ],
     },
   ];
+
+  if (isOffice) {
+    pages.push({
+      id: 'page_registry',
+      name: 'Kartoteki i OCR',
+      widgets: [
+        makeAppShortcutWidget('app_templates', 'APP_TEMPLATES'),
+        makeAppShortcutWidget('app_employees', 'APP_EMPLOYEES'),
+        makeAppShortcutWidget('app_upload', 'APP_UPLOAD'),
+        makeAppShortcutWidget('app_math_skills', 'APP_MATH_SKILLS'),
+      ],
+    });
+  }
+
+  return pages;
 }
 
 /**
- * Zwraca aktywne nazwane pulpity użytkownika, płynnie migrując starsze konta z płaską listą `widgets`.
+ * Zwraca aktywne nazwane pulpity użytkownika.
+ * Automatycznie migruje starsze konta (`layoutVersion !== 2`) na czysty układ 5 pulpitów domenowych,
+ * zachowując 100% zapisanych własnych funkcji AI (`CUSTOM_FUNCTION`) na pulpicie „Koszty i Raporty”.
  */
 export function resolveOsDesktopPages(
   settings: UserOsSettings,
   role: OperatorRole
 ): OsDesktopPage[] {
-  if (Array.isArray(settings.pages) && settings.pages.length > 0) {
+  if (
+    settings.layoutVersion === OS_DESKTOP_LAYOUT_VERSION &&
+    Array.isArray(settings.pages) &&
+    settings.pages.length > 0
+  ) {
     return settings.pages.map((p, idx) => ({
       id: p.id || `page_${idx + 1}`,
       name: (p.name || `Pulpit ${idx + 1}`).trim(),
@@ -588,19 +905,72 @@ export function resolveOsDesktopPages(
     }));
   }
 
-  // Migracja: zachowaj niestandardowe widżety / funkcje AI przypięte w starszym widoku,
-  // odrzucając przeniesiony kafelek APP_ANDROID_APK
   const defaults = getDefaultOsPagesForRole(role);
-  const legacyCustom = (settings.widgets ?? []).filter(
-    (w) => w.kind === 'CUSTOM_FUNCTION'
-  );
-  if (legacyCustom.length > 0) {
-    defaults[1] = {
-      ...defaults[1],
-      widgets: [...defaults[1].widgets, ...legacyCustom],
-    };
+  const collectedCustomMap = new Map<string, OsDesktopWidgetConfig>();
+
+  if (Array.isArray(settings.pages)) {
+    for (const p of settings.pages) {
+      for (const w of p.widgets ?? []) {
+        if (w.kind === 'CUSTOM_FUNCTION') {
+          collectedCustomMap.set(w.customFunctionId || w.id, w);
+        }
+      }
+    }
   }
+  for (const w of settings.widgets ?? []) {
+    if (w.kind === 'CUSTOM_FUNCTION') {
+      collectedCustomMap.set(w.customFunctionId || w.id, w);
+    }
+  }
+
+  const legacyCustom = Array.from(collectedCustomMap.values());
+  if (legacyCustom.length > 0) {
+    const analyticsIdx = defaults.findIndex((p) => p.id === 'page_analytics');
+    if (analyticsIdx >= 0) {
+      defaults[analyticsIdx] = {
+        ...defaults[analyticsIdx],
+        widgets: [...defaults[analyticsIdx].widgets, ...legacyCustom],
+      };
+    }
+  }
+
   return defaults;
+}
+
+/**
+ * Dodaje nową skonfigurowaną instancję widżetu na pulpit (pozwala na wielokrotne dodawanie
+ * widżetów z `allowMultipleInstances: true`, np. dwóch kart kosztów dla różnych budów).
+ */
+export function addWidgetInstanceToDesktop(
+  widgets: OsDesktopWidgetConfig[],
+  kind: Exclude<OsDesktopWidgetKind, 'CUSTOM_FUNCTION'>,
+  settings?: OsWidgetInstanceSettings,
+  customTitle?: string
+): OsDesktopWidgetConfig[] {
+  const meta = BUILTIN_WIDGET_CATALOG.find((c) => c.kind === kind);
+  const allowMulti = Boolean(meta?.allowMultipleInstances);
+  if (!allowMulti && widgets.some((w) => w.kind === kind)) {
+    return widgets;
+  }
+  const nextWidget: OsDesktopWidgetConfig = {
+    id: `w_${kind.toLowerCase()}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 5)}`,
+    kind,
+    title: customTitle?.trim() || meta?.defaultTitle || kind,
+    colSpan: meta?.defaultColSpan ?? 1,
+    sortBy: meta?.defaultSortBy ?? 'date',
+    sortDir: 'desc',
+    tileMode: meta?.defaultTileMode ?? (isSystemAppKind(kind) ? 'ICON' : 'EXPANDED'),
+    ...(settings ? { settings } : {}),
+  };
+  const nextList = isSystemAppKind(kind) && nextWidget.tileMode === 'ICON'
+    ? [nextWidget, ...widgets]
+    : [...widgets, nextWidget];
+  return ensureWidgetGridRects(
+    nextList.map((w) => {
+      const { gridRect: _drop, ...rest } = w;
+      return rest;
+    })
+  );
 }
 
 export function resolveUserOsSettings(

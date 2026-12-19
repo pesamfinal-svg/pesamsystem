@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { FieldValue } from 'firebase-admin/firestore';
 import { adminDb } from '@/lib/firebase/admin';
 import { resolveServerOsActor } from '@/lib/fintable/server/osAuthServer';
+import { OS_DESKTOP_LAYOUT_VERSION } from '@/lib/fintable/osDesktopEngine';
 import type {
   OperatorPermissions,
   OsDesktopPage,
@@ -128,6 +129,7 @@ export async function PUT(
       widgets: Array.isArray(body.widgets)
         ? body.widgets
         : existing?.widgets ?? [],
+      layoutVersion: OS_DESKTOP_LAYOUT_VERSION,
       ...(Array.isArray(body.pages)
         ? { pages: body.pages }
         : Array.isArray(existing?.pages)

@@ -52,6 +52,14 @@ export type ExplorerFolderFilter =
   | 'BIURO_REVIEW'
   | 'OPEN_WZ';
 
+export type ExplorerGroupBy =
+  | 'NONE'
+  | 'SITE'
+  | 'DOC_TYPE'
+  | 'CONTRACTOR'
+  | 'MONTH'
+  | 'WORKFLOW_STATUS';
+
 interface DocumentExplorerWorkspaceProps {
   records: IncomingDocumentRecord[];
   constructionSites: ConstructionSite[];
@@ -59,6 +67,10 @@ interface DocumentExplorerWorkspaceProps {
   permissions: OperatorPermissions;
   initialFolder?: ExplorerFolderFilter;
   initialDocumentId?: string | null;
+  initialSiteFilter?: string;
+  initialSourceFilter?: 'ALL' | 'ANDROID' | 'WEB';
+  initialGroupBy?: ExplorerGroupBy;
+  embedded?: boolean;
   getAuthToken?: () => Promise<string | null>;
   onOpenOriginalModal: (record: IncomingDocumentRecord) => void;
   onOpenDocumentInWorkspace: (documentId: string, lineNo?: number | null) => void;
@@ -98,6 +110,10 @@ export function DocumentExplorerWorkspace({
   permissions,
   initialFolder = 'ALL',
   initialDocumentId = null,
+  initialSiteFilter,
+  initialSourceFilter = 'ALL',
+  initialGroupBy = 'NONE',
+  embedded = false,
   getAuthToken,
   onOpenOriginalModal,
   onOpenDocumentInWorkspace,
@@ -108,12 +124,18 @@ export function DocumentExplorerWorkspace({
 }: DocumentExplorerWorkspaceProps) {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [activeFolder, setActiveFolder] = useState<ExplorerFolderFilter>(initialFolder);
-  const [selectedSite, setSelectedSite] = useState<string>('ALL');
+  const [selectedSite, setSelectedSite] = useState<string>(
+    initialSiteFilter && initialSiteFilter !== 'ALL' ? initialSiteFilter : 'ALL'
+  );
   const [selectedContractorKey, setSelectedContractorKey] = useState<string>('ALL');
   const [contractorTypeFilter, setContractorTypeFilter] = useState<'ALL' | 'DOSTAWCA' | 'PODWYKONAWCA'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
   const [monthFilter, setMonthFilter] = useState('ALL');
   const [docTypeFilter, setDocTypeFilter] = useState('ALL');
+  const [sourceFilter, setSourceFilter] = useState<'ALL' | 'ANDROID' | 'WEB'>(initialSourceFilter);
+  const [settlementFilter, setSettlementFilter] = useState<'ALL' | 'OTWARTA' | 'ROZLICZONA'>('ALL');
+  const [groupBy, setGroupBy] = useState<ExplorerGroupBy>(initialGroupBy);
+  const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
 
   const [selectedDocId, setSelectedDocId] = useState<string | null>(initialDocumentId);
   const [rightTab, setRightTab] = useState<'scan' | 'json'>('scan');
@@ -134,6 +156,20 @@ export function DocumentExplorerWorkspace({
   useEffect(() => {
     setActiveFolder(initialFolder);
   }, [initialFolder]);
+
+  useEffect(() => {
+    if (initialSiteFilter) {
+      setSelectedSite(initialSiteFilter === 'ALL' ? 'ALL' : initialSiteFilter);
+    }
+  }, [initialSiteFilter]);
+
+  useEffect(() => {
+    if (initialSourceFilter) setSourceFilter(initialSourceFilter);
+  }, [initialSourceFilter]);
+
+  useEffect(() => {
+    if (initialGroupBy) setGroupBy(initialGroupBy);
+  }, [initialGroupBy]);
 
   useEffect(() => {
     if (initialDocumentId) setSelectedDocId(initialDocumentId);
@@ -290,10 +326,20 @@ export function DocumentExplorerWorkspace({
         return false;
       }
 
-      if (selectedSite !== 'ALL' && item.siteLabel !== selectedSite) return false;
+      if (selectedSite !== 'ALL') {
+        if (selectedSite === 'UNASSIGNED') {
+          if (item.siteLabel && item.siteLabel !== 'Nieprzypisana') return false;
+        } else if (item.siteLabel !== selectedSite) {
+          return false;
+        }
+      }
       if (selectedContractorKey !== 'ALL' && item.contractorKey !== selectedContractorKey) return false;
       if (monthFilter !== 'ALL' && item.monthKey !== monthFilter) return false;
       if (docTypeFilter !== 'ALL' && item.rec.dokument.typ !== docTypeFilter) return false;
+      if (sourceFilter === 'ANDROID' && item.rec.polaDodatkowe?.zrodloTerenowe !== 'DRIVER_APP') return false;
+      if (sourceFilter === 'WEB' && item.rec.polaDodatkowe?.zrodloTerenowe === 'DRIVER_APP') return false;
+      if (settlementFilter === 'OTWARTA' && item.rec.stanRozliczenia?.status === 'ROZLICZONA') return false;
+      if (settlementFilter === 'ROZLICZONA' && item.rec.stanRozliczenia?.status !== 'ROZLICZONA') return false;
 
       if (contractorTypeFilter !== 'ALL') {
         const role = contractorRoleByKey.get(item.contractorKey) ?? 'DOSTAWCA_MATERIALOW';
@@ -323,10 +369,74 @@ export function DocumentExplorerWorkspace({
     selectedContractorKey,
     monthFilter,
     docTypeFilter,
+    sourceFilter,
+    settlementFilter,
     contractorTypeFilter,
     contractorRoleByKey,
     searchQuery,
   ]);
+
+  const groupedList = useMemo(() => {
+    if (groupBy === 'NONE') {
+      return [{ key: 'ALL', label: '', items: filteredList, totalGross: 0, totalNet: 0 }];
+    }
+    const map = new Map<string, { key: string; label: string; items: typeof filteredList; totalGross: number; totalNet: number }>();
+    for (const item of filteredList) {
+      let key = 'INNE';
+      let label = 'Inne';
+      if (groupBy === 'SITE') {
+        key = item.siteLabel || 'Nieprzypisana';
+        label = key;
+      } else if (groupBy === 'DOC_TYPE') {
+        key = item.rec.dokument.typ;
+        label = key;
+      } else if (groupBy === 'CONTRACTOR') {
+        key = item.contractorKey;
+        label = item.rec.dostawca.nazwa || 'Kontrahent';
+      } else if (groupBy === 'MONTH') {
+        key = item.monthKey || 'Brak daty';
+        label = key;
+      } else if (groupBy === 'WORKFLOW_STATUS') {
+        key = item.origin.kind;
+        label = item.origin.label;
+      }
+      const cur = map.get(key) ?? { key, label, items: [], totalGross: 0, totalNet: 0 };
+      cur.items.push(item);
+      cur.totalGross += item.rec.podsumowanie.razemBrutto ?? 0;
+      cur.totalNet += item.rec.podsumowanie.razemNetto ?? 0;
+      map.set(key, cur);
+    }
+    return Array.from(map.values()).sort((a, b) => b.totalGross - a.totalGross);
+  }, [filteredList, groupBy]);
+
+  const handleExportFilteredCsv = () => {
+    const header = 'Numer;Typ;Data;Budowa;Dostawca;NIP;Netto;Brutto;Status;Zrodlo';
+    const rows = filteredList.map((item) => {
+      const r = item.rec;
+      const src = r.polaDodatkowe?.zrodloTerenowe === 'DRIVER_APP' ? 'ANDROID' : 'WEB';
+      const esc = (v: unknown) => `"${String(v ?? '').replace(/"/g, '""')}"`;
+      return [
+        esc(r.dokument.numer),
+        esc(r.dokument.typ),
+        esc(r.dokument.dataWystawienia || item.monthKey),
+        esc(item.siteLabel),
+        esc(r.dostawca.nazwa),
+        esc(r.dostawca.nip),
+        esc(r.podsumowanie.razemNetto ?? ''),
+        esc(r.podsumowanie.razemBrutto ?? ''),
+        esc(item.origin.shortLabel),
+        esc(src),
+      ].join(';');
+    });
+    const csv = `\uFEFF${[header, ...rows].join('\n')}`;
+    const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `pesam_dokumenty_${new Date().toISOString().slice(0, 10)}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  };
 
   const activeEntry = useMemo(() => {
     if (selectedDocId) {
@@ -443,7 +553,11 @@ export function DocumentExplorerWorkspace({
     : 'DOSTAWCA_MATERIALOW';
 
   return (
-    <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden flex flex-col lg:flex-row min-h-[680px] lg:h-[calc(100vh-150px)]">
+    <div
+      className={`rounded-2xl border border-slate-200 bg-white overflow-hidden flex flex-col lg:flex-row ${
+        embedded ? 'min-h-[600px] lg:h-[680px]' : 'min-h-[680px] lg:h-[calc(100vh-150px)]'
+      }`}
+    >
       {/* ================================================================= */}
       {/* KOLUMNA 1: LEWY ZWIJANY PANEL FOLDERÓW (Kolejki / Budowy / Firmy) */}
       {/* ================================================================= */}
@@ -644,20 +758,68 @@ export function DocumentExplorerWorkspace({
               <option value="KOREKTA">Korekta</option>
             </select>
           </div>
+          <div className="flex items-center gap-1.5">
+            <select
+              aria-label="Filtr źródła"
+              value={sourceFilter}
+              onChange={(e) => setSourceFilter(e.target.value as 'ALL' | 'ANDROID' | 'WEB')}
+              className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
+            >
+              <option value="ALL">Źródło: wszystkie</option>
+              <option value="ANDROID">Android (kierowcy)</option>
+              <option value="WEB">Biuro (Web)</option>
+            </select>
+            <select
+              aria-label="Filtr rozliczenia"
+              value={settlementFilter}
+              onChange={(e) => setSettlementFilter(e.target.value as 'ALL' | 'OTWARTA' | 'ROZLICZONA')}
+              className="flex-1 min-w-0 rounded-lg border border-slate-200 bg-white px-2 py-1 text-[11px] font-medium text-slate-700"
+            >
+              <option value="ALL">Rozliczenie: wszystkie</option>
+              <option value="OTWARTA">Otwarte / nierozliczone</option>
+              <option value="ROZLICZONA">Rozliczone</option>
+            </select>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <select
+              aria-label="Segreguj i grupuj według"
+              value={groupBy}
+              onChange={(e) => setGroupBy(e.target.value as ExplorerGroupBy)}
+              className="flex-1 min-w-0 rounded-lg border border-blue-200 bg-blue-50/60 px-2 py-1 text-[11px] font-bold text-blue-900"
+            >
+              <option value="NONE">Segreguj: Płaska lista</option>
+              <option value="SITE">Segreguj: Wg budów</option>
+              <option value="DOC_TYPE">Segreguj: Wg typów</option>
+              <option value="CONTRACTOR">Segreguj: Wg kontrahentów</option>
+              <option value="MONTH">Segreguj: Wg miesięcy</option>
+              <option value="WORKFLOW_STATUS">Segreguj: Wg statusu obiegu</option>
+            </select>
+            <button
+              type="button"
+              onClick={handleExportFilteredCsv}
+              className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-[11px] font-semibold text-slate-700 cursor-pointer shrink-0"
+              title="Eksportuj przefiltrowaną listę do CSV"
+            >
+              <Download className="w-3 h-3" />
+              CSV
+            </button>
+          </div>
           <div className="text-[11px] text-slate-500 flex items-center justify-between">
             <span>
               Wyników: <strong className="text-slate-900">{filteredList.length}</strong>
             </span>
-            {(selectedSite !== 'ALL' || selectedContractorKey !== 'ALL') && (
+            {(selectedSite !== 'ALL' || selectedContractorKey !== 'ALL' || sourceFilter !== 'ALL' || settlementFilter !== 'ALL') && (
               <button
                 type="button"
                 onClick={() => {
                   setSelectedSite('ALL');
                   setSelectedContractorKey('ALL');
+                  setSourceFilter('ALL');
+                  setSettlementFilter('ALL');
                 }}
                 className="text-blue-700 font-semibold hover:underline cursor-pointer"
               >
-                Wyczyść filtr
+                Wyczyść filtry
               </button>
             )}
           </div>
@@ -669,7 +831,36 @@ export function DocumentExplorerWorkspace({
               Brak dokumentów spełniających wybrane filtry.
             </div>
           ) : (
-            filteredList.map((item) => {
+            groupedList.map((group) => {
+              const isCollapsed = Boolean(collapsedGroups[group.key]);
+              return (
+                <div key={group.key}>
+                  {groupBy !== 'NONE' && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setCollapsedGroups((p) => ({ ...p, [group.key]: !p[group.key] }))
+                      }
+                      className="w-full px-3 py-2 bg-slate-100/90 border-b border-slate-200 flex items-center justify-between gap-2 text-left text-[11px] font-bold text-slate-800 hover:bg-slate-200/70 cursor-pointer sticky top-0 z-10"
+                    >
+                      <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+                        {isCollapsed ? (
+                          <ChevronRight className="w-3.5 h-3.5 shrink-0" />
+                        ) : (
+                          <ChevronDown className="w-3.5 h-3.5 shrink-0" />
+                        )}
+                        <span className="truncate">{group.label}</span>
+                        <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                          ({group.items.length})
+                        </span>
+                      </span>
+                      <span className="font-mono tabular-nums text-slate-900 shrink-0">
+                        {fmtMoney(group.totalGross)} zł
+                      </span>
+                    </button>
+                  )}
+                  {!isCollapsed &&
+                    group.items.map((item) => {
               const isSelected = activeDoc?.meta.documentId === item.rec.meta.documentId;
               return (
                 <button
@@ -730,6 +921,10 @@ export function DocumentExplorerWorkspace({
                     )}
                   </div>
                 </button>
+              );
+            })
+                }
+                </div>
               );
             })
           )}

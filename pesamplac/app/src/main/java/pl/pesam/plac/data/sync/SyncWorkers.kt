@@ -10,6 +10,8 @@ import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import pl.pesam.plac.PesamApplication
 import pl.pesam.plac.data.remote.DriverNoteRequest
+import pl.pesam.plac.data.remote.IngestTaskPatchRequest
+import pl.pesam.plac.data.remote.IngestTaskRegisterRequest
 import pl.pesam.plac.data.remote.ParseAudioResidualsRequest
 import pl.pesam.plac.domain.MeldunekMode
 import pl.pesam.plac.domain.SyncStatus
@@ -51,13 +53,58 @@ class MeldunekSyncWorker(
         val items = dao.getAllOnce()
         if (items.isEmpty()) return Result.success()
 
+        val triggerSource = inputData.getString("trigger") ?: "AUTO_BACKGROUND_RETRY"
+        val targetTaskId = inputData.getString("targetTaskId").orEmpty()
+        val isRemotePushWakeup = triggerSource == "BIURO_REMOTE_PUSH_WAKEUP"
+
         var anyRetry = false
         var triggerHdAfterLoop = false
 
         for (item in items) {
             dao.updateStatus(item.id, SyncStatus.SYNCING, item.attempts + 1, null)
+            val driverName = container.firebaseGateway.currentUserDisplayName()
+            val driverUid = container.firebaseGateway.currentUserUid().orEmpty()
+            val attemptNo = item.attempts + 1
+
             try {
                 val paths = parsePathsList(item.compressedImagePathsJson, moshi)
+
+                // Krok 0: upewnij się, że taskId jest zarejestrowany na serwerze PRZED wysłaniem pliku
+                if (!item.taskRegisteredOnServer) {
+                    try {
+                        val regMode = when (item.mode) {
+                            MeldunekMode.WZ_PHOTO.apiCode -> "WZ"
+                            MeldunekMode.INVOICE_PHOTO.apiCode -> "FAKTURA"
+                            MeldunekMode.PARAGON_PHOTO.apiCode, MeldunekMode.PARAGON_VOICE.apiCode -> "PARAGON"
+                            else -> "NOTATKA_GLOSOWA"
+                        }
+                        val regRes = api.registerIngestTask(
+                            IngestTaskRegisterRequest(
+                                taskId = item.id,
+                                source = "ANDROID_APP",
+                                mode = regMode,
+                                submittedByUid = driverUid.takeIf { it.isNotBlank() },
+                                submittedByName = driverName,
+                                siteId = item.siteId.takeIf { it.isNotBlank() },
+                                siteName = item.siteName.takeIf { it.isNotBlank() },
+                                eventDate = item.eventDate,
+                                wzRef = item.wzRef.takeIf { it.isNotBlank() },
+                                vendorHint = item.vendorHint.takeIf { it.isNotBlank() },
+                                driverSubmissionMode = item.driverSubmissionMode.takeIf { it.isNotBlank() },
+                                driverNoteComment = item.driverNoteComment.ifBlank { item.rawText }.takeIf { it.isNotBlank() },
+                                pageCount = maxOf(item.pageCount, paths.size),
+                                fileNames = paths.map { File(it).name },
+                                trigger = triggerSource
+                            )
+                        )
+                        if (regRes.isSuccessful) {
+                            dao.markTaskRegistered(item.id)
+                        }
+                    } catch (_: Exception) {
+                        // Nie blokujemy wysyłki samego pliku
+                    }
+                }
+
                 val photoParts = paths.mapNotNull { path ->
                     val file = File(path)
                     if (file.exists()) {
@@ -69,8 +116,9 @@ class MeldunekSyncWorker(
                     } else null
                 }
 
-                val driverName = container.firebaseGateway.currentUserDisplayName()
-                val driverUid = container.firebaseGateway.currentUserUid().orEmpty()
+                val taskIdBody = item.id.toTextBody()
+                var lastErrMsg: String? = null
+                var lastHttpCode: Int? = null
 
                 val success = when (item.mode) {
                     MeldunekMode.WZ_PHOTO.apiCode, MeldunekMode.INVOICE_PHOTO.apiCode -> {
@@ -93,6 +141,7 @@ class MeldunekSyncWorker(
                             explicitWzRef = item.wzRef.toTextBody(),
                             submittedByUid = driverUid.takeIf { it.isNotBlank() }?.toTextBody(),
                             preParsedPayloads = preParsedBody,
+                            taskId = taskIdBody,
                             files = photoParts
                         )
                         if (res.isSuccessful && res.body() != null) {
@@ -112,12 +161,9 @@ class MeldunekSyncWorker(
                             }
                             true
                         } else {
-                            dao.updateStatus(
-                                item.id,
-                                SyncStatus.ERROR,
-                                item.attempts + 1,
-                                "HTTP ${res.code()}: ${res.message()}"
-                            )
+                            lastHttpCode = res.code()
+                            lastErrMsg = "HTTP ${res.code()}: ${res.message()}"
+                            dao.updateStatus(item.id, SyncStatus.ERROR, attemptNo, lastErrMsg)
                             false
                         }
                     }
@@ -158,18 +204,16 @@ class MeldunekSyncWorker(
                             preParsed = preParsedBody,
                             driverNoteComment = item.driverNoteComment.ifBlank { item.rawText }.takeIf { it.isNotBlank() }?.toTextBody(),
                             text = noteText.takeIf { it.isNotBlank() }?.toTextBody(),
+                            taskId = taskIdBody,
                             image = imagePart,
                             audio = audioPart
                         )
                         if (res.isSuccessful) {
                             true
                         } else {
-                            dao.updateStatus(
-                                item.id,
-                                SyncStatus.ERROR,
-                                item.attempts + 1,
-                                "HTTP ${res.code()}: ${res.message()}"
-                            )
+                            lastHttpCode = res.code()
+                            lastErrMsg = "HTTP ${res.code()}: ${res.message()}"
+                            dao.updateStatus(item.id, SyncStatus.ERROR, attemptNo, lastErrMsg)
                             false
                         }
                     }
@@ -210,18 +254,16 @@ class MeldunekSyncWorker(
                                 purposeNote = item.driverNoteComment.takeIf { it.isNotBlank() },
                                 isRepairExpense = item.isRepairExpense,
                                 repairAssetId = item.equipmentId.takeIf { it.isNotBlank() },
-                                repairAssetLabel = item.equipmentName.takeIf { it.isNotBlank() }
+                                repairAssetLabel = item.equipmentName.takeIf { it.isNotBlank() },
+                                taskId = item.id
                             )
                         )
                         if (noteRes.isSuccessful) {
                             true
                         } else {
-                            dao.updateStatus(
-                                item.id,
-                                SyncStatus.ERROR,
-                                item.attempts + 1,
-                                "HTTP ${noteRes.code()}: ${noteRes.message()}"
-                            )
+                            lastHttpCode = noteRes.code()
+                            lastErrMsg = "HTTP ${noteRes.code()}: ${noteRes.message()}"
+                            dao.updateStatus(item.id, SyncStatus.ERROR, attemptNo, lastErrMsg)
                             false
                         }
                     }
@@ -232,10 +274,54 @@ class MeldunekSyncWorker(
                     paths.forEach { File(it).delete() }
                     item.audioFilePath?.let { File(it).delete() }
                 } else {
+                    try {
+                        api.patchIngestTask(
+                            IngestTaskPatchRequest(
+                                taskId = item.id,
+                                status = if (attemptNo >= 3) "FAILED" else "RETRYING",
+                                trigger = triggerSource,
+                                stage = "UPLOAD_FILE",
+                                errorMessage = lastErrMsg,
+                                httpStatus = lastHttpCode,
+                                attempts = attemptNo
+                            )
+                        )
+                    } catch (_: Exception) {
+                    }
+                    if (isRemotePushWakeup && (targetTaskId.isBlank() || targetTaskId == item.id)) {
+                        PesamFirebaseMessagingService.showRetryRequestNotification(
+                            context = applicationContext,
+                            taskId = item.id,
+                            siteName = item.siteName.ifBlank { "Nieprzypisana" },
+                            docKind = item.mode
+                        )
+                    }
                     anyRetry = true
                 }
             } catch (e: Exception) {
-                dao.updateStatus(item.id, SyncStatus.ERROR, item.attempts + 1, e.localizedMessage ?: "Błąd sieci")
+                val errMsg = e.localizedMessage ?: "Błąd sieci"
+                dao.updateStatus(item.id, SyncStatus.ERROR, attemptNo, errMsg)
+                try {
+                    api.patchIngestTask(
+                        IngestTaskPatchRequest(
+                            taskId = item.id,
+                            status = if (attemptNo >= 3) "FAILED" else "RETRYING",
+                            trigger = triggerSource,
+                            stage = "UPLOAD_FILE",
+                            errorMessage = errMsg,
+                            attempts = attemptNo
+                        )
+                    )
+                } catch (_: Exception) {
+                }
+                if (isRemotePushWakeup && (targetTaskId.isBlank() || targetTaskId == item.id)) {
+                    PesamFirebaseMessagingService.showRetryRequestNotification(
+                        context = applicationContext,
+                        taskId = item.id,
+                        siteName = item.siteName.ifBlank { "Nieprzypisana" },
+                        docKind = item.mode
+                    )
+                }
                 anyRetry = true
             }
         }

@@ -14,6 +14,7 @@ import DocumentMessageModal, {
   type MessageCollectionType,
   type MessageDocType,
 } from '@/components/shared/DocumentMessageModal';
+import type { IngestTaskRecord } from '@/types/shared/ingestTask.types';
 
 interface ManagerPendingSummary {
   uid: string;
@@ -45,6 +46,7 @@ interface AcceptancesPayload {
     managerPendingCount: number;
     openDisputesCount: number;
     biuroConfirmCount?: number;
+    staleTasksCount?: number;
   };
   managerQueue: {
     wz: DocumentMessageItem[];
@@ -57,12 +59,13 @@ interface AcceptancesPayload {
     pendingByManager: ManagerPendingSummary[];
     disputes: DocumentMessageItem[];
     needsBiuroConfirmation?: DocumentMessageItem[];
+    staleIngestTasks?: IngestTaskRecord[];
     unassignedSitePendingCount: number;
   } | null;
 }
 
 type InboxFilterKey = 'ALL' | MessageDocType;
-type BiuroTabKey = 'BIURO_CONFIRM' | 'PENDING_MANAGERS' | 'DISPUTES';
+type BiuroTabKey = 'BIURO_CONFIRM' | 'PENDING_MANAGERS' | 'DISPUTES' | 'STALE_TASKS';
 
 interface WzCleanupCandidate {
   collectionType: 'WZ' | 'RECOVERY_QUEUE' | 'DOCUMENT_AUDIT' | 'FINTABLE_DOC';
@@ -111,6 +114,71 @@ export default function CentrumAkceptacjiPage() {
 
   const [activeModalDoc, setActiveModalDoc] = useState<DocumentMessageItem | null>(null);
   const [busyDocKey, setBusyDocKey] = useState<string | null>(null);
+  const [busyTaskId, setBusyTaskId] = useState<string | null>(null);
+  const [expandedTaskIds, setExpandedTaskIds] = useState<Record<string, boolean>>({});
+
+  const handleRequestTaskRetry = async (taskId: string) => {
+    setBusyTaskId(taskId);
+    try {
+      const token = await getIdToken();
+      const res = await fetch('/api/plac/ingest-tasks/request-retry', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ taskId }),
+      });
+      const json = (await res.json()) as { success?: boolean; message?: string; error?: string };
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się ponowić pobrania danych.');
+      }
+      setToast({
+        kind: 'success',
+        text: json.message || 'Wysłano żądanie ponownego pobrania danych.',
+      });
+      await fetchAcceptances();
+    } catch (err) {
+      setToast({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Błąd żądania ponownego pobrania danych.',
+      });
+    } finally {
+      setBusyTaskId(null);
+    }
+  };
+
+  const handleCancelStaleTask = async (taskId: string) => {
+    setBusyTaskId(taskId);
+    try {
+      const token = await getIdToken();
+      const res = await fetch('/api/plac/ingest-tasks', {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          taskId,
+          status: 'CANCELLED',
+          reason: 'Zamknięte ręcznie w Messengerze Biura',
+        }),
+      });
+      const json = (await res.json()) as { success?: boolean; error?: string };
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się anulować zgłoszenia.');
+      }
+      setToast({ kind: 'success', text: 'Zgłoszenie zostało anulowane i zdjęte z kolejki.' });
+      await fetchAcceptances();
+    } catch (err) {
+      setToast({
+        kind: 'error',
+        text: err instanceof Error ? err.message : 'Błąd anulowania zgłoszenia.',
+      });
+    } finally {
+      setBusyTaskId(null);
+    }
+  };
 
   // Masowe zaznaczanie i czyszczenie starych WZ (tylko Biuro / Szef / Admin)
   const [selectedWzKeys, setSelectedWzKeys] = useState<Record<string, DocumentMessageItem>>({});
@@ -590,7 +658,7 @@ export default function CentrumAkceptacjiPage() {
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                🏢 Biuro / Szef ({(data?.counts.openDisputesCount || 0) + (data?.counts.biuroConfirmCount || 0)})
+                🏢 Biuro / Szef ({(data?.counts.openDisputesCount || 0) + (data?.counts.biuroConfirmCount || 0) + (data?.counts.staleTasksCount || 0)})
               </button>
             </div>
           )}
@@ -964,9 +1032,174 @@ export default function CentrumAkceptacjiPage() {
                 {data?.counts.openDisputesCount || 0}
               </span>
             </button>
+            <button
+              type="button"
+              onClick={() => setBiuroTab('STALE_TASKS')}
+              className={`px-4 py-2.5 rounded-xl text-xs font-bold border transition cursor-pointer flex items-center gap-2 ${
+                biuroTab === 'STALE_TASKS'
+                  ? 'bg-amber-600 text-white border-amber-600 shadow-xs'
+                  : 'bg-white text-slate-700 border-slate-200 hover:border-amber-300'
+              }`}
+            >
+              <span>📲 Utknięte przesyłki</span>
+              <span
+                className={`px-2 py-0.5 rounded-full text-[11px] font-black ${
+                  biuroTab === 'STALE_TASKS'
+                    ? 'bg-white/20 text-white'
+                    : (data?.counts.staleTasksCount || 0) > 0
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-slate-100 text-slate-500'
+                }`}
+              >
+                {data?.counts.staleTasksCount || 0}
+              </span>
+            </button>
           </div>
 
-          {biuroTab === 'BIURO_CONFIRM' ? (
+          {biuroTab === 'STALE_TASKS' ? (
+            <div className="space-y-3">
+              {(data?.biuroView?.staleIngestTasks || []).length === 0 ? (
+                <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center space-y-2">
+                  <div className="text-4xl">✅</div>
+                  <div className="text-sm font-bold text-slate-800">
+                    Brak utkniętych przesyłek z telefonów (≥ 15 min lub ≥ 3 błędy).
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {(data?.biuroView?.staleIngestTasks || []).map((task) => {
+                    const isBusy = busyTaskId === task.taskId;
+                    const isExpanded = Boolean(expandedTaskIds[task.taskId]);
+                    const hasCloud = Boolean(task.hasCloudFiles || (task.stagedFiles?.length ?? 0) > 0);
+                    return (
+                      <div
+                        key={task.taskId}
+                        className="bg-white rounded-2xl border border-amber-200 shadow-xs p-4 space-y-3"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-3">
+                          <div className="min-w-0 space-y-1">
+                            <div className="flex flex-wrap items-center gap-2">
+                              <span className="font-mono text-xs font-black text-slate-900">
+                                {task.mode} · {task.taskId.slice(0, 12)}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-800 text-[11px] font-bold">
+                                📍 {task.siteName || 'Nieprzypisana'}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full bg-sky-50 border border-sky-200 text-sky-800 text-[10px] font-bold">
+                                🚚 {task.submittedByName}
+                              </span>
+                              <span
+                                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${
+                                  hasCloud
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                    : 'bg-amber-50 border-amber-200 text-amber-800'
+                                }`}
+                              >
+                                {hasCloud ? '☁️ Plik już w chmurze' : '📱 Plik na telefonie'}
+                              </span>
+                            </div>
+                            <div className="text-xs text-slate-600">
+                              Próby: <b>{task.attempts}</b> (błędów: <b>{task.failedAttempts}</b>)
+                              {' · '}Zarejestrowano:{' '}
+                              <span className="font-mono">
+                                {String(task.registeredAtIso || '').slice(0, 16).replace('T', ' ')}
+                              </span>
+                              {task.lastError ? (
+                                <span className="text-rose-700 font-semibold">
+                                  {' · '}
+                                  {task.lastError}
+                                </span>
+                              ) : null}
+                            </div>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-2 shrink-0">
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleRequestTaskRetry(task.taskId)}
+                              className="px-3.5 py-2 rounded-xl bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-xs font-extrabold cursor-pointer transition"
+                            >
+                              {isBusy
+                                ? 'Wysyłanie…'
+                                : hasCloud
+                                  ? '⚡ Ponów OCR z chmury'
+                                  : '📲 Pobierz dane'}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() =>
+                                setExpandedTaskIds((p) => ({
+                                  ...p,
+                                  [task.taskId]: !p[task.taskId],
+                                }))
+                              }
+                              className="px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
+                            >
+                              {isExpanded ? 'Ukryj historię' : `Historia prób (${task.attemptHistory?.length || 0})`}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleCancelStaleTask(task.taskId)}
+                              className="px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-bold cursor-pointer"
+                            >
+                              Anuluj
+                            </button>
+                          </div>
+                        </div>
+
+                        {isExpanded && (
+                          <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5 text-[11px]">
+                            {(task.attemptHistory || []).length === 0 ? (
+                              <div className="text-slate-500">Brak zapisanych wpisów prób.</div>
+                            ) : (
+                              [...(task.attemptHistory || [])].reverse().map((att, idx) => (
+                                <div
+                                  key={`${att.attemptNo}-${idx}`}
+                                  className="flex flex-wrap items-center justify-between gap-2 border-b last:border-b-0 border-slate-200 pb-1 last:pb-0"
+                                >
+                                  <div className="flex flex-wrap items-center gap-2">
+                                    <span className="font-mono font-bold text-slate-700">
+                                      #{att.attemptNo}
+                                    </span>
+                                    <span className="font-mono text-slate-500">
+                                      {String(att.atIso || '').slice(11, 19)}
+                                    </span>
+                                    <span className="font-semibold text-slate-800">
+                                      {att.stage}
+                                    </span>
+                                    <span className="text-slate-500">({att.trigger})</span>
+                                    <span
+                                      className={`font-bold ${
+                                        att.outcome === 'SUCCESS'
+                                          ? 'text-emerald-700'
+                                          : att.outcome === 'ERROR'
+                                            ? 'text-rose-700'
+                                            : 'text-blue-700'
+                                      }`}
+                                    >
+                                      {att.outcome}
+                                    </span>
+                                  </div>
+                                  {att.errorMessage && (
+                                    <span className="text-rose-700 truncate max-w-md">
+                                      {att.errorMessage}
+                                    </span>
+                                  )}
+                                </div>
+                              ))
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          ) : biuroTab === 'BIURO_CONFIRM' ? (
             <div className="space-y-3">
               {(data?.biuroView?.needsBiuroConfirmation || []).length === 0 ? (
                 <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center space-y-2">

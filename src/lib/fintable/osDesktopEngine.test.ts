@@ -1,16 +1,20 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  OS_DESKTOP_LAYOUT_VERSION,
+  addWidgetInstanceToDesktop,
   applyCorrectionToIncomingRecord,
   buildNextEmployeeSignatureVersion,
   classifySignatureScore,
   ensureWidgetGridRects,
+  getDefaultOsPagesForRole,
   getDefaultOsWidgetsForRole,
   getDefaultPermissionsForRole,
   moveWidgetByOffset,
   rehydrateDocumentForWorkspace,
   reorderWidgets,
   requestAccountingCorrection,
+  resolveOsDesktopPages,
   resolveUserOsSettings,
   setWidgetPresenceOnDesktop,
   sortIncomingRecords,
@@ -565,6 +569,110 @@ test('Puzzle/Icon desktop engine packs 3x3 icons, toggles tileMode, and toggles 
 
   const withDbAgain = setWidgetPresenceOnDesktop(withoutDb, 'APP_DATABASE', true);
   assert.equal(withDbAgain.some((w) => w.kind === 'APP_DATABASE'), true);
+});
+
+test('getDefaultOsPagesForRole returns 5 domain desktops for SZEF/BIURO and 4 for KIEROWNIK/ZAOPATRZENIE', () => {
+  const szefPages = getDefaultOsPagesForRole('SZEF');
+  assert.equal(szefPages.length, 5);
+  assert.deepEqual(
+    szefPages.map((p) => p.name),
+    [
+      'Wgrywanie i Potok',
+      'Dokumenty i Obieg',
+      'Budowy i Zasady',
+      'Koszty i Raporty',
+      'Kartoteki i OCR',
+    ]
+  );
+
+  const biuroPages = getDefaultOsPagesForRole('BIURO');
+  assert.equal(biuroPages.length, 5);
+  assert.equal(biuroPages[4].id, 'page_registry');
+
+  const kierPages = getDefaultOsPagesForRole('KIEROWNIK');
+  assert.equal(kierPages.length, 4);
+  assert.equal(kierPages.some((p) => p.id === 'page_registry'), false);
+
+  const zaopPages = getDefaultOsPagesForRole('ZAOPATRZENIE');
+  assert.equal(zaopPages.length, 4);
+  assert.equal(zaopPages.some((p) => p.id === 'page_registry'), false);
+});
+
+test('resolveOsDesktopPages migrates v1 layouts to v2 and preserves CUSTOM_FUNCTION widgets on Koszty i Raporty', () => {
+  const customFnWidget = {
+    id: 'w_custom_ai_1',
+    kind: 'CUSTOM_FUNCTION' as const,
+    title: 'Moja analiza AI',
+    colSpan: 2 as const,
+    sortBy: 'date' as const,
+    sortDir: 'desc' as const,
+    customFunctionId: 'fn_custom_1',
+    tileMode: 'EXPANDED' as const,
+  };
+
+  const migrated = resolveOsDesktopPages(
+    {
+      operatorId: 'u_szef',
+      widgets: [],
+      pages: [
+        {
+          id: 'legacy_daily',
+          name: 'Rozliczanie\\',
+          widgets: [customFnWidget],
+        },
+        {
+          id: 'legacy_2',
+          name: 'Rozliczanie',
+          widgets: [customFnWidget],
+        },
+      ],
+      permissions: getDefaultPermissionsForRole('SZEF'),
+      updatedAtIso: '2026-12-01T00:00:00.000Z',
+    },
+    'SZEF'
+  );
+
+  assert.equal(migrated.length, 5);
+  const analyticsPage = migrated.find((p) => p.id === 'page_analytics');
+  assert.ok(analyticsPage);
+  const preserved = analyticsPage.widgets.filter((w) => w.kind === 'CUSTOM_FUNCTION');
+  assert.equal(preserved.length, 1);
+  assert.equal(preserved[0].customFunctionId, 'fn_custom_1');
+
+  // Once layoutVersion is already v2, user's custom page arrangement is returned as-is
+  const v2CustomPages = [
+    { id: 'my_custom', name: 'Mój pulpit', widgets: [] },
+  ];
+  const kept = resolveOsDesktopPages(
+    {
+      operatorId: 'u_szef',
+      layoutVersion: OS_DESKTOP_LAYOUT_VERSION,
+      widgets: [],
+      pages: v2CustomPages,
+      permissions: getDefaultPermissionsForRole('SZEF'),
+      updatedAtIso: '2026-12-19T00:00:00.000Z',
+    },
+    'SZEF'
+  );
+  assert.equal(kept.length, 1);
+  assert.equal(kept[0].name, 'Mój pulpit');
+});
+
+test('addWidgetInstanceToDesktop supports multi-instance configurable widgets and guards single-instance ones', () => {
+  let list = addWidgetInstanceToDesktop([], 'INGEST_COUNTER_KPI', { datePreset: 'TODAY' }, 'Dziś');
+  list = addWidgetInstanceToDesktop(list, 'INGEST_COUNTER_KPI', { datePreset: 'THIS_MONTH' }, 'Miesiąc');
+  assert.equal(list.filter((w) => w.kind === 'INGEST_COUNTER_KPI').length, 2);
+  assert.equal(list[0].settings?.datePreset, 'TODAY');
+  assert.equal(list[1].settings?.datePreset, 'THIS_MONTH');
+
+  list = addWidgetInstanceToDesktop(list, 'SITE_COSTS', { docTypes: ['WZ'] }, 'Koszty WZ');
+  list = addWidgetInstanceToDesktop(list, 'SITE_COSTS', { docTypes: ['FAKTURA_VAT'] }, 'Koszty FV');
+  assert.equal(list.filter((w) => w.kind === 'SITE_COSTS').length, 2);
+
+  // Single-instance widget should NOT be duplicated
+  list = addWidgetInstanceToDesktop(list, 'HERO_UPLOAD_DROPZONE');
+  list = addWidgetInstanceToDesktop(list, 'HERO_UPLOAD_DROPZONE');
+  assert.equal(list.filter((w) => w.kind === 'HERO_UPLOAD_DROPZONE').length, 1);
 });
 
 

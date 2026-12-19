@@ -33,6 +33,7 @@ import {
 } from '@/lib/fintable/osCapabilityManual';
 import {
   BUILTIN_WIDGET_CATALOG,
+  addWidgetInstanceToDesktop,
   ensureWidgetGridRects,
   getDefaultOsPagesForRole,
   getDefaultPermissionsForRole,
@@ -86,6 +87,16 @@ import { SiteSettlementWorkspace } from './SiteSettlementWorkspace';
 import { OsDropzoneHero } from './OsDropzoneHero';
 import { OsLiveQueuesBar, type QueueJumpTarget } from './OsLiveQueuesBar';
 import { OsBlockPickerModal } from './OsBlockPickerModal';
+import { OsWidgetConfigPopover } from './OsWidgetConfigPopover';
+import {
+  IngestCounterKpiWidget,
+  MobileTaskMonitorWidget,
+  OcrExceptionsQueueWidget,
+} from './OsIngestPipelineWidgets';
+import {
+  SiteSettlementStatusWidget,
+  SitesOverviewGridWidget,
+} from './OsSitesCockpitWidgets';
 import {
   OsSlideOutAssistant,
   type OsChatMessageItem,
@@ -365,6 +376,10 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   // Kontekst otwarcia Przeglądarki Dokumentów
   const [explorerInitialFolder, setExplorerInitialFolder] = useState<ExplorerFolderFilter>('ALL');
   const [explorerInitialDocId, setExplorerInitialDocId] = useState<string | null>(null);
+  // Wybrana budowa sterująca Pulpitem 3 (Budowy i Zasady)
+  const [selectedSiteIdOnSitesDesktop, setSelectedSiteIdOnSitesDesktop] = useState<string | null>(
+    constructionSites[0]?.id ?? null
+  );
 
   // Agent Wywiadu "Grill" (dostosowanie kart) + kolejka zapisanych zadań dla Admina
   const [grillTargetWidget, setGrillTargetWidget] = useState<OsDesktopWidgetConfig | null>(null);
@@ -837,18 +852,23 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   };
 
   const handleQueueJump = (target: QueueJumpTarget) => {
+    const hasEmbeddedExplorer = widgets.some((w) => w.kind === 'APP_DOCUMENT_EXPLORER');
     if (target === 'BIURO_REVIEW') {
       setExplorerInitialFolder('BIURO_REVIEW');
       setExplorerInitialDocId(null);
-      setStageView('desktop');
-      setOpenAppKind('APP_DOCUMENT_EXPLORER');
+      if (!hasEmbeddedExplorer) {
+        setStageView('desktop');
+        setOpenAppKind('APP_DOCUMENT_EXPLORER');
+      }
       return;
     }
     if (target === 'DRIVER_WAITING_MANAGER') {
       setExplorerInitialFolder('DRIVER_WAITING_MANAGER');
       setExplorerInitialDocId(null);
-      setStageView('desktop');
-      setOpenAppKind('APP_DOCUMENT_EXPLORER');
+      if (!hasEmbeddedExplorer) {
+        setStageView('desktop');
+        setOpenAppKind('APP_DOCUMENT_EXPLORER');
+      }
       return;
     }
     if (target === 'OPEN_WZ_SETTLEMENTS') {
@@ -1076,22 +1096,12 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   const handleAddBuiltinWidget = (kind: Exclude<OsDesktopWidgetKind, 'CUSTOM_FUNCTION'>) => {
     const meta = BUILTIN_WIDGET_CATALOG.find((c) => c.kind === kind);
     if (!meta) return;
-    if ((meta.category === 'APP' || meta.tier === 'HERO') && widgets.some((w) => w.kind === kind)) {
+    if (!meta.allowMultipleInstances && widgets.some((w) => w.kind === kind)) {
       setCommandNotice(`Klocek „${meta.defaultTitle}” jest już na tym pulpicie.`);
       setShowAddWidgetPicker(false);
       return;
     }
-    const isIcon = meta.defaultTileMode === 'ICON';
-    const nextWidget: OsDesktopWidgetConfig = {
-      id: `w_${kind.toLowerCase()}_${Date.now()}`,
-      kind,
-      title: meta.defaultTitle,
-      colSpan: isIcon ? 1 : meta.defaultColSpan,
-      sortBy: meta.defaultSortBy,
-      sortDir: 'desc',
-      tileMode: meta.defaultTileMode,
-    };
-    commitActivePageWidgets([...widgets, nextWidget]);
+    commitActivePageWidgets(addWidgetInstanceToDesktop(widgets, kind));
     setShowAddWidgetPicker(false);
   };
 
@@ -1293,14 +1303,112 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       return (
         <OsDropzoneHero
           recentRecords={records}
+          constructionSites={constructionSites}
+          defaultSiteFilter={w.settings?.siteFilter}
+          getAuthToken={getAuthToken}
           onUploadFileDirect={onUploadFileDirect}
           onTriggerUpload={onTriggerUpload}
           onOpenRecentExplorer={(docId) => {
             setExplorerInitialFolder('ALL');
             setExplorerInitialDocId(docId ?? null);
-            setStageView('desktop');
-            setOpenAppKind('APP_DOCUMENT_EXPLORER');
+            const docsPage = pages.find((p) =>
+              p.widgets.some((pw) => pw.kind === 'APP_DOCUMENT_EXPLORER')
+            );
+            if (docsPage) {
+              setActivePageId(docsPage.id);
+              setOpenAppKind(null);
+            } else {
+              setStageView('desktop');
+              setOpenAppKind('APP_DOCUMENT_EXPLORER');
+            }
           }}
+        />
+      );
+    }
+
+    if (w.kind === 'INGEST_COUNTER_KPI') {
+      return (
+        <IngestCounterKpiWidget
+          records={records}
+          settings={w.settings}
+          getAuthToken={getAuthToken}
+        />
+      );
+    }
+
+    if (w.kind === 'MOBILE_TASK_MONITOR') {
+      return (
+        <MobileTaskMonitorWidget
+          settings={w.settings}
+          getAuthToken={getAuthToken}
+          onOpenDocumentInWorkspace={(docId) => onOpenDocumentInWorkspace(docId)}
+        />
+      );
+    }
+
+    if (w.kind === 'OCR_EXCEPTIONS_QUEUE') {
+      return (
+        <OcrExceptionsQueueWidget
+          records={records}
+          settings={w.settings}
+          onOpenDocumentInWorkspace={(docId) => onOpenDocumentInWorkspace(docId)}
+        />
+      );
+    }
+
+    if (w.kind === 'SITES_OVERVIEW_GRID') {
+      return (
+        <SitesOverviewGridWidget
+          sites={constructionSites}
+          records={records}
+          selectedSiteId={selectedSiteIdOnSitesDesktop}
+          onSelectSite={(siteId) => setSelectedSiteIdOnSitesDesktop(siteId)}
+          onOpenSettlementForSite={(siteName) => {
+            setSettlementInitialSite(siteName);
+            setStageView('settlements');
+          }}
+        />
+      );
+    }
+
+    if (w.kind === 'SITE_SETTINGS_AND_RULES') {
+      return <div className="p-3">{renderSitesApp?.()}</div>;
+    }
+
+    if (w.kind === 'SITE_SETTLEMENT_STATUS') {
+      return (
+        <SiteSettlementStatusWidget
+          sites={constructionSites}
+          records={records}
+          selectedSiteId={selectedSiteIdOnSitesDesktop}
+          onOpenSettlementForSite={(siteName) => {
+            setSettlementInitialSite(siteName);
+            setStageView('settlements');
+          }}
+        />
+      );
+    }
+
+    if (w.kind === 'APP_DOCUMENT_EXPLORER' && w.tileMode === 'EXPANDED') {
+      return (
+        <DocumentExplorerWorkspace
+          records={records}
+          constructionSites={constructionSites}
+          activeOperator={activeOperator}
+          permissions={perms}
+          initialFolder={explorerInitialFolder}
+          initialDocumentId={explorerInitialDocId}
+          initialSiteFilter={w.settings?.siteFilter}
+          initialSourceFilter={w.settings?.sourceFilter}
+          initialGroupBy={w.settings?.groupBy}
+          embedded
+          getAuthToken={getAuthToken}
+          onOpenOriginalModal={onOpenOriginalModal}
+          onOpenDocumentInWorkspace={onOpenDocumentInWorkspace}
+          onSignDocument={onSignDocument}
+          onSendToAccountingReview={onSendToAccountingReview}
+          onApproveCorrection={onApproveCorrection}
+          onDeleteDocument={onDeleteDocument}
         />
       );
     }
@@ -1811,12 +1919,34 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
     }
 
     // RULE_ALERTS
-    const alertDocs = records.filter((r) => r.kontrolaZasadBudowy?.maNaruszenia);
+    const explicitSiteFilter = w.settings?.siteFilter;
+    const isOnSitesDesktop = activePage?.id === 'page_sites';
+    const selectedSiteObj = isOnSitesDesktop
+      ? constructionSites.find((s) => s.id === selectedSiteIdOnSitesDesktop) ?? null
+      : null;
+    const effectiveRuleSiteFilter =
+      explicitSiteFilter && explicitSiteFilter !== 'ALL'
+        ? explicitSiteFilter
+        : selectedSiteObj?.name ?? 'ALL';
+    const alertDocs = records.filter((r) => {
+      if (!r.kontrolaZasadBudowy?.maNaruszenia) return false;
+      if (effectiveRuleSiteFilter === 'ALL') return true;
+      const lbl = extractSiteLabel(r);
+      if (effectiveRuleSiteFilter === 'UNASSIGNED') {
+        return !lbl || lbl === 'Nieprzypisana';
+      }
+      return lbl.toLowerCase() === effectiveRuleSiteFilter.toLowerCase();
+    });
     return (
       <div className="p-3 space-y-2 text-xs">
+        {effectiveRuleSiteFilter !== 'ALL' && (
+          <div className="text-[11px] font-semibold text-slate-500">
+            Filtr budowy: <span className="text-slate-900">{effectiveRuleSiteFilter === 'UNASSIGNED' ? 'Nieprzypisane' : effectiveRuleSiteFilter}</span>
+          </div>
+        )}
         {alertDocs.length === 0 ? (
           <div className="py-6 text-center text-slate-500">
-            Brak naruszeń zasad zakupowych na budowach.
+            Brak naruszeń zasad zakupowych na budowach{effectiveRuleSiteFilter !== 'ALL' ? ` (${effectiveRuleSiteFilter})` : ''}.
           </div>
         ) : (
           alertDocs.map((rec) => (
@@ -1879,7 +2009,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   );
   const primaryAppWidgets = widgets.filter(
     (w) =>
-      w.kind === 'APP_DOCUMENT_EXPLORER' ||
+      (w.kind === 'APP_DOCUMENT_EXPLORER' && w.tileMode === 'ICON') ||
       w.kind === 'APP_SETTLEMENTS' ||
       w.kind === 'APP_MONTHLY_REPORT'
   );
@@ -1893,9 +2023,10 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   );
   const analyticalWidgets = widgets.filter(
     (w) =>
-      !isSystemAppKind(w.kind) &&
       w.kind !== 'HERO_UPLOAD_DROPZONE' &&
-      w.kind !== 'LIVE_QUEUES_BAR'
+      w.kind !== 'LIVE_QUEUES_BAR' &&
+      ((w.kind === 'APP_DOCUMENT_EXPLORER' && w.tileMode !== 'ICON') ||
+        !isSystemAppKind(w.kind))
   );
 
   const renderEditToolbar = (w: OsDesktopWidgetConfig, showWidthToggle = false) => {
@@ -2287,8 +2418,35 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                         } rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-2xs flex flex-col`}
                       >
                         <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/60">
-                          <h3 className="text-xs font-bold text-slate-900 truncate">{w.title}</h3>
-                          {renderEditToolbar(w, !isIcon)}
+                          <div className="min-w-0 flex items-center gap-2">
+                            <h3 className="text-xs font-bold text-slate-900 truncate">{w.title}</h3>
+                            {w.settings?.siteFilter && w.settings.siteFilter !== 'ALL' && (
+                              <span className="px-1.5 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-[10px] font-semibold text-blue-700 shrink-0">
+                                {w.settings.siteFilter === 'UNASSIGNED'
+                                  ? 'Nieprzypisane'
+                                  : w.settings.siteFilter}
+                              </span>
+                            )}
+                          </div>
+                          <div className="flex items-center gap-1.5 shrink-0">
+                            {w.kind !== 'CUSTOM_FUNCTION' &&
+                              Boolean(
+                                BUILTIN_WIDGET_CATALOG.find((c) => c.kind === w.kind)
+                                  ?.configurableFields?.length
+                              ) && (
+                                <OsWidgetConfigPopover
+                                  widget={w}
+                                  constructionSites={constructionSites}
+                                  onSave={(patch) =>
+                                    handleUpdateWidget(w.id, {
+                                      title: patch.title,
+                                      settings: patch.settings,
+                                    })
+                                  }
+                                />
+                              )}
+                            {renderEditToolbar(w, !isIcon)}
+                          </div>
                         </div>
                         <div className="flex-1">{renderWidgetBody(w)}</div>
                       </div>

@@ -13,6 +13,12 @@ import { createPendingSiteExpense, parsePolishCurrencyAmount } from '@/lib/share
 import type { SiteExpenseSourceFile } from '@/types/shared/siteExpense.types';
 import { calendarDaysDiff, getTodayWarsaw, resolveRelativePolishDate, toWarsawDateKey } from '@/lib/shared/date-utils';
 import { evaluatePostCloseImpact } from '@/lib/shared/month-closing';
+import {
+  markIngestTaskAttemptError,
+  markIngestTaskCompleted,
+  markIngestTaskProcessing,
+  sanitizeTaskId,
+} from '@/lib/shared/ingest-tasks-server';
 
 const ai = new GoogleGenAI({
   vertexai: true,
@@ -158,9 +164,16 @@ async function uploadReceiptOriginal(buffer: Buffer, mimeType: string): Promise<
 }
 
 export async function POST(req: Request) {
+  const startedAt = Date.now();
+  let activeTaskId = '';
+  let activeReprocessTrigger = 'INITIAL_CAPTURE';
   try {
     const formData = await req.formData();
     const previewOnly = formData.get('previewOnly') === 'true';
+    const taskId = sanitizeTaskId(String(formData.get('taskId') || ''));
+    const reprocessTrigger = String(formData.get('reprocessTrigger') || 'INITIAL_CAPTURE').trim();
+    activeTaskId = !previewOnly ? taskId : '';
+    activeReprocessTrigger = reprocessTrigger;
     const rawSiteId = String(formData.get('siteId') || '').trim();
     const rawSiteName = String(formData.get('siteName') || '').trim();
     const vehicleId = String(formData.get('vehicleId') || '').trim() || null;
@@ -176,6 +189,45 @@ export async function POST(req: Request) {
 
     const imageBuffer = imageFile && imageFile.size > 0 ? Buffer.from(await imageFile.arrayBuffer()) : null;
     const audioBuffer = audioFile && audioFile.size > 0 ? Buffer.from(await audioFile.arrayBuffer()) : null;
+
+    // Storage-First: zapisz oryginał paragonu zanim ruszy AI Vision
+    let preUploadedSourceFile: SiteExpenseSourceFile | null = null;
+    if (!previewOnly && activeTaskId && imageBuffer && imageBuffer.length > 0) {
+      preUploadedSourceFile = await uploadReceiptOriginal(imageBuffer, imageFile?.type || 'image/jpeg').catch(() => null);
+      await markIngestTaskProcessing(activeTaskId, {
+        source: reprocessTrigger === 'BIURO_CLOUD_REPROCESS' ? undefined : 'ANDROID_APP',
+        mode: 'PARAGON',
+        submittedByName: driverName,
+        siteId: rawSiteId || null,
+        siteName: rawSiteName || null,
+        eventDate: explicitEventDate || null,
+        driverNoteComment,
+        pageCount: 1,
+        fileNames: imageFile?.name ? [imageFile.name] : ['paragon.jpg'],
+        stagedFiles: preUploadedSourceFile
+          ? [
+              {
+                storagePath: preUploadedSourceFile.storage_path,
+                fileName: preUploadedSourceFile.file_name,
+                mimeType: preUploadedSourceFile.mime_type || 'image/jpeg',
+              },
+            ]
+          : [],
+        trigger: reprocessTrigger,
+        stage: 'OCR_PIPELINE',
+      }).catch(() => {});
+    } else if (!previewOnly && activeTaskId) {
+      await markIngestTaskProcessing(activeTaskId, {
+        mode: 'PARAGON',
+        submittedByName: driverName,
+        siteId: rawSiteId || null,
+        siteName: rawSiteName || null,
+        eventDate: explicitEventDate || null,
+        driverNoteComment,
+        trigger: reprocessTrigger,
+        stage: 'OCR_PIPELINE',
+      }).catch(() => {});
+    }
 
     let extracted: {
       amount_gross: number;
@@ -348,8 +400,8 @@ export async function POST(req: Request) {
       postCloseAdjustment = false;
     }
 
-    let sourceFile: SiteExpenseSourceFile | null = null;
-    if (imageBuffer && imageBuffer.length > 0) {
+    let sourceFile: SiteExpenseSourceFile | null = preUploadedSourceFile;
+    if (!sourceFile && imageBuffer && imageBuffer.length > 0) {
       sourceFile = await uploadReceiptOriginal(imageBuffer, imageFile?.type || 'image/jpeg');
     }
 
@@ -385,6 +437,18 @@ export async function POST(req: Request) {
       reportedByName: driverName,
     });
 
+    if (activeTaskId) {
+      await markIngestTaskCompleted(activeTaskId, {
+        status: 'COMPLETED',
+        trigger: activeReprocessTrigger,
+        resultDocumentId: expenseId,
+        extractedDocNumber: sourceFile?.file_name || 'PARAGON',
+        contractorName: extracted.vendor_name || null,
+        totalGross: extracted.amount_gross || null,
+        durationMs: Date.now() - startedAt,
+      }).catch(() => {});
+    }
+
     return NextResponse.json({
       success: true,
       expense_id: expenseId,
@@ -395,9 +459,17 @@ export async function POST(req: Request) {
     });
   } catch (error: unknown) {
     console.error('[parse-receipt] Błąd:', error);
-    return NextResponse.json(
-      { success: false, error: error instanceof Error ? error.message : 'Błąd przetwarzania paragonu.' },
-      { status: 500 }
-    );
+    const errMsg = error instanceof Error ? error.message : 'Błąd przetwarzania paragonu.';
+    if (activeTaskId) {
+      await markIngestTaskAttemptError(activeTaskId, {
+        status: 'FAILED',
+        trigger: activeReprocessTrigger,
+        stage: 'OCR_PIPELINE',
+        errorMessage: errMsg,
+        httpStatus: 500,
+        durationMs: Date.now() - startedAt,
+      }).catch(() => {});
+    }
+    return NextResponse.json({ success: false, error: errMsg }, { status: 500 });
   }
 }

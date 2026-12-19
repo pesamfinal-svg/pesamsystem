@@ -1109,8 +1109,29 @@ export interface DocumentCorrectionWorkflow {
   history?: DocumentCorrectionHistoryEntry[];
 }
 
+export type OsDesktopDomainCategory =
+  | 'INGEST'
+  | 'DOCUMENTS'
+  | 'SITES'
+  | 'ANALYTICS'
+  | 'SYSTEM_CONFIG';
+
+export interface OsWidgetInstanceSettings {
+  datePreset?: 'TODAY' | 'LAST_7_DAYS' | 'THIS_MONTH' | 'ALL';
+  siteFilter?: string;
+  docTypes?: DocumentType[];
+  sourceFilter?: 'ALL' | 'ANDROID' | 'WEB';
+  contractorRoleFilter?: 'ALL' | ContractorBusinessRole;
+  groupBy?: 'NONE' | 'SITE' | 'DOC_TYPE' | 'CONTRACTOR' | 'MONTH' | 'WORKFLOW_STATUS';
+  viewVariant?: 'COMPACT' | 'FULL' | 'CHART_AND_TABLE';
+  staleThresholdMinutes?: number;
+}
+
 export type OsDesktopWidgetKind =
   | 'HERO_UPLOAD_DROPZONE'
+  | 'INGEST_COUNTER_KPI'
+  | 'MOBILE_TASK_MONITOR'
+  | 'OCR_EXCEPTIONS_QUEUE'
   | 'LIVE_QUEUES_BAR'
   | 'APP_DOCUMENT_EXPLORER'
   | 'APP_MONTHLY_REPORT'
@@ -1122,6 +1143,9 @@ export type OsDesktopWidgetKind =
   | 'APP_EMPLOYEES'
   | 'APP_MATH_SKILLS'
   | 'APP_ANDROID_APK'
+  | 'SITES_OVERVIEW_GRID'
+  | 'SITE_SETTINGS_AND_RULES'
+  | 'SITE_SETTLEMENT_STATUS'
   | 'INCOMING_FEED'
   | 'APPROVAL_CORRECTIONS'
   | 'SIGNATURE_APPROVALS'
@@ -1155,6 +1179,8 @@ export interface OsDesktopWidgetConfig {
   iconName?: string;
   /** Persisted react-grid-layout coordinates (12-column OS desktop grid) */
   gridRect?: OsWidgetGridRect;
+  /** Konfigurowalne parametry pojedynczej instancji widżetu */
+  settings?: OsWidgetInstanceSettings;
 }
 
 export type ContractorBusinessRole =
@@ -1214,6 +1240,7 @@ export interface UserOsSettings {
   operatorId: string;
   widgets: OsDesktopWidgetConfig[];
   pages?: OsDesktopPage[];
+  layoutVersion?: number;
   permissions: OperatorPermissions;
   visibleTabs?: OsVisibleTabs;
   personalWidgets?: OsDesktopWidgetConfig[];
@@ -1230,6 +1257,7 @@ export interface StoredOsDesktop {
   uid: string;
   widgets: OsDesktopWidgetConfig[];
   pages?: OsDesktopPage[];
+  layoutVersion?: number;
   permissions: OperatorPermissions;
   visibleTabs: OsVisibleTabs;
   personalWidgets?: OsDesktopWidgetConfig[];

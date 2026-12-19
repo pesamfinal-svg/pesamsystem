@@ -2,6 +2,7 @@ import { NextResponse } from 'next/server';
 import { FieldValue } from 'firebase-admin/firestore';
 import { adminDb } from '@/lib/firebase/admin';
 import {
+  OS_DESKTOP_LAYOUT_VERSION,
   getDefaultOsWidgetsForRole,
   getDefaultPermissionsForRole,
 } from '@/lib/fintable/osDesktopEngine';
@@ -90,6 +91,7 @@ export async function PUT(req: Request) {
       const initialDoc: StoredOsDesktop = {
         uid: actor.uid,
         widgets: getDefaultOsWidgetsForRole(actor.operator.role),
+        layoutVersion: OS_DESKTOP_LAYOUT_VERSION,
         permissions: getDefaultPermissionsForRole(actor.operator.role),
         visibleTabs: { settlements: actor.isAdmin },
         locked: false,
@@ -140,7 +142,10 @@ export async function PUT(req: Request) {
       );
     }
 
-    const patch: Record<string, unknown> = { personalUpdatedAtIso: now };
+    const patch: Record<string, unknown> = {
+      personalUpdatedAtIso: now,
+      layoutVersion: OS_DESKTOP_LAYOUT_VERSION,
+    };
     if (Array.isArray(body.personalWidgets)) patch.personalWidgets = body.personalWidgets;
     if (Array.isArray(body.personalPages)) patch.personalPages = body.personalPages;
 
@@ -148,6 +153,7 @@ export async function PUT(req: Request) {
 
     const updated: StoredOsDesktop = {
       ...existing,
+      layoutVersion: OS_DESKTOP_LAYOUT_VERSION,
       ...(Array.isArray(body.personalWidgets) ? { personalWidgets: body.personalWidgets } : {}),
       ...(Array.isArray(body.personalPages) ? { personalPages: body.personalPages } : {}),
       personalUpdatedAtIso: now,

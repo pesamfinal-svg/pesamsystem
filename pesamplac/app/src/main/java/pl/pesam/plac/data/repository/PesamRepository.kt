@@ -21,9 +21,14 @@ import pl.pesam.plac.data.local.PesamDatabase
 import pl.pesam.plac.data.remote.AiOrchestratorRequest
 import pl.pesam.plac.data.remote.CanonicalIngestPayloadDto
 import pl.pesam.plac.data.remote.DriverNoteUpdateRequest
+import pl.pesam.plac.data.remote.FcmTokenRegisterRequest
 import pl.pesam.plac.data.remote.FirebaseGateway
 import pl.pesam.plac.data.remote.IdentifyMaterialRequest
+import pl.pesam.plac.data.remote.IngestTaskRegisterRequest
 import pl.pesam.plac.data.remote.PesamApiService
+import com.google.firebase.messaging.FirebaseMessaging
+import kotlinx.coroutines.tasks.await
+import android.os.Build
 import pl.pesam.plac.data.remote.RecoveryActionRequest
 import pl.pesam.plac.data.remote.TarnowAnalyzeRequest
 import pl.pesam.plac.data.remote.TarnowDocItemDto
@@ -180,9 +185,45 @@ class PesamRepository(
                 equipmentId = equipmentId,
                 equipmentName = equipmentName,
                 receiptAmount = receiptAmount,
-                receiptDescription = receiptDescription
+                receiptDescription = receiptDescription,
+                taskRegisteredOnServer = false,
+                pageCount = pages.size
             )
         )
+
+        // Krok 0: błyskawiczna rejestracja taskId na serwerze (<1 KB JSON) zanim ruszy upload zdjęć
+        try {
+            val regMode = when (mode) {
+                MeldunekMode.WZ_PHOTO -> "WZ"
+                MeldunekMode.INVOICE_PHOTO -> "FAKTURA"
+                MeldunekMode.PARAGON_PHOTO, MeldunekMode.PARAGON_VOICE -> "PARAGON"
+                else -> "NOTATKA_GLOSOWA"
+            }
+            val res = api.registerIngestTask(
+                IngestTaskRegisterRequest(
+                    taskId = id,
+                    source = "ANDROID_APP",
+                    mode = regMode,
+                    submittedByUid = firebase.currentUserUid(),
+                    submittedByName = firebase.currentUserDisplayName(),
+                    siteId = site.id.takeIf { it.isNotBlank() },
+                    siteName = site.name.takeIf { it.isNotBlank() },
+                    eventDate = eventDate,
+                    wzRef = wzRef.takeIf { it.isNotBlank() },
+                    vendorHint = vendorHint.takeIf { it.isNotBlank() },
+                    driverSubmissionMode = driverSubmissionMode.takeIf { it.isNotBlank() },
+                    driverNoteComment = driverNoteComment.ifBlank { rawText }.takeIf { it.isNotBlank() },
+                    pageCount = pages.size,
+                    fileNames = compressedPaths.map { File(it).name },
+                    trigger = "INITIAL_CAPTURE"
+                )
+            )
+            if (res.isSuccessful) {
+                meldunekDao.markTaskRegistered(id)
+            }
+        } catch (_: Exception) {
+            // Jeśli telefon nie ma zasięgu, MeldunekSyncWorker ponowi rejestrację przy pierwszym połączeniu
+        }
 
         val hdPaths = pages.map { it.hdOriginalPath }
         val isFintablePhotoTrack = mode == MeldunekMode.WZ_PHOTO || mode == MeldunekMode.INVOICE_PHOTO
@@ -208,6 +249,24 @@ class PesamRepository(
 
         SyncScheduler.enqueueMeldunki(context)
         return id
+    }
+
+    suspend fun syncFcmToken() {
+        if (!firebase.isFirebaseConfigured()) return
+        if (firebase.currentUserUid().isNullOrBlank()) return
+        try {
+            val token = FirebaseMessaging.getInstance().token.await()
+            if (token.length >= 20) {
+                api.registerFcmToken(
+                    FcmTokenRegisterRequest(
+                        token = token,
+                        deviceModel = "${Build.MANUFACTURER} ${Build.MODEL}".trim()
+                    )
+                )
+            }
+        } catch (_: Exception) {
+            // Cichy fallback — brak połączenia / google-services.json
+        }
     }
 
     /**

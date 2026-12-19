@@ -156,15 +156,18 @@ test('getDocumentOriginStatus distinguishes auto-signed manager, driver waiting,
 
 test('Multi-screen OS pages and permission-based catalog filtering', () => {
   const bossPages = getDefaultOsPagesForRole('SZEF');
-  assert.equal(bossPages.length, 2);
-  assert.equal(bossPages[0].name, 'Codzienna praca');
-  assert.equal(bossPages[1].name, 'Koszty i wykresy');
+  assert.equal(bossPages.length, 5);
+  assert.equal(bossPages[0].name, 'Wgrywanie i Potok');
+  assert.equal(bossPages[1].name, 'Dokumenty i Obieg');
+  assert.equal(bossPages[2].name, 'Budowy i Zasady');
+  assert.equal(bossPages[3].name, 'Koszty i Raporty');
+  assert.equal(bossPages[4].name, 'Kartoteki i OCR');
   assert.equal(
     bossPages.some((p) => p.widgets.some((w) => w.kind === 'APP_ANDROID_APK')),
     false
   );
 
-  // Migration preserves legacy CUSTOM_FUNCTION widgets
+  // Migration preserves legacy CUSTOM_FUNCTION widgets on Koszty i Raporty (page_analytics)
   const op: OperatorProfile = { id: 'u1', name: 'Jan', role: 'KIEROWNIK' };
   const legacySettings = {
     ...resolveUserOsSettings(op, {}),
@@ -181,7 +184,9 @@ test('Multi-screen OS pages and permission-based catalog filtering', () => {
     ],
   };
   const migrated = resolveOsDesktopPages(legacySettings, 'KIEROWNIK');
-  assert.equal(migrated[1].widgets.some((w) => w.customFunctionId === 'fn_1'), true);
+  const analyticsPage = migrated.find((p) => p.id === 'page_analytics');
+  assert.ok(analyticsPage);
+  assert.equal(analyticsPage.widgets.some((w) => w.customFunctionId === 'fn_1'), true);
 
   // Regular worker cannot see templates, math skills, settlements, or APK
   const workerPerms = getDefaultPermissionsForRole('PRACOWNIK');

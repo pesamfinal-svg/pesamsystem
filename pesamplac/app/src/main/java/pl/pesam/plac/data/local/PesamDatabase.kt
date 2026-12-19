@@ -14,7 +14,7 @@ import androidx.room.RoomDatabase
         OfflineRecordingEntity::class,
         OfflineCacheEntity::class
     ],
-    version = 2,
+    version = 3,
     exportSchema = false
 )
 abstract class PesamDatabase : RoomDatabase() {

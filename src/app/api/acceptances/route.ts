@@ -22,6 +22,8 @@ import type { SiteExpenseRecord } from '@/types/shared/siteExpense.types';
 import type { RecoveryQueueItem } from '@/types/shared/recoveryQueue.types';
 import type { IncomingDocumentRecord } from '@/lib/fintable/types';
 import { normalizeNip } from '@/lib/fintable/mathEngine';
+import { listIngestTasksWithStats } from '@/lib/shared/ingest-tasks-server';
+import type { IngestTaskRecord } from '@/types/shared/ingestTask.types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -675,11 +677,23 @@ export async function GET(req: Request) {
     const biuroConfirmDocs = allDocs.filter((d) => Boolean(d.biuroNeedsConfirmation));
     const biuroConfirmCount = biuroConfirmDocs.length;
 
+    let staleIngestTasks: IngestTaskRecord[] = [];
+    if (actor.isBiuroOrBoss) {
+      const taskRes = await listIngestTasksWithStats({
+        limit: 120,
+        staleMinutes: 15,
+        onlyEscalated: true,
+      }).catch(() => ({ tasks: [] as IngestTaskRecord[] }));
+      staleIngestTasks = taskRes.tasks;
+    }
+    const staleTasksCount = staleIngestTasks.length;
+
     const badgeCount =
       actor.managedSiteIds.length > 0
-        ? managerPendingCount + (actor.isBiuroOrBoss ? openDisputesCount + biuroConfirmCount : 0)
+        ? managerPendingCount +
+          (actor.isBiuroOrBoss ? openDisputesCount + biuroConfirmCount + staleTasksCount : 0)
         : actor.isBiuroOrBoss
-        ? openDisputesCount + biuroConfirmCount
+        ? openDisputesCount + biuroConfirmCount + staleTasksCount
         : 0;
 
     if (countOnly) {
@@ -690,6 +704,7 @@ export async function GET(req: Request) {
           managerPendingCount,
           openDisputesCount,
           biuroConfirmCount,
+          staleTasksCount,
           isBiuroOrBoss: actor.isBiuroOrBoss,
           hasManagedSites: actor.managedSiteIds.length > 0,
         },
@@ -716,6 +731,7 @@ export async function GET(req: Request) {
       }>;
       disputes: AcceptanceDocItem[];
       needsBiuroConfirmation: AcceptanceDocItem[];
+      staleIngestTasks: IngestTaskRecord[];
       unassignedSitePendingCount: number;
     } | null = null;
 
@@ -773,6 +789,7 @@ export async function GET(req: Request) {
         pendingByManager,
         disputes,
         needsBiuroConfirmation: biuroConfirmDocs,
+        staleIngestTasks,
         unassignedSitePendingCount,
       };
     }
@@ -791,6 +808,7 @@ export async function GET(req: Request) {
           managerPendingCount,
           openDisputesCount,
           biuroConfirmCount,
+          staleTasksCount,
         },
         managerQueue,
         recentlySigned,

@@ -28,7 +28,9 @@ data class PendingMeldunekEntity(
     val equipmentId: String = "",
     val equipmentName: String = "",
     val receiptAmount: String = "",
-    val receiptDescription: String = ""
+    val receiptDescription: String = "",
+    val taskRegisteredOnServer: Boolean = false,
+    val pageCount: Int = 0
 )
 
 @Entity(tableName = "pending_hd_uploads")

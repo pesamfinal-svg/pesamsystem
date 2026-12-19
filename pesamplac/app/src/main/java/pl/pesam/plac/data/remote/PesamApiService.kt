@@ -39,6 +39,7 @@ interface PesamApiService {
         @Part("explicitWzRef") explicitWzRef: RequestBody,
         @Part("submittedByUid") submittedByUid: RequestBody? = null,
         @Part("preParsedPayloads") preParsedPayloads: RequestBody? = null,
+        @Part("taskId") taskId: RequestBody? = null,
         @Part files: List<MultipartBody.Part>
     ): Response<PlacIngestResponse>
 
@@ -53,6 +54,7 @@ interface PesamApiService {
         @Part("preParsed") preParsed: RequestBody? = null,
         @Part("driverNoteComment") driverNoteComment: RequestBody? = null,
         @Part("text") text: RequestBody? = null,
+        @Part("taskId") taskId: RequestBody? = null,
         @Part image: MultipartBody.Part? = null,
         @Part audio: MultipartBody.Part? = null
     ): Response<ParseReceiptResponse>
@@ -121,9 +123,57 @@ interface PesamApiService {
     @POST("api/tarnow-analyze-video")
     suspend fun tarnowAnalyzeVideo(@Body request: TarnowAnalyzeRequest): Response<TarnowAnalyzeResponse>
 
+    @POST("api/plac/ingest-tasks")
+    suspend fun registerIngestTask(@Body request: IngestTaskRegisterRequest): Response<GenericTaskResponse>
+
+    @PATCH("api/plac/ingest-tasks")
+    suspend fun patchIngestTask(@Body request: IngestTaskPatchRequest): Response<GenericTaskResponse>
+
+    @POST("api/plac/fcm-token")
+    suspend fun registerFcmToken(@Body request: FcmTokenRegisterRequest): Response<GenericTaskResponse>
+
     @POST("api/tarnow-generate-docx")
     suspend fun tarnowGenerateDocx(@Body request: TarnowDocxRequest): Response<ResponseBody>
 }
+
+data class IngestTaskRegisterRequest(
+    val taskId: String,
+    val source: String = "ANDROID_APP",
+    val mode: String,
+    val submittedByUid: String? = null,
+    val submittedByName: String? = null,
+    val siteId: String? = null,
+    val siteName: String? = null,
+    val eventDate: String? = null,
+    val wzRef: String? = null,
+    val vendorHint: String? = null,
+    val driverSubmissionMode: String? = null,
+    val driverNoteComment: String? = null,
+    val pageCount: Int = 0,
+    val fileNames: List<String> = emptyList(),
+    val capturedAtIso: String? = null,
+    val trigger: String = "INITIAL_CAPTURE"
+)
+
+data class IngestTaskPatchRequest(
+    val taskId: String,
+    val status: String = "RETRYING",
+    val trigger: String = "AUTO_BACKGROUND_RETRY",
+    val stage: String = "UPLOAD_FILE",
+    val errorMessage: String? = null,
+    val httpStatus: Int? = null,
+    val attempts: Int? = null
+)
+
+data class FcmTokenRegisterRequest(
+    val token: String,
+    val deviceModel: String? = null
+)
+
+data class GenericTaskResponse(
+    val success: Boolean = false,
+    val error: String? = null
+)
 
 data class AiOrchestratorRequest(
     val userMessage: String,
@@ -279,7 +329,8 @@ data class DriverNoteRequest(
     @Json(name = "purpose_note") val purposeNote: String? = null,
     @Json(name = "is_repair_expense") val isRepairExpense: Boolean = false,
     @Json(name = "repair_asset_id") val repairAssetId: String? = null,
-    @Json(name = "repair_asset_label") val repairAssetLabel: String? = null
+    @Json(name = "repair_asset_label") val repairAssetLabel: String? = null,
+    val taskId: String? = null
 )
 
 data class DriverNoteUpdateRequest(

@@ -17,6 +17,7 @@ const testEntries = [
   'src/lib/fintable/workspaceFunctions.test.ts',
   'src/lib/fintable/osDesktopEngine.test.ts',
   'src/lib/fintable/documentEnrichmentJs.test.ts',
+  'src/types/shared/ingestTask.test.ts',
 ];
 
 const tempTsConfigPath = path.join(root, '.tmp-tsconfig.tests.json');

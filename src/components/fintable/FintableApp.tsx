@@ -81,6 +81,7 @@ import {
 } from '@/lib/fintable/templateSynthesizer';
 import { DEFAULT_SIGNATURE_POLICY } from '@/lib/fintable/osCapabilityManual';
 import {
+  OS_DESKTOP_LAYOUT_VERSION,
   applyCorrectionToIncomingRecord,
   buildNextEmployeeSignatureVersion,
   getDefaultOsWidgetsForRole,
@@ -163,6 +164,7 @@ function storedDesktopToUserOsSettings(d: StoredOsDesktop): UserOsSettings {
     operatorId: d.uid,
     widgets: d.widgets,
     ...(Array.isArray(d.pages) ? { pages: d.pages } : {}),
+    ...(typeof d.layoutVersion === 'number' ? { layoutVersion: d.layoutVersion } : {}),
     permissions: d.permissions,
     visibleTabs: d.visibleTabs,
     ...(Array.isArray(d.personalWidgets) ? { personalWidgets: d.personalWidgets } : {}),
@@ -1139,6 +1141,7 @@ function FinTableWorkspace() {
             ...prev,
             [loggedInOperator.id]: {
               ...current,
+              layoutVersion: OS_DESKTOP_LAYOUT_VERSION,
               personalPages: nextPages,
               personalWidgets: flattened,
               personalUpdatedAtIso: now,
@@ -1166,6 +1169,7 @@ function FinTableWorkspace() {
           ...prev,
           [osTargetOperator.id]: {
             ...current,
+            layoutVersion: OS_DESKTOP_LAYOUT_VERSION,
             pages: nextPages,
             widgets: flattened,
             updatedAtIso: new Date().toISOString(),
