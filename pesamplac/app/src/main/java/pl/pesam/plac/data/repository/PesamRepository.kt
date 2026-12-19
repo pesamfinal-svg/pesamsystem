@@ -1,6 +1,8 @@
 package pl.pesam.plac.data.repository
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.util.Base64
 import com.squareup.moshi.Moshi
 import com.squareup.moshi.Types
@@ -29,6 +31,7 @@ import pl.pesam.plac.data.remote.PesamApiService
 import com.google.firebase.messaging.FirebaseMessaging
 import kotlinx.coroutines.tasks.await
 import android.os.Build
+import pl.pesam.plac.BuildConfig
 import pl.pesam.plac.data.remote.RecoveryActionRequest
 import pl.pesam.plac.data.remote.TarnowAnalyzeRequest
 import pl.pesam.plac.data.remote.TarnowDocItemDto
@@ -215,7 +218,12 @@ class PesamRepository(
                     driverNoteComment = driverNoteComment.ifBlank { rawText }.takeIf { it.isNotBlank() },
                     pageCount = pages.size,
                     fileNames = compressedPaths.map { File(it).name },
-                    trigger = "INITIAL_CAPTURE"
+                    trigger = "INITIAL_CAPTURE",
+                    deviceManufacturer = Build.MANUFACTURER?.trim()?.takeIf { it.isNotBlank() },
+                    deviceModel = Build.MODEL?.trim()?.takeIf { it.isNotBlank() },
+                    osVersion = "Android ${Build.VERSION.RELEASE}",
+                    appVersion = BuildConfig.VERSION_NAME,
+                    networkType = detectAndroidNetworkType(context)
                 )
             )
             if (res.isSuccessful) {
@@ -1302,5 +1310,21 @@ class PesamRepository(
         } catch (_: Exception) {
             emptyList()
         }
+    }
+}
+
+internal fun detectAndroidNetworkType(context: Context): String {
+    return try {
+        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            ?: return "UNKNOWN"
+        val network = cm.activeNetwork ?: return "OFFLINE"
+        val caps = cm.getNetworkCapabilities(network) ?: return "OFFLINE"
+        when {
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) -> "WIFI"
+            caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> "CELLULAR"
+            else -> "UNKNOWN"
+        }
+    } catch (_: Exception) {
+        "UNKNOWN"
     }
 }

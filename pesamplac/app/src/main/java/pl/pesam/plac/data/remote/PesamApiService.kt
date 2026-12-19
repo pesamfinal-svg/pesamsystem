@@ -152,7 +152,12 @@ data class IngestTaskRegisterRequest(
     val pageCount: Int = 0,
     val fileNames: List<String> = emptyList(),
     val capturedAtIso: String? = null,
-    val trigger: String = "INITIAL_CAPTURE"
+    val trigger: String = "INITIAL_CAPTURE",
+    val deviceManufacturer: String? = null,
+    val deviceModel: String? = null,
+    val osVersion: String? = null,
+    val appVersion: String? = null,
+    val networkType: String? = null
 )
 
 data class IngestTaskPatchRequest(

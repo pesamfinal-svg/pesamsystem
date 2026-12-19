@@ -2,6 +2,7 @@
 
 import React, { useRef, useState } from 'react';
 import { FileText, Sparkles, Upload } from 'lucide-react';
+import { captureCurrentDeviceOrigin } from '@/lib/fintable/deviceInfo';
 import type { ConstructionSite, IncomingDocumentRecord } from '@/lib/fintable/types';
 
 interface OsDropzoneHeroProps {
@@ -38,6 +39,9 @@ export function OsDropzoneHero({
       const token = await getAuthToken();
       if (!token) return;
       const taskId = `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const deviceOrigin = captureCurrentDeviceOrigin();
+      const networkType =
+        typeof navigator !== 'undefined' && navigator.onLine === false ? 'OFFLINE' : 'WIFI';
       await fetch('/api/plac/ingest-tasks', {
         method: 'POST',
         headers: {
@@ -52,6 +56,11 @@ export function OsDropzoneHero({
           pageCount: files.length,
           fileNames: files.map((f) => f.name),
           trigger: 'INITIAL_CAPTURE',
+          deviceManufacturer: deviceOrigin.platform,
+          deviceModel: `${deviceOrigin.browser} (${deviceOrigin.deviceType === 'MOBILE' ? 'Telefon' : deviceOrigin.deviceType === 'TABLET' ? 'Tablet' : 'Komputer'})`,
+          osVersion: deviceOrigin.platform,
+          appVersion: 'web',
+          networkType,
         }),
       });
     } catch {

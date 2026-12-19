@@ -1,6 +1,7 @@
 package pl.pesam.plac.data.sync
 
 import android.content.Context
+import android.os.Build
 import androidx.work.CoroutineWorker
 import androidx.work.WorkerParameters
 import com.squareup.moshi.Types
@@ -8,7 +9,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.MultipartBody
 import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import pl.pesam.plac.BuildConfig
 import pl.pesam.plac.PesamApplication
+import pl.pesam.plac.data.repository.detectAndroidNetworkType
 import pl.pesam.plac.data.remote.DriverNoteRequest
 import pl.pesam.plac.data.remote.IngestTaskPatchRequest
 import pl.pesam.plac.data.remote.IngestTaskRegisterRequest
@@ -94,7 +97,12 @@ class MeldunekSyncWorker(
                                 driverNoteComment = item.driverNoteComment.ifBlank { item.rawText }.takeIf { it.isNotBlank() },
                                 pageCount = maxOf(item.pageCount, paths.size),
                                 fileNames = paths.map { File(it).name },
-                                trigger = triggerSource
+                                trigger = triggerSource,
+                                deviceManufacturer = Build.MANUFACTURER?.trim()?.takeIf { it.isNotBlank() },
+                                deviceModel = Build.MODEL?.trim()?.takeIf { it.isNotBlank() },
+                                osVersion = "Android ${Build.VERSION.RELEASE}",
+                                appVersion = BuildConfig.VERSION_NAME,
+                                networkType = detectAndroidNetworkType(applicationContext)
                             )
                         )
                         if (regRes.isSuccessful) {

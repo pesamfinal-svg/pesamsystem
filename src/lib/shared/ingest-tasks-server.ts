@@ -12,6 +12,7 @@ import {
   isIngestTaskFinal,
   shouldEscalateIngestTaskToMessenger,
   type IngestTaskMode,
+  type IngestTaskNetworkType,
   type IngestTaskRecord,
   type IngestTaskSource,
   type IngestTaskStage,
@@ -67,6 +68,20 @@ function normalizeSource(raw: unknown): IngestTaskSource {
   if (val === 'ANDROID_APP' || val === 'ANDROID') return 'ANDROID_APP';
   if (val === 'PLAC_PWA' || val === 'PWA') return 'PLAC_PWA';
   return 'BIURO_WEB';
+}
+
+function normalizeNetworkType(raw: unknown): IngestTaskNetworkType | null {
+  const val = String(raw || '').toUpperCase().trim();
+  if (val === 'WIFI' || val === 'CELLULAR' || val === 'OFFLINE' || val === 'UNKNOWN') {
+    return val;
+  }
+  return null;
+}
+
+function sanitizeShortText(raw: unknown, maxLen: number = 80): string | null {
+  if (raw === null || raw === undefined) return null;
+  const cleaned = String(raw).trim().slice(0, maxLen);
+  return cleaned.length > 0 ? cleaned : null;
 }
 
 function stripUndefinedDeep<T>(value: T): T {
@@ -133,6 +148,11 @@ export async function getIngestTask(taskId: string): Promise<IngestTaskRecord | 
       capturedAtIso: data.capturedAtIso ?? new Date().toISOString(),
     }),
     hasCloudFiles: hasStagedCloudFiles({ stagedFiles: data.stagedFiles }),
+    deviceManufacturer: sanitizeShortText(data.deviceManufacturer, 60),
+    deviceModel: sanitizeShortText(data.deviceModel, 80),
+    osVersion: sanitizeShortText(data.osVersion, 40),
+    appVersion: sanitizeShortText(data.appVersion, 40),
+    networkType: normalizeNetworkType(data.networkType),
   };
 }
 
@@ -153,6 +173,11 @@ export async function registerIngestTask(input: {
   fileNames?: string[];
   capturedAtIso?: string;
   trigger?: string;
+  deviceManufacturer?: string | null;
+  deviceModel?: string | null;
+  osVersion?: string | null;
+  appVersion?: string | null;
+  networkType?: string | null;
 }): Promise<IngestTaskRecord> {
   const safeId = sanitizeTaskId(input.taskId);
   const nowIso = new Date().toISOString();
@@ -181,6 +206,11 @@ export async function registerIngestTask(input: {
           Array.isArray(input.fileNames) && input.fileNames.length > 0
             ? input.fileNames
             : existing.fileNames,
+        deviceManufacturer: sanitizeShortText(input.deviceManufacturer, 60) ?? existing.deviceManufacturer ?? null,
+        deviceModel: sanitizeShortText(input.deviceModel, 80) ?? existing.deviceModel ?? null,
+        osVersion: sanitizeShortText(input.osVersion, 40) ?? existing.osVersion ?? null,
+        appVersion: sanitizeShortText(input.appVersion, 40) ?? existing.appVersion ?? null,
+        networkType: normalizeNetworkType(input.networkType) ?? existing.networkType ?? null,
         attemptHistory: nextHistory,
       }),
       { merge: true }
@@ -219,6 +249,11 @@ export async function registerIngestTask(input: {
       outcome: 'SUCCESS',
     }),
     pushSentCount: 0,
+    deviceManufacturer: sanitizeShortText(input.deviceManufacturer, 60),
+    deviceModel: sanitizeShortText(input.deviceModel, 80),
+    osVersion: sanitizeShortText(input.osVersion, 40),
+    appVersion: sanitizeShortText(input.appVersion, 40),
+    networkType: normalizeNetworkType(input.networkType),
   };
 
   await ref.set(stripUndefinedDeep(record));
@@ -573,6 +608,11 @@ export async function listIngestTasksWithStats(opts?: {
       pushSentCount: Number(data.pushSentCount ?? 0),
       escalated,
       hasCloudFiles: hasStagedCloudFiles({ stagedFiles }),
+      deviceManufacturer: sanitizeShortText(data.deviceManufacturer, 60),
+      deviceModel: sanitizeShortText(data.deviceModel, 80),
+      osVersion: sanitizeShortText(data.osVersion, 40),
+      appVersion: sanitizeShortText(data.appVersion, 40),
+      networkType: normalizeNetworkType(data.networkType),
     };
 
     stats.totalAll += 1;

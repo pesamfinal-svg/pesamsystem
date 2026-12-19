@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  BarChart3,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -15,6 +16,8 @@ import {
   Send,
   Smartphone,
   Upload,
+  Users,
+  X,
 } from 'lucide-react';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import { getDocumentOriginStatus } from '@/lib/fintable/documentEnrichmentJs';
@@ -22,9 +25,10 @@ import type {
   IncomingDocumentRecord,
   OsWidgetInstanceSettings,
 } from '@/lib/fintable/types';
-import type {
-  IngestTaskRecord,
-  IngestTasksStatsSummary,
+import {
+  computeIngestTelemetryBreakdown,
+  type IngestTaskRecord,
+  type IngestTasksStatsSummary,
 } from '@/types/shared/ingestTask.types';
 
 function matchesDatePreset(
@@ -76,6 +80,9 @@ export function IngestCounterKpiWidget({
     settings?.datePreset ?? 'THIS_MONTH'
   );
   const [taskStats, setTaskStats] = useState<IngestTasksStatsSummary | null>(null);
+  const [taskList, setTaskList] = useState<IngestTaskRecord[]>([]);
+  const [telemetryOpen, setTelemetryOpen] = useState(false);
+  const [telemetryTab, setTelemetryTab] = useState<'USERS' | 'DEVICES'>('USERS');
 
   useEffect(() => {
     if (settings?.datePreset) setPreset(settings.datePreset);
@@ -92,9 +99,14 @@ export function IngestCounterKpiWidget({
           headers: { Authorization: `Bearer ${token}` },
           cache: 'no-store',
         });
-        const json = (await res.json()) as { success?: boolean; stats?: IngestTasksStatsSummary };
-        if (json.success && json.stats && !cancelled) {
-          setTaskStats(json.stats);
+        const json = (await res.json()) as {
+          success?: boolean;
+          stats?: IngestTasksStatsSummary;
+          tasks?: IngestTaskRecord[];
+        };
+        if (json.success && !cancelled) {
+          if (json.stats) setTaskStats(json.stats);
+          if (Array.isArray(json.tasks)) setTaskList(json.tasks);
         }
       } catch {
         // cichy fallback na same rekordy
@@ -103,7 +115,25 @@ export function IngestCounterKpiWidget({
     return () => {
       cancelled = true;
     };
-  }, [getAuthToken, records.length]);
+  }, [getAuthToken, records.length, telemetryOpen]);
+
+  const telemetry = useMemo(() => {
+    const filteredTasks = taskList.filter((t) => {
+      if (!matchesDatePreset(t.registeredAtIso || t.capturedAtIso, preset)) return false;
+      if (settings?.sourceFilter === 'ANDROID' && t.source === 'BIURO_WEB') return false;
+      if (settings?.sourceFilter === 'WEB' && t.source !== 'BIURO_WEB') return false;
+      if (settings?.siteFilter && settings.siteFilter !== 'ALL') {
+        const sName = t.siteName || '';
+        if (settings.siteFilter === 'UNASSIGNED') {
+          if (sName && sName !== 'Nieprzypisana') return false;
+        } else if (sName.toLowerCase() !== settings.siteFilter.toLowerCase()) {
+          return false;
+        }
+      }
+      return true;
+    });
+    return computeIngestTelemetryBreakdown(filteredTasks);
+  }, [taskList, preset, settings?.siteFilter, settings?.sourceFilter]);
 
   const metrics = useMemo(() => {
     const filtered = records.filter(
@@ -190,7 +220,12 @@ export function IngestCounterKpiWidget({
           </div>
         </div>
 
-        <div className="rounded-xl border border-sky-200 bg-sky-50/40 p-3">
+        <button
+          type="button"
+          onClick={() => setTelemetryOpen(true)}
+          className="rounded-xl border border-sky-200 bg-sky-50/40 hover:border-sky-400 hover:bg-sky-50/80 hover:shadow-xs transition p-3 text-left cursor-pointer group"
+          title="Kliknij, aby zobaczyć skuteczność wg osób i modeli telefonów"
+        >
           <div className="flex items-center justify-between text-[11px] font-semibold text-sky-800">
             <span>Kanał Android / Web</span>
             <div className="flex items-center gap-1">
@@ -201,10 +236,11 @@ export function IngestCounterKpiWidget({
           <div className="text-2xl font-extrabold font-mono text-slate-900 mt-1">
             {metrics.fromAndroid} <span className="text-base text-slate-400 font-semibold">/ {metrics.fromWeb}</span>
           </div>
-          <div className="text-[11px] text-slate-600 mt-0.5">
-            Telefon kierowcy / Biuro Web
+          <div className="text-[11px] text-sky-700 group-hover:text-sky-900 font-medium mt-0.5 flex items-center justify-between gap-1">
+            <span>Osoby i modele telefonów</span>
+            <BarChart3 className="w-3 h-3 shrink-0" />
           </div>
-        </div>
+        </button>
 
         <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3">
           <div className="flex items-center justify-between text-[11px] font-semibold text-emerald-800">
@@ -243,6 +279,263 @@ export function IngestCounterKpiWidget({
           </div>
         </div>
       </div>
+
+      {telemetryOpen && (
+        <div
+          className="fixed inset-0 z-[120] bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => setTelemetryOpen(false)}
+        >
+          <div
+            className="w-full max-w-4xl max-h-[88vh] rounded-2xl bg-white border border-slate-200 shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3 bg-slate-50/80">
+              <div>
+                <h3 className="text-base font-extrabold text-slate-900 flex items-center gap-2">
+                  <BarChart3 className="w-4 h-4 text-sky-600" />
+                  Skuteczność wgrywania: Osoby i Urządzenia
+                </h3>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  Telemetria z rejestru zadań (0 zł AI): porównanie skuteczności wgrań za 1. razem wg kont użytkowników oraz marek i modeli telefonów.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTelemetryOpen(false)}
+                className="p-1.5 rounded-lg text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 transition cursor-pointer"
+                aria-label="Zamknij statystyki"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="px-5 py-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-2 bg-white">
+              <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg text-xs">
+                <button
+                  type="button"
+                  onClick={() => setTelemetryTab('USERS')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-semibold transition cursor-pointer ${
+                    telemetryTab === 'USERS'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Users className="w-3.5 h-3.5 text-sky-600" />
+                  Wg osób ({telemetry.byUser.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTelemetryTab('DEVICES')}
+                  className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md font-semibold transition cursor-pointer ${
+                    telemetryTab === 'DEVICES'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Smartphone className="w-3.5 h-3.5 text-indigo-600" />
+                  Wg telefonów i urządzeń ({telemetry.byDevice.length})
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-lg">
+                {presetLabels.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    onClick={() => setPreset(p.id)}
+                    className={`px-2 py-1 rounded-md text-[11px] font-semibold transition cursor-pointer ${
+                      preset === p.id
+                        ? 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {p.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="px-5 py-3 grid grid-cols-2 sm:grid-cols-4 gap-2.5 bg-slate-50/50 border-b border-slate-100 text-xs">
+              <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Zadań w okresie</div>
+                <div className="text-lg font-extrabold font-mono text-slate-900">{telemetry.totalTasks}</div>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Android / Web</div>
+                <div className="text-lg font-extrabold font-mono text-slate-900">
+                  {telemetry.androidTasks} <span className="text-sm text-slate-400">/ {telemetry.webTasks}</span>
+                </div>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Sukces za 1. razem</div>
+                <div className="text-lg font-extrabold font-mono text-emerald-700">{telemetry.overallFirstTryRatePct}%</div>
+              </div>
+              <div className="rounded-lg border border-slate-200 bg-white px-3 py-2">
+                <div className="text-[10px] font-semibold uppercase tracking-wide text-slate-400">Osób / Urządzeń</div>
+                <div className="text-lg font-extrabold font-mono text-slate-900">
+                  {telemetry.byUser.length} <span className="text-sm text-slate-400">/ {telemetry.byDevice.length}</span>
+                </div>
+              </div>
+            </div>
+
+            <div className="p-5 overflow-y-auto flex-1">
+              {telemetry.totalTasks === 0 ? (
+                <div className="py-10 text-center space-y-2 border border-dashed border-slate-200 rounded-xl">
+                  <div className="text-xs font-semibold text-slate-600">
+                    Brak zarejestrowanych zadań w wybranym okresie.
+                  </div>
+                  <div className="text-[11px] text-slate-400">
+                    Nowe wgrania z aplikacji Android (po aktualizacji APK) oraz z Biura Web automatycznie zapisują markę, model telefonu i wynik prób.
+                  </div>
+                  {preset !== 'ALL' && (
+                    <button
+                      type="button"
+                      onClick={() => setPreset('ALL')}
+                      className="mt-2 inline-flex items-center px-3 py-1.5 rounded-lg bg-slate-900 text-white text-xs font-semibold hover:bg-slate-800 cursor-pointer"
+                    >
+                      Pokaż wszystkie zapisane zadania
+                    </button>
+                  )}
+                </div>
+              ) : telemetryTab === 'USERS' ? (
+                <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 text-[10px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
+                      <tr>
+                        <th className="px-3 py-2.5 font-bold">Osoba</th>
+                        <th className="px-3 py-2.5 font-bold">Główne urządzenie</th>
+                        <th className="px-3 py-2.5 font-bold text-right">Wgrań</th>
+                        <th className="px-3 py-2.5 font-bold text-right">Za 1. razem</th>
+                        <th className="px-3 py-2.5 font-bold text-right">Błędy / Utknięte</th>
+                        <th className="px-3 py-2.5 font-bold text-right">Do Biura</th>
+                        <th className="px-3 py-2.5 font-bold text-right">Śr. prób</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {telemetry.byUser.map((row) => {
+                        const rateCls =
+                          row.firstTryRatePct >= 85
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : row.firstTryRatePct >= 60
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-rose-50 text-rose-800 border-rose-200';
+                        return (
+                          <tr key={row.userKey} className="hover:bg-slate-50/70">
+                            <td className="px-3 py-2.5">
+                              <div className="font-bold text-slate-900">{row.name}</div>
+                              <div className="text-[10px] text-slate-400">
+                                {row.sources.includes('ANDROID_APP') && row.sources.includes('BIURO_WEB')
+                                  ? 'Android + Web'
+                                  : row.sources.includes('BIURO_WEB')
+                                    ? 'Biuro Web'
+                                    : 'Aplikacja Android'}
+                              </div>
+                            </td>
+                            <td className="px-3 py-2.5 text-slate-700 font-medium">{row.primaryDevice}</td>
+                            <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900">{row.total}</td>
+                            <td className="px-3 py-2.5 text-right">
+                              <span className={`inline-flex items-center px-2 py-0.5 rounded-full border font-mono font-bold text-[11px] ${rateCls}`}>
+                                {row.firstTryRatePct}% ({row.completedFirstTry}/{row.total})
+                              </span>
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono">
+                              {row.failedOrEscalated > 0 || row.totalFailedAttempts > 0 ? (
+                                <span className="text-rose-700 font-bold">
+                                  {row.failedOrEscalated} utkn. / {row.totalFailedAttempts} bł.
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">0</span>
+                              )}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-amber-800">
+                              {row.needsReview}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-slate-600">
+                              {row.avgAttempts}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              ) : (
+                <div className="overflow-x-auto border border-slate-200 rounded-xl">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-slate-50 text-[10px] uppercase tracking-wider text-slate-500 border-b border-slate-200">
+                      <tr>
+                        <th className="px-3 py-2.5 font-bold">Marka i model urządzenia</th>
+                        <th className="px-3 py-2.5 font-bold">Kanał</th>
+                        <th className="px-3 py-2.5 font-bold text-right">Osób</th>
+                        <th className="px-3 py-2.5 font-bold text-right">Wgrań</th>
+                        <th className="px-3 py-2.5 font-bold text-right">Za 1. razem</th>
+                        <th className="px-3 py-2.5 font-bold text-right">Błędy / Utknięte</th>
+                        <th className="px-3 py-2.5 font-bold text-right">Śr. prób</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-100">
+                      {telemetry.byDevice.map((row) => {
+                        const rateCls =
+                          row.firstTryRatePct >= 85
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : row.firstTryRatePct >= 60
+                              ? 'bg-amber-50 text-amber-800 border-amber-200'
+                              : 'bg-rose-50 text-rose-800 border-rose-200';
+                        return (
+                          <tr key={row.deviceKey} className="hover:bg-slate-50/70">
+                            <td className="px-3 py-2.5">
+                              <div className="font-bold text-slate-900">
+                                {row.manufacturer} <span className="font-semibold text-slate-600">{row.model}</span>
+                              </div>
+                              {row.osVersion && (
+                                <div className="text-[10px] text-slate-400">{row.osVersion}</div>
+                              )}
+                            </td>
+                            <td className="px-3 py-2.5">
+                              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-600">
+                                {row.source === 'BIURO_WEB' ? (
+                                  <>
+                                    <Globe className="w-3 h-3 text-slate-500" />
+                                    Web
+                                  </>
+                                ) : (
+                                  <>
+                                    <Smartphone className="w-3 h-3 text-sky-600" />
+                                    Android
+                                  </>
+                                )}
+                              </span>
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-slate-700">{row.usersCount}</td>
+                            <td className="px-3 py-2.5 text-right font-mono font-bold text-slate-900">{row.total}</td>
+                            <td className="px-3 py-2.5 text-right">
+                              <span className={`inline-flex items-center px-2 py-0.5 rounded-full border font-mono font-bold text-[11px] ${rateCls}`}>
+                                {row.firstTryRatePct}% ({row.completedFirstTry}/{row.total})
+                              </span>
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono">
+                              {row.failedOrEscalated > 0 || row.totalFailedAttempts > 0 ? (
+                                <span className="text-rose-700 font-bold">
+                                  {row.failedOrEscalated} utkn. / {row.totalFailedAttempts} bł.
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">0</span>
+                              )}
+                            </td>
+                            <td className="px-3 py-2.5 text-right font-mono text-slate-600">
+                              {row.avgAttempts}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -503,6 +796,12 @@ export function MobileTaskMonitorWidget({
                           </>
                         )}
                       </span>
+                      {(task.deviceManufacturer || task.deviceModel) && (
+                        <span className="text-slate-500">
+                          · {[task.deviceManufacturer, task.deviceModel].filter(Boolean).join(' ')}
+                          {task.networkType && task.networkType !== 'UNKNOWN' ? ` (${task.networkType})` : ''}
+                        </span>
+                      )}
                       {task.lastError && (
                         <span className="text-rose-700 font-medium truncate max-w-xs">
                           {task.lastError}

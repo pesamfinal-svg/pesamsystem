@@ -68,6 +68,11 @@ export async function POST(req: Request) {
       fileNames?: string[];
       capturedAtIso?: string;
       trigger?: string;
+      deviceManufacturer?: string | null;
+      deviceModel?: string | null;
+      osVersion?: string | null;
+      appVersion?: string | null;
+      networkType?: string | null;
     };
 
     const taskId = sanitizeTaskId(body.taskId || '');
@@ -95,6 +100,11 @@ export async function POST(req: Request) {
       fileNames: body.fileNames,
       capturedAtIso: body.capturedAtIso,
       trigger: body.trigger,
+      deviceManufacturer: body.deviceManufacturer ?? null,
+      deviceModel: body.deviceModel ?? null,
+      osVersion: body.osVersion ?? null,
+      appVersion: body.appVersion ?? null,
+      networkType: body.networkType ?? null,
     });
 
     return NextResponse.json({ success: true, task }, { headers: NO_STORE });

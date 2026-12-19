@@ -2,9 +2,11 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   appendIngestTaskAttempt,
+  computeIngestTelemetryBreakdown,
   hasStagedCloudFiles,
   isIngestTaskFinal,
   shouldEscalateIngestTaskToMessenger,
+  type IngestTaskRecord,
 } from './ingestTask.types';
 
 test('appendIngestTaskAttempt auto-increments attemptNo and caps history at 50 entries', () => {
@@ -113,4 +115,128 @@ test('hasStagedCloudFiles distinguishes cloud-staged vs phone-only tasks', () =>
     }),
     true
   );
+});
+
+function makeTask(partial: Partial<IngestTaskRecord>): IngestTaskRecord {
+  return {
+    taskId: partial.taskId ?? 't1',
+    source: partial.source ?? 'ANDROID_APP',
+    mode: partial.mode ?? 'WZ',
+    status: partial.status ?? 'COMPLETED',
+    submittedByUid: partial.submittedByUid ?? 'uid-1',
+    submittedByName: partial.submittedByName ?? 'Jan Kowalski',
+    pageCount: 1,
+    fileNames: ['scan.jpg'],
+    capturedAtIso: '2026-12-19T10:00:00.000Z',
+    registeredAtIso: '2026-12-19T10:00:00.000Z',
+    updatedAtIso: '2026-12-19T10:01:00.000Z',
+    attempts: partial.attempts ?? 1,
+    failedAttempts: partial.failedAttempts ?? 0,
+    attemptHistory: [],
+    ...partial,
+  };
+}
+
+test('computeIngestTelemetryBreakdown groups by user and device manufacturer/model accurately', () => {
+  const tasks: IngestTaskRecord[] = [
+    makeTask({
+      taskId: 't1',
+      submittedByUid: 'u-jan',
+      submittedByName: 'Jan Kierowca',
+      deviceManufacturer: 'motorola',
+      deviceModel: 'moto g84 5G',
+      osVersion: 'Android 14',
+      status: 'COMPLETED',
+      attempts: 1,
+      failedAttempts: 0,
+    }),
+    makeTask({
+      taskId: 't2',
+      submittedByUid: 'u-jan',
+      submittedByName: 'Jan Kierowca',
+      deviceManufacturer: 'Motorola',
+      deviceModel: 'moto g84 5G',
+      osVersion: 'Android 14',
+      status: 'COMPLETED',
+      attempts: 1,
+      failedAttempts: 0,
+    }),
+    makeTask({
+      taskId: 't3',
+      submittedByUid: 'u-piotr',
+      submittedByName: 'Piotr Kierownik',
+      deviceManufacturer: 'samsung',
+      deviceModel: 'SM-A546B',
+      osVersion: 'Android 14',
+      status: 'FAILED',
+      attempts: 3,
+      failedAttempts: 3,
+      escalated: true,
+    }),
+    makeTask({
+      taskId: 't4',
+      submittedByUid: 'u-piotr',
+      submittedByName: 'Piotr Kierownik',
+      deviceManufacturer: 'samsung',
+      deviceModel: 'SM-A546B',
+      status: 'NEEDS_BIURO_REVIEW',
+      attempts: 1,
+      failedAttempts: 0,
+    }),
+    makeTask({
+      taskId: 't5',
+      source: 'BIURO_WEB',
+      submittedByUid: 'u-biuro',
+      submittedByName: 'Biuro Anna',
+      deviceManufacturer: null,
+      deviceModel: null,
+      status: 'COMPLETED',
+      attempts: 1,
+      failedAttempts: 0,
+    }),
+    makeTask({
+      taskId: 't6-cancelled',
+      submittedByUid: 'u-jan',
+      submittedByName: 'Jan Kierowca',
+      status: 'CANCELLED',
+    }),
+  ];
+
+  const breakdown = computeIngestTelemetryBreakdown(tasks);
+
+  assert.equal(breakdown.totalTasks, 5);
+  assert.equal(breakdown.androidTasks, 4);
+  assert.equal(breakdown.webTasks, 1);
+  assert.equal(breakdown.overallFirstTryRatePct, 80); // 4 of 5 succeeded on 1st try
+
+  const jan = breakdown.byUser.find((u) => u.uid === 'u-jan');
+  assert.ok(jan);
+  assert.equal(jan.total, 2);
+  assert.equal(jan.firstTryRatePct, 100);
+  assert.equal(jan.primaryDevice, 'Motorola moto g84 5G');
+
+  const piotr = breakdown.byUser.find((u) => u.uid === 'u-piotr');
+  assert.ok(piotr);
+  assert.equal(piotr.total, 2);
+  assert.equal(piotr.firstTryRatePct, 50);
+  assert.equal(piotr.failedOrEscalated, 1);
+  assert.equal(piotr.needsReview, 1);
+  assert.equal(piotr.totalFailedAttempts, 3);
+
+  const moto = breakdown.byDevice.find((d) => d.manufacturer === 'Motorola');
+  assert.ok(moto);
+  assert.equal(moto.total, 2);
+  assert.equal(moto.firstTryRatePct, 100);
+  assert.equal(moto.usersCount, 1);
+
+  const samsung = breakdown.byDevice.find((d) => d.manufacturer === 'Samsung');
+  assert.ok(samsung);
+  assert.equal(samsung.total, 2);
+  assert.equal(samsung.firstTryRatePct, 50);
+  assert.equal(samsung.failedOrEscalated, 1);
+
+  const web = breakdown.byDevice.find((d) => d.source === 'BIURO_WEB');
+  assert.ok(web);
+  assert.equal(web.manufacturer, 'Biuro Web');
+  assert.equal(web.model, 'Przeglądarka');
 });

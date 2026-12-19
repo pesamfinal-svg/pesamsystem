@@ -35,6 +35,8 @@ export type IngestTaskStage =
   | 'OCR_PIPELINE'
   | 'DB_PERSIST';
 
+export type IngestTaskNetworkType = 'WIFI' | 'CELLULAR' | 'OFFLINE' | 'UNKNOWN';
+
 export interface IngestTaskAttemptEntry {
   attemptNo: number;
   atIso: string;
@@ -92,6 +94,54 @@ export interface IngestTaskRecord {
   escalated?: boolean;
   /** Czy zadanie ma już surowy plik bezpiecznie zapisany w Firebase Storage */
   hasCloudFiles?: boolean;
+  /** Telemetria urządzenia nadawcy (Android Build.* lub przeglądarka Web) */
+  deviceManufacturer?: string | null;
+  deviceModel?: string | null;
+  osVersion?: string | null;
+  appVersion?: string | null;
+  networkType?: IngestTaskNetworkType | null;
+}
+
+export interface IngestUserTelemetryRow {
+  userKey: string;
+  uid: string | null;
+  name: string;
+  total: number;
+  completedCount: number;
+  completedFirstTry: number;
+  firstTryRatePct: number;
+  failedOrEscalated: number;
+  needsReview: number;
+  totalFailedAttempts: number;
+  avgAttempts: number;
+  primaryDevice: string;
+  sources: IngestTaskSource[];
+}
+
+export interface IngestDeviceTelemetryRow {
+  deviceKey: string;
+  manufacturer: string;
+  model: string;
+  osVersion: string | null;
+  source: IngestTaskSource;
+  total: number;
+  completedCount: number;
+  completedFirstTry: number;
+  firstTryRatePct: number;
+  failedOrEscalated: number;
+  needsReview: number;
+  totalFailedAttempts: number;
+  avgAttempts: number;
+  usersCount: number;
+}
+
+export interface IngestTelemetryBreakdown {
+  totalTasks: number;
+  androidTasks: number;
+  webTasks: number;
+  overallFirstTryRatePct: number;
+  byUser: IngestUserTelemetryRow[];
+  byDevice: IngestDeviceTelemetryRow[];
 }
 
 export interface IngestTasksStatsSummary {
@@ -174,4 +224,210 @@ export function hasStagedCloudFiles(
   task: Pick<IngestTaskRecord, 'stagedFiles'>
 ): boolean {
   return Array.isArray(task.stagedFiles) && task.stagedFiles.length > 0;
+}
+
+function formatDeviceBrand(raw: string | null | undefined, source: IngestTaskSource): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) {
+    return source === 'BIURO_WEB' ? 'Biuro Web' : 'Android (brak danych)';
+  }
+  return trimmed.charAt(0).toUpperCase() + trimmed.slice(1);
+}
+
+function formatDeviceModel(raw: string | null | undefined, source: IngestTaskSource): string {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) {
+    return source === 'BIURO_WEB' ? 'Przeglądarka' : 'Starsza wersja aplikacji';
+  }
+  return trimmed;
+}
+
+/**
+ * Czysta agregacja (0 zł AI) skuteczności wgrywania wg użytkowników (kierowców/kierowników/biura)
+ * oraz wg marek i modeli urządzeń (np. Motorola vs Samsung vs Web).
+ */
+export function computeIngestTelemetryBreakdown(
+  tasks: IngestTaskRecord[]
+): IngestTelemetryBreakdown {
+  const validTasks = (Array.isArray(tasks) ? tasks : []).filter((t) => t.status !== 'CANCELLED');
+
+  let androidTasks = 0;
+  let webTasks = 0;
+  let overallFirstTry = 0;
+
+  interface UserAcc {
+    userKey: string;
+    uid: string | null;
+    name: string;
+    total: number;
+    completedCount: number;
+    completedFirstTry: number;
+    failedOrEscalated: number;
+    needsReview: number;
+    totalFailedAttempts: number;
+    sumAttempts: number;
+    deviceCounts: Map<string, number>;
+    sources: Set<IngestTaskSource>;
+  }
+
+  interface DeviceAcc {
+    deviceKey: string;
+    manufacturer: string;
+    model: string;
+    osVersion: string | null;
+    source: IngestTaskSource;
+    total: number;
+    completedCount: number;
+    completedFirstTry: number;
+    failedOrEscalated: number;
+    needsReview: number;
+    totalFailedAttempts: number;
+    sumAttempts: number;
+    users: Set<string>;
+  }
+
+  const userMap = new Map<string, UserAcc>();
+  const deviceMap = new Map<string, DeviceAcc>();
+
+  for (const task of validTasks) {
+    if (task.source === 'BIURO_WEB') webTasks += 1;
+    else androidTasks += 1;
+
+    const isCompleted = task.status === 'COMPLETED' || task.status === 'NEEDS_BIURO_REVIEW';
+    const failedAttempts = Number(task.failedAttempts ?? 0);
+    const attempts = Number(task.attempts ?? 0);
+    const isFirstTry = isCompleted && failedAttempts === 0 && attempts <= 1;
+    const isFailedOrEscalated = Boolean(task.escalated || task.status === 'FAILED');
+    const isNeedsReview = task.status === 'NEEDS_BIURO_REVIEW';
+
+    if (isFirstTry) overallFirstTry += 1;
+
+    const manufacturer = formatDeviceBrand(task.deviceManufacturer, task.source);
+    const model = formatDeviceModel(task.deviceModel, task.source);
+    const deviceDisplay =
+      manufacturer.toLowerCase() === model.toLowerCase()
+        ? manufacturer
+        : `${manufacturer} ${model}`;
+
+    const userUid = task.submittedByUid?.trim() || null;
+    const userName = (task.submittedByName || 'Nieznany użytkownik').trim();
+    const userKey = userUid ? `uid:${userUid}` : `name:${userName.toLowerCase()}`;
+
+    let uAcc = userMap.get(userKey);
+    if (!uAcc) {
+      uAcc = {
+        userKey,
+        uid: userUid,
+        name: userName,
+        total: 0,
+        completedCount: 0,
+        completedFirstTry: 0,
+        failedOrEscalated: 0,
+        needsReview: 0,
+        totalFailedAttempts: 0,
+        sumAttempts: 0,
+        deviceCounts: new Map<string, number>(),
+        sources: new Set<IngestTaskSource>(),
+      };
+      userMap.set(userKey, uAcc);
+    }
+    uAcc.total += 1;
+    if (isCompleted) uAcc.completedCount += 1;
+    if (isFirstTry) uAcc.completedFirstTry += 1;
+    if (isFailedOrEscalated) uAcc.failedOrEscalated += 1;
+    if (isNeedsReview) uAcc.needsReview += 1;
+    uAcc.totalFailedAttempts += failedAttempts;
+    uAcc.sumAttempts += attempts;
+    uAcc.sources.add(task.source);
+    uAcc.deviceCounts.set(deviceDisplay, (uAcc.deviceCounts.get(deviceDisplay) ?? 0) + 1);
+
+    const deviceKey = `${task.source}::${manufacturer.toLowerCase()}::${model.toLowerCase()}`;
+    let dAcc = deviceMap.get(deviceKey);
+    if (!dAcc) {
+      dAcc = {
+        deviceKey,
+        manufacturer,
+        model,
+        osVersion: task.osVersion?.trim() || null,
+        source: task.source,
+        total: 0,
+        completedCount: 0,
+        completedFirstTry: 0,
+        failedOrEscalated: 0,
+        needsReview: 0,
+        totalFailedAttempts: 0,
+        sumAttempts: 0,
+        users: new Set<string>(),
+      };
+      deviceMap.set(deviceKey, dAcc);
+    }
+    if (!dAcc.osVersion && task.osVersion?.trim()) {
+      dAcc.osVersion = task.osVersion.trim();
+    }
+    dAcc.total += 1;
+    if (isCompleted) dAcc.completedCount += 1;
+    if (isFirstTry) dAcc.completedFirstTry += 1;
+    if (isFailedOrEscalated) dAcc.failedOrEscalated += 1;
+    if (isNeedsReview) dAcc.needsReview += 1;
+    dAcc.totalFailedAttempts += failedAttempts;
+    dAcc.sumAttempts += attempts;
+    dAcc.users.add(userKey);
+  }
+
+  const byUser: IngestUserTelemetryRow[] = Array.from(userMap.values())
+    .map((u) => {
+      let primaryDevice = 'Brak danych';
+      let maxDevCount = -1;
+      for (const [devName, count] of u.deviceCounts.entries()) {
+        if (count > maxDevCount) {
+          maxDevCount = count;
+          primaryDevice = devName;
+        }
+      }
+      return {
+        userKey: u.userKey,
+        uid: u.uid,
+        name: u.name,
+        total: u.total,
+        completedCount: u.completedCount,
+        completedFirstTry: u.completedFirstTry,
+        firstTryRatePct: u.total > 0 ? Math.round((u.completedFirstTry / u.total) * 100) : 0,
+        failedOrEscalated: u.failedOrEscalated,
+        needsReview: u.needsReview,
+        totalFailedAttempts: u.totalFailedAttempts,
+        avgAttempts: u.total > 0 ? Math.round((u.sumAttempts / u.total) * 10) / 10 : 0,
+        primaryDevice,
+        sources: Array.from(u.sources),
+      };
+    })
+    .sort((a, b) => b.total - a.total || b.failedOrEscalated - a.failedOrEscalated);
+
+  const byDevice: IngestDeviceTelemetryRow[] = Array.from(deviceMap.values())
+    .map((d) => ({
+      deviceKey: d.deviceKey,
+      manufacturer: d.manufacturer,
+      model: d.model,
+      osVersion: d.osVersion,
+      source: d.source,
+      total: d.total,
+      completedCount: d.completedCount,
+      completedFirstTry: d.completedFirstTry,
+      firstTryRatePct: d.total > 0 ? Math.round((d.completedFirstTry / d.total) * 100) : 0,
+      failedOrEscalated: d.failedOrEscalated,
+      needsReview: d.needsReview,
+      totalFailedAttempts: d.totalFailedAttempts,
+      avgAttempts: d.total > 0 ? Math.round((d.sumAttempts / d.total) * 10) / 10 : 0,
+      usersCount: d.users.size,
+    }))
+    .sort((a, b) => b.total - a.total || b.firstTryRatePct - a.firstTryRatePct);
+
+  return {
+    totalTasks: validTasks.length,
+    androidTasks,
+    webTasks,
+    overallFirstTryRatePct:
+      validTasks.length > 0 ? Math.round((overallFirstTry / validTasks.length) * 100) : 0,
+    byUser,
+    byDevice,
+  };
 }
