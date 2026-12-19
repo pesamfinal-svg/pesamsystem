@@ -5,12 +5,14 @@
 
 import { NextResponse } from 'next/server';
 import { GoogleGenAI } from '@google/genai';
+import nodemailer from 'nodemailer';
 import { adminDb } from '@/lib/firebase/admin';
 import { getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import type {
   SettlementApprovalStage,
   SettlementReportRecord,
+  SettlementRoutingInfo,
   SettlementVirtualStamp,
 } from '@/lib/fintable/types';
 
@@ -50,7 +52,23 @@ export async function GET(req: Request) {
         )
       );
 
-    return NextResponse.json({ success: true, reports }, { headers: NO_STORE_HEADERS });
+    const availableMonths = Array.from(
+      new Set(
+        reports
+          .map((r) => r.meta?.monthKey || String(r.createdAtIso || '').slice(0, 7))
+          .filter((m) => /^\d{4}-\d{2}$/.test(m))
+      )
+    ).sort((a, b) => b.localeCompare(a));
+
+    return NextResponse.json(
+      {
+        success: true,
+        reports,
+        currentUserUid: auth.actor.uid || '',
+        availableMonths,
+      },
+      { headers: NO_STORE_HEADERS }
+    );
   } catch (err) {
     console.error('[API /api/fintable/os/settlement-reports GET] Error:', err);
     return NextResponse.json(
@@ -66,14 +84,147 @@ export async function POST(req: Request) {
 
   try {
     const body = (await req.json()) as {
-      action?: 'STAMP_APPROVAL' | 'GENERATE_BOSS_AI_REPORT';
+      action?: 'STAMP_APPROVAL' | 'ROUTE_TO_RECIPIENT' | 'GENERATE_BOSS_AI_REPORT';
       reportId?: string;
       stampRole?: 'BIURO' | 'DYREKTOR' | 'PREZES';
       operatorName?: string;
       decision?: 'ZAAKCEPTOWANO' | 'UWAGI';
       comment?: string;
       reportIds?: string[];
+      assignedToUid?: string;
+      assignedToName?: string;
+      assignedToRole?: string;
+      assignedToEmail?: string;
+      note?: string;
+      sendEmail?: boolean;
     };
+
+    if (body.action === 'ROUTE_TO_RECIPIENT') {
+      const targetIds = Array.isArray(body.reportIds) && body.reportIds.length > 0
+        ? body.reportIds
+        : body.reportId
+          ? [body.reportId]
+          : [];
+      const assignedToUid = String(body.assignedToUid || '').trim();
+      const assignedToName = String(body.assignedToName || '').trim();
+      const assignedToRole = String(body.assignedToRole || '').trim();
+      const assignedToEmail = String(body.assignedToEmail || '').trim();
+      const note = String(body.note || '').trim().slice(0, 600);
+
+      if (targetIds.length === 0 || !assignedToUid || !assignedToName) {
+        return NextResponse.json(
+          { success: false, error: 'Wymagane: co najmniej jedno rozliczenie oraz odbiorca.' },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      const nowIso = new Date().toISOString();
+      const routedByUid = auth.actor.uid || 'unknown';
+      const routedByName = String(body.operatorName || auth.actor.name || auth.actor.email || 'Biuro').trim();
+
+      let emailSent = false;
+      const updatedReports: SettlementReportRecord[] = [];
+
+      for (const rawId of targetIds.slice(0, 25)) {
+        const safeId = sanitizeId(rawId);
+        const docRef = adminDb.collection('settlement_reports').doc(safeId);
+        const snap = await docRef.get();
+        if (!snap.exists) continue;
+        const existing = snap.data() as SettlementReportRecord;
+        const prevVisible = Array.isArray(existing.obiegAkceptacji?.routing?.visibleToUids)
+          ? existing.obiegAkceptacji.routing!.visibleToUids
+          : [];
+        const routing: SettlementRoutingInfo = {
+          assignedToUid,
+          assignedToName,
+          assignedToRole: assignedToRole || 'DYREKTOR',
+          ...(assignedToEmail ? { assignedToEmail } : {}),
+          routedByUid,
+          routedByName,
+          routedAtIso: nowIso,
+          visibleToBoss: true,
+          visibleToUids: Array.from(new Set([...prevVisible, assignedToUid, routedByUid])),
+          ...(note ? { note } : {}),
+          emailSent: false,
+        };
+        const updated: SettlementReportRecord = {
+          ...existing,
+          id: safeId,
+          updatedAtIso: nowIso,
+          obiegAkceptacji: {
+            etap: existing.obiegAkceptacji?.etap || 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA',
+            pieczatki: existing.obiegAkceptacji?.pieczatki || [],
+            routing,
+          },
+        };
+        await docRef.set(updated, { merge: true });
+        updatedReports.push(updated);
+      }
+
+      if (body.sendEmail && assignedToEmail && updatedReports.length > 0) {
+        const emailUser = process.env.EMAIL_USER;
+        const emailPass = process.env.EMAIL_PASS;
+        if (emailUser && emailPass) {
+          try {
+            const transporter = nodemailer.createTransport({
+              service: 'gmail',
+              auth: { user: emailUser, pass: emailPass },
+            });
+            const origin = new URL(req.url).origin;
+            const first = updatedReports[0];
+            const link = `${origin}/dashboard/biuro?tab=approvals&reportId=${encodeURIComponent(first.id)}`;
+            const listHtml = updatedReports
+              .map(
+                (r) =>
+                  `<li><b>${r.meta.siteName}</b> — ${r.meta.supplierName} (${Number(r.bilans?.sumaFakturNetto ?? 0).toFixed(2)} zł netto)</li>`
+              )
+              .join('');
+            await transporter.sendMail({
+              from: `"Rozliczenia PESAM" <${emailUser}>`,
+              to: assignedToEmail,
+              subject: `Nowe rozliczenie do akceptacji (${updatedReports.length}) — ${first.meta.siteName}`,
+              html: `
+                <div style="font-family:Arial,sans-serif;max-width:560px;color:#0f172a">
+                  <h2 style="margin:0 0 8px">Nowe rozliczenie przekazane do akceptacji</h2>
+                  <p style="font-size:13px;color:#475569">
+                    <b>${routedByName}</b> przekazał(a) Ci rozliczenie do przeglądu i podpisu (widoczne również dla Szefa/Prezesa):
+                  </p>
+                  <ul style="font-size:13px;line-height:1.6">${listHtml}</ul>
+                  ${note ? `<p style="font-size:13px;background:#f8fafc;border-left:3px solid #10b981;padding:8px 12px"><i>„${note}”</i></p>` : ''}
+                  <p style="margin-top:16px">
+                    <a href="${link}" style="display:inline-block;background:#0f172a;color:#fff;padding:10px 16px;border-radius:8px;text-decoration:none;font-weight:bold;font-size:13px">
+                      Otwórz rozliczenie i AI Raport →
+                    </a>
+                  </p>
+                </div>`,
+            });
+            emailSent = true;
+            for (const rep of updatedReports) {
+              if (rep.obiegAkceptacji?.routing) {
+                rep.obiegAkceptacji.routing.emailSent = true;
+                await adminDb
+                  .collection('settlement_reports')
+                  .doc(rep.id)
+                  .set(
+                    { obiegAkceptacji: { routing: { emailSent: true } } },
+                    { merge: true }
+                  )
+                  .catch(() => {});
+              }
+            }
+          } catch (mailErr) {
+            console.warn('[settlement-reports ROUTE_TO_RECIPIENT] Email failed (fail-soft):', mailErr);
+          }
+        } else {
+          console.warn('[settlement-reports ROUTE_TO_RECIPIENT] Brak EMAIL_USER/EMAIL_PASS — pomijam wysyłkę e-mail.');
+        }
+      }
+
+      return NextResponse.json(
+        { success: true, reports: updatedReports, emailSent },
+        { headers: NO_STORE_HEADERS }
+      );
+    }
 
     if (body.action === 'STAMP_APPROVAL' && body.reportId) {
       const safeId = sanitizeId(body.reportId);
@@ -128,6 +279,9 @@ export async function POST(req: Request) {
         obiegAkceptacji: {
           etap: nextStage,
           pieczatki: nextStamps,
+          ...(existing.obiegAkceptacji?.routing
+            ? { routing: existing.obiegAkceptacji.routing }
+            : {}),
         },
       };
 

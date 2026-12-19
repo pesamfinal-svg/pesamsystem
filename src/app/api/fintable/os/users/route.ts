@@ -18,7 +18,11 @@ export async function GET(req: Request) {
   const actor = await resolveServerOsActor(req);
   if (!actor.ok) return actor.response;
 
-  if (!actor.isAdmin) {
+  const { searchParams } = new URL(req.url);
+  const mode = searchParams.get('mode');
+  const isRecipientsMode = mode === 'recipients';
+
+  if (!isRecipientsMode && !actor.isAdmin) {
     return NextResponse.json(
       { success: false, error: 'Brak uprawnień do listy użytkowników PESAM.' },
       { status: 403, headers: NO_STORE_HEADERS }
@@ -29,7 +33,9 @@ export async function GET(req: Request) {
     const [usersSnap, rolesSnap, desktopsSnap] = await Promise.all([
       adminDb.collection('users').get(),
       adminDb.collection('roles').get(),
-      adminDb.collection('qdlaty_os_desktops').select().get(),
+      isRecipientsMode
+        ? Promise.resolve(null)
+        : adminDb.collection('qdlaty_os_desktops').select().get(),
     ]);
 
     const rolesMap = new Map<
@@ -47,7 +53,7 @@ export async function GET(req: Request) {
       });
     }
 
-    const desktopUids = new Set(desktopsSnap.docs.map((d) => d.id));
+    const desktopUids = new Set(desktopsSnap ? desktopsSnap.docs.map((d) => d.id) : []);
 
     const users: PesamOsUserSummary[] = usersSnap.docs.map((d) => {
       const data = d.data() as Record<string, unknown>;

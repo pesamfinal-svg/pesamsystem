@@ -1536,6 +1536,20 @@ export interface SettlementUnmatchedWzSummary {
   ocenaAi: string;
 }
 
+export interface SettlementRoutingInfo {
+  assignedToUid: string;
+  assignedToName: string;
+  assignedToRole: string;
+  assignedToEmail?: string;
+  routedByUid: string;
+  routedByName: string;
+  routedAtIso: string;
+  visibleToBoss: boolean;
+  visibleToUids: string[];
+  note?: string;
+  emailSent?: boolean;
+}
+
 export interface SettlementReportRecord {
   id: string;
   formatVersion: 'QDLATY_SETTLEMENT_REPORT_V1';
@@ -1543,6 +1557,7 @@ export interface SettlementReportRecord {
   updatedAtIso: string;
   meta: {
     runId: string;
+    monthKey?: string;
     siteName: string;
     supplierNip: string;
     supplierName: string;
@@ -1605,7 +1620,175 @@ export interface SettlementReportRecord {
   obiegAkceptacji: {
     etap: SettlementApprovalStage;
     pieczatki: SettlementVirtualStamp[];
+    routing?: SettlementRoutingInfo;
   };
+}
+
+// ============================================================================
+// SCHEMATY RAPORTÓW ZARZĄDCZYCH I AGENT RAPORTOWIEC (AI + POBIERACZ)
+// ============================================================================
+
+export type ReportBlockType =
+  | 'KPI_GRID'
+  | 'NARRATIVE'
+  | 'BAR_CHART'
+  | 'PIE_CHART'
+  | 'DATA_TABLE'
+  | 'CHECKLIST_AUDIT'
+  | 'CALLOUT_ALERT';
+
+export type ReportRequirementKind =
+  | 'CHECK_SIGNATURES'
+  | 'COST_BY_SUPPLIER'
+  | 'COST_BY_MATERIAL'
+  | 'COST_BY_SITE'
+  | 'DISCOUNTS_AND_ALERTS'
+  | 'RETRIEVER_KEYWORD_CHECK'
+  | 'SITE_EXPENSES_CHECK'
+  | 'CUSTOM_ANALYSIS';
+
+export type ReportDataScope =
+  | 'CURRENT_SETTLEMENT'
+  | 'MONTH_ALL_DOCS'
+  | 'SITE_FULL_HISTORY';
+
+export type ReportPreferredVisual =
+  | 'AUTO'
+  | 'BAR_CHART'
+  | 'PIE_CHART'
+  | 'DATA_TABLE'
+  | 'CHECKLIST_AUDIT';
+
+export interface ExecutiveReportRequirement {
+  id: string;
+  title: string;
+  kind: ReportRequirementKind;
+  preferredVisual: ReportPreferredVisual;
+  dataScope?: ReportDataScope;
+  includeSiteExpenses?: boolean;
+  keywords?: string[];
+  instructions?: string;
+}
+
+export interface ExecutiveReportSchema {
+  id: string;
+  ownerUid: string;
+  ownerName: string;
+  name: string;
+  description?: string;
+  scope: 'ALL_SITES' | 'SELECTED_SITES';
+  siteNames: string[];
+  isDefault: boolean;
+  tone: 'CONCISE' | 'DETAILED';
+  requirements: ExecutiveReportRequirement[];
+  createdAtIso: string;
+  updatedAtIso: string;
+  createdByModel?: string;
+}
+
+export interface ExecutiveReportKpiItem {
+  label: string;
+  value: string;
+  sublabel?: string;
+  tone?: 'neutral' | 'emerald' | 'amber' | 'rose' | 'indigo';
+}
+
+export interface ExecutiveReportChartPoint {
+  label: string;
+  value: number;
+  secondaryValue?: number;
+  secondaryLabel?: string;
+}
+
+export interface ExecutiveReportTableColumn {
+  key: string;
+  label: string;
+  align?: 'left' | 'right' | 'center';
+}
+
+export interface ExecutiveReportChecklistItem {
+  label: string;
+  status: 'PASS' | 'WARN' | 'FAIL' | 'INFO';
+  detail: string;
+  evidenceDocs?: string[];
+}
+
+export type ExecutiveReportBlock =
+  | {
+      id: string;
+      type: 'KPI_GRID';
+      title?: string;
+      items: ExecutiveReportKpiItem[];
+    }
+  | {
+      id: string;
+      type: 'NARRATIVE';
+      title: string;
+      summary: string;
+      bullets?: string[];
+      recommendation?: string;
+    }
+  | {
+      id: string;
+      type: 'BAR_CHART' | 'PIE_CHART';
+      title: string;
+      subtitle?: string;
+      valueUnit?: string;
+      data: ExecutiveReportChartPoint[];
+    }
+  | {
+      id: string;
+      type: 'DATA_TABLE';
+      title: string;
+      subtitle?: string;
+      columns: ExecutiveReportTableColumn[];
+      rows: Array<Record<string, string | number | null>>;
+    }
+  | {
+      id: string;
+      type: 'CHECKLIST_AUDIT';
+      title: string;
+      items: ExecutiveReportChecklistItem[];
+    }
+  | {
+      id: string;
+      type: 'CALLOUT_ALERT';
+      title: string;
+      severity: 'INFO' | 'WARNING' | 'CRITICAL' | 'SUCCESS';
+      message: string;
+      evidenceDocs?: string[];
+    };
+
+export interface ReportAgentToolTrace {
+  tool:
+    | 'AUDIT_SIGNATURES'
+    | 'AGGREGATE_COSTS'
+    | 'RETRIEVE_SITE_DOCS'
+    | 'CHECK_SITE_EXPENSES'
+    | 'COMPOSE_REPORT';
+  title: string;
+  detail: string;
+  matchedCount?: number;
+  durationMs: number;
+  status: 'OK' | 'WARN' | 'ERROR';
+}
+
+export interface GeneratedExecutiveReport {
+  id: string;
+  generatedAtIso: string;
+  generatedByUid?: string;
+  generatedByName?: string;
+  modelUsed: string;
+  title: string;
+  subtitle?: string;
+  monthKey?: string;
+  siteNames: string[];
+  reportIds: string[];
+  schemaId?: string | null;
+  schemaName?: string | null;
+  adHocPrompt?: string | null;
+  blocks: ExecutiveReportBlock[];
+  agentTrace: ReportAgentToolTrace[];
 }
 
 

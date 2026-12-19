@@ -20,6 +20,7 @@ const testEntries = [
   'src/lib/fintable/documentEnrichmentJs.test.ts',
   'src/lib/fintable/siteAuditSkills.test.ts',
   'src/lib/fintable/pipelineFunctions.test.ts',
+  'src/lib/fintable/reportToolsEngine.test.ts',
   'src/types/shared/ingestTask.test.ts',
 ];
 

@@ -22,6 +22,7 @@ import type {
   SettlementMissingWzAlert,
   SettlementOpenWzRemainder,
   SettlementReportRecord,
+  SettlementRoutingInfo,
   SettlementRunResult,
   SettlementSchema,
   SettlementSemanticPairHint,
@@ -126,7 +127,10 @@ export function extractLineDescriptors(
       .trim()
       .toUpperCase();
     const qtyRaw = toNum(pickRowField(row, /ilo[śs][ćc]|qty|^szt$/i)) ?? 1;
-    const unit = String(pickRowField(row, /^j\.?m\.?$|jedn/i) ?? 'szt.').trim();
+    const unit = String(
+      pickRowField(row, /^(?:j\.?\s*m\.?|jedn\.?(?:\s*miary)?|jednostka(?:\s*miary)?|unit)$/i) ??
+        'szt.'
+    ).trim();
     const unitNetPrice = toNum(
       pickRowField(row, /cena.*netto|netto.*cena|cena.*jedn|unit.*net/i)
     );
@@ -1065,9 +1069,17 @@ export function buildSettlementReportRecord(params: {
   invoices: IncomingDocumentRecord[];
   allSupplierWzDocs: IncomingDocumentRecord[];
   biuroStamp?: SettlementVirtualStamp | null;
+  monthKey?: string;
+  routing?: SettlementRoutingInfo | null;
 }): SettlementReportRecord {
-  const { run, schema, invoices, allSupplierWzDocs, biuroStamp } = params;
+  const { run, schema, invoices, allSupplierWzDocs, biuroStamp, monthKey, routing } = params;
   const nowIso = new Date().toISOString();
+  const derivedMonthKey =
+    (monthKey && /^\d{4}-\d{2}$/.test(monthKey) ? monthKey : '') ||
+    (invoices
+      .map((i) => String(i.dokument?.dataWystawienia || '').slice(0, 7))
+      .find((m) => /^\d{4}-\d{2}$/.test(m)) ??
+      nowIso.slice(0, 7));
 
   const matchedWzSet = new Set(run.wzIdsMatched);
   const invById = new Map(invoices.map((i) => [i.meta.documentId, i]));
@@ -1193,6 +1205,7 @@ export function buildSettlementReportRecord(params: {
     updatedAtIso: nowIso,
     meta: {
       runId: run.runId,
+      monthKey: derivedMonthKey,
       siteName: run.siteName,
       supplierNip: run.supplierNip,
       supplierName: run.supplierName,
@@ -1247,6 +1260,7 @@ export function buildSettlementReportRecord(params: {
     obiegAkceptacji: {
       etap,
       pieczatki: biuroStamp ? [biuroStamp] : [],
+      ...(routing ? { routing } : {}),
     },
   };
 }

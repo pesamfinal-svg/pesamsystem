@@ -38,6 +38,7 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { SettlementApprovalsWorkspace } from './SettlementApprovalsWorkspace';
+import { PesamUserPicker } from './PesamUserPicker';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import { getDocumentOriginalFile } from '@/lib/fintable/documentImageStore';
 import { normalizeNip } from '@/lib/fintable/mathEngine';
@@ -52,10 +53,12 @@ import type {
   ConstructionSite,
   IncomingDocumentRecord,
   OperatorProfile,
+  PesamOsUserSummary,
   SettlementChatMessage,
   SettlementLearnedAlias,
   SettlementLineMatch,
   SettlementReportRecord,
+  SettlementRoutingInfo,
   SettlementRunResult,
   SettlementSchema,
   SettlementSemanticPairHint,
@@ -676,9 +679,71 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   const [splitDeskExpanded, setSplitDeskExpanded] = useState<boolean>(false);
   const [matchFilter, setMatchFilter] = useState<'ALL' | 'PROBLEMS' | 'MATCHED' | 'DISCOUNT'>('ALL');
   const [biuroNote, setBiuroNote] = useState('');
+  const [settlementMonthKey, setSettlementMonthKey] = useState(() => new Date().toISOString().slice(0, 7));
+  const [sendPickerOpen, setSendPickerOpen] = useState(false);
+  const [recipientUsers, setRecipientUsers] = useState<PesamOsUserSummary[]>([]);
+  const [loadingRecipients, setLoadingRecipients] = useState(false);
+  const [selectedRecipient, setSelectedRecipient] = useState<PesamOsUserSummary | null>(null);
+  const [sendEmailToo, setSendEmailToo] = useState(false);
+  const [initialFocusReportId, setInitialFocusReportId] = useState<string | null>(null);
   const [reportJsonModalOpen, setReportJsonModalOpen] = useState(false);
   const [lastSavedReport, setLastSavedReport] = useState<SettlementReportRecord | null>(null);
   const [workspaceView, setWorkspaceView] = useState<'SETTLE' | 'APPROVALS'>('SETTLE');
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    if (params.get('tab') === 'approvals') {
+      setWorkspaceView('APPROVALS');
+    }
+    const repId = params.get('reportId');
+    if (repId) {
+      setInitialFocusReportId(repId);
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!activeSupplier) return;
+    const detectedMonth = activeSupplier.openInvoices
+      .map((i) => String(i.dokument?.dataWystawienia || '').slice(0, 7))
+      .find((m) => /^\d{4}-\d{2}$/.test(m));
+    if (detectedMonth) {
+      setSettlementMonthKey(detectedMonth);
+    }
+  }, [activeSupplier]);
+
+  const loadRecipients = async () => {
+    if (recipientUsers.length > 0 || loadingRecipients) return;
+    setLoadingRecipients(true);
+    try {
+      const token = await getAuthToken();
+      const res = await fetch('/api/fintable/os/users?mode=recipients', {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      const json = (await res.json()) as { success?: boolean; users?: PesamOsUserSummary[] };
+      if (res.ok && json.success && Array.isArray(json.users)) {
+        setRecipientUsers(json.users);
+      }
+    } catch {
+      // ignore
+    } finally {
+      setLoadingRecipients(false);
+    }
+  };
+
+  const knownSiteNames = useMemo(() => {
+    const names = new Set<string>();
+    for (const s of constructionSites) {
+      if (s?.name) names.add(s.name);
+    }
+    for (const r of records) {
+      const lbl = extractSiteLabel(r);
+      if (lbl && lbl !== 'Nieprzypisana') names.add(lbl);
+    }
+    return Array.from(names).sort((a, b) => a.localeCompare(b, 'pl'));
+  }, [constructionSites, records]);
+  const [workspaceFullscreen, setWorkspaceFullscreen] = useState(false);
+  const [activeSubTab, setActiveSubTab] = useState<'RESULTS' | 'DESK' | 'SCHEMA_AI' | 'TRACE'>('RESULTS');
   const [pinnedLeftDocId, setPinnedLeftDocId] = useState<string | null>(null);
   const [pinnedRightDocId, setPinnedRightDocId] = useState<string | null>(null);
   const [highlightInvLp, setHighlightInvLp] = useState<number | null>(null);
@@ -797,6 +862,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
       setSuggestedAliases(json.suggestedAliases || []);
       if (json.result.invoiceIds[0]) setPinnedLeftDocId(json.result.invoiceIds[0]);
       if (json.result.wzIdsMatched[0]) setPinnedRightDocId(json.result.wzIdsMatched[0]);
+      setActiveSubTab('RESULTS');
       setBrainSessionStatus('done');
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Błąd uruchamiania rozliczenia.';
@@ -916,8 +982,9 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   const handleSaveDraftSchemaAndRun = async (schemaToSave: SettlementSchema) => {
     onSaveSchema(schemaToSave);
     setDraftSchema(null);
+    setActiveSubTab('RESULTS');
     setNoticeMsg(
-      `Zapisano schemat dla dostawcy ${schemaToSave.supplierName} (NIP ${schemaToSave.supplierNip}) — będzie działał na każdej kolejnej budowie! Uruchamiam Flash + JS...`
+      `Zapisano schemat dla dostawcy ${schemaToSave.supplierName} (NIP ${schemaToSave.supplierNip}) — uruchamiam rozliczenie Flash + JS...`
     );
     setTimeout(() => setNoticeMsg(null), 5000);
     await callExecuteWithFlash(schemaToSave);
@@ -973,26 +1040,86 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
           supplierName: activeSupplier.supplierName,
           preset: 'OGRODNIK_SITE_POOL',
         });
+      const nowIso = new Date().toISOString();
+      const routing: SettlementRoutingInfo | null = selectedRecipient
+        ? {
+            assignedToUid: selectedRecipient.uid,
+            assignedToName: selectedRecipient.displayName,
+            assignedToRole: selectedRecipient.roleName || selectedRecipient.operatorRole || 'DYREKTOR',
+            ...(selectedRecipient.email ? { assignedToEmail: selectedRecipient.email } : {}),
+            routedByUid: activeOperator.id || 'biuro',
+            routedByName: activeOperator.name,
+            routedAtIso: nowIso,
+            visibleToBoss: true,
+            visibleToUids: [selectedRecipient.uid, activeOperator.id].filter(Boolean),
+            ...(biuroNote.trim() ? { note: biuroNote.trim() } : {}),
+            emailSent: false,
+          }
+        : null;
+
       const reportWithStamp = buildSettlementReportRecord({
         run: runResult,
         schema: effectiveSchema,
         invoices: activeSupplier.openInvoices,
         allSupplierWzDocs: activeSupplier.allDocs.filter(isWzDoc),
+        monthKey: settlementMonthKey,
+        routing,
         biuroStamp: {
           rola: 'BIURO',
           osoba: activeOperator.name,
-          czasIso: new Date().toISOString(),
+          czasIso: nowIso,
           decyzja: 'ZAAKCEPTOWANO',
           ...(biuroNote.trim() ? { komentarz: biuroNote.trim() } : {}),
         },
       });
       const updated = applyApprovedSettlementToRecords(records, runResult, activeOperator.name);
       await onApproveSettlement(updated, runResult, reportWithStamp);
+
+      let emailNotice = '';
+      if (selectedRecipient && sendEmailToo && selectedRecipient.email) {
+        try {
+          const token = await getAuthToken();
+          const routeRes = await fetch('/api/fintable/os/settlement-reports', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify({
+              action: 'ROUTE_TO_RECIPIENT',
+              reportId: reportWithStamp.id,
+              assignedToUid: selectedRecipient.uid,
+              assignedToName: selectedRecipient.displayName,
+              assignedToRole: selectedRecipient.roleName || 'DYREKTOR',
+              assignedToEmail: selectedRecipient.email,
+              operatorName: activeOperator.name,
+              note: biuroNote.trim(),
+              sendEmail: true,
+            }),
+          });
+          const routeJson = (await routeRes.json()) as { emailSent?: boolean };
+          emailNotice = routeJson.emailSent
+            ? ' (wysłano również powiadomienie e-mail)'
+            : ' (powiadomienie e-mail pominięte — brak konfiguracji SMTP)';
+        } catch {
+          emailNotice = '';
+        }
+      }
+
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('pesam-acceptances-updated'));
+      }
+
       setLastSavedReport(reportWithStamp);
       setBiuroNote('');
+      setSendPickerOpen(false);
       setNoticeMsg(
-        `✅ Zaakceptowano rozliczenie (Pieczątka Biura: ${activeOperator.name}) i zapisano raport JSON (${reportWithStamp.id}) do akceptacji Dyrektora → Prezesa.`
+        selectedRecipient
+          ? `✅ Zaakceptowano rozliczenie (${activeOperator.name}) i wysłano do: ${selectedRecipient.displayName} (widoczne również dla Szefa/Prezesa w Messengerze i panelu akceptacji)${emailNotice}.`
+          : `✅ Zaakceptowano rozliczenie (Pieczątka Biura: ${activeOperator.name}) i zapisano raport JSON (${reportWithStamp.id}) do akceptacji Dyrektora → Prezesa.`
       );
+      setSelectedRecipient(null);
+      setSendEmailToo(false);
       setRunResult(null);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Nie udało się zatwierdzić rozliczenia.');
@@ -1143,97 +1270,108 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   };
 
   return (
-    <div className="space-y-4">
-      {/* Przełącznik widoków: Rozliczenia Biura vs Pulpit Akceptacji (Dyrektor → Prezes) */}
-      <div className="flex flex-wrap items-center gap-2">
-        <button
-          type="button"
-          onClick={() => setWorkspaceView('SETTLE')}
-          className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-black border cursor-pointer transition-colors ${
-            workspaceView === 'SETTLE'
-              ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
-              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-          }`}
-        >
-          <Scale className="h-3.5 w-3.5" />
-          <span>Rozliczenia budów (WZ ↔ FV) — Biuro</span>
-        </button>
-        <button
-          type="button"
-          onClick={() => setWorkspaceView('APPROVALS')}
-          className={`inline-flex items-center gap-1.5 px-4 py-2 rounded-xl text-xs font-black border cursor-pointer transition-colors ${
-            workspaceView === 'APPROVALS'
-              ? 'bg-emerald-700 text-white border-emerald-700 shadow-xs'
-              : 'bg-white text-emerald-900 border-emerald-300 hover:bg-emerald-50'
-          }`}
-        >
-          <CheckCircle2 className="h-3.5 w-3.5" />
-          <span>Akceptacja rozliczeń (Dyrektor → Prezes) &amp; AI Raport</span>
-        </button>
+    <div
+      className={
+        workspaceFullscreen
+          ? 'fixed inset-0 z-40 bg-slate-50 overflow-y-auto p-4 sm:p-5 space-y-3'
+          : 'space-y-3'
+      }
+    >
+      {/* Jeden kompaktowy górny pasek narzędziowy */}
+      <div className="rounded-2xl border border-slate-200 bg-white px-4 py-2.5 flex flex-wrap items-center justify-between gap-2.5 shadow-2xs">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => setWorkspaceView('SETTLE')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-black border cursor-pointer transition-colors ${
+              workspaceView === 'SETTLE'
+                ? 'bg-slate-900 text-white border-slate-900'
+                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+            }`}
+          >
+            <Scale className="h-3.5 w-3.5" />
+            <span>Rozliczenia (Biuro)</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setWorkspaceView('APPROVALS')}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-black border cursor-pointer transition-colors ${
+              workspaceView === 'APPROVALS'
+                ? 'bg-emerald-700 text-white border-emerald-700'
+                : 'bg-white text-emerald-900 border-emerald-300 hover:bg-emerald-50'
+            }`}
+          >
+            <CheckCircle2 className="h-3.5 w-3.5" />
+            <span>Akceptacja (Dyrektor → Prezes) &amp; AI Raport</span>
+          </button>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-1.5">
+          {workspaceView === 'SETTLE' && (
+            <>
+              <button
+                type="button"
+                disabled={isSyncingFirestore}
+                onClick={() => void onSyncFromFirestore()}
+                className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700 cursor-pointer disabled:opacity-50"
+              >
+                <RefreshCw className={`h-3.5 w-3.5 ${isSyncingFirestore ? 'animate-spin' : ''}`} />
+                <span>{isSyncingFirestore ? 'Synchronizuję...' : 'Synchronizuj WZ'}</span>
+              </button>
+              {brainSteps.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setBrainModalOpen(true)}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold cursor-pointer transition-colors ${
+                    brainSessionStatus === 'running'
+                      ? 'bg-purple-600 text-white border-purple-600 shadow-sm'
+                      : 'bg-purple-50 text-purple-900 border-purple-200 hover:bg-purple-100'
+                  }`}
+                >
+                  <Brain className={`h-3.5 w-3.5 ${brainSessionStatus === 'running' ? 'animate-pulse' : ''}`} />
+                  <span>
+                    {brainSessionStatus === 'running'
+                      ? `Mózg (${(brainElapsedMs / 1000).toFixed(1)}s)...`
+                      : `Mózg (${brainSteps.length})`}
+                  </span>
+                </button>
+              )}
+            </>
+          )}
+          <button
+            type="button"
+            onClick={() => setWorkspaceFullscreen((v) => !v)}
+            title={workspaceFullscreen ? 'Wyjdź z pełnego ekranu' : 'Powiększ cały moduł na pełny ekran'}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold cursor-pointer ${
+              workspaceFullscreen
+                ? 'bg-slate-900 text-white border-slate-900'
+                : 'bg-slate-100 text-slate-800 border-slate-300 hover:bg-slate-200'
+            }`}
+          >
+            {workspaceFullscreen ? (
+              <>
+                <Minimize2 className="h-3.5 w-3.5" />
+                <span>Zwiń ekran</span>
+              </>
+            ) : (
+              <>
+                <Maximize2 className="h-3.5 w-3.5" />
+                <span>Pełny ekran</span>
+              </>
+            )}
+          </button>
+        </div>
       </div>
 
       {workspaceView === 'APPROVALS' ? (
         <SettlementApprovalsWorkspace
           activeOperator={activeOperator}
           getAuthToken={getAuthToken}
+          knownSites={knownSiteNames}
+          initialFocusReportId={initialFocusReportId}
         />
       ) : (
       <>
-      {/* Górny pasek modułu rozliczeń */}
-      <div className="rounded-2xl border border-slate-200 bg-white p-4 flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-base font-black text-slate-900 flex items-center gap-2">
-            <Scale className="h-5 w-5 text-blue-700" />
-            <span>Moduł Rozliczeń Budów (WZ ↔ Faktura) — QDŁATY OS</span>
-          </h2>
-          <p className="text-xs text-slate-600 mt-0.5">
-            <strong>Gemini 4 (Architekt)</strong> tworzy schemat dla dostawcy po NIP i odpowiada na Twoje pytania ·{' '}
-            <strong>Flash-Lite + JS</strong> automatycznie rozlicza kolejne budowy wg zapisanego schematu.
-          </p>
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <button
-            type="button"
-            disabled={isSyncingFirestore}
-            onClick={() => void onSyncFromFirestore()}
-            className="inline-flex items-center gap-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 cursor-pointer disabled:opacity-50"
-          >
-            <RefreshCw className={`h-3.5 w-3.5 ${isSyncingFirestore ? 'animate-spin' : ''}`} />
-            <span>{isSyncingFirestore ? 'Synchronizuję WZ z terenu...' : 'Pobierz WZ z Firestore / Placu'}</span>
-          </button>
-          <button
-            type="button"
-            onClick={() => setShowSplitViewer((v) => !v)}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold cursor-pointer ${
-              showSplitViewer
-                ? 'bg-slate-900 text-white border-slate-900'
-                : 'bg-white text-slate-700 border-slate-300'
-            }`}
-          >
-            <Columns2 className="h-3.5 w-3.5" />
-            <span>Biurko 2 dokumentów</span>
-          </button>
-          {brainSteps.length > 0 && (
-            <button
-              type="button"
-              onClick={() => setBrainModalOpen(true)}
-              className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-2 text-xs font-bold cursor-pointer transition-colors ${
-                brainSessionStatus === 'running'
-                  ? 'bg-purple-600 text-white border-purple-600 shadow-sm'
-                  : 'bg-purple-50 text-purple-900 border-purple-200 hover:bg-purple-100'
-              }`}
-            >
-              <Brain className={`h-3.5 w-3.5 ${brainSessionStatus === 'running' ? 'animate-pulse' : ''}`} />
-              <span>
-                {brainSessionStatus === 'running'
-                  ? `Mózg pracuje (${(brainElapsedMs / 1000).toFixed(1)}s)...`
-                  : `Podgląd Mózgu (${brainSteps.length})`}
-              </span>
-            </button>
-          )}
-        </div>
-      </div>
 
       {noticeMsg && (
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-900 flex items-center justify-between gap-2">
@@ -1348,16 +1486,64 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                 </div>
               </div>
             )}
+
+            {/* 3. Zapisane schematy rozliczeń (zawsze widoczne w lewym panelu!) */}
+            <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
+              <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 px-1 flex items-center justify-between">
+                <span>3. Zapisane schematy ({settlementSchemas.length})</span>
+              </div>
+              {settlementSchemas.length === 0 ? (
+                <div className="text-[11px] text-slate-400 px-1 py-1">
+                  Brak zapisanych schematów dostawców.
+                </div>
+              ) : (
+                <div className="space-y-1 max-h-48 overflow-y-auto">
+                  {settlementSchemas.map((sc) => {
+                    const isCurrent = activeSchema?.id === sc.id;
+                    return (
+                      <button
+                        key={sc.id}
+                        type="button"
+                        onClick={() => {
+                          const matchGroup = supplierGroups.find(
+                            (g) =>
+                              normalizeNip(g.supplierNip) === normalizeNip(sc.supplierNip) ||
+                              g.supplierName.trim().toLowerCase() === sc.supplierName.trim().toLowerCase()
+                          );
+                          if (matchGroup) setSelectedSupplierKey(matchGroup.supplierKey);
+                          setActiveSubTab('SCHEMA_AI');
+                        }}
+                        className={`w-full text-left px-2.5 py-2 rounded-xl border text-[11px] cursor-pointer transition ${
+                          isCurrent
+                            ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
+                            : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:border-emerald-300'
+                        }`}
+                      >
+                        <div className="font-bold truncate flex items-center justify-between gap-1">
+                          <span className="truncate">🟢 {sc.supplierName}</span>
+                          <span className="font-mono text-[9px] px-1.5 py-0.5 rounded bg-white border border-slate-200 shrink-0">
+                            v{sc.version}
+                          </span>
+                        </div>
+                        <div className="text-[10px] text-slate-500 font-mono mt-0.5 truncate">
+                          NIP {sc.supplierNip || '—'} · Aliasy: {sc.learnedItemAliases.length}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
 
-          {/* GŁÓWNY PANEL ROBOCZY */}
-          <div className="lg:col-span-9 space-y-4">
+          {/* GŁÓWNY PANEL ROBOCZY (Zakładki zamiast ściany tekstu!) */}
+          <div className="lg:col-span-9 space-y-3">
             {activeSiteBucket && activeSupplier && (
               <>
-                {/* Karta wybranego dostawcy + akcje Rozlicz / Architekt Gemini 4 */}
-                <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
-                  <div className="flex flex-wrap items-start justify-between gap-3">
-                    <div>
+                {/* Kompaktowy nagłówek dostawcy + 1 główna akcja + zakładki */}
+                <div className="rounded-2xl border border-slate-200 bg-white p-3.5 space-y-3 shadow-2xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2.5">
+                    <div className="min-w-0">
                       <div className="flex flex-wrap items-center gap-2">
                         <span className="text-sm font-black text-slate-900">
                           {activeSupplier.supplierName}
@@ -1368,129 +1554,169 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                         <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-800 text-[11px] font-bold">
                           📍 {activeSiteBucket.siteName}
                         </span>
-                      </div>
-                      <div className="text-xs text-slate-600 mt-1">
-                        Otwarte faktury: <strong>{activeSupplier.openInvoices.length}</strong> · Otwarte WZ:{' '}
-                        <strong>{activeSupplier.openWzDocs.length}</strong>
+                        <span className="text-xs text-slate-500">
+                          FV: <strong>{activeSupplier.openInvoices.length}</strong> · WZ:{' '}
+                          <strong>{activeSupplier.openWzDocs.length}</strong>
+                        </span>
+                        {activeSchema && (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
+                            🟢 Schemat v{activeSchema.version}
+                          </span>
+                        )}
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
                       {activeSchema ? (
-                        <>
-                          <button
-                            type="button"
-                            disabled={isExecutingFlash || activeSupplier.openInvoices.length === 0}
-                            onClick={() => void callExecuteWithFlash(activeSchema)}
-                            className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-extrabold text-white shadow-xs cursor-pointer disabled:opacity-40"
-                          >
-                            {isExecutingFlash ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Sparkles className="h-3.5 w-3.5" />
-                            )}
-                            <span>⚡ Rozlicz ze schematu (Flash + JS)</span>
-                          </button>
-                          <button
-                            type="button"
-                            disabled={isConsultingGemini4}
-                            onClick={() =>
-                              void callGemini4Architect(
-                                'DESIGN_SCHEMA',
-                                'Przejrzyj aktualny schemat tego dostawcy i zasugeruj ewentualne usprawnienia.'
-                              )
-                            }
-                            className="inline-flex items-center gap-1.5 rounded-xl border border-purple-300 bg-purple-50 hover:bg-purple-100 px-3 py-2 text-xs font-bold text-purple-900 cursor-pointer disabled:opacity-40"
-                          >
-                            <Bot className="h-3.5 w-3.5" />
-                            <span>🧠 Edytuj schemat (Gemini 4)</span>
-                          </button>
-                        </>
+                        <button
+                          type="button"
+                          disabled={isExecutingFlash || activeSupplier.openInvoices.length === 0}
+                          onClick={() => void callExecuteWithFlash(activeSchema)}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-extrabold text-white shadow-xs cursor-pointer disabled:opacity-40"
+                        >
+                          {isExecutingFlash ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Sparkles className="h-3.5 w-3.5" />
+                          )}
+                          <span>⚡ Rozlicz teraz (Flash + JS)</span>
+                        </button>
                       ) : (
-                        <>
-                          <button
-                            type="button"
-                            disabled={isConsultingGemini4}
-                            onClick={() => void callGemini4Architect('DESIGN_SCHEMA', '')}
-                            className="inline-flex items-center gap-1.5 rounded-xl bg-purple-700 hover:bg-purple-800 px-4 py-2 text-xs font-extrabold text-white shadow-xs cursor-pointer disabled:opacity-40"
-                          >
-                            {isConsultingGemini4 ? (
-                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                            ) : (
-                              <Bot className="h-3.5 w-3.5" />
-                            )}
-                            <span>🧠 Ustal schemat rozliczenia z Gemini 4</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleSaveDraftSchemaAndRun(
-                                buildDefaultPresetSchema({
-                                  supplierNip: activeSupplier.supplierNip,
-                                  supplierName: activeSupplier.supplierName,
-                                  preset: 'OGRODNIK_SITE_POOL',
-                                })
-                              )
-                            }
-                            className="px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
-                          >
-                            Szybki preset: Typ Ogrodnik (po budowie, WZ ≥ FV)
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() =>
-                              void handleSaveDraftSchemaAndRun(
-                                buildDefaultPresetSchema({
-                                  supplierNip: activeSupplier.supplierNip,
-                                  supplierName: activeSupplier.supplierName,
-                                  preset: 'CMB_EXPLICIT_WZ',
-                                })
-                              )
-                            }
-                            className="px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
-                          >
-                            Szybki preset: Typ CMB (po nr WZ)
-                          </button>
-                        </>
+                        <button
+                          type="button"
+                          disabled={isConsultingGemini4}
+                          onClick={() => {
+                            setActiveSubTab('SCHEMA_AI');
+                            void callGemini4Architect('DESIGN_SCHEMA', '');
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-purple-700 hover:bg-purple-800 px-4 py-2 text-xs font-extrabold text-white shadow-xs cursor-pointer disabled:opacity-40"
+                        >
+                          {isConsultingGemini4 ? (
+                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                          ) : (
+                            <Bot className="h-3.5 w-3.5" />
+                          )}
+                          <span>🧠 Ustal schemat z Gemini 4</span>
+                        </button>
                       )}
                     </div>
                   </div>
 
-                  {activeSchema && (
-                    <div className="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-xs space-y-2.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="font-extrabold text-slate-900">
-                          🟢 Aktywny schemat dostawcy v{activeSchema.version}: {activeSchema.schemaName}
-                        </span>
-                        <span className="px-2 py-0.5 rounded bg-white border border-slate-200 font-mono text-[10px] text-slate-600">
-                          Aliasy nazw: {activeSchema.learnedItemAliases.length}
-                        </span>
-                      </div>
-                      <p className="text-slate-600">{activeSchema.verbalGuidelines}</p>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
-                        {describeSchemaMathFunctions(activeSchema).map((fn) => (
-                          <div
-                            key={fn.code}
-                            className="rounded-lg bg-white border border-slate-200 px-2.5 py-2 space-y-0.5"
-                          >
-                            <div className="flex items-center gap-1.5 text-[10px] font-bold text-indigo-800">
-                              <Calculator className="h-3 w-3 shrink-0" />
-                              <span className="font-mono">{fn.code}</span>
-                              <span className="text-slate-400">·</span>
-                              <span className="text-slate-600 font-semibold truncate">{fn.label}</span>
-                            </div>
-                            <div className="font-mono text-[11px] font-bold text-slate-900">
-                              {fn.formula}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
+                  {/* 4 czyste zakładki robocze */}
+                  <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
+                    {(
+                      [
+                        {
+                          id: 'RESULTS',
+                          label: runResult
+                            ? `📊 Wynik i Akceptacja (${runResult.lineMatches.length} poz.)`
+                            : '📊 Wynik i Akceptacja',
+                        },
+                        {
+                          id: 'DESK',
+                          label: `🗂️ Biurko 2 dokumentów (${activeSupplier.openInvoices.length} FV / ${activeSupplier.allDocs.filter(isWzDoc).length} WZ)`,
+                        },
+                        {
+                          id: 'SCHEMA_AI',
+                          label: activeSchema
+                            ? `⚙️ Schemat v${activeSchema.version} i Asystent AI`
+                            : '⚙️ Schemat i Asystent AI (Nowy)',
+                        },
+                        {
+                          id: 'TRACE',
+                          label: `🔍 Ślad techniczny${runResult ? ` (${runResult.trace.length})` : ''}`,
+                        },
+                      ] as const
+                    ).map((t) => (
+                      <button
+                        key={t.id}
+                        type="button"
+                        onClick={() => setActiveSubTab(t.id)}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer transition-colors ${
+                          activeSubTab === t.id
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {t.label}
+                      </button>
+                    ))}
+                  </div>
                 </div>
 
-                {/* Czat z Gemini 4 (Architekt Schematu + Powrót Eksperta na każde pytanie) */}
-                <div className="rounded-2xl border border-purple-200 bg-purple-50/40 p-4 space-y-3">
+                {/* ZAKŁADKA 3: SCHEMAT I ASYSTENT AI (schowana przed oczami podczas sprawdzania wyników!) */}
+                {activeSubTab === 'SCHEMA_AI' && (
+                  <div className="space-y-3">
+                    {!activeSchema && (
+                      <div className="rounded-2xl border border-slate-200 bg-white p-3.5 flex flex-wrap items-center gap-2">
+                        <span className="text-xs font-bold text-slate-700 mr-1">Szybkie presety:</span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleSaveDraftSchemaAndRun(
+                              buildDefaultPresetSchema({
+                                supplierNip: activeSupplier.supplierNip,
+                                supplierName: activeSupplier.supplierName,
+                                preset: 'OGRODNIK_SITE_POOL',
+                              })
+                            )
+                          }
+                          className="px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
+                        >
+                          Typ Ogrodnik (po budowie, WZ ≥ FV)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleSaveDraftSchemaAndRun(
+                              buildDefaultPresetSchema({
+                                supplierNip: activeSupplier.supplierNip,
+                                supplierName: activeSupplier.supplierName,
+                                preset: 'CMB_EXPLICIT_WZ',
+                              })
+                            )
+                          }
+                          className="px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
+                        >
+                          Typ CMB (po nr WZ)
+                        </button>
+                      </div>
+                    )}
+
+                    {activeSchema && (
+                      <div className="rounded-2xl bg-white border border-slate-200 p-4 text-xs space-y-2.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="font-extrabold text-slate-900">
+                            🟢 Aktywny schemat dostawcy v{activeSchema.version}: {activeSchema.schemaName}
+                          </span>
+                          <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[10px] text-slate-700">
+                            Aliasy nazw: {activeSchema.learnedItemAliases.length}
+                          </span>
+                        </div>
+                        <p className="text-slate-600">{activeSchema.verbalGuidelines}</p>
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
+                          {describeSchemaMathFunctions(activeSchema).map((fn) => (
+                            <div
+                              key={fn.code}
+                              className="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-2 space-y-0.5"
+                            >
+                              <div className="flex items-center gap-1.5 text-[10px] font-bold text-indigo-800">
+                                <Calculator className="h-3 w-3 shrink-0" />
+                                <span className="font-mono">{fn.code}</span>
+                                <span className="text-slate-400">·</span>
+                                <span className="text-slate-600 font-semibold truncate">{fn.label}</span>
+                              </div>
+                              <div className="font-mono text-[11px] font-bold text-slate-900">
+                                {fn.formula}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Czat z Gemini 4 (Architekt Schematu + Powrót Eksperta na każde pytanie) */}
+                    <div className="rounded-2xl border border-purple-200 bg-purple-50/40 p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <div className="text-xs font-extrabold text-purple-950 flex items-center gap-1.5">
                       <Bot className="h-4 w-4 text-purple-700" />
@@ -1621,11 +1847,51 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                       <Send className="h-3.5 w-3.5" />
                       <span>Wyślij do Gemini 4</span>
                     </button>
-                  </form>
+                    </form>
+                  </div>
                 </div>
+                )}
 
-                {/* WYNIK ROZLICZENIA (Karta Decyzyjna dla Biura + Matematyka Spięcia + Matryca WZ ↔ FV) */}
-                {runResult && (() => {
+                {/* ZAKŁADKA 1: WYNIK ROZLICZENIA I AKCEPTACJA BIURA */}
+                {activeSubTab === 'RESULTS' && !runResult && (
+                  <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center space-y-3">
+                    <Scale className="h-9 w-9 text-slate-300 mx-auto" />
+                    <div className="text-sm font-black text-slate-800">
+                      {activeSchema
+                        ? `Gotowy do rozliczenia wg schematu „${activeSchema.schemaName}”`
+                        : 'Ten dostawca nie ma jeszcze zapisanego schematu rozliczenia'}
+                    </div>
+                    <p className="text-xs text-slate-500 max-w-md mx-auto">
+                      {activeSchema
+                        ? 'Kliknij zielony przycisk „⚡ Rozlicz teraz (Flash + JS)”, aby w kilka sekund sparować faktury z WZ i zobaczyć gotową kartę do akceptacji.'
+                        : 'Przejdź do zakładki „⚙️ Schemat i Asystent AI” lub kliknij „🧠 Ustal schemat z Gemini 4”, aby jednorazowo ustalić zasady dla tego dostawcy.'}
+                    </p>
+                    <div className="flex flex-wrap justify-center gap-2 pt-1">
+                      {activeSchema ? (
+                        <button
+                          type="button"
+                          disabled={isExecutingFlash || activeSupplier.openInvoices.length === 0}
+                          onClick={() => void callExecuteWithFlash(activeSchema)}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-5 py-2.5 text-xs font-extrabold text-white cursor-pointer disabled:opacity-40"
+                        >
+                          <Sparkles className="h-4 w-4" />
+                          <span>⚡ Rozlicz teraz (Flash + JS)</span>
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => setActiveSubTab('SCHEMA_AI')}
+                          className="inline-flex items-center gap-1.5 rounded-xl bg-purple-700 hover:bg-purple-800 px-5 py-2.5 text-xs font-extrabold text-white cursor-pointer"
+                        >
+                          <Bot className="h-4 w-4" />
+                          <span>Przejdź do ustalania schematu</span>
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {activeSubTab === 'RESULTS' && runResult && (() => {
                   const totalIssues =
                     runResult.summary.priceAlertCount +
                     runResult.summary.extraInvoiceLinesCount +
@@ -1845,7 +2111,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                                 type="button"
                                 onClick={() => {
                                   setPinnedLeftDocId(inv.meta.documentId);
-                                  setShowSplitViewer(true);
+                                  setActiveSubTab('DESK');
                                 }}
                                 className="w-full text-left rounded-lg bg-white border border-indigo-200 hover:border-indigo-400 p-2.5 shadow-2xs cursor-pointer"
                               >
@@ -1886,7 +2152,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                                     type="button"
                                     onClick={() => {
                                       setPinnedRightDocId(wzId);
-                                      setShowSplitViewer(true);
+                                      setActiveSubTab('DESK');
                                     }}
                                     className="w-full text-left rounded-lg bg-white border border-emerald-200 hover:border-emerald-400 p-2.5 shadow-2xs cursor-pointer"
                                   >
@@ -1931,7 +2197,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                                   key={uw.wzDocumentId}
                                   onClick={() => {
                                     setPinnedRightDocId(uw.wzDocumentId);
-                                    setShowSplitViewer(true);
+                                    setActiveSubTab('DESK');
                                   }}
                                   className="rounded-lg bg-white border border-amber-300 hover:border-amber-500 p-2.5 space-y-1 cursor-pointer"
                                 >
@@ -2179,7 +2445,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                                                 onClick={() => {
                                                   setPinnedRightDocId(s.wzDocumentId);
                                                   setHighlightWzLp(s.wzLineLp);
-                                                  setShowSplitViewer(true);
+                                                  setActiveSubTab('DESK');
                                                 }}
                                                 className="px-2 py-1 rounded bg-white border border-slate-300 hover:border-blue-500 text-[10px] font-bold text-slate-800 cursor-pointer"
                                               >
@@ -2215,7 +2481,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                               onClick={() => {
                                 setPinnedRightDocId(r.wzDocumentId);
                                 setHighlightWzLp(r.wzLineLp);
-                                setShowSplitViewer(true);
+                                setActiveSubTab('DESK');
                               }}
                               className="px-3 py-2 text-xs flex items-center justify-between gap-3 hover:bg-amber-50 cursor-pointer"
                             >
@@ -2256,6 +2522,28 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                           </div>
                         </div>
 
+                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                          <label className="font-bold text-emerald-900">Miesiąc rozliczenia:</label>
+                          <input
+                            type="month"
+                            value={settlementMonthKey}
+                            onChange={(e) => setSettlementMonthKey(e.target.value)}
+                            className="rounded-lg border border-emerald-300 bg-white px-2 py-1 text-xs font-mono font-bold text-slate-800"
+                          />
+                          {selectedRecipient && (
+                            <span className="inline-flex items-center gap-1 rounded-full bg-indigo-100 border border-indigo-300 px-2.5 py-0.5 font-bold text-indigo-900">
+                              Odbiorca: {selectedRecipient.displayName} ({selectedRecipient.roleName})
+                              <button
+                                type="button"
+                                onClick={() => setSelectedRecipient(null)}
+                                className="ml-1 cursor-pointer hover:text-rose-700"
+                              >
+                                ×
+                              </button>
+                            </span>
+                          )}
+                        </div>
+
                         <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
                           <input
                             type="text"
@@ -2266,6 +2554,21 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                           />
                           <button
                             type="button"
+                            onClick={() => {
+                              setSendPickerOpen((v) => !v);
+                              void loadRecipients();
+                            }}
+                            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 px-4 py-2.5 text-xs font-bold text-indigo-900 cursor-pointer shrink-0"
+                          >
+                            <Send className="h-3.5 w-3.5" />
+                            <span>
+                              {selectedRecipient
+                                ? 'Zmień odbiorcę'
+                                : 'Wybierz odbiorcę (Wyślij do...)'}
+                            </span>
+                          </button>
+                          <button
+                            type="button"
                             disabled={isApproving}
                             onClick={() => void handleApproveCurrentRun()}
                             className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-5 py-2.5 text-xs font-black text-white shadow-sm cursor-pointer disabled:opacity-40 shrink-0"
@@ -2274,51 +2577,93 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                             <span>
                               {isApproving
                                 ? 'Zapisywanie raportu i pieczątki...'
-                                : '✅ Akceptuj rozliczenie (Pieczątka Biura) i wyślij do Dyrektora'}
+                                : selectedRecipient
+                                  ? `✅ Akceptuj i wyślij do: ${selectedRecipient.displayName}`
+                                  : '✅ Akceptuj rozliczenie (Pieczątka Biura) i wyślij do Dyrektora'}
                             </span>
                           </button>
                         </div>
+
+                        {sendPickerOpen && (
+                          <div className="rounded-xl border border-indigo-200 bg-white p-3 space-y-2.5">
+                            <div className="text-[11px] font-semibold text-indigo-900 bg-indigo-50 border border-indigo-100 rounded-lg px-3 py-1.5">
+                              ℹ️ Po wysłaniu rozliczenie zobaczy <b>wybrana osoba</b> w swoim Messengerze i panelu akceptacji oraz <b>Szef / Prezes</b> w swoim podglądzie zarządczym.
+                            </div>
+                            {loadingRecipients ? (
+                              <div className="text-xs text-slate-500 py-3 text-center">
+                                Ładowanie listy użytkowników PESAM...
+                              </div>
+                            ) : (
+                              <PesamUserPicker
+                                users={recipientUsers}
+                                selectedUid={selectedRecipient?.uid ?? null}
+                                onSelectUser={(u) => setSelectedRecipient(u)}
+                                title="Wybierz osobę, do której chcesz wysłać rozliczenie"
+                                actionLabel="Wybierz"
+                              />
+                            )}
+                            <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={sendEmailToo}
+                                onChange={(e) => setSendEmailToo(e.target.checked)}
+                              />
+                              <span>Wyślij też powiadomienie e-mail do wybranego odbiorcy (opcjonalnie)</span>
+                            </label>
+                          </div>
+                        )}
                       </div>
                     )}
 
-                    {/* Ślad wykonania schematu (zwijany / na dole) */}
-                    <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-2">
-                      <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
-                        <Layers className="h-4 w-4 text-blue-600" />
-                        <span>Ślad techniczny wykonania ({runResult.executorModel})</span>
-                      </div>
-                      <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-                        {runResult.trace.map((step) => (
-                          <div
-                            key={step.stepNo}
-                            className={`rounded-xl border p-2.5 text-[11px] ${
-                              step.status === 'warning'
-                                ? 'bg-amber-50/70 border-amber-200'
-                                : 'bg-slate-50 border-slate-200'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between font-bold text-slate-800">
-                              <span>
-                                {step.stepNo}. {step.title}
-                              </span>
-                              <span className="font-mono text-[10px] text-slate-500">
-                                {step.durationMs}ms
-                              </span>
-                            </div>
-                            <div className="text-[10px] font-mono text-blue-700 mt-0.5">
-                              {step.engine} · {step.functionName}
-                            </div>
-                            <div className="text-slate-600 mt-1">{step.detail}</div>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
                   </div>
                   );
                 })()}
 
-                {/* WIELODOKUMENTOWE BIURKO PORÓWNAWCZE (Powiększalne + scroll zoom + pełny ekran) */}
-                {showSplitViewer && (
+                {/* ZAKŁADKA 4: ŚLAD TECHNICZNY WYKONANIA */}
+                {activeSubTab === 'TRACE' && (
+                  <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
+                    {!runResult ? (
+                      <div className="text-xs text-slate-500 text-center py-6">
+                        Uruchom rozliczenie, aby zobaczyć krok po kroku ślad silnika JS i Flash-Lite.
+                      </div>
+                    ) : (
+                      <>
+                        <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                          <Layers className="h-4 w-4 text-blue-600" />
+                          <span>Ślad techniczny wykonania ({runResult.executorModel})</span>
+                        </div>
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                          {runResult.trace.map((step) => (
+                            <div
+                              key={step.stepNo}
+                              className={`rounded-xl border p-2.5 text-[11px] ${
+                                step.status === 'warning'
+                                  ? 'bg-amber-50/70 border-amber-200'
+                                  : 'bg-slate-50 border-slate-200'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between font-bold text-slate-800">
+                                <span>
+                                  {step.stepNo}. {step.title}
+                                </span>
+                                <span className="font-mono text-[10px] text-slate-500">
+                                  {step.durationMs}ms
+                                </span>
+                              </div>
+                              <div className="text-[10px] font-mono text-blue-700 mt-0.5">
+                                {step.engine} · {step.functionName}
+                              </div>
+                              <div className="text-slate-600 mt-1">{step.detail}</div>
+                            </div>
+                          ))}
+                        </div>
+                      </>
+                    )}
+                  </div>
+                )}
+
+                {/* ZAKŁADKA 2: WIELODOKUMENTOWE BIURKO PORÓWNAWCZE (Powiększalne + scroll zoom + pełny ekran) */}
+                {activeSubTab === 'DESK' && (
                   <div
                     className={
                       splitDeskExpanded

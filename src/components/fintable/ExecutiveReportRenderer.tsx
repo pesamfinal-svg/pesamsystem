@@ -1,0 +1,471 @@
+'use client';
+
+import React, { useState } from 'react';
+import {
+  Bar,
+  BarChart,
+  CartesianGrid,
+  Cell,
+  Legend,
+  Pie,
+  PieChart,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {
+  AlertTriangle,
+  Bot,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Info,
+  Printer,
+  SearchCheck,
+  X,
+  XCircle,
+} from 'lucide-react';
+import type {
+  ExecutiveReportBlock,
+  GeneratedExecutiveReport,
+} from '@/lib/fintable/types';
+
+interface ExecutiveReportRendererProps {
+  report: GeneratedExecutiveReport;
+  onClose?: () => void;
+}
+
+const CHART_PALETTE = [
+  '#4f46e5',
+  '#0d9488',
+  '#7c3aed',
+  '#d97706',
+  '#2563eb',
+  '#059669',
+  '#dc2626',
+  '#475569',
+];
+
+function fmtDateTime(iso?: string): string {
+  if (!iso) return '—';
+  try {
+    return new Date(iso).toLocaleString('pl-PL', {
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function fmtCell(val: string | number | null | undefined): string {
+  if (val === null || val === undefined) return '—';
+  if (typeof val === 'number') {
+    return val.toLocaleString('pl-PL', {
+      minimumFractionDigits: Number.isInteger(val) ? 0 : 2,
+      maximumFractionDigits: 2,
+    });
+  }
+  return String(val);
+}
+
+function renderBlock(block: ExecutiveReportBlock) {
+  if (block.type === 'KPI_GRID') {
+    return (
+      <div key={block.id} className="space-y-2">
+        {block.title && (
+          <h4 className="text-xs font-black uppercase tracking-wider text-slate-500">
+            {block.title}
+          </h4>
+        )}
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-2.5">
+          {block.items.map((item, idx) => {
+            const toneCls =
+              item.tone === 'emerald'
+                ? 'border-emerald-200 bg-emerald-50 text-emerald-950'
+                : item.tone === 'rose'
+                  ? 'border-rose-200 bg-rose-50 text-rose-950'
+                  : item.tone === 'amber'
+                    ? 'border-amber-200 bg-amber-50 text-amber-950'
+                    : item.tone === 'indigo'
+                      ? 'border-indigo-200 bg-indigo-50 text-indigo-950'
+                      : 'border-slate-200 bg-slate-50 text-slate-900';
+            return (
+              <div key={idx} className={`rounded-xl border p-3 ${toneCls}`}>
+                <div className="text-[10px] font-bold uppercase opacity-75">
+                  {item.label}
+                </div>
+                <div className="text-sm font-black font-mono mt-0.5">{item.value}</div>
+                {item.sublabel && (
+                  <div className="text-[10px] opacity-75 mt-0.5">{item.sublabel}</div>
+                )}
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  if (block.type === 'NARRATIVE') {
+    return (
+      <div
+        key={block.id}
+        className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5"
+      >
+        <h4 className="text-sm font-black text-slate-900">{block.title}</h4>
+        <p className="text-xs text-slate-700 leading-relaxed">{block.summary}</p>
+        {block.bullets && block.bullets.length > 0 && (
+          <ul className="list-disc pl-5 space-y-1 text-xs text-slate-700">
+            {block.bullets.map((b, i) => (
+              <li key={i}>{b}</li>
+            ))}
+          </ul>
+        )}
+        {block.recommendation && (
+          <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-xs font-bold text-indigo-900">
+            → Rekomendacja: {block.recommendation}
+          </div>
+        )}
+      </div>
+    );
+  }
+
+  if (block.type === 'CALLOUT_ALERT') {
+    const cls =
+      block.severity === 'CRITICAL'
+        ? 'border-rose-300 bg-rose-50 text-rose-950'
+        : block.severity === 'WARNING'
+          ? 'border-amber-300 bg-amber-50 text-amber-950'
+          : block.severity === 'SUCCESS'
+            ? 'border-emerald-300 bg-emerald-50 text-emerald-950'
+            : 'border-sky-200 bg-sky-50 text-sky-950';
+    const Icon =
+      block.severity === 'CRITICAL'
+        ? XCircle
+        : block.severity === 'WARNING'
+          ? AlertTriangle
+          : block.severity === 'SUCCESS'
+            ? CheckCircle2
+            : Info;
+    return (
+      <div key={block.id} className={`rounded-xl border p-3.5 flex gap-2.5 ${cls}`}>
+        <Icon className="h-4 w-4 shrink-0 mt-0.5" />
+        <div className="space-y-1 text-xs">
+          <div className="font-black">{block.title}</div>
+          <div className="leading-relaxed">{block.message}</div>
+          {block.evidenceDocs && block.evidenceDocs.length > 0 && (
+            <div className="flex flex-wrap gap-1 pt-1">
+              {block.evidenceDocs.map((docNo) => (
+                <span
+                  key={docNo}
+                  className="rounded bg-white/80 border border-current/20 px-1.5 py-0.5 font-mono text-[10px] font-bold"
+                >
+                  {docNo}
+                </span>
+              ))}
+            </div>
+          )}
+        </div>
+      </div>
+    );
+  }
+
+  if (block.type === 'CHECKLIST_AUDIT') {
+    return (
+      <div
+        key={block.id}
+        className="rounded-xl border border-slate-200 bg-white p-4 space-y-2.5"
+      >
+        <h4 className="text-sm font-black text-slate-900">{block.title}</h4>
+        <div className="divide-y divide-slate-100">
+          {block.items.map((item, idx) => {
+            const badgeCls =
+              item.status === 'PASS'
+                ? 'bg-emerald-100 text-emerald-800 border-emerald-200'
+                : item.status === 'FAIL'
+                  ? 'bg-rose-100 text-rose-800 border-rose-200'
+                  : item.status === 'WARN'
+                    ? 'bg-amber-100 text-amber-800 border-amber-200'
+                    : 'bg-slate-100 text-slate-700 border-slate-200';
+            const badgeTxt =
+              item.status === 'PASS'
+                ? '✓ OK'
+                : item.status === 'FAIL'
+                  ? '✗ BRAK / BŁĄD'
+                  : item.status === 'WARN'
+                    ? '⚠ UWAGA'
+                    : 'ℹ INFO';
+            return (
+              <div key={idx} className="py-2 flex flex-wrap items-start justify-between gap-2 text-xs">
+                <div className="space-y-0.5 min-w-0 flex-1">
+                  <div className="font-bold text-slate-900">{item.label}</div>
+                  <div className="text-slate-600">{item.detail}</div>
+                  {item.evidenceDocs && item.evidenceDocs.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-1">
+                      {item.evidenceDocs.map((d) => (
+                        <span
+                          key={d}
+                          className="rounded bg-slate-100 px-1.5 py-0.5 font-mono text-[10px] font-bold text-slate-700"
+                        >
+                          {d}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <span className={`rounded-full border px-2.5 py-0.5 text-[10px] font-black shrink-0 ${badgeCls}`}>
+                  {badgeTxt}
+                </span>
+              </div>
+            );
+          })}
+        </div>
+      </div>
+    );
+  }
+
+  if (block.type === 'BAR_CHART') {
+    const hasSecondary = block.data.some((d) => typeof d.secondaryValue === 'number');
+    return (
+      <div
+        key={block.id}
+        className="rounded-xl border border-slate-200 bg-white p-4 space-y-2 min-w-0"
+      >
+        <div>
+          <h4 className="text-sm font-black text-slate-900">{block.title}</h4>
+          {block.subtitle && <p className="text-[11px] text-slate-500">{block.subtitle}</p>}
+        </div>
+        <div className="w-full min-w-0" style={{ height: 260 }}>
+          <ResponsiveContainer width="100%" height={260}>
+            <BarChart data={block.data} margin={{ top: 10, right: 16, left: 4, bottom: 20 }}>
+              <CartesianGrid strokeDasharray="3 3" stroke="#e2e8f0" />
+              <XAxis
+                dataKey="label"
+                tick={{ fontSize: 10, fill: '#475569' }}
+                interval={0}
+                tickFormatter={(v: string) => (v.length > 18 ? `${v.slice(0, 17)}…` : v)}
+              />
+              <YAxis tick={{ fontSize: 10, fill: '#475569' }} />
+              <Tooltip
+                formatter={(val: unknown) =>
+                  `${Number(val ?? 0).toLocaleString('pl-PL', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })} ${block.valueUnit || 'zł'}`
+                }
+              />
+              <Legend wrapperStyle={{ fontSize: 11 }} />
+              <Bar dataKey="value" name="Wartość netto" fill="#4f46e5" radius={[6, 6, 0, 0]} />
+              {hasSecondary && (
+                <Bar
+                  dataKey="secondaryValue"
+                  name={block.data.find((d) => d.secondaryLabel)?.secondaryLabel || 'WZ netto'}
+                  fill="#0d9488"
+                  radius={[6, 6, 0, 0]}
+                />
+              )}
+            </BarChart>
+          </ResponsiveContainer>
+        </div>
+      </div>
+    );
+  }
+
+  if (block.type === 'PIE_CHART') {
+    return (
+      <div
+        key={block.id}
+        className="rounded-xl border border-slate-200 bg-white p-4 space-y-2 min-w-0"
+      >
+        <div>
+          <h4 className="text-sm font-black text-slate-900">{block.title}</h4>
+          {block.subtitle && <p className="text-[11px] text-slate-500">{block.subtitle}</p>}
+        </div>
+        <div className="w-full min-w-0" style={{ height: 260 }}>
+          <ResponsiveContainer width="100%" height={260}>
+            <PieChart>
+              <Pie
+                data={block.data}
+                dataKey="value"
+                nameKey="label"
+                cx="50%"
+                cy="50%"
+                outerRadius={88}
+                label={({ name, percent }) =>
+                  `${String(name || '').slice(0, 16)} ${Math.round((percent || 0) * 100)}%`
+                }
+                labelLine={false}
+              >
+                {block.data.map((_, idx) => (
+                  <Cell key={idx} fill={CHART_PALETTE[idx % CHART_PALETTE.length]} />
+                ))}
+              </Pie>
+              <Tooltip
+                formatter={(val: unknown) =>
+                  `${Number(val ?? 0).toLocaleString('pl-PL', {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })} ${block.valueUnit || 'zł'}`
+                }
+              />
+              <Legend wrapperStyle={{ fontSize: 11 }} />
+            </PieChart>
+          </ResponsiveContainer>
+        </div>
+      </div>
+    );
+  }
+
+  if (block.type === 'DATA_TABLE') {
+    return (
+      <div
+        key={block.id}
+        className="rounded-xl border border-slate-200 bg-white overflow-hidden"
+      >
+        <div className="px-4 py-3 border-b border-slate-100">
+          <h4 className="text-sm font-black text-slate-900">{block.title}</h4>
+          {block.subtitle && <p className="text-[11px] text-slate-500">{block.subtitle}</p>}
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-xs">
+            <thead className="bg-slate-50 text-slate-600">
+              <tr>
+                {block.columns.map((col) => (
+                  <th
+                    key={col.key}
+                    className={`px-3 py-2 font-bold border-b border-slate-200 ${
+                      col.align === 'right'
+                        ? 'text-right'
+                        : col.align === 'center'
+                          ? 'text-center'
+                          : 'text-left'
+                    }`}
+                  >
+                    {col.label}
+                  </th>
+                ))}
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-slate-100">
+              {block.rows.map((row, rIdx) => (
+                <tr key={rIdx} className="hover:bg-slate-50/70">
+                  {block.columns.map((col) => (
+                    <td
+                      key={col.key}
+                      className={`px-3 py-2 text-slate-800 ${
+                        col.align === 'right'
+                          ? 'text-right font-mono'
+                          : col.align === 'center'
+                            ? 'text-center'
+                            : 'text-left'
+                      }`}
+                    >
+                      {fmtCell(row[col.key])}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      </div>
+    );
+  }
+
+  return null;
+}
+
+export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = ({
+  report,
+  onClose,
+}) => {
+  const [showTrace, setShowTrace] = useState(false);
+
+  return (
+    <div className="rounded-2xl border-2 border-indigo-300 bg-slate-50 overflow-hidden shadow-lg print:shadow-none print:border-slate-300">
+      {/* Nagłówek */}
+      <div className="bg-gradient-to-r from-slate-900 via-indigo-950 to-purple-950 text-white px-5 py-4 flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-purple-500/30 border border-purple-400/40 text-[10px] font-bold uppercase tracking-wider text-purple-100">
+            <Bot className="h-3 w-3" /> Agent Raportowiec · {report.modelUsed}
+          </div>
+          <h3 className="text-base font-black mt-1.5">{report.title}</h3>
+          <p className="text-xs text-slate-300 mt-0.5">
+            {report.subtitle || `Okres: ${report.monthKey || '—'}`} · Wygenerowano:{' '}
+            {fmtDateTime(report.generatedAtIso)}
+            {report.schemaName ? ` · Schemat: ${report.schemaName}` : ''}
+          </p>
+          {report.adHocPrompt && (
+            <div className="mt-1.5 inline-block rounded-lg bg-white/10 border border-white/15 px-2.5 py-1 text-[11px] text-amber-200">
+              Pytanie ad-hoc: „{report.adHocPrompt}”
+            </div>
+          )}
+        </div>
+        <div className="flex items-center gap-2 print:hidden">
+          <button
+            type="button"
+            onClick={() => window.print()}
+            className="inline-flex items-center gap-1 rounded-lg bg-white/15 hover:bg-white/25 px-3 py-1.5 text-xs font-bold text-white cursor-pointer"
+          >
+            <Printer className="h-3.5 w-3.5" />
+            <span>Drukuj / PDF</span>
+          </button>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white cursor-pointer"
+            >
+              <X className="h-4 w-4" />
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Bloki wizualne */}
+      <div className="p-4 space-y-4">
+        {report.blocks.map((block) => renderBlock(block))}
+
+        {/* Ślad narzędzi i Pobieracza */}
+        {report.agentTrace && report.agentTrace.length > 0 && (
+          <div className="rounded-xl border border-slate-200 bg-white overflow-hidden print:hidden">
+            <button
+              type="button"
+              onClick={() => setShowTrace((v) => !v)}
+              className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                <SearchCheck className="h-4 w-4 text-indigo-600" />
+                Ślad narzędzi i Pobieracza ({report.agentTrace.length} kroków)
+              </span>
+              {showTrace ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
+            </button>
+            {showTrace && (
+              <div className="border-t border-slate-100 divide-y divide-slate-100">
+                {report.agentTrace.map((step, i) => (
+                  <div key={i} className="px-4 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <span className="font-mono font-bold text-indigo-700 mr-1.5">
+                        [{step.tool}]
+                      </span>
+                      <span className="font-bold text-slate-800">{step.title}</span>
+                      <div className="text-slate-600 mt-0.5">{step.detail}</div>
+                    </div>
+                    <span className="font-mono text-[10px] text-slate-500 shrink-0">
+                      {step.durationMs} ms · {step.status}
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+};

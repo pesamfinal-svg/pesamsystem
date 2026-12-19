@@ -1,0 +1,600 @@
+// src/app/api/fintable/os/report-agent/route.ts
+//
+// Agent Raportowiec (Tool-Driven Report Composer):
+// 1. Faza 1 — Planer Narzędzi (Flash-Lite): analizuje aktywny ExecutiveReportSchema oraz opcjonalne
+//    polecenie ad-hoc (np. „czy budowa zamawiała regipsy?”) i układa plan wywołań Pobieracza / audytu podpisów / agregacji.
+// 2. Faza 2 — Wykonanie Deterministyczne (0 zł AI): uruchamia `toolAuditSignatures`, `toolAggregateCosts`,
+//    `toolQueryPobieracz` (wrapper na `executeSiteDataRetriever` z `siteAuditSkills.ts`) i `toolSummarizeSiteExpenses`.
+// 3. Faza 3 — Kompozytor Raportu (Gemini): na bazie WYŁĄCZNIE zweryfikowanych wyników narzędzi układa
+//    bloki wizualne (`KPI_GRID`, `NARRATIVE`, `BAR_CHART`, `PIE_CHART`, `DATA_TABLE`, `CHECKLIST_AUDIT`, `CALLOUT_ALERT`).
+
+import { NextResponse } from 'next/server';
+import { GoogleGenAI } from '@google/genai';
+import { adminDb } from '@/lib/firebase/admin';
+import { getVertexAiClient } from '@/lib/ai/ai-models.config';
+import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
+import {
+  buildDefaultReportSchema,
+  buildDeterministicFallbackReport,
+  toolAggregateCosts,
+  toolAuditSignatures,
+  toolQueryPobieracz,
+  toolSummarizeSiteExpenses,
+  type SiteExpenseLike,
+} from '@/lib/fintable/reportToolsEngine';
+import type { SiteRetrieverOutput } from '@/lib/fintable/siteAuditSkills';
+import type {
+  ExecutiveReportBlock,
+  ExecutiveReportSchema,
+  GeneratedExecutiveReport,
+  IncomingDocumentRecord,
+  ReportAgentToolTrace,
+  ReportDataScope,
+  SettlementReportRecord,
+} from '@/lib/fintable/types';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+export const maxDuration = 90;
+
+const HISTORY_COLLECTION = 'executive_ai_reports';
+const NO_STORE_HEADERS = { 'Cache-Control': 'no-store, max-age=0' };
+
+function createGeminiClient(): GoogleGenAI {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (apiKey && apiKey !== 'MY_GEMINI_API_KEY') {
+    return new GoogleGenAI({ apiKey });
+  }
+  return getVertexAiClient();
+}
+
+function sanitizeId(raw: string): string {
+  return String(raw || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 120);
+}
+
+function parseJsonObject(raw: string): Record<string, unknown> | null {
+  const cleaned = raw
+    .replace(/^```json\s*/i, '')
+    .replace(/^```\s*/i, '')
+    .replace(/```\s*$/i, '')
+    .trim();
+  try {
+    return JSON.parse(cleaned) as Record<string, unknown>;
+  } catch {
+    const start = cleaned.indexOf('{');
+    const end = cleaned.lastIndexOf('}');
+    if (start >= 0 && end > start) {
+      try {
+        return JSON.parse(cleaned.slice(start, end + 1)) as Record<string, unknown>;
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+}
+
+interface PlannerOutput {
+  runSignaturesAudit: boolean;
+  runCostAggregation: boolean;
+  includeSiteExpenses: boolean;
+  pobieraczQueries: Array<{
+    label: string;
+    siteName: string;
+    dataScope: ReportDataScope;
+    itemKeywords: string[];
+    supplierQuery?: string;
+  }>;
+}
+
+const VALID_BLOCK_TYPES = new Set([
+  'KPI_GRID',
+  'NARRATIVE',
+  'BAR_CHART',
+  'PIE_CHART',
+  'DATA_TABLE',
+  'CHECKLIST_AUDIT',
+  'CALLOUT_ALERT',
+]);
+
+export async function GET(req: Request) {
+  const auth = await verifyApiRequestAuth(req);
+  if (!auth.ok) return auth.response;
+
+  try {
+    const snap = await adminDb.collection(HISTORY_COLLECTION).limit(40).get().catch(() => null);
+    const reports: GeneratedExecutiveReport[] = [];
+    if (snap) {
+      for (const d of snap.docs) {
+        reports.push({ ...(d.data() as GeneratedExecutiveReport), id: d.id });
+      }
+    }
+    reports.sort((a, b) =>
+      String(b.generatedAtIso || '').localeCompare(String(a.generatedAtIso || ''))
+    );
+
+    return NextResponse.json(
+      { success: true, reports: reports.slice(0, 25) },
+      { headers: NO_STORE_HEADERS }
+    );
+  } catch (err) {
+    console.error('[API /api/fintable/os/report-agent GET] Error:', err);
+    return NextResponse.json(
+      { success: false, error: 'Nie udało się pobrać historii raportów AI.' },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
+  }
+}
+
+export async function POST(req: Request) {
+  const auth = await verifyApiRequestAuth(req);
+  if (!auth.ok) return auth.response;
+
+  try {
+    const body = (await req.json()) as {
+      reportIds?: string[];
+      schemaId?: string | null;
+      inlineSchema?: ExecutiveReportSchema | null;
+      adHocPrompt?: string;
+      saveToHistory?: boolean;
+    };
+
+    const adHocPrompt = String(body.adHocPrompt || '').trim().slice(0, 600);
+    const saveToHistory = body.saveToHistory !== false;
+
+    // 1. Pobierz wybrane rozliczenia
+    const srSnap = await adminDb.collection('settlement_reports').limit(150).get();
+    let reports: SettlementReportRecord[] = srSnap.docs
+      .map((d) => ({ ...(d.data() as SettlementReportRecord), id: d.id }))
+      .sort((a, b) =>
+        String(b.updatedAtIso || b.createdAtIso || '').localeCompare(
+          String(a.updatedAtIso || a.createdAtIso || '')
+        )
+      );
+
+    if (Array.isArray(body.reportIds) && body.reportIds.length > 0) {
+      const allow = new Set(body.reportIds);
+      reports = reports.filter((r) => allow.has(r.id));
+    }
+
+    if (reports.length === 0) {
+      return NextResponse.json(
+        { success: false, error: 'Brak wybranych rozliczeń do wygenerowania raportu.' },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    // 2. Załaduj aktywny schemat raportu
+    let activeSchema: ExecutiveReportSchema = buildDefaultReportSchema(
+      auth.actor.uid || 'anonymous',
+      auth.actor.name || auth.actor.email || 'Użytkownik'
+    );
+    if (body.inlineSchema && Array.isArray(body.inlineSchema.requirements)) {
+      activeSchema = body.inlineSchema;
+    } else if (body.schemaId && body.schemaId !== 'default_executive_schema') {
+      const schSnap = await adminDb
+        .collection('executive_report_schemas')
+        .doc(sanitizeId(body.schemaId))
+        .get()
+        .catch(() => null);
+      if (schSnap?.exists) {
+        activeSchema = { ...(schSnap.data() as ExecutiveReportSchema), id: schSnap.id };
+      }
+    }
+
+    const siteNames = Array.from(new Set(reports.map((r) => r.meta.siteName).filter(Boolean)));
+    const monthKey =
+      reports.map((r) => r.meta.monthKey).find((m) => m && /^\d{4}-\d{2}$/.test(m)) ||
+      String(reports[0].createdAtIso || '').slice(0, 7);
+
+    const settlementDocIds = new Set<string>();
+    for (const r of reports) {
+      for (const id of r.meta.invoiceIds ?? []) settlementDocIds.add(id);
+      for (const id of r.meta.wzIdsMatched ?? []) settlementDocIds.add(id);
+      for (const id of r.meta.wzIdsUnmatched ?? []) settlementDocIds.add(id);
+    }
+
+    const ai = createGeminiClient();
+    const agentTrace: ReportAgentToolTrace[] = [];
+
+    // 3. FAZA 1: Planer Narzędzi (buduje zapytania dla Pobieracza z wymagań schematu + pytania ad-hoc)
+    const plan: PlannerOutput = {
+      runSignaturesAudit:
+        activeSchema.requirements.some((r) => r.kind === 'CHECK_SIGNATURES') ||
+        /podpis/i.test(adHocPrompt),
+      runCostAggregation: true,
+      includeSiteExpenses:
+        activeSchema.requirements.some(
+          (r) => r.kind === 'SITE_EXPENSES_CHECK' || r.includeSiteExpenses
+        ) || /paragon|drobne|wydatek|gotowk/i.test(adHocPrompt),
+      pobieraczQueries: [],
+    };
+
+    for (const reqItem of activeSchema.requirements) {
+      if (reqItem.kind === 'RETRIEVER_KEYWORD_CHECK' && reqItem.keywords?.length) {
+        plan.pobieraczQueries.push({
+          label: reqItem.title,
+          siteName: siteNames.length === 1 ? siteNames[0] : 'ALL',
+          dataScope: reqItem.dataScope || 'CURRENT_SETTLEMENT',
+          itemKeywords: reqItem.keywords,
+        });
+      }
+    }
+
+    if (adHocPrompt) {
+      const plannerPrompt = `Jesteś Planerem Narzędzi dla Agenta Raportowca PESAM.
+Użytkownik dopisał do raportu jednorazowe polecenie (ad-hoc):
+"${adHocPrompt}"
+
+Kontekst raportu:
+- Budowy: ${JSON.stringify(siteNames)}
+- Miesiąc: ${monthKey}
+
+Dostępne zakresy Pobieracza (dataScope):
+- CURRENT_SETTLEMENT (DOMYŚLNY — jeśli użytkownik nie prosi o całą historię ani inne dokumenty z miesiąca)
+- MONTH_ALL_DOCS (jeśli pyta o cały miesiąc / nierozliczone WZ z tego miesiąca)
+- SITE_FULL_HISTORY (jeśli pyta „kiedykolwiek”, „w całej historii”, „wcześniej”, „czy budowa zamawiała...”)
+
+Jeśli pytanie dotyczy konkretnego materiału lub usługi (np. „regipsy”, „styropian”, „kable”, „transport”), utwórz zapytanie Pobieracza z ROZWINIĘTĄ listą synonimów i odmian (np. dla regipsów: ["regips", "rigips", "plyta g-k", "g-k", "karton-gips", "nida", "gips"]).
+Zwróć wyłącznie JSON:
+{
+  "runSignaturesAudit": true/false,
+  "includeSiteExpenses": true/false,
+  "pobieraczQueries": [
+    {
+      "label": "Krótki opis czego szukamy",
+      "siteName": "${siteNames.length === 1 ? siteNames[0] : 'ALL'}",
+      "dataScope": "CURRENT_SETTLEMENT" | "MONTH_ALL_DOCS" | "SITE_FULL_HISTORY",
+      "itemKeywords": ["slowo1", "slowo2"],
+      "supplierQuery": ""
+    }
+  ]
+}`;
+
+      for (const model of ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite']) {
+        try {
+          const pRes = await ai.models.generateContent({
+            model,
+            contents: plannerPrompt,
+            config: { temperature: 0.1, responseMimeType: 'application/json' },
+          });
+          const parsedPlan = parseJsonObject(pRes.text || '');
+          if (parsedPlan) {
+            if (parsedPlan.runSignaturesAudit === true) plan.runSignaturesAudit = true;
+            if (parsedPlan.includeSiteExpenses === true) plan.includeSiteExpenses = true;
+            if (Array.isArray(parsedPlan.pobieraczQueries)) {
+              for (const q of parsedPlan.pobieraczQueries.slice(0, 4)) {
+                const qObj = q as Record<string, unknown>;
+                const kws = Array.isArray(qObj.itemKeywords)
+                  ? qObj.itemKeywords.map(String).filter(Boolean).slice(0, 15)
+                  : [];
+                const sup = typeof qObj.supplierQuery === 'string' ? qObj.supplierQuery.trim() : '';
+                if (kws.length === 0 && !sup) continue;
+                const scopeRaw = String(qObj.dataScope || 'CURRENT_SETTLEMENT');
+                const validScope: ReportDataScope =
+                  scopeRaw === 'SITE_FULL_HISTORY'
+                    ? 'SITE_FULL_HISTORY'
+                    : scopeRaw === 'MONTH_ALL_DOCS'
+                      ? 'MONTH_ALL_DOCS'
+                      : 'CURRENT_SETTLEMENT';
+                plan.pobieraczQueries.push({
+                  label: String(qObj.label || adHocPrompt.slice(0, 60)),
+                  siteName: String(qObj.siteName || (siteNames.length === 1 ? siteNames[0] : 'ALL')),
+                  dataScope: validScope,
+                  itemKeywords: kws,
+                  ...(sup ? { supplierQuery: sup } : {}),
+                });
+              }
+            }
+            break;
+          }
+        } catch {
+          // spróbuj kolejnego modelu
+        }
+      }
+    }
+
+    // 4. FAZA 2: Wykonanie Deterministyczne (0 zł AI)
+    const needsDocs = plan.runSignaturesAudit || plan.pobieraczQueries.length > 0;
+    const [docsSnap, expensesSnap] = await Promise.all([
+      needsDocs ? adminDb.collection('fintable_documents').limit(450).get().catch(() => null) : Promise.resolve(null),
+      plan.includeSiteExpenses
+        ? adminDb.collection('site_expenses').limit(300).get().catch(() => null)
+        : Promise.resolve(null),
+    ]);
+
+    const allDocs: IncomingDocumentRecord[] = [];
+    if (docsSnap) {
+      for (const d of docsSnap.docs) {
+        const raw = d.data() as IncomingDocumentRecord;
+        allDocs.push({
+          ...raw,
+          meta: {
+            ...raw.meta,
+            documentId: raw.meta?.documentId || d.id,
+          },
+        });
+      }
+    }
+
+    // 4a. Agregacja kosztów
+    const tCosts = Date.now();
+    const costs = toolAggregateCosts(reports);
+    agentTrace.push({
+      tool: 'AGGREGATE_COSTS',
+      title: 'Agregacja kosztów i materiałów',
+      detail: `Rozliczenia: ${costs.totals.reportCount} · Dostawcy: ${costs.bySupplier.length} · Top pozycje: ${costs.topItems.length} · Suma netto: ${costs.totals.totalInvoiceNet.toFixed(2)} zł`,
+      matchedCount: costs.totals.reportCount,
+      durationMs: Math.max(1, Date.now() - tCosts),
+      status: 'OK',
+    });
+
+    // 4b. Audyt podpisów
+    const tSig = Date.now();
+    const signatures = toolAuditSignatures(reports, allDocs);
+    agentTrace.push({
+      tool: 'AUDIT_SIGNATURES',
+      title: 'Audyt podpisów (cyfrowe + fizyczne)',
+      detail: `Faktury podpisane: ${signatures.signedInvoices}/${signatures.totalInvoices} (${signatures.signedPercentInvoices}%) · WZ podpisane: ${signatures.signedWz}/${signatures.totalWz}`,
+      matchedCount: signatures.totalInvoices + signatures.totalWz,
+      durationMs: Math.max(1, Date.now() - tSig),
+      status: signatures.unsignedInvoices > 0 ? 'WARN' : 'OK',
+    });
+
+    // 4c. Pobieracz Danych (`executeSiteDataRetriever`)
+    const pobieraczFindings: Array<{
+      label: string;
+      scope: ReportDataScope;
+      output: SiteRetrieverOutput;
+    }> = [];
+
+    for (const pq of plan.pobieraczQueries.slice(0, 5)) {
+      const tPob = Date.now();
+      const output = toolQueryPobieracz(allDocs, {
+        siteName: pq.siteName,
+        monthKey,
+        dataScope: pq.dataScope,
+        itemKeywords: pq.itemKeywords,
+        supplierQuery: pq.supplierQuery,
+        settlementDocIds,
+        maxRows: 40,
+      });
+      pobieraczFindings.push({ label: pq.label, scope: pq.dataScope, output });
+      agentTrace.push({
+        tool: 'RETRIEVE_SITE_DOCS',
+        title: `Pobieracz: ${pq.label}`,
+        detail: `Zakres: ${pq.dataScope} · Budowa: ${pq.siteName} · Słowa: [${pq.itemKeywords.join(', ')}] → znaleziono ${output.matchedLineCount} poz. w ${output.matchedDocCount} dok.`,
+        matchedCount: output.matchedLineCount,
+        durationMs: Math.max(1, Date.now() - tPob),
+        status: 'OK',
+      });
+    }
+
+    // 4d. Drobne wydatki z placu (site_expenses)
+    let expensesFindings = null;
+    if (plan.includeSiteExpenses && expensesSnap) {
+      const tExp = Date.now();
+      const expList: SiteExpenseLike[] = expensesSnap.docs.map((d) => {
+        const data = d.data() as Record<string, unknown>;
+        return {
+          id: d.id,
+          siteName: String(data.siteName || ''),
+          title: String(data.title || ''),
+          category: String(data.category || 'INNE'),
+          amount: Number(data.amount ?? 0),
+          date: String(data.date || data.createdAt || ''),
+          notes: String(data.notes || ''),
+        };
+      });
+      const adHocKeywords = plan.pobieraczQueries.flatMap((q) => q.itemKeywords);
+      expensesFindings = toolSummarizeSiteExpenses(expList, {
+        siteNames,
+        monthKey,
+        dataScope: adHocKeywords.length > 0 ? 'SITE_FULL_HISTORY' : 'MONTH_ALL_DOCS',
+        keywords: adHocKeywords.length > 0 ? adHocKeywords : undefined,
+      });
+      agentTrace.push({
+        tool: 'CHECK_SITE_EXPENSES',
+        title: 'Drobne wydatki z placu (site_expenses)',
+        detail: `Znaleziono ${expensesFindings.matchedCount} wydatków na łączną kwotę ${expensesFindings.totalAmount.toFixed(2)} zł`,
+        matchedCount: expensesFindings.matchedCount,
+        durationMs: Math.max(1, Date.now() - tExp),
+        status: 'OK',
+      });
+    }
+
+    // 5. FAZA 3: Kompozytor Raportu (Gemini składa bloki wizualne na zweryfikowanych danych)
+    const tComp = Date.now();
+    const verifiedToolBundle = {
+      okres: monthKey,
+      budowy: siteNames,
+      schemat: {
+        nazwa: activeSchema.name,
+        styl: activeSchema.tone,
+        wymagania: activeSchema.requirements,
+      },
+      polecenieAdHoc: adHocPrompt || null,
+      koszty: costs,
+      podpisy: {
+        totalInvoices: signatures.totalInvoices,
+        signedInvoices: signatures.signedInvoices,
+        unsignedInvoices: signatures.unsignedInvoices,
+        signedPercentInvoices: signatures.signedPercentInvoices,
+        totalWz: signatures.totalWz,
+        signedWz: signatures.signedWz,
+        unsignedDocs: signatures.unsignedDocs.slice(0, 20),
+      },
+      wynikiPobieracza: pobieraczFindings.map((f) => ({
+        tytul: f.label,
+        zakres: f.scope,
+        znalezionePozycje: f.output.matchedLineCount,
+        znalezioneDokumenty: f.output.matchedDocCount,
+        lacznieNetto: f.output.totalNet,
+        pozycje: (f.output.lineItems ?? []).slice(0, 25),
+      })),
+      drobneWydatkiZPlacu: expensesFindings,
+    };
+
+    const composerPrompt = `Jesteś Agentem Raportowcem w systemie PESAM / QDŁATY OS.
+Twoje zadanie: złożyć profesjonalny, wizualny raport zarządczy po polsku dla Dyrektora i Szefa (Prezesa) w oparciu o WYŁĄCZNIE zweryfikowane dane z narzędzi poniżej.
+
+ŻELAZNE ZASADY:
+1. NIE wymyślaj żadnej liczby, kwoty, numeru dokumentu ani dostawcy — używaj wyłącznie danych z JSON poniżej.
+2. Stosuj się do wymagań ze schematu użytkownika (\`schemat.wymagania\`) oraz ewentualnego \`polecenieAdHoc\`.
+3. Dobieraj najlepsze bloki wizualne:
+   - \`KPI_GRID\` na górze (4–5 kluczowych liczb: Suma FV netto, WZ netto, Rabaty, Podpisane FV, Alerty).
+   - \`NARRATIVE\` (krótkie podsumowanie zarządcze, kluczowe wnioski, 1 konkretna rekomendacja decyzyjna).
+   - \`CHECKLIST_AUDIT\` dla kontroli podpisów i spełnienia wymagań schematu (status: "PASS" | "WARN" | "FAIL" | "INFO", z numerami dokumentów w \`evidenceDocs\`).
+   - \`BAR_CHART\` lub \`PIE_CHART\` do porównania dostawców, budów lub kategorii materiałów (pole \`data\`: [{ label, value, secondaryValue?, secondaryLabel? }]).
+   - \`DATA_TABLE\` do zestawienia materiałów, niepodpisanych faktur oraz wyników Pobieracza (np. znalezione regipsy z datą, dokumentem, ilością, wartością netto).
+   - \`CALLOUT_ALERT\` gdy trzeba wyraźnie odpowiedzieć na pytanie ad-hoc (np. "TAK — znaleziono regipsy" albo "NIE — nie zamawiano regipsów") lub zwrócić uwagę na ryzyko.
+
+ZWERYFIKOWANE DANE Z NARZĘDZI (JSON):
+${JSON.stringify(verifiedToolBundle).slice(0, 28_000)}
+
+Zwróć WYŁĄCZNIE poprawny obiekt JSON:
+{
+  "title": "Krótki tytuł raportu",
+  "subtitle": "Podtytuł z okresem i budowami",
+  "blocks": [
+    {
+      "id": "b1",
+      "type": "KPI_GRID",
+      "items": [{ "label": "Suma Faktur netto", "value": "123,45 zł", "tone": "indigo" }]
+    },
+    {
+      "id": "b2",
+      "type": "NARRATIVE",
+      "title": "Podsumowanie zarządcze",
+      "summary": "...",
+      "bullets": ["..."],
+      "recommendation": "..."
+    },
+    {
+      "id": "b3",
+      "type": "BAR_CHART",
+      "title": "Koszty wg dostawców",
+      "valueUnit": "zł",
+      "data": [{ "label": "Dostawca", "value": 100.5 }]
+    },
+    {
+      "id": "b4",
+      "type": "DATA_TABLE",
+      "title": "Szczegóły",
+      "columns": [{ "key": "col1", "label": "Nazwa", "align": "left" }],
+      "rows": [{ "col1": "wartość" }]
+    },
+    {
+      "id": "b5",
+      "type": "CHECKLIST_AUDIT",
+      "title": "Kontrola wymagań",
+      "items": [{ "label": "Podpisy na fakturach", "status": "PASS", "detail": "...", "evidenceDocs": [] }]
+    },
+    {
+      "id": "b6",
+      "type": "CALLOUT_ALERT",
+      "title": "Wniosek",
+      "severity": "SUCCESS",
+      "message": "..."
+    }
+  ]
+}`;
+
+    let finalReport: GeneratedExecutiveReport | null = null;
+
+    for (const model of ['gemini-4-hydrogen', 'gemini-3.5-flash', 'gemini-3.1-pro-preview']) {
+      try {
+        const res = await ai.models.generateContent({
+          model,
+          contents: composerPrompt,
+          config: {
+            temperature: 0.15,
+            responseMimeType: 'application/json',
+          },
+        });
+        const parsed = parseJsonObject(res.text || '');
+        const rawBlocks = Array.isArray(parsed?.blocks) ? parsed!.blocks : [];
+        const validBlocks = rawBlocks.filter(
+          (b): b is ExecutiveReportBlock =>
+            Boolean(b && typeof b === 'object' && VALID_BLOCK_TYPES.has(String((b as { type?: string }).type)))
+        );
+        if (parsed && validBlocks.length > 0) {
+          agentTrace.push({
+            tool: 'COMPOSE_REPORT',
+            title: `Kompozycja wizualna (${model})`,
+            detail: `Złożono ${validBlocks.length} bloków raportu na bazie zweryfikowanych danych.`,
+            matchedCount: validBlocks.length,
+            durationMs: Math.max(1, Date.now() - tComp),
+            status: 'OK',
+          });
+          finalReport = {
+            id: `exec_${Date.now().toString(36)}`,
+            generatedAtIso: new Date().toISOString(),
+            generatedByUid: auth.actor.uid || undefined,
+            generatedByName: auth.actor.name || auth.actor.email || undefined,
+            modelUsed: model,
+            title: String(parsed.title || `Raport Zarządczy: ${siteNames.join(', ')}`),
+            subtitle: String(
+              parsed.subtitle || `${activeSchema.name} · Okres: ${monthKey}`
+            ),
+            monthKey,
+            siteNames,
+            reportIds: reports.map((r) => r.id),
+            schemaId: activeSchema.id,
+            schemaName: activeSchema.name,
+            adHocPrompt: adHocPrompt || null,
+            blocks: validBlocks.map((b, idx) => ({ ...b, id: b.id || `blk_${idx + 1}` })),
+            agentTrace,
+          };
+          break;
+        }
+      } catch {
+        // spróbuj kolejnego modelu
+      }
+    }
+
+    if (!finalReport) {
+      agentTrace.push({
+        tool: 'COMPOSE_REPORT',
+        title: 'Kompozycja deterministyczna (fallback)',
+        detail: 'Model AI nie zwrócił bloków — użyto niezawodnego składu deterministycznego.',
+        durationMs: Math.max(1, Date.now() - tComp),
+        status: 'WARN',
+      });
+      finalReport = buildDeterministicFallbackReport({
+        reports,
+        signatures,
+        costs,
+        pobieraczFindings,
+        expensesFindings,
+        schema: activeSchema,
+        adHocPrompt,
+        monthKey,
+        generatedByUid: auth.actor.uid || undefined,
+        generatedByName: auth.actor.name || auth.actor.email || undefined,
+        agentTrace,
+      });
+    }
+
+    if (saveToHistory) {
+      await adminDb
+        .collection(HISTORY_COLLECTION)
+        .doc(sanitizeId(finalReport.id))
+        .set(finalReport, { merge: true })
+        .catch(() => {});
+    }
+
+    return NextResponse.json(
+      { success: true, report: finalReport },
+      { headers: NO_STORE_HEADERS }
+    );
+  } catch (err) {
+    console.error('[API /api/fintable/os/report-agent POST] Error:', err);
+    return NextResponse.json(
+      { success: false, error: 'Błąd generowania raportu przez Agenta Raportowca.' },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
+  }
+}

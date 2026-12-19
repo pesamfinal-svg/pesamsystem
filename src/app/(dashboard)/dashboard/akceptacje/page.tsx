@@ -8,6 +8,7 @@
 'use client';
 
 import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import Link from 'next/link';
 import { useAuth } from '@/lib/auth/AuthContext';
 import DocumentMessageModal, {
   type DocumentMessageItem,
@@ -33,6 +34,23 @@ interface ManagerPendingSummary {
   }>;
 }
 
+interface SettlementInboxItem {
+  id: string;
+  siteName: string;
+  supplierName: string;
+  monthKey: string;
+  totalInvoiceNet: number;
+  discountSavedNet: number;
+  alertsCount: number;
+  stage: string;
+  assignedToUid: string | null;
+  assignedToName: string | null;
+  routedByName: string | null;
+  routedAtIso: string | null;
+  note: string | null;
+  isAssignedToMe: boolean;
+}
+
 interface AcceptancesPayload {
   success: boolean;
   actor: {
@@ -47,6 +65,7 @@ interface AcceptancesPayload {
     openDisputesCount: number;
     biuroConfirmCount?: number;
     staleTasksCount?: number;
+    settlementPendingCount?: number;
   };
   managerQueue: {
     wz: DocumentMessageItem[];
@@ -54,6 +73,7 @@ interface AcceptancesPayload {
     directInvoices: DocumentMessageItem[];
     finalInvoices: DocumentMessageItem[];
   };
+  settlementQueue?: SettlementInboxItem[];
   recentlySigned?: DocumentMessageItem[];
   biuroView: {
     pendingByManager: ManagerPendingSummary[];
@@ -690,11 +710,94 @@ export default function CentrumAkceptacjiPage() {
         </div>
       )}
 
+      {Array.isArray(data?.settlementQueue) && data.settlementQueue.length > 0 && (
+        <div className="bg-gradient-to-br from-indigo-50 via-white to-purple-50 rounded-2xl border border-indigo-200 p-4 space-y-3 shadow-xs">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2">
+              <span className="inline-flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-600 text-white text-sm font-black">
+                🧾
+              </span>
+              <div>
+                <h2 className="text-sm font-black text-slate-900">
+                  Rozliczenia budów do akceptacji ({data.settlementQueue.length})
+                </h2>
+                <p className="text-[11px] text-slate-600">
+                  Wiadomości przeznaczone wyłącznie dla Ciebie (wysłane przez Biuro lub w podglądzie Szefa)
+                </p>
+              </div>
+            </div>
+            <Link
+              href="/dashboard/biuro?tab=approvals"
+              className="px-3 py-1.5 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-bold transition"
+            >
+              Otwórz panel akceptacji →
+            </Link>
+          </div>
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+            {data.settlementQueue.map((sr) => (
+              <Link
+                key={sr.id}
+                href={`/dashboard/biuro?tab=approvals&reportId=${encodeURIComponent(sr.id)}`}
+                className="block rounded-xl border border-slate-200 bg-white hover:border-indigo-400 hover:shadow-sm p-3 transition space-y-1.5"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-1.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="px-2 py-0.5 rounded-full bg-slate-900 text-white text-[10px] font-bold">
+                      🏗️ {sr.siteName}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[10px] font-bold font-mono">
+                      {sr.monthKey}
+                    </span>
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                        sr.isAssignedToMe
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-purple-100 text-purple-800'
+                      }`}
+                    >
+                      {sr.isAssignedToMe ? 'Wysłano do Ciebie' : 'Podgląd Szefa'}
+                    </span>
+                  </div>
+                  <span className="font-mono text-xs font-black text-slate-900">
+                    {sr.totalInvoiceNet.toLocaleString('pl-PL', {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}{' '}
+                    zł
+                  </span>
+                </div>
+                <div className="text-xs text-slate-700 flex flex-wrap items-center justify-between gap-1">
+                  <span className="font-semibold">{sr.supplierName}</span>
+                  {sr.alertsCount > 0 ? (
+                    <span className="text-[10px] font-bold text-rose-700">
+                      ⚠️ {sr.alertsCount} alertów
+                    </span>
+                  ) : (
+                    <span className="text-[10px] font-bold text-emerald-700">
+                      ✓ Bez alertów
+                    </span>
+                  )}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {sr.routedByName ? `Od: ${sr.routedByName}` : 'Z Biura'}
+                  {sr.assignedToName && !sr.isAssignedToMe ? ` → ${sr.assignedToName}` : ''}
+                </div>
+                {sr.note && (
+                  <div className="text-[11px] italic text-slate-600 bg-slate-50 rounded-lg px-2 py-1 border border-slate-100">
+                    „{sr.note}”
+                  </div>
+                )}
+              </Link>
+            ))}
+          </div>
+        </div>
+      )}
+
       {loading && !data ? (
         <div className="bg-white rounded-2xl border border-slate-200 p-12 text-center text-sm text-slate-500">
           Ładowanie skrzynki wiadomości...
         </div>
-      ) : !hasManagedSites && !isBiuroOrBoss ? (
+      ) : !hasManagedSites && !isBiuroOrBoss && !(data?.settlementQueue?.length) ? (
         <div className="bg-white rounded-2xl border border-slate-200 p-10 text-center space-y-2">
           <div className="text-4xl">🏗️</div>
           <h2 className="text-base font-bold text-slate-800">Brak przypisanych budów</h2>

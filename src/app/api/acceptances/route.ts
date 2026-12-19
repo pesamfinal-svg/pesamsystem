@@ -20,7 +20,7 @@ import type {
 } from '@/types/shared/reconciledDelivery.types';
 import type { SiteExpenseRecord } from '@/types/shared/siteExpense.types';
 import type { RecoveryQueueItem } from '@/types/shared/recoveryQueue.types';
-import type { IncomingDocumentRecord } from '@/lib/fintable/types';
+import type { IncomingDocumentRecord, SettlementReportRecord } from '@/lib/fintable/types';
 import { normalizeNip } from '@/lib/fintable/mathEngine';
 import { listIngestTasksWithStats } from '@/lib/shared/ingest-tasks-server';
 import type { IngestTaskRecord } from '@/types/shared/ingestTask.types';
@@ -81,12 +81,30 @@ export interface AcceptanceDocItem {
   dispute?: ManagerDisputeInfo | null;
 }
 
+export interface AcceptanceSettlementItem {
+  id: string;
+  siteName: string;
+  supplierName: string;
+  monthKey: string;
+  totalInvoiceNet: number;
+  discountSavedNet: number;
+  alertsCount: number;
+  stage: string;
+  assignedToUid: string | null;
+  assignedToName: string | null;
+  routedByName: string | null;
+  routedAtIso: string | null;
+  note: string | null;
+  isAssignedToMe: boolean;
+}
+
 interface ResolvedActor {
   uid: string;
   fullName: string;
   email: string;
   managedSiteIds: string[];
   isBiuroOrBoss: boolean;
+  isBossOrDirector: boolean;
 }
 
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store, max-age=0' };
@@ -152,13 +170,20 @@ async function resolveActor(
     ? userData.managedSiteIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
     : [];
 
-  const isBiuroOrBoss =
+  const rnLower = roleName.toLowerCase();
+  const isBossOrDirector =
     roleId === 'admin' ||
-    roleName.toLowerCase().includes('admin') ||
+    rnLower.includes('admin') ||
+    rnLower.includes('prezes') ||
+    rnLower.includes('szef') ||
+    rnLower.includes('dyrektor') ||
+    hasPermission('viewDirectorDashboard', rolePerms, overrides);
+
+  const isBiuroOrBoss =
+    isBossOrDirector ||
     hasPermission('manageUsers', rolePerms, overrides) ||
     hasPermission('manageRoles', rolePerms, overrides) ||
     hasPermission('wzCreateDelivery', rolePerms, overrides) ||
-    hasPermission('viewDirectorDashboard', rolePerms, overrides) ||
     hasPermission('manageProjectCloseouts', rolePerms, overrides);
 
   const firstName = typeof userData.firstName === 'string' ? userData.firstName.trim() : '';
@@ -177,6 +202,7 @@ async function resolveActor(
       email: (typeof userData.email === 'string' ? userData.email : auth.actor.email) || '',
       managedSiteIds,
       isBiuroOrBoss,
+      isBossOrDirector,
     },
   };
 }
@@ -566,7 +592,7 @@ export async function GET(req: Request) {
     const { searchParams } = new URL(req.url);
     const countOnly = searchParams.get('countOnly') === '1';
 
-    const [ftSnap, delSnap, invSnap, expSnap, recSnap, sitesSnap, usersSnap] = await Promise.all([
+    const [ftSnap, delSnap, invSnap, expSnap, recSnap, sitesSnap, usersSnap, srSnap] = await Promise.all([
       adminDb.collection('fintable_documents').limit(400).get().catch(() => null),
       adminDb.collection('reconciled_deliveries').limit(400).get(),
       adminDb.collection('reconciled_invoices').limit(400).get(),
@@ -574,6 +600,7 @@ export async function GET(req: Request) {
       adminDb.collection('biuro_recovery_queue').where('status', '==', 'PENDING').limit(300).get(),
       adminDb.collection('sites').get(),
       actor.isBiuroOrBoss && !countOnly ? adminDb.collection('users').get() : Promise.resolve(null),
+      adminDb.collection('settlement_reports').limit(120).get().catch(() => null),
     ]);
 
     const siteNameMap = new Map<string, string>();
@@ -688,13 +715,51 @@ export async function GET(req: Request) {
     }
     const staleTasksCount = staleIngestTasks.length;
 
+    // Kolejka rozliczeń budów (WZ ↔ FV) filtrowana ściśle per zalogowany użytkownik
+    const settlementQueue: AcceptanceSettlementItem[] = [];
+    if (srSnap) {
+      for (const sDoc of srSnap.docs) {
+        const rep = sDoc.data() as SettlementReportRecord;
+        const stage = rep.obiegAkceptacji?.etap || 'DO_AKCEPTACJI_BIURA';
+        if (stage === 'ZATWIERDZONE_PREZES') continue;
+
+        const routing = rep.obiegAkceptacji?.routing;
+        const isAssignedToMe = Boolean(routing?.assignedToUid && routing.assignedToUid === actor.uid);
+        const visibleToBoss = Boolean(routing?.visibleToBoss && actor.isBossOrDirector);
+        const legacyVisible = !routing && actor.isBossOrDirector && stage !== 'DO_AKCEPTACJI_BIURA';
+
+        if (!isAssignedToMe && !visibleToBoss && !legacyVisible) continue;
+
+        settlementQueue.push({
+          id: sDoc.id,
+          siteName: rep.meta?.siteName || 'Budowa',
+          supplierName: rep.meta?.supplierName || 'Dostawca',
+          monthKey: rep.meta?.monthKey || String(rep.createdAtIso || '').slice(0, 7),
+          totalInvoiceNet: Number(rep.bilans?.sumaFakturNetto ?? 0),
+          discountSavedNet: Number(rep.bilans?.zaoszczedzonyRabatNetto ?? 0),
+          alertsCount: Number(rep.kategoryzacja?.liczbaProblemow ?? 0),
+          stage,
+          assignedToUid: routing?.assignedToUid ?? null,
+          assignedToName: routing?.assignedToName ?? null,
+          routedByName: routing?.routedByName ?? null,
+          routedAtIso: routing?.routedAtIso ?? rep.updatedAtIso ?? rep.createdAtIso ?? null,
+          note: routing?.note ?? null,
+          isAssignedToMe,
+        });
+      }
+      settlementQueue.sort((a, b) =>
+        String(b.routedAtIso || '').localeCompare(String(a.routedAtIso || ''))
+      );
+    }
+    const settlementPendingCount = settlementQueue.length;
+
     const badgeCount =
-      actor.managedSiteIds.length > 0
+      (actor.managedSiteIds.length > 0
         ? managerPendingCount +
           (actor.isBiuroOrBoss ? openDisputesCount + biuroConfirmCount + staleTasksCount : 0)
         : actor.isBiuroOrBoss
         ? openDisputesCount + biuroConfirmCount + staleTasksCount
-        : 0;
+        : 0) + settlementPendingCount;
 
     if (countOnly) {
       return NextResponse.json(
@@ -705,6 +770,7 @@ export async function GET(req: Request) {
           openDisputesCount,
           biuroConfirmCount,
           staleTasksCount,
+          settlementPendingCount,
           isBiuroOrBoss: actor.isBiuroOrBoss,
           hasManagedSites: actor.managedSiteIds.length > 0,
         },
@@ -809,8 +875,10 @@ export async function GET(req: Request) {
           openDisputesCount,
           biuroConfirmCount,
           staleTasksCount,
+          settlementPendingCount,
         },
         managerQueue,
+        settlementQueue,
         recentlySigned,
         biuroView,
       },

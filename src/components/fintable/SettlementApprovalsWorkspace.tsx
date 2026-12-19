@@ -11,17 +11,24 @@ import {
   ChevronRight,
   Code2,
   Download,
+  History,
   Loader2,
-  Printer,
   RefreshCw,
   RotateCcw,
+  Send,
   ShieldCheck,
   Sparkles,
   Tag,
   X,
 } from 'lucide-react';
+import { ExecutiveReportRenderer } from './ExecutiveReportRenderer';
+import { PesamUserPicker } from './PesamUserPicker';
+import { ReportSchemaCreatorModal } from './ReportSchemaCreatorModal';
 import type {
+  ExecutiveReportSchema,
+  GeneratedExecutiveReport,
   OperatorProfile,
+  PesamOsUserSummary,
   SettlementApprovalStage,
   SettlementReportRecord,
   SettlementVirtualStamp,
@@ -30,25 +37,8 @@ import type {
 interface SettlementApprovalsWorkspaceProps {
   activeOperator: OperatorProfile;
   getAuthToken: () => Promise<string | null>;
-}
-
-interface BossAiReportResponse {
-  generatedAtIso: string;
-  modelUsed: string;
-  totals: {
-    reportCount: number;
-    totalInvoiceNet: number;
-    totalWzMatchedNet: number;
-    totalDiscountSavedNet: number;
-    totalAlerts: number;
-  };
-  narrative: {
-    tytul: string;
-    podsumowanieZarzad: string;
-    kluczoweWnioski: string[];
-    ryzykaIAlerty: string[];
-    rekomendacjaDecyzyjna: string;
-  };
+  knownSites?: string[];
+  initialFocusReportId?: string | null;
 }
 
 function fmtPln(val: number | null | undefined): string {
@@ -150,21 +140,42 @@ function VirtualStampCard({
 export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspaceProps> = ({
   activeOperator,
   getAuthToken,
+  knownSites = [],
+  initialFocusReportId = null,
 }) => {
   const [reports, setReports] = useState<SettlementReportRecord[]>([]);
+  const [currentUserUid, setCurrentUserUid] = useState<string>('');
   const [loading, setLoading] = useState(true);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
   const [stageFilter, setStageFilter] = useState<
-    'ALL' | 'DYREKTOR' | 'PREZES' | 'APPROVED' | 'BIURO'
+    'ALL' | 'MINE' | 'DYREKTOR' | 'PREZES' | 'APPROVED' | 'BIURO'
   >('ALL');
+  const [monthFilter, setMonthFilter] = useState<string>('ALL');
+  const [siteFilter, setSiteFilter] = useState<string>('ALL');
   const [expandedIds, setExpandedIds] = useState<Record<string, boolean>>({});
   const [commentByReportId, setCommentByReportId] = useState<Record<string, string>>({});
   const [stampingId, setStampingId] = useState<string | null>(null);
   const [jsonModalReport, setJsonModalReport] = useState<SettlementReportRecord | null>(null);
 
-  const [bossReport, setBossReport] = useState<BossAiReportResponse | null>(null);
+  // Schematy raportów i Agent Raportowiec
+  const [schemas, setSchemas] = useState<ExecutiveReportSchema[]>([]);
+  const [selectedSchemaId, setSelectedSchemaId] = useState<string>('default_executive_schema');
+  const [schemaModalOpen, setSchemaModalOpen] = useState(false);
+  const [editingSchema, setEditingSchema] = useState<ExecutiveReportSchema | null>(null);
+  const [adHocPrompt, setAdHocPrompt] = useState('');
+  const [executiveReport, setExecutiveReport] = useState<GeneratedExecutiveReport | null>(null);
   const [generatingBossReport, setGeneratingBossReport] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [reportHistory, setReportHistory] = useState<GeneratedExecutiveReport[]>([]);
+
+  // Modal „Wyślij / Przekaż do...”
+  const [routeModalReport, setRouteModalReport] = useState<SettlementReportRecord | null>(null);
+  const [recipientUsers, setRecipientUsers] = useState<PesamOsUserSummary[]>([]);
+  const [selectedRecipient, setSelectedRecipient] = useState<PesamOsUserSummary | null>(null);
+  const [routeNote, setRouteNote] = useState('');
+  const [routeSendEmail, setRouteSendEmail] = useState(false);
+  const [routingBusy, setRoutingBusy] = useState(false);
 
   const loadReports = useCallback(async () => {
     setLoading(true);
@@ -177,24 +188,86 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
       const json = (await res.json()) as {
         success?: boolean;
         reports?: SettlementReportRecord[];
+        currentUserUid?: string;
         error?: string;
       };
       if (!res.ok || !json.success) {
         throw new Error(json.error || 'Nie udało się pobrać listy rozliczeń.');
       }
-      setReports(Array.isArray(json.reports) ? json.reports : []);
+      const list = Array.isArray(json.reports) ? json.reports : [];
+      setReports(list);
+      if (json.currentUserUid) setCurrentUserUid(json.currentUserUid);
+      if (initialFocusReportId && list.some((r) => r.id === initialFocusReportId)) {
+        setExpandedIds((prev) => ({ ...prev, [initialFocusReportId]: true }));
+      }
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Błąd ładowania rozliczeń.');
     } finally {
       setLoading(false);
     }
+  }, [getAuthToken, initialFocusReportId]);
+
+  const loadSchemas = useCallback(async () => {
+    try {
+      const token = await getAuthToken();
+      const res = await fetch('/api/fintable/os/report-schemas', {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      const json = (await res.json()) as { success?: boolean; schemas?: ExecutiveReportSchema[] };
+      if (res.ok && json.success && Array.isArray(json.schemas) && json.schemas.length > 0) {
+        setSchemas(json.schemas);
+        setSelectedSchemaId((prev) =>
+          json.schemas!.some((s) => s.id === prev) ? prev : json.schemas![0].id
+        );
+      }
+    } catch {
+      // fallback to default
+    }
+  }, [getAuthToken]);
+
+  const loadReportHistory = useCallback(async () => {
+    try {
+      const token = await getAuthToken();
+      const res = await fetch('/api/fintable/os/report-agent', {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      const json = (await res.json()) as {
+        success?: boolean;
+        reports?: GeneratedExecutiveReport[];
+      };
+      if (res.ok && json.success && Array.isArray(json.reports)) {
+        setReportHistory(json.reports);
+      }
+    } catch {
+      // ignore
+    }
   }, [getAuthToken]);
 
   useEffect(() => {
     void loadReports();
-  }, [loadReports]);
+    void loadSchemas();
+  }, [loadReports, loadSchemas]);
+
+  const availableMonths = useMemo(() => {
+    return Array.from(
+      new Set(
+        reports
+          .map((r) => r.meta?.monthKey || String(r.createdAtIso || '').slice(0, 7))
+          .filter((m) => /^\d{4}-\d{2}$/.test(m))
+      )
+    ).sort((a, b) => b.localeCompare(a));
+  }, [reports]);
+
+  const availableSites = useMemo(() => {
+    const s = new Set<string>(knownSites);
+    for (const r of reports) {
+      if (r.meta?.siteName) s.add(r.meta.siteName);
+    }
+    return Array.from(s).sort((a, b) => a.localeCompare(b, 'pl'));
+  }, [knownSites, reports]);
 
   const counts = useMemo(() => {
+    let mine = 0;
     let forDirector = 0;
     let forPresident = 0;
     let approved = 0;
@@ -204,25 +277,34 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
     for (const r of reports) {
       totalInvoiceNet += Number(r.bilans?.sumaFakturNetto ?? 0);
       totalDiscountNet += Number(r.bilans?.zaoszczedzonyRabatNetto ?? 0);
+      if (currentUserUid && r.obiegAkceptacji?.routing?.assignedToUid === currentUserUid) {
+        mine++;
+      }
       const st = r.obiegAkceptacji?.etap;
       if (st === 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA') forDirector++;
       else if (st === 'PODPISANE_DYREKTOR_DO_PREZESA') forPresident++;
       else if (st === 'ZATWIERDZONE_PREZES') approved++;
       else returned++;
     }
-    return { forDirector, forPresident, approved, returned, totalInvoiceNet, totalDiscountNet };
-  }, [reports]);
+    return { mine, forDirector, forPresident, approved, returned, totalInvoiceNet, totalDiscountNet };
+  }, [reports, currentUserUid]);
 
   const visibleReports = useMemo(() => {
     return reports.filter((r) => {
       const st = r.obiegAkceptacji?.etap;
+      const mKey = r.meta?.monthKey || String(r.createdAtIso || '').slice(0, 7);
+      if (monthFilter !== 'ALL' && mKey !== monthFilter) return false;
+      if (siteFilter !== 'ALL' && r.meta?.siteName !== siteFilter) return false;
+      if (stageFilter === 'MINE') {
+        return Boolean(currentUserUid && r.obiegAkceptacji?.routing?.assignedToUid === currentUserUid);
+      }
       if (stageFilter === 'DYREKTOR') return st === 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA';
       if (stageFilter === 'PREZES') return st === 'PODPISANE_DYREKTOR_DO_PREZESA';
       if (stageFilter === 'APPROVED') return st === 'ZATWIERDZONE_PREZES';
       if (stageFilter === 'BIURO') return st === 'DO_AKCEPTACJI_BIURA';
       return true;
     });
-  }, [reports, stageFilter]);
+  }, [reports, stageFilter, monthFilter, siteFilter, currentUserUid]);
 
   const handleStamp = async (
     reportId: string,
@@ -273,8 +355,30 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
     }
   };
 
-  const handleGenerateBossAiReport = async () => {
-    setGeneratingBossReport(true);
+  const openRouteModal = async (rep: SettlementReportRecord) => {
+    setRouteModalReport(rep);
+    setSelectedRecipient(null);
+    setRouteNote('');
+    setRouteSendEmail(false);
+    if (recipientUsers.length === 0) {
+      try {
+        const token = await getAuthToken();
+        const res = await fetch('/api/fintable/os/users?mode=recipients', {
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+        const json = (await res.json()) as { success?: boolean; users?: PesamOsUserSummary[] };
+        if (res.ok && json.success && Array.isArray(json.users)) {
+          setRecipientUsers(json.users);
+        }
+      } catch {
+        // ignore
+      }
+    }
+  };
+
+  const handleConfirmRoute = async () => {
+    if (!routeModalReport || !selectedRecipient) return;
+    setRoutingBusy(true);
     setErrorMsg(null);
     try {
       const token = await getAuthToken();
@@ -285,20 +389,83 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
-          action: 'GENERATE_BOSS_AI_REPORT',
-          reportIds: visibleReports.map((r) => r.id),
+          action: 'ROUTE_TO_RECIPIENT',
+          reportId: routeModalReport.id,
+          assignedToUid: selectedRecipient.uid,
+          assignedToName: selectedRecipient.displayName,
+          assignedToRole: selectedRecipient.roleName || selectedRecipient.operatorRole || 'DYREKTOR',
+          assignedToEmail: selectedRecipient.email,
+          operatorName: activeOperator.name,
+          note: routeNote.trim(),
+          sendEmail: routeSendEmail,
         }),
       });
-      const json = (await res.json()) as BossAiReportResponse & {
+      const json = (await res.json()) as {
         success?: boolean;
+        reports?: SettlementReportRecord[];
+        emailSent?: boolean;
         error?: string;
       };
       if (!res.ok || !json.success) {
-        throw new Error(json.error || 'Nie udało się wygenerować AI Raportu dla Szefa.');
+        throw new Error(json.error || 'Nie udało się przekazać rozliczenia.');
       }
-      setBossReport(json);
+      if (json.reports && json.reports.length > 0) {
+        const updatedMap = new Map(json.reports.map((r) => [r.id, r]));
+        setReports((prev) => prev.map((r) => updatedMap.get(r.id) || r));
+      }
+      if (typeof window !== 'undefined') {
+        window.dispatchEvent(new Event('pesam-acceptances-updated'));
+      }
+      setNoticeMsg(
+        `Wysłano rozliczenie do: ${selectedRecipient.displayName} (widoczne w Messengerze i u Szefa/Prezesa)${
+          routeSendEmail
+            ? json.emailSent
+              ? ' + wysłano e-mail.'
+              : ' (e-mail pominięty — brak konfiguracji SMTP).'
+            : '.'
+        }`
+      );
+      setRouteModalReport(null);
+      setTimeout(() => setNoticeMsg(null), 6000);
     } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : 'Błąd generowania AI Raportu.');
+      setErrorMsg(err instanceof Error ? err.message : 'Błąd przekazywania rozliczenia.');
+    } finally {
+      setRoutingBusy(false);
+    }
+  };
+
+  const handleGenerateBossAiReport = async () => {
+    setGeneratingBossReport(true);
+    setErrorMsg(null);
+    try {
+      const token = await getAuthToken();
+      const activeSchema = schemas.find((s) => s.id === selectedSchemaId) || null;
+      const res = await fetch('/api/fintable/os/report-agent', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          reportIds: visibleReports.map((r) => r.id),
+          schemaId: activeSchema?.id || null,
+          inlineSchema: activeSchema || null,
+          adHocPrompt: adHocPrompt.trim(),
+          saveToHistory: true,
+        }),
+      });
+      const json = (await res.json()) as {
+        success?: boolean;
+        report?: GeneratedExecutiveReport;
+        error?: string;
+      };
+      if (!res.ok || !json.success || !json.report) {
+        throw new Error(json.error || 'Agent Raportowiec nie wygenerował raportu.');
+      }
+      setExecutiveReport(json.report);
+      setReportHistory((prev) => [json.report!, ...prev.filter((r) => r.id !== json.report!.id)].slice(0, 25));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Błąd generowania raportu AI.');
     } finally {
       setGeneratingBossReport(false);
     }
@@ -378,88 +545,203 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
         </div>
       )}
 
-      {/* Karta AI Raportu dla Szefa */}
-      {bossReport && (
-        <div className="rounded-2xl border-2 border-indigo-300 bg-gradient-to-br from-slate-900 via-indigo-950 to-purple-950 text-white p-5 space-y-4 shadow-lg">
-          <div className="flex flex-wrap items-start justify-between gap-3">
-            <div>
-              <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-purple-500/30 border border-purple-400/40 text-[10px] font-bold uppercase tracking-wider text-purple-100">
-                <Bot className="h-3 w-3" /> AI Raport dla Zarządu · {bossReport.modelUsed}
+      {/* Pasek sterowania Agenta Raportowca i Schematów */}
+      <div className="rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50 via-white to-purple-50 p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h3 className="text-xs font-black uppercase tracking-wider text-indigo-900 flex items-center gap-1.5">
+              <Sparkles className="h-4 w-4 text-purple-600" />
+              Agent Raportowiec (Schematy AI + Pobieracz + Wykresy i Tabele)
+            </h3>
+            <p className="text-[11px] text-slate-600 mt-0.5">
+              Wybierz własny schemat wymagań lub utwórz go w kreatorze AI — możesz też dopisać jednorazowe pytanie (np. o regipsy).
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setEditingSchema(null);
+                setSchemaModalOpen(true);
+              }}
+              className="inline-flex items-center gap-1 rounded-xl border border-indigo-300 bg-white hover:bg-indigo-50 px-3 py-1.5 text-xs font-bold text-indigo-900 cursor-pointer"
+            >
+              <Sparkles className="h-3.5 w-3.5 text-purple-600" />
+              <span>Kreator schematu AI</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setHistoryOpen((v) => !v);
+                if (!historyOpen) void loadReportHistory();
+              }}
+              className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-1.5 text-xs font-bold text-slate-700 cursor-pointer"
+            >
+              <History className="h-3.5 w-3.5" />
+              <span>Historia ({reportHistory.length})</span>
+            </button>
+          </div>
+        </div>
+
+        <div className="flex flex-col lg:flex-row gap-2.5 items-stretch lg:items-center">
+          <select
+            value={selectedSchemaId}
+            onChange={(e) => setSelectedSchemaId(e.target.value)}
+            className="rounded-xl border border-indigo-200 bg-white px-3 py-2 text-xs font-bold text-slate-800 lg:w-72"
+          >
+            {schemas.length === 0 ? (
+              <option value="default_executive_schema">Standardowy Raport Zarządczy</option>
+            ) : (
+              schemas.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.isDefault ? '★ ' : ''}
+                  {s.name} ({s.scope === 'ALL_SITES' ? 'Wszystkie' : s.siteNames.join(', ')})
+                </option>
+              ))
+            )}
+          </select>
+
+          <input
+            type="text"
+            value={adHocPrompt}
+            onChange={(e) => setAdHocPrompt(e.target.value)}
+            placeholder="Opcjonalne polecenie ad-hoc (np. „Sprawdź czy budowa zamawiała regipsy i pokaż w tabeli”)..."
+            className="flex-1 rounded-xl border border-indigo-200 bg-white px-3 py-2 text-xs outline-none focus:ring-2 focus:ring-purple-500"
+          />
+
+          <button
+            type="button"
+            disabled={generatingBossReport || visibleReports.length === 0}
+            onClick={() => void handleGenerateBossAiReport()}
+            className="inline-flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-indigo-700 to-purple-700 hover:from-indigo-800 hover:to-purple-800 px-4 py-2 text-xs font-black text-white shadow-xs cursor-pointer disabled:opacity-40 shrink-0"
+          >
+            {generatingBossReport ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Bot className="h-3.5 w-3.5" />
+            )}
+            <span>{generatingBossReport ? 'Raportowiec pracuje...' : 'Generuj Raport AI'}</span>
+          </button>
+        </div>
+
+        {historyOpen && (
+          <div className="rounded-xl border border-slate-200 bg-white p-3 space-y-1.5 max-h-48 overflow-y-auto">
+            {reportHistory.length === 0 ? (
+              <div className="text-xs text-slate-500 text-center py-2">
+                Brak zapisanych raportów w historii.
               </div>
-              <h3 className="text-base font-black mt-1.5">{bossReport.narrative.tytul}</h3>
-              <p className="text-xs text-slate-300 mt-0.5">
-                Wygenerowano: {fmtDateTime(bossReport.generatedAtIso)} · Rozliczeń w raporcie: {bossReport.totals.reportCount}
-              </p>
-            </div>
-            <div className="flex items-center gap-2">
+            ) : (
+              reportHistory.map((h) => (
+                <button
+                  key={h.id}
+                  type="button"
+                  onClick={() => {
+                    setExecutiveReport(h);
+                    setHistoryOpen(false);
+                  }}
+                  className="w-full text-left rounded-lg px-3 py-2 hover:bg-indigo-50 border border-transparent hover:border-indigo-200 flex items-center justify-between gap-2 text-xs cursor-pointer"
+                >
+                  <div>
+                    <div className="font-bold text-slate-900">{h.title}</div>
+                    <div className="text-[11px] text-slate-500">
+                      {fmtDateTime(h.generatedAtIso)} · {h.modelUsed}
+                      {h.adHocPrompt ? ` · „${h.adHocPrompt}”` : ''}
+                    </div>
+                  </div>
+                  <span className="text-[11px] font-bold text-indigo-700 shrink-0">Otwórz →</span>
+                </button>
+              ))
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Wyrenderowany raport Agenta Raportowca */}
+      {executiveReport && (
+        <ExecutiveReportRenderer
+          report={executiveReport}
+          onClose={() => setExecutiveReport(null)}
+        />
+      )}
+
+      {schemaModalOpen && (
+        <ReportSchemaCreatorModal
+          knownSites={availableSites}
+          initialSchema={editingSchema}
+          getAuthToken={getAuthToken}
+          onSaved={(saved) => {
+            setSchemas((prev) => {
+              const filtered = prev.filter((s) => s.id !== saved.id);
+              const next = saved.isDefault
+                ? [saved, ...filtered.map((s) => ({ ...s, isDefault: false }))]
+                : [...filtered, saved];
+              return next;
+            });
+            setSelectedSchemaId(saved.id);
+            setNoticeMsg(`Zapisano schemat raportu: „${saved.name}”.`);
+          }}
+          onClose={() => setSchemaModalOpen(false)}
+        />
+      )}
+
+      {routeModalReport && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
+          <div className="w-full max-w-xl rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="flex items-center justify-between px-5 py-3.5 border-b border-slate-200 bg-slate-900 text-white">
+              <div className="text-sm font-black">
+                Wyślij / Przekaż rozliczenie: {routeModalReport.meta.siteName}
+              </div>
               <button
                 type="button"
-                onClick={() => window.print()}
-                className="inline-flex items-center gap-1 rounded-lg bg-white/15 hover:bg-white/25 px-3 py-1.5 text-xs font-bold text-white cursor-pointer"
-              >
-                <Printer className="h-3.5 w-3.5" />
-                <span>Drukuj / PDF</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setBossReport(null)}
-                className="p-1.5 rounded-lg bg-white/10 hover:bg-white/20 text-white cursor-pointer"
+                onClick={() => setRouteModalReport(null)}
+                className="p-1 rounded hover:bg-white/15 cursor-pointer"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
-          </div>
-
-          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
-            <div className="rounded-xl bg-white/10 border border-white/15 p-3">
-              <div className="text-[10px] uppercase text-slate-300 font-bold">Suma Faktur netto</div>
-              <div className="text-sm font-black font-mono mt-0.5">
-                {fmtPln(bossReport.totals.totalInvoiceNet)}
+            <div className="p-4 space-y-3">
+              <div className="text-[11px] font-semibold text-indigo-900 bg-indigo-50 border border-indigo-100 rounded-lg px-3 py-1.5">
+                Rozliczenie trafi do osobistego Messengera wybranej osoby i pozostanie widoczne w podglądzie Szefa/Prezesa.
               </div>
+              <PesamUserPicker
+                users={recipientUsers}
+                selectedUid={selectedRecipient?.uid ?? null}
+                onSelectUser={(u) => setSelectedRecipient(u)}
+                title="Wybierz odbiorcę"
+                actionLabel="Wybierz"
+              />
+              <input
+                type="text"
+                value={routeNote}
+                onChange={(e) => setRouteNote(e.target.value)}
+                placeholder="Opcjonalna wiadomość dla odbiorcy..."
+                className="w-full rounded-xl border border-slate-300 px-3 py-2 text-xs"
+              />
+              <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={routeSendEmail}
+                  onChange={(e) => setRouteSendEmail(e.target.checked)}
+                />
+                Wyślij też powiadomienie e-mail (opcjonalnie)
+              </label>
             </div>
-            <div className="rounded-xl bg-white/10 border border-white/15 p-3">
-              <div className="text-[10px] uppercase text-slate-300 font-bold">Sparowane WZ netto</div>
-              <div className="text-sm font-black font-mono mt-0.5">
-                {fmtPln(bossReport.totals.totalWzMatchedNet)}
-              </div>
-            </div>
-            <div className="rounded-xl bg-emerald-500/20 border border-emerald-400/30 p-3">
-              <div className="text-[10px] uppercase text-emerald-200 font-bold">Zaoszczędzone rabaty</div>
-              <div className="text-sm font-black font-mono text-emerald-100 mt-0.5">
-                {fmtPln(bossReport.totals.totalDiscountSavedNet)}
-              </div>
-            </div>
-            <div className="rounded-xl bg-rose-500/20 border border-rose-400/30 p-3">
-              <div className="text-[10px] uppercase text-rose-200 font-bold">Alerty / Braki</div>
-              <div className="text-sm font-black font-mono text-rose-100 mt-0.5">
-                {bossReport.totals.totalAlerts}
-              </div>
-            </div>
-          </div>
-
-          <p className="text-xs text-slate-100 leading-relaxed bg-white/10 rounded-xl p-3.5 border border-white/15">
-            {bossReport.narrative.podsumowanieZarzad}
-          </p>
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
-            <div className="rounded-xl bg-white/10 border border-white/15 p-3 space-y-1.5">
-              <div className="font-black text-emerald-300">Kluczowe wnioski</div>
-              <ul className="list-disc pl-4 space-y-1 text-slate-200">
-                {bossReport.narrative.kluczoweWnioski.map((w, i) => (
-                  <li key={i}>{w}</li>
-                ))}
-              </ul>
-            </div>
-            <div className="rounded-xl bg-white/10 border border-white/15 p-3 space-y-1.5">
-              <div className="font-black text-amber-300">Ryzyka i rekomendacja</div>
-              <ul className="list-disc pl-4 space-y-1 text-slate-200">
-                {bossReport.narrative.ryzykaIAlerty.map((w, i) => (
-                  <li key={i}>{w}</li>
-                ))}
-              </ul>
-              <div className="pt-1 font-bold text-purple-200">
-                → {bossReport.narrative.rekomendacjaDecyzyjna}
-              </div>
+            <div className="flex justify-end gap-2 px-5 py-3 border-t border-slate-200 bg-slate-50">
+              <button
+                type="button"
+                onClick={() => setRouteModalReport(null)}
+                className="rounded-xl border border-slate-300 bg-white px-4 py-2 text-xs font-bold cursor-pointer"
+              >
+                Anuluj
+              </button>
+              <button
+                type="button"
+                disabled={!selectedRecipient || routingBusy}
+                onClick={() => void handleConfirmRoute()}
+                className="rounded-xl bg-indigo-700 hover:bg-indigo-800 px-4 py-2 text-xs font-black text-white cursor-pointer disabled:opacity-40"
+              >
+                {routingBusy ? 'Wysyłanie...' : 'Wyślij'}
+              </button>
             </div>
           </div>
         </div>
@@ -501,29 +783,59 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-1.5">
-        {(
-          [
-            { id: 'ALL', label: `Wszystkie (${reports.length})` },
-            { id: 'DYREKTOR', label: `⏳ Do podpisu Dyrektora (${counts.forDirector})` },
-            { id: 'PREZES', label: `⏳ Do podpisu Prezesa (${counts.forPresident})` },
-            { id: 'APPROVED', label: `🏆 Zatwierdzone (${counts.approved})` },
-            { id: 'BIURO', label: `↩️ Uwagi Biura (${counts.returned})` },
-          ] as const
-        ).map((tab) => (
-          <button
-            key={tab.id}
-            type="button"
-            onClick={() => setStageFilter(tab.id)}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer ${
-              stageFilter === tab.id
-                ? 'bg-slate-900 text-white border-slate-900'
-                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-            }`}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-1.5">
+          {(
+            [
+              { id: 'ALL', label: `Wszystkie / Szef (${reports.length})` },
+              { id: 'MINE', label: `📩 Wysłane do mnie (${counts.mine})` },
+              { id: 'DYREKTOR', label: `⏳ Do podpisu Dyrektora (${counts.forDirector})` },
+              { id: 'PREZES', label: `⏳ Do podpisu Prezesa (${counts.forPresident})` },
+              { id: 'APPROVED', label: `🏆 Zatwierdzone (${counts.approved})` },
+              { id: 'BIURO', label: `↩️ Uwagi Biura (${counts.returned})` },
+            ] as const
+          ).map((tab) => (
+            <button
+              key={tab.id}
+              type="button"
+              onClick={() => setStageFilter(tab.id)}
+              className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer ${
+                stageFilter === tab.id
+                  ? 'bg-slate-900 text-white border-slate-900'
+                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+              }`}
+            >
+              {tab.label}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <select
+            value={monthFilter}
+            onChange={(e) => setMonthFilter(e.target.value)}
+            className="rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-700"
           >
-            {tab.label}
-          </button>
-        ))}
+            <option value="ALL">Wszystkie miesiące</option>
+            {availableMonths.map((m) => (
+              <option key={m} value={m}>
+                Miesiąc: {m}
+              </option>
+            ))}
+          </select>
+          <select
+            value={siteFilter}
+            onChange={(e) => setSiteFilter(e.target.value)}
+            className="rounded-xl border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-bold text-slate-700"
+          >
+            <option value="ALL">Wszystkie budowy</option>
+            {availableSites.map((s) => (
+              <option key={s} value={s}>
+                Budowa: {s}
+              </option>
+            ))}
+          </select>
+        </div>
       </div>
 
       {/* Lista raportów rozliczeń */}
@@ -575,6 +887,24 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
                       >
                         {stBadge.label}
                       </span>
+                      {rep.meta.monthKey && (
+                        <span className="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 font-mono text-[10px] font-bold text-slate-700">
+                          {rep.meta.monthKey}
+                        </span>
+                      )}
+                      {rep.obiegAkceptacji?.routing?.assignedToName && (
+                        <span className="px-2.5 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-[10px] font-bold text-indigo-900">
+                          Wysłano do: {rep.obiegAkceptacji.routing.assignedToName} · Widoczne dla Szefa
+                        </span>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => void openRouteModal(rep)}
+                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-white border border-slate-300 hover:border-indigo-400 text-[10px] font-bold text-slate-700 hover:text-indigo-800 cursor-pointer"
+                      >
+                        <Send className="h-3 w-3" />
+                        {rep.obiegAkceptacji?.routing?.assignedToName ? 'Przekaż dalej' : 'Wyślij do...'}
+                      </button>
                     </div>
                     <div className="text-xs text-slate-600 flex flex-wrap gap-x-3 gap-y-1">
                       <span>

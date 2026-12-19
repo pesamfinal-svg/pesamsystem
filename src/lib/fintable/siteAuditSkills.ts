@@ -29,6 +29,7 @@ export type SiteAuditEvaluationKind =
 export interface SiteRetrieverQuerySpec {
   siteName: string;
   datePreset: SiteRetrieverDatePreset;
+  monthKey?: string; // opcjonalny filtr YYYY-MM
   docTypes?: DocumentType[];
   supplierQuery?: string;
   itemKeywords?: string[];
@@ -71,6 +72,9 @@ export interface SiteRetrieverHeaderRow {
   totalNet: number | null;
   totalGross: number | null;
   settlementStatus?: string;
+  signatureStatus?: 'SIGNED' | 'UNSIGNED';
+  signedByName?: string | null;
+  hasPhysicalSignature?: boolean;
 }
 
 export interface SiteRetrieverLineRow {
@@ -294,6 +298,9 @@ export function validateAndNormalizeSkillSpec(
   const querySpec: SiteRetrieverQuerySpec = {
     siteName,
     datePreset: datePreset as SiteRetrieverDatePreset,
+    ...(typeof rawQuery.monthKey === 'string' && /^\d{4}-\d{2}$/.test(rawQuery.monthKey.trim())
+      ? { monthKey: rawQuery.monthKey.trim() }
+      : {}),
     ...(docTypes && docTypes.length > 0 ? { docTypes } : {}),
     ...(supplierQuery ? { supplierQuery } : {}),
     ...(itemKeywords && itemKeywords.length > 0 ? { itemKeywords } : {}),
@@ -391,7 +398,11 @@ export function executeSiteDataRetriever(
     }
 
     const issueDate = rec.dokument.dataWystawienia || rec.meta.processedAtIso || '';
-    if (!matchesDatePreset(issueDate, querySpec.datePreset, nowMs)) {
+    if (querySpec.monthKey && /^\d{4}-\d{2}$/.test(querySpec.monthKey)) {
+      if (!issueDate.slice(0, 7).startsWith(querySpec.monthKey)) {
+        continue;
+      }
+    } else if (!matchesDatePreset(issueDate, querySpec.datePreset, nowMs)) {
       continue;
     }
 
@@ -469,6 +480,21 @@ export function executeSiteDataRetriever(
     totalNet = round2(totalNet + headerNet);
     totalGross = round2(totalGross + headerGross);
 
+    const digitalSigned =
+      rec.obiegPodpisow?.status === 'PODPISANY_AUTOMATYCZNIE' ||
+      rec.obiegPodpisow?.status === 'PODPISANY_RECZNIE';
+    const physicalMatch =
+      rec.weryfikacjaPodpisuFizycznego?.status === 'DOPASOWANO_DO_PRACOWNIKA' ||
+      (Array.isArray(rec.fizycznePodpisy) &&
+        rec.fizycznePodpisy.some((p) => p.status === 'DOPASOWANO_DO_PRACOWNIKA'));
+    const hasAnyPhysical =
+      physicalMatch || (Array.isArray(rec.fizycznePodpisy) && rec.fizycznePodpisy.length > 0);
+    const signedByName =
+      rec.obiegPodpisow?.podpisal ||
+      rec.weryfikacjaPodpisuFizycznego?.pracownikNazwa ||
+      rec.fizycznePodpisy?.find((p) => p.pracownikNazwa)?.pracownikNazwa ||
+      null;
+
     matchedHeaders.push({
       documentId: rec.meta.documentId,
       documentNumber: rec.dokument.numer,
@@ -479,6 +505,9 @@ export function executeSiteDataRetriever(
       totalNet: headerNet,
       totalGross: headerGross,
       settlementStatus: rec.stanRozliczenia?.status,
+      signatureStatus: digitalSigned || physicalMatch ? 'SIGNED' : 'UNSIGNED',
+      signedByName,
+      hasPhysicalSignature: hasAnyPhysical,
     });
 
     matchedLines.push(...recLines);
