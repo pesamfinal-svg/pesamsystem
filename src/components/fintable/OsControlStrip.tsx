@@ -6,6 +6,7 @@ import {
   BookOpen,
   Bot,
   Check,
+  ClipboardList,
   Lock,
   Maximize2,
   Minimize2,
@@ -66,6 +67,8 @@ interface OsControlStripProps {
   onRestoreStarterDesktop?: () => Promise<void> | void;
   onResetRoleDefaultWidgets: () => void;
   onOpenAddBlockModal: () => void;
+  onOpenFeatureRequests?: () => void;
+  openFeatureRequestsCount?: number;
   hasLegacyLocalDesktops?: boolean;
   onImportLegacyLocalDesktops?: () => Promise<void> | void;
   roleLabels: Record<OperatorRole, string>;
@@ -104,6 +107,8 @@ export function OsControlStrip({
   onRestoreStarterDesktop,
   onResetRoleDefaultWidgets,
   onOpenAddBlockModal,
+  onOpenFeatureRequests,
+  openFeatureRequestsCount = 0,
   hasLegacyLocalDesktops = false,
   onImportLegacyLocalDesktops,
   roleLabels,
@@ -461,6 +466,23 @@ export function OsControlStrip({
                 <BookOpen className="w-3.5 h-3.5" />
                 Paczki JSON
               </button>
+
+              {onOpenFeatureRequests && (
+                <button
+                  type="button"
+                  onClick={onOpenFeatureRequests}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 font-semibold cursor-pointer whitespace-nowrap"
+                  title="Zobacz zapisane wywiady Grill i zadania od użytkowników"
+                >
+                  <ClipboardList className="w-3.5 h-3.5" />
+                  Zadania
+                  {openFeatureRequestsCount > 0 && (
+                    <span className="px-1.5 py-0.2 rounded-full bg-indigo-600 text-white text-[10px] font-bold">
+                      {openFeatureRequestsCount}
+                    </span>
+                  )}
+                </button>
+              )}
 
               <button
                 type="button"

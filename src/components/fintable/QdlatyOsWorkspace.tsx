@@ -19,6 +19,7 @@ import {
   Sparkles,
   Upload,
   Users,
+  Wand2,
   X,
 } from 'lucide-react';
 import { Bar, BarChart, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
@@ -96,6 +97,8 @@ import {
   type ExplorerFolderFilter,
 } from './DocumentExplorerWorkspace';
 import { MonthlyExecutiveReportWorkspace } from './MonthlyExecutiveReportWorkspace';
+import { OsGrillInterviewModal } from './OsGrillInterviewModal';
+import { OsFeatureRequestsModal } from './OsFeatureRequestsModal';
 import { getDocumentOriginStatus } from '@/lib/fintable/documentEnrichmentJs';
 import type { SettlementRunResult, SettlementSchema } from '@/lib/fintable/types';
 
@@ -362,6 +365,35 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   // Kontekst otwarcia Przeglądarki Dokumentów
   const [explorerInitialFolder, setExplorerInitialFolder] = useState<ExplorerFolderFilter>('ALL');
   const [explorerInitialDocId, setExplorerInitialDocId] = useState<string | null>(null);
+
+  // Agent Wywiadu "Grill" (dostosowanie kart) + kolejka zapisanych zadań dla Admina
+  const [grillTargetWidget, setGrillTargetWidget] = useState<OsDesktopWidgetConfig | null>(null);
+  const [showFeatureRequestsModal, setShowFeatureRequestsModal] = useState(false);
+  const [openFeatureRequestsCount, setOpenFeatureRequestsCount] = useState(0);
+
+  useEffect(() => {
+    if (!isAdmin || !getAuthToken) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const token = await getAuthToken();
+        if (!token || cancelled) return;
+        const res = await fetch('/api/fintable/os/feature-requests', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        const json = (await res.json()) as { success?: boolean; openCount?: number };
+        if (json.success && !cancelled && typeof json.openCount === 'number') {
+          setOpenFeatureRequestsCount(json.openCount);
+        }
+      } catch {
+        // cichy fallback
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [isAdmin, getAuthToken]);
 
   const commitActivePageWidgets = (nextWidgets: OsDesktopWidgetConfig[]) => {
     const updatedPages = pages.map((p) =>
@@ -1873,6 +1905,15 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       <div className="flex items-center gap-1 shrink-0 bg-slate-100 rounded-lg px-1.5 py-0.5 border border-slate-200">
         <button
           type="button"
+          onClick={() => setGrillTargetWidget(w)}
+          className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold transition cursor-pointer whitespace-nowrap"
+          title="Uruchom wywiad z Agentem Grill — zgłoś czego brakuje w tej karcie"
+        >
+          <Wand2 className="w-3 h-3" />
+          Dostosuj
+        </button>
+        <button
+          type="button"
           onClick={() => commitActivePageWidgets(moveWidgetByOffset(widgets, w.id, -1))}
           disabled={idx <= 0}
           className="p-0.5 text-slate-500 hover:text-slate-900 disabled:opacity-30 cursor-pointer"
@@ -1978,6 +2019,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           onRestoreStarterDesktop={onRestoreStarterDesktop}
           onResetRoleDefaultWidgets={onResetActiveWidgets}
           onOpenAddBlockModal={() => setShowAddWidgetPicker(true)}
+          onOpenFeatureRequests={isAdmin ? () => setShowFeatureRequestsModal(true) : undefined}
+          openFeatureRequestsCount={openFeatureRequestsCount}
           hasLegacyLocalDesktops={hasLegacyLocalDesktops}
           onImportLegacyLocalDesktops={onImportLegacyLocalDesktops}
           roleLabels={ROLE_LABELS}
@@ -2491,6 +2534,24 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           if (found) onOpenOriginalModal(found);
         }}
         getAuthToken={getAuthToken}
+      />
+
+      <OsGrillInterviewModal
+        widget={grillTargetWidget}
+        activeOperator={loggedInOperator}
+        getAuthToken={getAuthToken}
+        onClose={() => setGrillTargetWidget(null)}
+        onSavedRequest={(title) => {
+          setOpenFeatureRequestsCount((c) => c + 1);
+          setCommandNotice(`Zapisano zadanie z wywiadu Grill: „${title}”.`);
+        }}
+      />
+
+      <OsFeatureRequestsModal
+        open={showFeatureRequestsModal}
+        getAuthToken={getAuthToken}
+        onClose={() => setShowFeatureRequestsModal(false)}
+        onCountChange={setOpenFeatureRequestsCount}
       />
 
       <OsShareFunctionModal
