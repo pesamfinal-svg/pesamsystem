@@ -23,6 +23,7 @@ const testEntries = [
   'src/lib/fintable/reportToolsEngine.test.ts',
   'src/lib/fintable/siteDossierEngine.test.ts',
   'src/lib/fintable/siteKnowledgeChain.test.ts',
+  'src/lib/fintable/executiveReportPdf.test.ts',
   'src/types/shared/ingestTask.test.ts',
 ];
 

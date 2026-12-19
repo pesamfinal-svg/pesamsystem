@@ -20,12 +20,15 @@ import {
   CheckCircle2,
   ChevronDown,
   ChevronRight,
+  Download,
   Info,
+  Loader2,
   Printer,
   SearchCheck,
   X,
   XCircle,
 } from 'lucide-react';
+import { buildStandalonePrintableReportHtml } from '@/lib/fintable/executiveReportPrintHtml';
 import type {
   ExecutiveReportBlock,
   GeneratedExecutiveReport,
@@ -33,6 +36,7 @@ import type {
 
 interface ExecutiveReportRendererProps {
   report: GeneratedExecutiveReport;
+  getAuthToken?: () => Promise<string | null>;
   onClose?: () => void;
 }
 
@@ -382,9 +386,76 @@ function renderBlock(block: ExecutiveReportBlock) {
 
 export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = ({
   report,
+  getAuthToken,
   onClose,
 }) => {
   const [showTrace, setShowTrace] = useState(false);
+  const [downloadingPdf, setDownloadingPdf] = useState(false);
+  const [pdfError, setPdfError] = useState<string | null>(null);
+
+  const handleDownloadPdf = async () => {
+    setDownloadingPdf(true);
+    setPdfError(null);
+    try {
+      const token = getAuthToken ? await getAuthToken() : null;
+      const res = await fetch('/api/fintable/os/report-agent/pdf', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ report }),
+      });
+      if (!res.ok) {
+        const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
+        throw new Error(errJson?.error || 'Nie udało się wygenerować pliku PDF.');
+      }
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      const slug = (report.siteNames?.[0] || 'budowy')
+        .normalize('NFD')
+        .replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-zA-Z0-9_-]+/g, '_');
+      a.download = `Raport_PESAM_${slug}_${report.monthKey || 'okres'}.pdf`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 5000);
+    } catch (err) {
+      setPdfError(err instanceof Error ? err.message : 'Błąd pobierania PDF.');
+    } finally {
+      setDownloadingPdf(false);
+    }
+  };
+
+  const handleCleanPrint = () => {
+    const html = buildStandalonePrintableReportHtml(report);
+    const iframe = document.createElement('iframe');
+    iframe.style.position = 'fixed';
+    iframe.style.right = '0';
+    iframe.style.bottom = '0';
+    iframe.style.width = '0';
+    iframe.style.height = '0';
+    iframe.style.border = '0';
+    document.body.appendChild(iframe);
+    const doc = iframe.contentWindow?.document;
+    if (!doc) {
+      document.body.removeChild(iframe);
+      return;
+    }
+    doc.open();
+    doc.write(html);
+    doc.close();
+    setTimeout(() => {
+      iframe.contentWindow?.focus();
+      iframe.contentWindow?.print();
+      setTimeout(() => {
+        if (document.body.contains(iframe)) document.body.removeChild(iframe);
+      }, 2000);
+    }, 250);
+  };
 
   return (
     <div className="rounded-2xl border-2 border-indigo-300 bg-slate-50 overflow-hidden shadow-lg print:shadow-none print:border-slate-300">
@@ -406,14 +477,27 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
             </div>
           )}
         </div>
-        <div className="flex items-center gap-2 print:hidden">
+        <div className="flex flex-wrap items-center gap-2 print:hidden">
           <button
             type="button"
-            onClick={() => window.print()}
+            disabled={downloadingPdf}
+            onClick={() => void handleDownloadPdf()}
+            className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-black text-white cursor-pointer disabled:opacity-50"
+          >
+            {downloadingPdf ? (
+              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+            ) : (
+              <Download className="h-3.5 w-3.5" />
+            )}
+            <span>{downloadingPdf ? 'Generuję PDF...' : 'Pobierz PDF'}</span>
+          </button>
+          <button
+            type="button"
+            onClick={handleCleanPrint}
             className="inline-flex items-center gap-1 rounded-lg bg-white/15 hover:bg-white/25 px-3 py-1.5 text-xs font-bold text-white cursor-pointer"
           >
             <Printer className="h-3.5 w-3.5" />
-            <span>Drukuj / PDF</span>
+            <span>Drukuj czysty A4</span>
           </button>
           {onClose && (
             <button
@@ -426,6 +510,12 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
           )}
         </div>
       </div>
+
+      {pdfError && (
+        <div className="mx-4 mt-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs font-bold text-rose-800">
+          ❌ {pdfError}
+        </div>
+      )}
 
       {/* Bloki wizualne */}
       <div className="p-4 space-y-4">

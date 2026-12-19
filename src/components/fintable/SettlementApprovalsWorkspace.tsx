@@ -677,6 +677,7 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
       {executiveReport && (
         <ExecutiveReportRenderer
           report={executiveReport}
+          getAuthToken={getAuthToken}
           onClose={() => setExecutiveReport(null)}
         />
       )}
