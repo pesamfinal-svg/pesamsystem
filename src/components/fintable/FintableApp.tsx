@@ -4007,6 +4007,9 @@ function FinTableWorkspace() {
             renderDatabaseApp={renderDatabaseModule}
             renderTemplatesApp={renderTemplatesModule}
             renderSitesApp={renderSitesModule}
+            onUpdateSite={handleUpdateConstructionSite}
+            onAddSiteAlias={handleAddAliasToSite}
+            onRemoveSiteAlias={handleRemoveAliasFromSite}
             renderEmployeesApp={renderEmployeesModule}
             renderMathSkillsApp={renderMathSkillsModule}
             onOpenAndroidApk={() => setShowAndroidApkModal(true)}

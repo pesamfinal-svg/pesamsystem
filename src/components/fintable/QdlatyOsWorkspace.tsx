@@ -97,6 +97,8 @@ import {
   SiteSettlementStatusWidget,
   SitesOverviewGridWidget,
 } from './OsSitesCockpitWidgets';
+import { SiteDetailCreatorModal } from './SiteDetailCreatorModal';
+import type { SitePurchaseRule } from '@/lib/fintable/types';
 import {
   OsSlideOutAssistant,
   type OsChatMessageItem,
@@ -177,6 +179,18 @@ interface QdlatyOsWorkspaceProps {
   renderDatabaseApp?: () => React.ReactNode;
   renderTemplatesApp?: () => React.ReactNode;
   renderSitesApp?: () => React.ReactNode;
+  onUpdateSite?: (
+    siteId: string,
+    patch: {
+      name?: string;
+      addressHint?: string;
+      managerName?: string;
+      managerEmail?: string;
+      purchaseRules?: SitePurchaseRule[];
+    }
+  ) => void;
+  onAddSiteAlias?: (siteId: string, alias: string) => void;
+  onRemoveSiteAlias?: (siteId: string, alias: string) => void;
   renderEmployeesApp?: () => React.ReactNode;
   renderMathSkillsApp?: () => React.ReactNode;
   onOpenAndroidApk?: () => void;
@@ -321,6 +335,9 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   renderDatabaseApp,
   renderTemplatesApp,
   renderSitesApp,
+  onUpdateSite,
+  onAddSiteAlias,
+  onRemoveSiteAlias,
   renderEmployeesApp,
   renderMathSkillsApp,
   onOpenAndroidApk,
@@ -380,6 +397,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   const [selectedSiteIdOnSitesDesktop, setSelectedSiteIdOnSitesDesktop] = useState<string | null>(
     constructionSites[0]?.id ?? null
   );
+  const [siteCreatorModalSiteId, setSiteCreatorModalSiteId] = useState<string | null>(null);
 
   // Agent Wywiadu "Grill" (dostosowanie kart) + kolejka zapisanych zadań dla Admina
   const [grillTargetWidget, setGrillTargetWidget] = useState<OsDesktopWidgetConfig | null>(null);
@@ -1363,6 +1381,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           records={records}
           selectedSiteId={selectedSiteIdOnSitesDesktop}
           onSelectSite={(siteId) => setSelectedSiteIdOnSitesDesktop(siteId)}
+          onOpenSiteCreator={(siteId) => setSiteCreatorModalSiteId(siteId)}
           onOpenSettlementForSite={(siteName) => {
             setSettlementInitialSite(siteName);
             setStageView('settlements');
@@ -2710,6 +2729,22 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
         getAuthToken={getAuthToken}
         onClose={() => setShowFeatureRequestsModal(false)}
         onCountChange={setOpenFeatureRequestsCount}
+      />
+
+      <SiteDetailCreatorModal
+        site={constructionSites.find((s) => s.id === siteCreatorModalSiteId) ?? null}
+        allRecords={records}
+        pesamUsers={pesamUsers}
+        initialTab="rules"
+        getAuthToken={getAuthToken}
+        onClose={() => setSiteCreatorModalSiteId(null)}
+        onUpdateSite={(siteId, patch) => onUpdateSite?.(siteId, patch)}
+        onAddAlias={(siteId, alias) => onAddSiteAlias?.(siteId, alias)}
+        onRemoveAlias={(siteId, alias) => onRemoveSiteAlias?.(siteId, alias)}
+        onOpenDocumentInWorkspace={(docId) => {
+          setSiteCreatorModalSiteId(null);
+          onOpenDocumentInWorkspace(docId);
+        }}
       />
 
       <OsShareFunctionModal

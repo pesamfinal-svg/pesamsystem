@@ -6,6 +6,7 @@ import {
   Building2,
   CheckCircle2,
   Scale,
+  Settings2,
   ShieldCheck,
   UserCheck,
 } from 'lucide-react';
@@ -27,6 +28,7 @@ interface SitesOverviewGridWidgetProps {
   records: IncomingDocumentRecord[];
   selectedSiteId: string | null;
   onSelectSite: (siteId: string) => void;
+  onOpenSiteCreator?: (siteId: string) => void;
   onOpenSettlementForSite?: (siteName: string) => void;
 }
 
@@ -35,6 +37,7 @@ export function SitesOverviewGridWidget({
   records,
   selectedSiteId,
   onSelectSite,
+  onOpenSiteCreator,
   onOpenSettlementForSite,
 }: SitesOverviewGridWidgetProps) {
   const enrichedSites = useMemo(() => {
@@ -146,24 +149,40 @@ export function SitesOverviewGridWidget({
               </div>
             </div>
 
-            <div className="flex items-end justify-between gap-2 pt-1 border-t border-slate-100">
+            <div className="flex flex-wrap items-end justify-between gap-2 pt-1 border-t border-slate-100">
               <div className="font-mono">
                 <div className="text-xs font-extrabold text-slate-900">{fmtPln(gross)}</div>
                 <div className="text-[10px] text-slate-500">Netto {fmtPln(net)}</div>
               </div>
-              {onOpenSettlementForSite && (
-                <button
-                  type="button"
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onOpenSettlementForSite(site.name);
-                  }}
-                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white border border-blue-200 text-blue-700 hover:bg-blue-600 hover:text-white text-[10px] font-bold transition cursor-pointer"
-                >
-                  <Scale className="w-3 h-3" />
-                  Rozlicz
-                </button>
-              )}
+              <div className="flex items-center gap-1.5">
+                {onOpenSiteCreator && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onSelectSite(site.id);
+                      onOpenSiteCreator(site.id);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold transition cursor-pointer"
+                  >
+                    <Settings2 className="w-3 h-3" />
+                    Zasady i ustawienia
+                  </button>
+                )}
+                {onOpenSettlementForSite && (
+                  <button
+                    type="button"
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onOpenSettlementForSite(site.name);
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-white border border-blue-200 text-blue-700 hover:bg-blue-600 hover:text-white text-[10px] font-bold transition cursor-pointer"
+                  >
+                    <Scale className="w-3 h-3" />
+                    Rozlicz
+                  </button>
+                )}
+              </div>
             </div>
           </div>
         );
