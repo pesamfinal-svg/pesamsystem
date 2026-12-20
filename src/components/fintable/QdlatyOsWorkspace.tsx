@@ -100,6 +100,7 @@ import {
   SiteSettlementStatusWidget,
   SitesOverviewGridWidget,
 } from './OsSitesCockpitWidgets';
+import { OsMessengerWorkspace } from './OsMessengerWorkspace';
 import { SiteDetailCreatorModal } from './SiteDetailCreatorModal';
 import type { SitePurchaseRule } from '@/lib/fintable/types';
 import type { SiteAuditSkill } from '@/lib/fintable/siteAuditSkills';
@@ -1490,6 +1491,17 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
             setSettlementInitialSite(siteName);
             setStageView('settlements');
           }}
+        />
+      );
+    }
+
+    if (w.kind === 'OS_MESSENGER') {
+      return (
+        <OsMessengerWorkspace
+          activeOperator={activeOperator}
+          constructionSites={constructionSites}
+          records={records}
+          getAuthToken={getAuthToken}
         />
       );
     }

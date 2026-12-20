@@ -110,9 +110,10 @@ function truncateToWidth(text: string, font: PDFFont, size: number, maxWidth: nu
 }
 
 function loadFontBytes(fileName: string): Uint8Array {
+  const safeName = path.basename(fileName);
   const candidates = [
-    path.join(process.cwd(), 'public', 'fonts', fileName),
-    path.join(process.cwd(), 'node_modules', 'pdfjs-dist', 'standard_fonts', fileName),
+    path.join(/*turbopackIgnore: true*/ process.cwd(), 'public', 'fonts', safeName),
+    path.join(/*turbopackIgnore: true*/ process.cwd(), 'node_modules', 'pdfjs-dist', 'standard_fonts', safeName),
   ];
   for (const p of candidates) {
     if (fs.existsSync(p)) {

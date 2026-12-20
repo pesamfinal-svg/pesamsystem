@@ -732,6 +732,7 @@ export interface IncomingDocumentRecord {
   fizycznePodpisy?: PhysicalSignatureVerification[];
   kontrolaZasadBudowy?: SiteRuleAuditSummary;
   stanRozliczenia?: DocumentSettlementState;
+  notatkiKomunikatora?: DocumentMessengerNote[];
   polaDodatkowe: Record<string, string | number | boolean | null>;
 }
 
@@ -1115,7 +1116,8 @@ export type OsDesktopDomainCategory =
   | 'DOCUMENTS'
   | 'SITES'
   | 'ANALYTICS'
-  | 'SYSTEM_CONFIG';
+  | 'SYSTEM_CONFIG'
+  | 'MESSENGER';
 
 export interface OsWidgetInstanceSettings {
   datePreset?: 'TODAY' | 'LAST_7_DAYS' | 'THIS_MONTH' | 'ALL';
@@ -1158,6 +1160,7 @@ export type OsDesktopWidgetKind =
   | 'SUPPLIER_COSTS'
   | 'ITEM_CATALOG'
   | 'RULE_ALERTS'
+  | 'OS_MESSENGER'
   | 'CUSTOM_FUNCTION';
 
 export type OsWidgetSortField = 'date' | 'gross' | 'net' | 'supplier' | 'docNo' | 'name';
@@ -1992,6 +1995,77 @@ export interface SiteDossierRecord {
   rejestrDokumentow?: SiteDossierDocumentRef[];
   grafParowan?: SiteDossierPairingLink[];
   lancuchWiedzy?: SiteDossierChainHead;
+}
+
+// ============================================================================
+// PULPIT MESSENGER PESAM (`os_messenger_messages`) — KOMUNIKATOR + PUSH + GŁOS
+// ============================================================================
+
+export type OsMessengerMessageKind =
+  | 'TEXT'
+  | 'SIGN_REMINDER'
+  | 'DOC_QUESTION'
+  | 'VOICE_NOTE'
+  | 'SYSTEM_ACTION';
+
+export interface DocumentMessengerNote {
+  id: string;
+  createdAtIso: string;
+  from: string;
+  to: string;
+  kind: OsMessengerMessageKind;
+  text: string;
+  transcribedFromVoice?: boolean;
+}
+
+export interface OsMessengerContact {
+  uid: string;
+  displayName: string;
+  email: string;
+  roleName: string;
+  operatorRole: OperatorRole;
+  hasMobileApp: boolean;
+  fcmTokenCount: number;
+  deviceModel?: string;
+  managedSiteIds?: string[];
+  unreadCount: number;
+  lastMessageAtIso?: string;
+  lastMessagePreview?: string;
+}
+
+export interface OsMessengerMessage {
+  id: string;
+  threadId: string;
+  senderUid: string;
+  senderName: string;
+  senderRole: string;
+  recipientUid: string;
+  recipientName: string;
+  recipientRole: string;
+  kind: OsMessengerMessageKind;
+  text: string;
+  transcribedFromVoice?: boolean;
+  context?: {
+    siteName?: string;
+    documentId?: string;
+    documentNumber?: string;
+    documentType?: string;
+  };
+  pushDelivery?: {
+    requested: boolean;
+    attemptedTokens: number;
+    sentCount: number;
+    failedCount: number;
+    error?: string;
+  };
+  knowledgeLink?: {
+    linkedToDocJson: boolean;
+    linkedToSiteChain: boolean;
+    taxonomyKey?: string;
+    blockSeq?: number;
+  };
+  readAtIso?: string | null;
+  createdAtIso: string;
 }
 
 

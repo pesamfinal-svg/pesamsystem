@@ -24,6 +24,7 @@ const testEntries = [
   'src/lib/fintable/siteDossierEngine.test.ts',
   'src/lib/fintable/siteKnowledgeChain.test.ts',
   'src/lib/fintable/executiveReportPdf.test.ts',
+  'src/lib/fintable/messengerHelpers.test.ts',
   'src/types/shared/ingestTask.test.ts',
 ];
 

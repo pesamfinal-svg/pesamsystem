@@ -136,6 +136,11 @@ export const OS_DOMAIN_META: Record<
     shortLabel: 'Kartoteki',
     description: 'Wzorce dostawców, pracownicy i wzory podpisów, analizator fiszek oraz reguły audytu.',
   },
+  MESSENGER: {
+    label: 'Messenger',
+    shortLabel: 'Messenger',
+    description: 'Komunikator z kierownikami (powiadomienia Push na aplikację, notatki głosowe → tekst, dopisywanie do JSON WZ i Łańcucha Wiedzy).',
+  },
 };
 
 export interface BuiltinWidgetCatalogEntry {
@@ -520,6 +525,19 @@ export const BUILTIN_WIDGET_CATALOG: BuiltinWidgetCatalogEntry[] = [
     defaultColSpan: 1,
     defaultSortBy: 'date',
   },
+  {
+    kind: 'OS_MESSENGER',
+    category: 'WIDGET',
+    domain: 'MESSENGER',
+    tier: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Messenger PESAM',
+    description: 'Komunikator z kierownikami i biurem: powiadomienia Push FCM, notatki głosowe na tekst oraz dopisywanie ustaleń do JSON WZ i Łańcucha Wiedzy.',
+    purposeLabel: 'Szybkie ponaglenia o podpisy WZ i pytania do kierowników z aplikacją mobilną.',
+    dataControlledLabel: 'Wiadomości, Push FCM, kontekst budowy i WZ/FV',
+    defaultColSpan: 2,
+    defaultSortBy: 'date',
+  },
 ];
 
 export function isWidgetAllowedForOperator(
@@ -879,6 +897,12 @@ export function getDefaultOsPagesForRole(role: OperatorRole): OsDesktopPage[] {
     });
   }
 
+  pages.push({
+    id: 'page_messenger',
+    name: 'Messenger',
+    widgets: [makeExpandedWidget('w_messenger_main', 'OS_MESSENGER', 2)],
+  });
+
   return pages;
 }
 
@@ -896,11 +920,19 @@ export function resolveOsDesktopPages(
     Array.isArray(settings.pages) &&
     settings.pages.length > 0
   ) {
-    return settings.pages.map((p, idx) => ({
+    const resolved = settings.pages.map((p, idx) => ({
       id: p.id || `page_${idx + 1}`,
       name: (p.name || `Pulpit ${idx + 1}`).trim(),
       widgets: Array.isArray(p.widgets) ? p.widgets : [],
     }));
+    if (!resolved.some((p) => p.id === 'page_messenger')) {
+      resolved.push({
+        id: 'page_messenger',
+        name: 'Messenger',
+        widgets: [makeExpandedWidget('w_messenger_main', 'OS_MESSENGER', 2)],
+      });
+    }
+    return resolved;
   }
 
   const defaults = getDefaultOsPagesForRole(role);

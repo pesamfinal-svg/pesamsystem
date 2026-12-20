@@ -1,0 +1,824 @@
+'use client';
+
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  BellRing,
+  Building2,
+  CheckCheck,
+  FileText,
+  Link2,
+  Loader2,
+  MessageSquare,
+  Mic,
+  RefreshCw,
+  Search,
+  Send,
+  Smartphone,
+  Square,
+} from 'lucide-react';
+import {
+  formatMessengerKindLabel,
+  MESSENGER_QUICK_TEMPLATES,
+} from '@/lib/fintable/messengerHelpers';
+import type {
+  ConstructionSite,
+  IncomingDocumentRecord,
+  OperatorProfile,
+  OsMessengerContact,
+  OsMessengerMessage,
+  OsMessengerMessageKind,
+} from '@/lib/fintable/types';
+
+interface OsMessengerWorkspaceProps {
+  activeOperator: OperatorProfile;
+  constructionSites: ConstructionSite[];
+  records: IncomingDocumentRecord[];
+  getAuthToken?: () => Promise<string | null>;
+}
+
+function getInitials(name: string): string {
+  return name
+    .split(/\s+/)
+    .filter(Boolean)
+    .slice(0, 2)
+    .map((p) => p[0]?.toUpperCase() || '')
+    .join('') || '?';
+}
+
+function fmtTime(iso?: string): string {
+  if (!iso) return '';
+  try {
+    return new Date(iso).toLocaleString('pl-PL', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+    });
+  } catch {
+    return iso.slice(0, 16);
+  }
+}
+
+export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
+  constructionSites,
+  records,
+  getAuthToken,
+}) => {
+  const [currentUserUid, setCurrentUserUid] = useState('');
+  const [contacts, setContacts] = useState<OsMessengerContact[]>([]);
+  const [messages, setMessages] = useState<OsMessengerMessage[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+  const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
+
+  const [contactSearch, setContactSearch] = useState('');
+  const [contactFilter, setContactFilter] = useState<'ALL' | 'WITH_APP' | 'MANAGERS'>('ALL');
+  const [activePeerUid, setActivePeerUid] = useState<string | null>(null);
+
+  // Composer state
+  const [draftText, setDraftText] = useState('');
+  const [draftKind, setDraftKind] = useState<OsMessengerMessageKind>('TEXT');
+  const [transcribedFromVoice, setTranscribedFromVoice] = useState(false);
+  const [sendPush, setSendPush] = useState(true);
+  const [linkToKnowledge, setLinkToKnowledge] = useState(false);
+  const [attachedSiteName, setAttachedSiteName] = useState('');
+  const [attachedDocId, setAttachedDocId] = useState('');
+  const [sending, setSending] = useState(false);
+  const [linkingId, setLinkingId] = useState<string | null>(null);
+
+  // Voice recording state
+  const [isRecording, setIsRecording] = useState(false);
+  const [recordingSec, setRecordingSec] = useState(0);
+  const [transcribing, setTranscribing] = useState(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const audioChunksRef = useRef<Blob[]>([]);
+  const recordTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const threadEndRef = useRef<HTMLDivElement | null>(null);
+
+  const loadData = useCallback(
+    async (withUid?: string | null) => {
+      setErrorMsg(null);
+      try {
+        const token = getAuthToken ? await getAuthToken() : null;
+        const qs = withUid ? `?withUid=${encodeURIComponent(withUid)}` : '';
+        const res = await fetch(`/api/fintable/os/messenger${qs}`, {
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          cache: 'no-store',
+        });
+        const json = (await res.json()) as {
+          success?: boolean;
+          currentUserUid?: string;
+          contacts?: OsMessengerContact[];
+          messages?: OsMessengerMessage[];
+          error?: string;
+        };
+        if (!res.ok || !json.success) {
+          throw new Error(json.error || 'Nie udało się załadować Messengera.');
+        }
+        if (json.currentUserUid) setCurrentUserUid(json.currentUserUid);
+        const cList = Array.isArray(json.contacts) ? json.contacts : [];
+        setContacts(cList);
+        setMessages(Array.isArray(json.messages) ? json.messages : []);
+        setActivePeerUid((prev) => prev || cList[0]?.uid || null);
+      } catch (err) {
+        setErrorMsg(err instanceof Error ? err.message : 'Błąd ładowania komunikatora.');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [getAuthToken]
+  );
+
+  useEffect(() => {
+    void loadData(null);
+  }, [loadData]);
+
+  const activeContact = useMemo(
+    () => contacts.find((c) => c.uid === activePeerUid) ?? null,
+    [contacts, activePeerUid]
+  );
+
+  useEffect(() => {
+    if (activeContact) {
+      setSendPush(activeContact.hasMobileApp);
+    }
+  }, [activeContact]);
+
+  const filteredContacts = useMemo(() => {
+    const q = contactSearch.trim().toLowerCase();
+    return contacts.filter((c) => {
+      if (contactFilter === 'WITH_APP' && !c.hasMobileApp) return false;
+      if (contactFilter === 'MANAGERS' && c.operatorRole !== 'KIEROWNIK') return false;
+      if (!q) return true;
+      return (
+        c.displayName.toLowerCase().includes(q) ||
+        c.roleName.toLowerCase().includes(q) ||
+        c.email.toLowerCase().includes(q)
+      );
+    });
+  }, [contacts, contactSearch, contactFilter]);
+
+  const threadMessages = useMemo(() => {
+    if (!activePeerUid || !currentUserUid) return [];
+    return messages.filter(
+      (m) =>
+        (m.senderUid === currentUserUid && m.recipientUid === activePeerUid) ||
+        (m.senderUid === activePeerUid && m.recipientUid === currentUserUid)
+    );
+  }, [messages, activePeerUid, currentUserUid]);
+
+  useEffect(() => {
+    threadEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+  }, [threadMessages.length, activePeerUid]);
+
+  const attachableDocs = useMemo(() => {
+    return records.slice(0, 80).map((r) => ({
+      id: r.meta.documentId,
+      label: `${r.dokument.typ} ${r.dokument.numer} · ${r.dostawca.nazwa}`,
+      number: r.dokument.numer,
+      type: r.dokument.typ,
+      siteName: String(r.polaDodatkowe?.przypisanaBudowa || ''),
+    }));
+  }, [records]);
+
+  const handleSelectContact = (uid: string) => {
+    setActivePeerUid(uid);
+    const contact = contacts.find((c) => c.uid === uid);
+    if (contact && contact.unreadCount > 0) {
+      void loadData(uid);
+    }
+  };
+
+  const handleSendMessage = async () => {
+    if (!activeContact || !draftText.trim() || sending) return;
+    setSending(true);
+    setErrorMsg(null);
+    setNoticeMsg(null);
+    try {
+      const token = getAuthToken ? await getAuthToken() : null;
+      const docMeta = attachedDocId ? attachableDocs.find((d) => d.id === attachedDocId) : undefined;
+      const effectiveSite = attachedSiteName || docMeta?.siteName || undefined;
+      const hasContext = Boolean(effectiveSite || docMeta);
+
+      const res = await fetch('/api/fintable/os/messenger', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          action: 'SEND_MESSAGE',
+          recipientUid: activeContact.uid,
+          recipientName: activeContact.displayName,
+          recipientRole: activeContact.roleName,
+          kind: draftKind,
+          text: draftText.trim(),
+          transcribedFromVoice,
+          sendPush,
+          linkToKnowledge: hasContext && linkToKnowledge,
+          context: hasContext
+            ? {
+                ...(effectiveSite ? { siteName: effectiveSite } : {}),
+                ...(docMeta
+                  ? {
+                      documentId: docMeta.id,
+                      documentNumber: docMeta.number,
+                      documentType: docMeta.type,
+                    }
+                  : {}),
+              }
+            : undefined,
+        }),
+      });
+      const json = (await res.json()) as {
+        success?: boolean;
+        message?: OsMessengerMessage;
+        error?: string;
+      };
+      if (!res.ok || !json.success || !json.message) {
+        throw new Error(json.error || 'Nie udało się wysłać wiadomości.');
+      }
+
+      setMessages((prev) => [...prev, json.message!]);
+      setDraftText('');
+      setDraftKind('TEXT');
+      setTranscribedFromVoice(false);
+
+      const parts: string[] = ['Wysłano wiadomość'];
+      if (json.message.pushDelivery?.requested) {
+        parts.push(
+          json.message.pushDelivery.sentCount > 0
+            ? `Push FCM: ${json.message.pushDelivery.sentCount}/${json.message.pushDelivery.attemptedTokens}`
+            : `Push: brak aktywnego urządzenia`
+        );
+      }
+      if (json.message.knowledgeLink?.linkedToDocJson || json.message.knowledgeLink?.linkedToSiteChain) {
+        parts.push('dopisano do JSON / Łańcucha Wiedzy');
+      }
+      setNoticeMsg(parts.join(' · '));
+      setTimeout(() => setNoticeMsg(null), 5000);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Błąd wysyłania wiadomości.');
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const handleLinkMessageToKnowledge = async (msgId: string) => {
+    setLinkingId(msgId);
+    setErrorMsg(null);
+    try {
+      const token = getAuthToken ? await getAuthToken() : null;
+      const res = await fetch('/api/fintable/os/messenger', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          action: 'LINK_TO_KNOWLEDGE',
+          messageId: msgId,
+        }),
+      });
+      const json = (await res.json()) as {
+        success?: boolean;
+        message?: OsMessengerMessage;
+        error?: string;
+      };
+      if (!res.ok || !json.success || !json.message) {
+        throw new Error(json.error || 'Nie udało się dopisać do grafu wiedzy.');
+      }
+      setMessages((prev) => prev.map((m) => (m.id === msgId ? json.message! : m)));
+      setNoticeMsg('Dopisano wiadomość do JSON dokumentu / Łańcucha Wiedzy Budowy.');
+      setTimeout(() => setNoticeMsg(null), 4000);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Błąd dopisywania do wiedzy.');
+    } finally {
+      setLinkingId(null);
+    }
+  };
+
+  const stopRecordingAndTranscribe = () => {
+    if (recordTimerRef.current) {
+      clearInterval(recordTimerRef.current);
+      recordTimerRef.current = null;
+    }
+    if (mediaRecorderRef.current && mediaRecorderRef.current.state !== 'inactive') {
+      mediaRecorderRef.current.stop();
+    }
+    setIsRecording(false);
+  };
+
+  const handleToggleVoiceRecord = async () => {
+    if (isRecording) {
+      stopRecordingAndTranscribe();
+      return;
+    }
+    setErrorMsg(null);
+    if (typeof navigator === 'undefined' || !navigator.mediaDevices?.getUserMedia) {
+      setErrorMsg('Twoja przeglądarka nie obsługuje nagrywania głosu.');
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      const recorder = new MediaRecorder(stream);
+      audioChunksRef.current = [];
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (e) => {
+        if (e.data && e.data.size > 0) audioChunksRef.current.push(e.data);
+      };
+
+      recorder.onstop = async () => {
+        stream.getTracks().forEach((t) => t.stop());
+        const blob = new Blob(audioChunksRef.current, { type: recorder.mimeType || 'audio/webm' });
+        if (blob.size < 400) return;
+        setTranscribing(true);
+        try {
+          const base64 = await new Promise<string>((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onloadend = () => {
+              const s = String(reader.result || '');
+              const idx = s.indexOf(',');
+              resolve(idx >= 0 ? s.slice(idx + 1) : s);
+            };
+            reader.onerror = () => reject(new Error('Błąd odczytu nagrania.'));
+            reader.readAsDataURL(blob);
+          });
+          const token = getAuthToken ? await getAuthToken() : null;
+          const res = await fetch('/api/fintable/os/messenger/transcribe', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify({
+              audioBase64: base64,
+              mimeType: blob.type || 'audio/webm',
+            }),
+          });
+          const json = (await res.json()) as {
+            success?: boolean;
+            text?: string;
+            error?: string;
+          };
+          if (!res.ok || !json.success || !json.text) {
+            throw new Error(json.error || 'Nie udało się zamienić mowy na tekst.');
+          }
+          setDraftText((prev) => (prev.trim() ? `${prev.trim()} ${json.text!}` : json.text!));
+          setDraftKind('VOICE_NOTE');
+          setTranscribedFromVoice(true);
+        } catch (err) {
+          setErrorMsg(err instanceof Error ? err.message : 'Błąd transkrypcji głosu.');
+        } finally {
+          setTranscribing(false);
+        }
+      };
+
+      recorder.start();
+      setRecordingSec(0);
+      setIsRecording(true);
+      recordTimerRef.current = setInterval(() => {
+        setRecordingSec((s) => s + 1);
+      }, 1000);
+    } catch {
+      setErrorMsg('Brak dostępu do mikrofonu — sprawdź uprawnienia w przeglądarce.');
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      if (recordTimerRef.current) clearInterval(recordTimerRef.current);
+    };
+  }, []);
+
+  const hasContextAttached = Boolean(attachedSiteName || attachedDocId);
+
+  return (
+    <div className="flex flex-col md:flex-row h-[calc(100vh-155px)] min-h-[500px] bg-white overflow-hidden">
+      {/* LEWA KOLUMNA: Lista kontaktów */}
+      <aside className="w-full md:w-80 border-b md:border-b-0 md:border-r border-slate-200 flex flex-col bg-slate-50/70 shrink-0 max-h-56 md:max-h-none">
+        <div className="p-3 border-b border-slate-200 space-y-2 bg-white">
+          <div className="relative">
+            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+            <input
+              type="text"
+              value={contactSearch}
+              onChange={(e) => setContactSearch(e.target.value)}
+              placeholder="Szukaj kierownika lub osoby..."
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 pl-8 pr-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-indigo-500"
+            />
+          </div>
+          <div className="flex flex-wrap gap-1">
+            {(
+              [
+                { id: 'ALL', label: 'Wszyscy' },
+                { id: 'WITH_APP', label: 'Z aplikacją' },
+                { id: 'MANAGERS', label: 'Kierownicy' },
+              ] as const
+            ).map((f) => (
+              <button
+                key={f.id}
+                type="button"
+                onClick={() => setContactFilter(f.id)}
+                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer ${
+                  contactFilter === f.id
+                    ? 'bg-slate-900 text-white border-slate-900'
+                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                {f.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+          {loading ? (
+            <div className="p-6 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
+              <Loader2 className="w-4 h-4 animate-spin" />
+              Ładowanie kontaktów...
+            </div>
+          ) : filteredContacts.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">
+              Brak pasujących osób.
+            </div>
+          ) : (
+            filteredContacts.map((c) => {
+              const active = c.uid === activePeerUid;
+              return (
+                <button
+                  key={c.uid}
+                  type="button"
+                  onClick={() => handleSelectContact(c.uid)}
+                  className={`w-full text-left px-3 py-2.5 flex items-start gap-2.5 transition cursor-pointer ${
+                    active ? 'bg-indigo-50 border-l-4 border-indigo-600' : 'hover:bg-white border-l-4 border-transparent'
+                  }`}
+                >
+                  <div className="relative shrink-0">
+                    <div
+                      className={`w-9 h-9 rounded-full flex items-center justify-center text-xs font-black ${
+                        active ? 'bg-indigo-700 text-white' : 'bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      {getInitials(c.displayName)}
+                    </div>
+                    {c.hasMobileApp && (
+                      <span
+                        title={`Aplikacja mobilna aktywna (${c.deviceModel || 'Android'})`}
+                        className="w-3 h-3 rounded-full bg-emerald-500 border-2 border-white absolute -bottom-0.5 -right-0.5"
+                      />
+                    )}
+                  </div>
+                  <div className="flex-1 min-w-0">
+                    <div className="flex items-center justify-between gap-1">
+                      <span className="text-xs font-extrabold text-slate-900 truncate">
+                        {c.displayName}
+                      </span>
+                      {c.unreadCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[9px] font-black shrink-0">
+                          {c.unreadCount}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5 text-[10px] text-slate-500 mt-0.5">
+                      <span className="truncate">{c.roleName}</span>
+                      {c.hasMobileApp ? (
+                        <span className="inline-flex items-center gap-0.5 text-emerald-700 font-bold shrink-0">
+                          <Smartphone className="w-2.5 h-2.5" />
+                          Push
+                        </span>
+                      ) : (
+                        <span className="text-slate-400 shrink-0">WWW</span>
+                      )}
+                    </div>
+                    {c.lastMessagePreview && (
+                      <div className="text-[11px] text-slate-600 truncate mt-0.5">
+                        {c.lastMessagePreview}
+                      </div>
+                    )}
+                  </div>
+                </button>
+              );
+            })
+          )}
+        </div>
+      </aside>
+
+      {/* PRAWA KOLUMNA: Rozmowa i kompozytor */}
+      <div className="flex-1 flex flex-col min-w-0 min-h-0">
+        {!activeContact ? (
+          <div className="flex-1 flex flex-col items-center justify-center text-slate-400 p-8 text-center space-y-2">
+            <MessageSquare className="w-10 h-10 opacity-40" />
+            <div className="text-sm font-bold text-slate-600">
+              Wybierz osobę z listy po lewej
+            </div>
+            <div className="text-xs max-w-sm">
+              Wyślij ponaglenie o podpis na WZ, nagraj notatkę głosową (zamiana na tekst) i dopisz ustalenie do JSON-a dokumentu lub Łańcucha Wiedzy budowy.
+            </div>
+          </div>
+        ) : (
+          <>
+            {/* Nagłówek rozmowy + pasek podpięcia kontekstu */}
+            <div className="px-4 py-2.5 border-b border-slate-200 bg-white space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-8 h-8 rounded-full bg-indigo-700 text-white text-xs font-black flex items-center justify-center shrink-0">
+                    {getInitials(activeContact.displayName)}
+                  </div>
+                  <div className="min-w-0">
+                    <div className="text-sm font-black text-slate-900 truncate">
+                      {activeContact.displayName}
+                    </div>
+                    <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
+                      <span>{activeContact.roleName}</span>
+                      <span>·</span>
+                      {activeContact.hasMobileApp ? (
+                        <span className="text-emerald-700 font-bold inline-flex items-center gap-0.5">
+                          <Smartphone className="w-3 h-3" />
+                          Push aktywny ({activeContact.deviceModel || `${activeContact.fcmTokenCount} urz.`})
+                        </span>
+                      ) : (
+                        <span className="text-amber-700 font-semibold">Brak tokenu aplikacji mobilnej (zostanie w skrzynce WWW)</span>
+                      )}
+                    </div>
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadData(activeContact.uid)}
+                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-700 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  Odśwież
+                </button>
+              </div>
+
+              {/* Podpięcie kontekstu: Budowa + Dokument WZ/FV */}
+              <div className="flex flex-wrap items-center gap-2 text-[11px]">
+                <span className="font-bold text-slate-500 inline-flex items-center gap-1">
+                  <Link2 className="w-3 h-3" /> Kontekst:
+                </span>
+                <select
+                  value={attachedSiteName}
+                  onChange={(e) => setAttachedSiteName(e.target.value)}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-semibold text-slate-800 max-w-[200px]"
+                >
+                  <option value="">Bez konkretnej budowy</option>
+                  {constructionSites.map((s) => (
+                    <option key={s.id} value={s.name}>
+                      Budowa: {s.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={attachedDocId}
+                  onChange={(e) => {
+                    const id = e.target.value;
+                    setAttachedDocId(id);
+                    const found = attachableDocs.find((d) => d.id === id);
+                    if (found?.siteName && !attachedSiteName) {
+                      setAttachedSiteName(found.siteName);
+                    }
+                    if (id) setLinkToKnowledge(true);
+                  }}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-semibold text-slate-800 max-w-[280px]"
+                >
+                  <option value="">Bez konkretnego WZ / FV</option>
+                  {attachableDocs.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+
+            {/* Pasek wiadomości / komunikatów */}
+            {(noticeMsg || errorMsg) && (
+              <div className="px-4 pt-2">
+                {noticeMsg && (
+                  <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[11px] font-bold text-emerald-900">
+                    {noticeMsg}
+                  </div>
+                )}
+                {errorMsg && (
+                  <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-1.5 text-[11px] font-bold text-rose-800">
+                    {errorMsg}
+                  </div>
+                )}
+              </div>
+            )}
+
+            {/* Wątek rozmowy */}
+            <div className="flex-1 overflow-y-auto px-4 py-3 space-y-2.5 bg-slate-50/50">
+              {threadMessages.length === 0 ? (
+                <div className="text-center py-10 text-xs text-slate-400">
+                  Brak wcześniejszych wiadomości z {activeContact.displayName}. Użyj szablonu ponaglenia poniżej lub nagraj notatkę głosową.
+                </div>
+              ) : (
+                threadMessages.map((m) => {
+                  const isMine = m.senderUid === currentUserUid;
+                  const isLinked = Boolean(
+                    m.knowledgeLink?.linkedToDocJson || m.knowledgeLink?.linkedToSiteChain
+                  );
+                  return (
+                    <div
+                      key={m.id}
+                      className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
+                    >
+                      <div
+                        className={`max-w-[82%] rounded-2xl px-3.5 py-2.5 text-xs shadow-2xs space-y-1 ${
+                          isMine
+                            ? 'bg-indigo-700 text-white rounded-br-sm'
+                            : 'bg-white border border-slate-200 text-slate-900 rounded-bl-sm'
+                        }`}
+                      >
+                        {(m.kind !== 'TEXT' || m.transcribedFromVoice) && (
+                          <div
+                            className={`text-[10px] font-black uppercase tracking-wide flex items-center gap-1 ${
+                              isMine ? 'text-indigo-200' : 'text-indigo-700'
+                            }`}
+                          >
+                            {m.kind === 'SIGN_REMINDER' && <BellRing className="w-3 h-3" />}
+                            {m.transcribedFromVoice && <Mic className="w-3 h-3" />}
+                            {formatMessengerKindLabel(m.kind)}
+                            {m.transcribedFromVoice ? ' · Transkrypcja' : ''}
+                          </div>
+                        )}
+                        <div className="whitespace-pre-wrap leading-relaxed">{m.text}</div>
+
+                        {m.context && (m.context.siteName || m.context.documentNumber) && (
+                          <div
+                            className={`flex flex-wrap gap-1 pt-1 text-[10px] font-mono ${
+                              isMine ? 'text-indigo-100' : 'text-slate-600'
+                            }`}
+                          >
+                            {m.context.siteName && (
+                              <span className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 ${isMine ? 'bg-white/15' : 'bg-slate-100'}`}>
+                                <Building2 className="w-2.5 h-2.5" />
+                                {m.context.siteName}
+                              </span>
+                            )}
+                            {m.context.documentNumber && (
+                              <span className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 ${isMine ? 'bg-white/15' : 'bg-slate-100'}`}>
+                                <FileText className="w-2.5 h-2.5" />
+                                {m.context.documentNumber}
+                              </span>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 px-1 mt-0.5 text-[10px] text-slate-400">
+                        <span>{fmtTime(m.createdAtIso)}</span>
+                        {isMine && m.pushDelivery?.requested && (
+                          <span
+                            className={
+                              m.pushDelivery.sentCount > 0 ? 'text-emerald-600 font-bold' : 'text-slate-400'
+                            }
+                          >
+                            {m.pushDelivery.sentCount > 0
+                              ? `Push ✓ (${m.pushDelivery.sentCount})`
+                              : 'Push: brak urz.'}
+                          </span>
+                        )}
+                        {m.readAtIso && isMine && (
+                          <span className="inline-flex items-center gap-0.5 text-indigo-600">
+                            <CheckCheck className="w-3 h-3" /> Przeczytano
+                          </span>
+                        )}
+                        {m.context && (m.context.documentId || m.context.siteName) && (
+                          isLinked ? (
+                            <span className="text-emerald-700 font-bold">
+                              ✓ W JSON / Łańcuchu{m.knowledgeLink?.blockSeq ? ` (#${m.knowledgeLink.blockSeq})` : ''}
+                            </span>
+                          ) : (
+                            <button
+                              type="button"
+                              disabled={linkingId === m.id}
+                              onClick={() => void handleLinkMessageToKnowledge(m.id)}
+                              className="text-indigo-700 hover:underline font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              {linkingId === m.id ? 'Zapisuję...' : 'Dopisz do JSON WZ / Grafu Wiedzy'}
+                            </button>
+                          )
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+              <div ref={threadEndRef} />
+            </div>
+
+            {/* Szybkie szablony ponagleń */}
+            <div className="px-4 py-1.5 border-t border-slate-100 bg-white flex flex-wrap gap-1.5">
+              {MESSENGER_QUICK_TEMPLATES.map((tpl) => (
+                <button
+                  key={tpl.id}
+                  type="button"
+                  onClick={() => {
+                    setDraftText(tpl.text);
+                    setDraftKind(tpl.kind);
+                    setTranscribedFromVoice(false);
+                  }}
+                  className="px-2 py-0.5 rounded-full border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-300 text-[10px] font-bold text-slate-700 cursor-pointer"
+                >
+                  + {tpl.label}
+                </button>
+              ))}
+            </div>
+
+            {/* Kompozytor wiadomości + nagrywanie głosowe */}
+            <div className="p-3 border-t border-slate-200 bg-white space-y-2">
+              <div className="flex items-end gap-2">
+                <button
+                  type="button"
+                  disabled={transcribing}
+                  onClick={() => void handleToggleVoiceRecord()}
+                  title={isRecording ? 'Zatrzymaj i zamień na tekst' : 'Nagraj notatkę głosową (zamiana na tekst)'}
+                  className={`shrink-0 inline-flex items-center justify-center gap-1 rounded-xl px-3 py-2.5 text-xs font-bold border cursor-pointer transition disabled:opacity-50 ${
+                    isRecording
+                      ? 'bg-rose-600 text-white border-rose-600 animate-pulse'
+                      : 'bg-slate-50 hover:bg-indigo-50 text-slate-700 border-slate-300'
+                  }`}
+                >
+                  {transcribing ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : isRecording ? (
+                    <>
+                      <Square className="w-3.5 h-3.5 fill-current" />
+                      <span className="font-mono text-[11px]">{recordingSec}s</span>
+                    </>
+                  ) : (
+                    <Mic className="w-4 h-4" />
+                  )}
+                </button>
+
+                <textarea
+                  rows={2}
+                  value={draftText}
+                  onChange={(e) => setDraftText(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      void handleSendMessage();
+                    }
+                  }}
+                  placeholder={
+                    transcribing
+                      ? 'Przetwarzam nagranie głosowe na tekst...'
+                      : `Napisz wiadomość do ${activeContact.displayName} (Enter = wyślij, Shift+Enter = nowa linia)...`
+                  }
+                  className="flex-1 resize-none rounded-xl border border-slate-300 px-3 py-2 text-xs outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+
+                <button
+                  type="button"
+                  disabled={sending || !draftText.trim() || transcribing}
+                  onClick={() => void handleSendMessage()}
+                  className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-indigo-700 hover:bg-indigo-800 px-4 py-2.5 text-xs font-black text-white cursor-pointer disabled:opacity-40"
+                >
+                  {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                  <span>Wyślij</span>
+                </button>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <div className="flex flex-wrap items-center gap-3">
+                  <label className="inline-flex items-center gap-1.5 font-semibold text-slate-700 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={sendPush}
+                      onChange={(e) => setSendPush(e.target.checked)}
+                    />
+                    Wyślij powiadomienie Push na telefon
+                  </label>
+                  <label
+                    className={`inline-flex items-center gap-1.5 font-semibold ${
+                      hasContextAttached ? 'text-indigo-800 cursor-pointer' : 'text-slate-400 cursor-not-allowed'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      disabled={!hasContextAttached}
+                      checked={hasContextAttached && linkToKnowledge}
+                      onChange={(e) => setLinkToKnowledge(e.target.checked)}
+                    />
+                    Dopisz też do JSON WZ / Łańcucha Wiedzy
+                  </label>
+                </div>
+                {transcribedFromVoice && (
+                  <span className="text-[10px] font-bold text-indigo-700">
+                    🎙️ Tekst z notatki głosowej — możesz poprawić przed wysłaniem
+                  </span>
+                )}
+              </div>
+            </div>
+          </>
+        )}
+      </div>
+    </div>
+  );
+};

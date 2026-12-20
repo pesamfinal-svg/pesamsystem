@@ -156,8 +156,9 @@ test('getDocumentOriginStatus distinguishes auto-signed manager, driver waiting,
 
 test('Multi-screen OS pages and permission-based catalog filtering', () => {
   const bossPages = getDefaultOsPagesForRole('SZEF');
-  assert.equal(bossPages.length, 5);
+  assert.equal(bossPages.length, 6);
   assert.equal(bossPages[0].name, 'Wgrywanie i Potok');
+  assert.equal(bossPages[5].id, 'page_messenger');
   assert.equal(bossPages[1].name, 'Dokumenty i Obieg');
   assert.equal(bossPages[2].name, 'Budowy i Zasady');
   assert.equal(bossPages[3].name, 'Koszty i Raporty');
