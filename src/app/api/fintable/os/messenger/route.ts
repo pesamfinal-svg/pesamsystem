@@ -374,7 +374,7 @@ export async function POST(req: Request) {
       threadId,
       senderUid: currentUserUid,
       senderName: String(auth.actor.name || auth.actor.email || 'Biuro').trim(),
-      senderRole: String(auth.actor.roleName || auth.actor.roleId || 'BIURO').trim(),
+      senderRole: String(auth.actor.role || 'BIURO').trim(),
       recipientUid,
       recipientName: String(body.recipientName || 'Użytkownik').trim(),
       recipientRole: String(body.recipientRole || 'Pracownik').trim(),
