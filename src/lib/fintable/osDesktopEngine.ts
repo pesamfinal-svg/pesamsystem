@@ -772,8 +772,7 @@ export const DESKTOP_PAGE_TEMPLATES: {
     domain: 'SITES',
     buildWidgets: (role) => [
       makeExpandedWidget('w_site_overview', 'SITES_OVERVIEW_GRID', 2),
-      makeExpandedWidget('w_site_rules', 'SITE_SETTINGS_AND_RULES', 2),
-      makeExpandedWidget('w_site_alerts', 'RULE_ALERTS', 1),
+      makeExpandedWidget('w_site_alerts', 'RULE_ALERTS', role === 'SZEF' || role === 'BIURO' ? 1 : 2),
       ...(role === 'SZEF' || role === 'BIURO'
         ? [makeExpandedWidget('w_site_settlement', 'SITE_SETTLEMENT_STATUS', 1)]
         : []),
@@ -848,7 +847,6 @@ export function getDefaultOsPagesForRole(role: OperatorRole): OsDesktopPage[] {
       name: 'Budowy i Zasady',
       widgets: [
         makeExpandedWidget('w_site_overview', 'SITES_OVERVIEW_GRID', 2),
-        makeExpandedWidget('w_site_rules', 'SITE_SETTINGS_AND_RULES', 2),
         makeExpandedWidget('w_site_alerts', 'RULE_ALERTS', isOffice ? 1 : 2),
         ...(isOffice
           ? [makeExpandedWidget('w_site_settlement', 'SITE_SETTLEMENT_STATUS', 1)]

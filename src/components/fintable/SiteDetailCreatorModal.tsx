@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  BookOpen,
   Building2,
   Check,
   CheckCircle2,
@@ -18,6 +19,7 @@ import {
   X,
 } from 'lucide-react';
 import { formatCategoryLabelsDeduplicated } from '@/lib/fintable/categoryCatalog';
+import { SiteDossierModal } from './SiteDossierModal';
 import type {
   ConstructionSite,
   IncomingDocumentRecord,
@@ -26,7 +28,7 @@ import type {
 } from '@/lib/fintable/types';
 import type { SiteAuditResult, SiteAuditSkill } from '@/lib/fintable/siteAuditSkills';
 
-type ModalTab = 'manager' | 'aliases' | 'rules';
+type ModalTab = 'manager' | 'aliases' | 'rules' | 'dossier';
 
 interface SiteDetailCreatorModalProps {
   site: ConstructionSite | null;
@@ -43,6 +45,7 @@ interface SiteDetailCreatorModalProps {
       managerName?: string;
       managerEmail?: string;
       purchaseRules?: SitePurchaseRule[];
+      inactive?: boolean;
     }
   ) => void;
   onAddAlias: (siteId: string, alias: string) => void;
@@ -374,7 +377,9 @@ export function SiteDetailCreatorModal({
       onClick={onClose}
     >
       <div
-        className="w-full max-w-3xl max-h-[88vh] rounded-2xl border border-slate-200 bg-white shadow-2xl flex flex-col overflow-hidden"
+        className={`w-full ${
+          tab === 'dossier' ? 'max-w-5xl' : 'max-w-3xl'
+        } max-h-[90vh] rounded-2xl border border-slate-200 bg-white shadow-2xl flex flex-col overflow-hidden transition-all`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -406,6 +411,7 @@ export function SiteDetailCreatorModal({
               { id: 'rules', label: `Zasady i Audyt (${(site.purchaseRules ?? []).length})`, icon: <ShieldCheck className="w-3.5 h-3.5" /> },
               { id: 'manager', label: 'Kierownik i Dane', icon: <UserCheck className="w-3.5 h-3.5" /> },
               { id: 'aliases', label: `Aliasy OCR (${site.aliases.length})`, icon: <Tag className="w-3.5 h-3.5" /> },
+              { id: 'dossier', label: 'Teczka JSON & Łańcuch', icon: <BookOpen className="w-3.5 h-3.5" /> },
             ] as const
           ).map((t) => (
             <button
@@ -426,8 +432,33 @@ export function SiteDetailCreatorModal({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto p-5 space-y-5 text-xs">
+          {tab === 'dossier' && (
+            <SiteDossierModal siteName={site.name} inline />
+          )}
+
           {tab === 'manager' && (
             <form onSubmit={handleSaveManager} className="space-y-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5">
+                <div>
+                  <div className="text-xs font-bold text-slate-900">
+                    Status budowy: {site.inactive ? 'Nieaktywna / Archiwalna' : 'Aktywna'}
+                  </div>
+                  <div className="text-[11px] text-slate-500">
+                    Budowy nieaktywne nie zaśmiecają domyślnego widoku śledzonych kafelków.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => onUpdateSite(site.id, { inactive: !site.inactive })}
+                  className={`rounded-lg px-3 py-1.5 text-xs font-bold border cursor-pointer transition ${
+                    site.inactive
+                      ? 'bg-emerald-600 text-white border-emerald-600 hover:bg-emerald-700'
+                      : 'bg-white text-amber-800 border-amber-300 hover:bg-amber-50'
+                  }`}
+                >
+                  {site.inactive ? 'Przywróć jako aktywną' : 'Oznacz jako nieaktywną'}
+                </button>
+              </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                 <label className="space-y-1">
                   <span className="text-[11px] font-bold text-slate-700">Nazwa budowy</span>

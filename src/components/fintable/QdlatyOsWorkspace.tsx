@@ -13,6 +13,9 @@ import {
   FileSpreadsheet,
   FolderKanban,
   HardHat,
+  Maximize2,
+  Minimize2,
+  MoveHorizontal,
   Pin,
   Share2,
   Smartphone,
@@ -192,6 +195,7 @@ interface QdlatyOsWorkspaceProps {
       managerName?: string;
       managerEmail?: string;
       purchaseRules?: SitePurchaseRule[];
+      inactive?: boolean;
     }
   ) => void;
   onAddSiteAlias?: (siteId: string, alias: string) => void;
@@ -403,6 +407,52 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
     constructionSites[0]?.id ?? null
   );
   const [siteCreatorModalSiteId, setSiteCreatorModalSiteId] = useState<string | null>(null);
+  const [siteCreatorInitialTab, setSiteCreatorInitialTab] = useState<
+    'rules' | 'manager' | 'aliases' | 'dossier'
+  >('rules');
+  const [showSitesDictionaryModal, setShowSitesDictionaryModal] = useState(false);
+  const [fullscreenWidgetId, setFullscreenWidgetId] = useState<string | null>(null);
+  const [resizingWidget, setResizingWidget] = useState<{ id: string; startY: number; startH: number } | null>(null);
+  const [liveDragHeight, setLiveDragHeight] = useState<Record<string, number>>({});
+
+  useEffect(() => {
+    if (!fullscreenWidgetId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setFullscreenWidgetId(null);
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, [fullscreenWidgetId]);
+
+  useEffect(() => {
+    if (!resizingWidget) return;
+    const onMove = (e: PointerEvent) => {
+      const nextH = Math.max(180, Math.min(920, Math.round(resizingWidget.startH + (e.clientY - resizingWidget.startY))));
+      setLiveDragHeight((prev) => ({ ...prev, [resizingWidget.id]: nextH }));
+    };
+    const onUp = (e: PointerEvent) => {
+      const finalH = Math.max(180, Math.min(920, Math.round(resizingWidget.startH + (e.clientY - resizingWidget.startY))));
+      setLiveDragHeight((prev) => {
+        const copy = { ...prev };
+        delete copy[resizingWidget.id];
+        return copy;
+      });
+      setResizingWidget(null);
+      const target = widgets.find((wg) => wg.id === resizingWidget.id);
+      if (target) {
+        handleUpdateWidget(target.id, {
+          settings: { ...(target.settings ?? {}), customHeightPx: finalH },
+        });
+      }
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    return () => {
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [resizingWidget]);
   const [auditSkillsRefreshTick, setAuditSkillsRefreshTick] = useState(0);
   const [allSiteAuditSkills, setAllSiteAuditSkills] = useState<SiteAuditSkill[]>([]);
 
@@ -1357,7 +1407,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   };
 
   // Render body of each desktop window inside section layout
-  const renderWidgetBody = (w: OsDesktopWidgetConfig) => {
+  const renderWidgetBody = (w: OsDesktopWidgetConfig, isFullscreenMode = false) => {
     if (w.kind === 'HERO_UPLOAD_DROPZONE') {
       return (
         <OsDropzoneHero
@@ -1422,8 +1472,20 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           records={records}
           auditSkillsBySiteId={auditSkillsBySiteId}
           selectedSiteId={selectedSiteIdOnSitesDesktop}
+          hiddenSiteIds={w.settings?.hiddenSiteIds ?? []}
+          isFullscreen={isFullscreenMode}
           onSelectSite={(siteId) => setSelectedSiteIdOnSitesDesktop(siteId)}
-          onOpenSiteCreator={(siteId) => setSiteCreatorModalSiteId(siteId)}
+          onChangeHiddenSiteIds={(nextHiddenIds) =>
+            handleUpdateWidget(w.id, {
+              settings: { ...(w.settings ?? {}), hiddenSiteIds: nextHiddenIds },
+            })
+          }
+          onToggleSiteInactive={(siteId, inactive) => onUpdateSite?.(siteId, { inactive })}
+          onOpenSitesDictionaryModal={() => setShowSitesDictionaryModal(true)}
+          onOpenSiteCreator={(siteId, tab) => {
+            setSiteCreatorInitialTab(tab || 'rules');
+            setSiteCreatorModalSiteId(siteId);
+          }}
           onOpenSettlementForSite={(siteName) => {
             setSettlementInitialSite(siteName);
             setStageView('settlements');
@@ -2465,54 +2527,117 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                 </section>
               )}
 
-              {/* STREFA 3: Widżety analityczne — pełna naturalna wysokość, zero ucinania */}
+              {/* STREFA 3: Widżety analityczne — kompaktowy układ bez scrollowania + 1-klik Pełny ekran + rozciąganie wysokości */}
               {analyticalWidgets.length > 0 && (
-                <section className="grid grid-cols-1 xl:grid-cols-2 gap-4 pb-6">
-                  {analyticalWidgets.map((w) => {
-                    const isIcon = w.tileMode === 'ICON';
-                    const isWide = w.colSpan === 2 && !isIcon;
-                    return (
-                      <div
-                        key={w.id}
-                        className={`${
-                          isWide ? 'xl:col-span-2' : ''
-                        } rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-2xs flex flex-col`}
-                      >
-                        <div className="px-4 py-2.5 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/60">
-                          <div className="min-w-0 flex items-center gap-2">
-                            <h3 className="text-xs font-bold text-slate-900 truncate">{w.title}</h3>
-                            {w.settings?.siteFilter && w.settings.siteFilter !== 'ALL' && (
-                              <span className="px-1.5 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-[10px] font-semibold text-blue-700 shrink-0">
-                                {w.settings.siteFilter === 'UNASSIGNED'
-                                  ? 'Nieprzypisane'
-                                  : w.settings.siteFilter}
-                              </span>
-                            )}
-                          </div>
-                          <div className="flex items-center gap-1.5 shrink-0">
-                            {w.kind !== 'CUSTOM_FUNCTION' &&
-                              Boolean(
-                                BUILTIN_WIDGET_CATALOG.find((c) => c.kind === w.kind)
-                                  ?.configurableFields?.length
-                              ) && (
-                                <OsWidgetConfigPopover
-                                  widget={w}
-                                  constructionSites={constructionSites}
-                                  onSave={(patch) =>
-                                    handleUpdateWidget(w.id, {
-                                      title: patch.title,
-                                      settings: patch.settings,
-                                    })
-                                  }
-                                />
+                <section className="grid grid-cols-1 xl:grid-cols-2 gap-3 pb-4">
+                  {analyticalWidgets
+                    .filter((w) => {
+                      // Ukryj przestarzały blok całego słownika budów na głównym widoku „Budowy i Zasady”
+                      // (teraz dostępny pod przyciskiem „Słownik / Dodaj budowę” i w zakładkach karty budowy)
+                      if (
+                        activePage?.id === 'page_sites' &&
+                        w.kind === 'SITE_SETTINGS_AND_RULES' &&
+                        !isEditingDesktop
+                      ) {
+                        return false;
+                      }
+                      return true;
+                    })
+                    .map((w) => {
+                      const isIcon = w.tileMode === 'ICON';
+                      const isWide = w.colSpan === 2 && !isIcon;
+                      const customH = liveDragHeight[w.id] ?? w.settings?.customHeightPx;
+                      const isSitesPageLower =
+                        activePage?.id === 'page_sites' &&
+                        (w.kind === 'RULE_ALERTS' || w.kind === 'SITE_SETTLEMENT_STATUS');
+                      return (
+                        <div
+                          key={w.id}
+                          className={`${
+                            isWide ? 'xl:col-span-2' : ''
+                          } rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-2xs flex flex-col`}
+                        >
+                          <div className="px-3.5 py-2 border-b border-slate-100 flex items-center justify-between gap-2 bg-slate-50/70">
+                            <div className="min-w-0 flex items-center gap-2">
+                              <h3 className="text-xs font-bold text-slate-900 truncate">{w.title}</h3>
+                              {w.settings?.siteFilter && w.settings.siteFilter !== 'ALL' && (
+                                <span className="px-1.5 py-0.5 rounded-full bg-blue-50 border border-blue-200 text-[10px] font-semibold text-blue-700 shrink-0">
+                                  {w.settings.siteFilter === 'UNASSIGNED'
+                                    ? 'Nieprzypisane'
+                                    : w.settings.siteFilter}
+                                </span>
                               )}
-                            {renderEditToolbar(w, !isIcon)}
+                            </div>
+                            <div className="flex items-center gap-1 shrink-0">
+                              {w.kind !== 'CUSTOM_FUNCTION' &&
+                                Boolean(
+                                  BUILTIN_WIDGET_CATALOG.find((c) => c.kind === w.kind)
+                                    ?.configurableFields?.length
+                                ) && (
+                                  <OsWidgetConfigPopover
+                                    widget={w}
+                                    constructionSites={constructionSites}
+                                    onSave={(patch) =>
+                                      handleUpdateWidget(w.id, {
+                                        title: patch.title,
+                                        settings: patch.settings,
+                                      })
+                                    }
+                                  />
+                                )}
+                              {!isIcon && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    handleUpdateWidget(w.id, { colSpan: isWide ? 1 : 2 })
+                                  }
+                                  title={isWide ? 'Zmniejsz do połowy szerokości' : 'Rozciągnij na pełną szerokość'}
+                                  className="p-1 rounded-md border border-slate-200 bg-white text-slate-500 hover:text-slate-900 hover:bg-slate-100 cursor-pointer"
+                                >
+                                  <MoveHorizontal className="w-3.5 h-3.5" />
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => setFullscreenWidgetId(w.id)}
+                                title="Pełny ekran (1 kliknięcie)"
+                                className="p-1 rounded-md border border-slate-200 bg-white text-slate-600 hover:text-indigo-700 hover:border-indigo-300 hover:bg-indigo-50 cursor-pointer"
+                              >
+                                <Maximize2 className="w-3.5 h-3.5" />
+                              </button>
+                              {renderEditToolbar(w, !isIcon)}
+                            </div>
+                          </div>
+                          <div
+                            className={`flex-1 overflow-y-auto ${
+                              !customH && isSitesPageLower ? 'max-h-[34vh]' : ''
+                            }`}
+                            style={customH ? { height: `${customH}px` } : undefined}
+                          >
+                            {renderWidgetBody(w, false)}
+                          </div>
+                          {/* Dolny uchwyt rozciągania wysokości przez użytkownika (podwójny klik resetuje) */}
+                          <div
+                            role="separator"
+                            aria-orientation="horizontal"
+                            title="Przeciągnij w górę/dół aby zmienić wysokość (podwójny klik = auto)"
+                            onPointerDown={(e) => {
+                              const bodyEl = e.currentTarget.previousElementSibling as HTMLElement | null;
+                              const startH = customH ?? bodyEl?.getBoundingClientRect().height ?? 260;
+                              setResizingWidget({ id: w.id, startY: e.clientY, startH });
+                            }}
+                            onDoubleClick={() =>
+                              handleUpdateWidget(w.id, {
+                                settings: { ...(w.settings ?? {}), customHeightPx: undefined },
+                              })
+                            }
+                            className="h-2 bg-slate-50 hover:bg-indigo-100 border-t border-slate-100 cursor-ns-resize flex items-center justify-center group transition-colors"
+                          >
+                            <span className="w-10 h-0.5 rounded-full bg-slate-300 group-hover:bg-indigo-500" />
                           </div>
                         </div>
-                        <div className="flex-1">{renderWidgetBody(w)}</div>
-                      </div>
-                    );
-                  })}
+                      );
+                    })}
                 </section>
               )}
 
@@ -2773,11 +2898,70 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
         onCountChange={setOpenFeatureRequestsCount}
       />
 
+      {fullscreenWidgetId && (() => {
+        const fw = widgets.find((wg) => wg.id === fullscreenWidgetId);
+        if (!fw) return null;
+        return (
+          <div
+            className="fixed inset-0 z-[1050] bg-slate-950/60 backdrop-blur-xs p-2 sm:p-4 flex flex-col"
+            onClick={() => setFullscreenWidgetId(null)}
+          >
+            <div
+              className="flex-1 rounded-2xl border-2 border-indigo-400 bg-white shadow-2xl flex flex-col overflow-hidden"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <div className="px-4 py-3 border-b border-slate-200 bg-slate-900 text-white flex items-center justify-between gap-2">
+                <h3 className="text-sm font-black truncate">{fw.title}</h3>
+                <button
+                  type="button"
+                  onClick={() => setFullscreenWidgetId(null)}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-white/15 hover:bg-white/25 px-3 py-1.5 text-xs font-bold text-white cursor-pointer shrink-0"
+                >
+                  <Minimize2 className="w-3.5 h-3.5" />
+                  <span>Wróć do oryginalnego rozmiaru (Esc)</span>
+                </button>
+              </div>
+              <div className="flex-1 overflow-y-auto p-1">
+                {renderWidgetBody(fw, true)}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {showSitesDictionaryModal && (
+        <div
+          className="fixed inset-0 z-[1055] bg-slate-950/60 backdrop-blur-xs p-4 flex items-center justify-center"
+          onClick={() => setShowSitesDictionaryModal(false)}
+        >
+          <div
+            className="w-full max-w-5xl max-h-[90vh] rounded-2xl border border-slate-200 bg-white shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
+              <h3 className="text-sm font-black text-slate-900">
+                Słownik budów — dodawanie, edycja i zasady zakupowe
+              </h3>
+              <button
+                type="button"
+                onClick={() => setShowSitesDictionaryModal(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-200 text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-y-auto p-4">
+              {renderSitesApp?.()}
+            </div>
+          </div>
+        </div>
+      )}
+
       <SiteDetailCreatorModal
         site={constructionSites.find((s) => s.id === siteCreatorModalSiteId) ?? null}
         allRecords={records}
         pesamUsers={pesamUsers}
-        initialTab="rules"
+        initialTab={siteCreatorInitialTab}
         getAuthToken={getAuthToken}
         onClose={() => setSiteCreatorModalSiteId(null)}
         onUpdateSite={(siteId, patch) => onUpdateSite?.(siteId, patch)}

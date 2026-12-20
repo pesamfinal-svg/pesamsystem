@@ -439,6 +439,7 @@ export interface ConstructionSite {
   managerName?: string;
   managerEmail?: string;
   purchaseRules?: SitePurchaseRule[];
+  inactive?: boolean;
   createdAt?: string;
 }
 
@@ -1125,6 +1126,10 @@ export interface OsWidgetInstanceSettings {
   groupBy?: 'NONE' | 'SITE' | 'DOC_TYPE' | 'CONTRACTOR' | 'MONTH' | 'WORKFLOW_STATUS';
   viewVariant?: 'COMPACT' | 'FULL' | 'CHART_AND_TABLE';
   staleThresholdMinutes?: number;
+  /** Lista ukrytych kafelków budów per użytkownik (dla widżetu SITES_OVERVIEW_GRID) */
+  hiddenSiteIds?: string[];
+  /** Rozciągnięta przez użytkownika wysokość widżetu w pikselach */
+  customHeightPx?: number;
 }
 
 export type OsDesktopWidgetKind =

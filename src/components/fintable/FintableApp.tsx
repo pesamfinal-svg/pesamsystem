@@ -2520,6 +2520,7 @@ function FinTableWorkspace() {
       managerName?: string;
       managerEmail?: string;
       purchaseRules?: SitePurchaseRule[];
+      inactive?: boolean;
     }
   ) => {
     const nextSites = constructionSites.map((s) =>
@@ -2531,6 +2532,7 @@ function FinTableWorkspace() {
             ...(patch.managerName !== undefined ? { managerName: patch.managerName } : {}),
             ...(patch.managerEmail !== undefined ? { managerEmail: patch.managerEmail } : {}),
             ...(patch.purchaseRules !== undefined ? { purchaseRules: patch.purchaseRules } : {}),
+            ...(patch.inactive !== undefined ? { inactive: patch.inactive } : {}),
           }
         : s
     );

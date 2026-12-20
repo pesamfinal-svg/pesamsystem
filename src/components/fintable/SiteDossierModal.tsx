@@ -30,7 +30,8 @@ interface ChainVerificationState {
 
 interface SiteDossierModalProps {
   siteName: string;
-  onClose: () => void;
+  onClose?: () => void;
+  inline?: boolean;
 }
 
 type DossierTab = 'DOCS' | 'CHAIN' | 'MONTHS' | 'SUPPLIERS' | 'MATERIALS' | 'AI' | 'CUSTOM' | 'JSON';
@@ -59,6 +60,7 @@ function fmtPln(v: number | null | undefined): string {
 export const SiteDossierModal: React.FC<SiteDossierModalProps> = ({
   siteName,
   onClose,
+  inline = false,
 }) => {
   const { firebaseUser } = useAuth();
   const [dossier, setDossier] = useState<SiteDossierRecord | null>(null);
@@ -239,9 +241,14 @@ export const SiteDossierModal: React.FC<SiteDossierModalProps> = ({
     : [];
   const customSections = dossier ? Object.values(dossier.sekcjeDodatkowe || {}) : [];
 
-  return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
-      <div className="w-full max-w-5xl max-h-[92vh] rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden flex flex-col">
+  const panelContent = (
+      <div
+        className={
+          inline
+            ? 'w-full rounded-xl bg-white border border-slate-200 overflow-hidden flex flex-col'
+            : 'w-full max-w-5xl max-h-[92vh] rounded-2xl bg-white border border-slate-200 shadow-2xl overflow-hidden flex flex-col'
+        }
+      >
         {/* Nagłówek */}
         <div className="bg-slate-900 text-white px-5 py-3.5 flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -275,6 +282,7 @@ export const SiteDossierModal: React.FC<SiteDossierModalProps> = ({
                 <span>JSON</span>
               </button>
             )}
+            {!inline && onClose && (
             <button
               type="button"
               onClick={onClose}
@@ -282,6 +290,7 @@ export const SiteDossierModal: React.FC<SiteDossierModalProps> = ({
             >
               <X className="h-4 w-4" />
             </button>
+            )}
           </div>
         </div>
 
@@ -845,6 +854,13 @@ export const SiteDossierModal: React.FC<SiteDossierModalProps> = ({
           ) : null}
         </div>
       </div>
+  );
+
+  if (inline) return panelContent;
+
+  return (
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/60 p-4 backdrop-blur-xs">
+      {panelContent}
     </div>
   );
 };
