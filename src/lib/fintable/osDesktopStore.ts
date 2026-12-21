@@ -1,14 +1,26 @@
 import type {
+  EmployeeProfile,
   OperatorPermissions,
   OperatorProfile,
   OsDesktopPage,
   OsDesktopWidgetConfig,
+  OsFunctionalRole,
   OsVisibleTabs,
   PesamOsUserSummary,
   SignaturePolicyConfig,
   StoredOsDesktop,
   WorkspaceFunction,
 } from './types';
+
+export interface PesamSiteOption {
+  id: string;
+  name: string;
+}
+
+export interface OsUsersAndSitesResponse {
+  users: PesamOsUserSummary[];
+  availableSites: PesamSiteOption[];
+}
 
 export interface MyDesktopResponse {
   desktop: StoredOsDesktop | null;
@@ -74,10 +86,64 @@ export async function saveMyPersonalWidgets(
   return json.desktop ?? null;
 }
 
+export async function fetchOsUsersAndSites(
+  token: string
+): Promise<OsUsersAndSitesResponse> {
+  const res = await fetch('/api/fintable/os/users', {
+    method: 'GET',
+    headers: authHeaders(token),
+    cache: 'no-store',
+  });
+  if (!res.ok) return { users: [], availableSites: [] };
+  const json = (await res.json()) as {
+    success?: boolean;
+    users?: PesamOsUserSummary[];
+    availableSites?: PesamSiteOption[];
+  };
+  return {
+    users: Array.isArray(json.users) ? json.users : [],
+    availableSites: Array.isArray(json.availableSites) ? json.availableSites : [],
+  };
+}
+
 export async function fetchOsUsersList(
   token: string
 ): Promise<PesamOsUserSummary[]> {
+  const data = await fetchOsUsersAndSites(token);
+  return data.users;
+}
+
+export async function updateUserManagedSites(
+  token: string,
+  uid: string,
+  managedSiteIds: string[]
+): Promise<{ uid: string; managedSiteIds: string[]; managedSiteNames: string[] }> {
   const res = await fetch('/api/fintable/os/users', {
+    method: 'PATCH',
+    headers: authHeaders(token),
+    body: JSON.stringify({ uid, managedSiteIds }),
+  });
+  const json = (await res.json().catch(() => ({}))) as {
+    success?: boolean;
+    error?: string;
+    uid?: string;
+    managedSiteIds?: string[];
+    managedSiteNames?: string[];
+  };
+  if (!res.ok || !json.success) {
+    throw new Error(json.error || `Błąd zapisu budów (${res.status})`);
+  }
+  return {
+    uid: json.uid ?? uid,
+    managedSiteIds: Array.isArray(json.managedSiteIds) ? json.managedSiteIds : managedSiteIds,
+    managedSiteNames: Array.isArray(json.managedSiteNames) ? json.managedSiteNames : [],
+  };
+}
+
+export async function fetchOsEmployees(
+  token: string
+): Promise<EmployeeProfile[]> {
+  const res = await fetch('/api/fintable/os/employees', {
     method: 'GET',
     headers: authHeaders(token),
     cache: 'no-store',
@@ -85,9 +151,43 @@ export async function fetchOsUsersList(
   if (!res.ok) return [];
   const json = (await res.json()) as {
     success?: boolean;
-    users?: PesamOsUserSummary[];
+    employees?: EmployeeProfile[];
   };
-  return Array.isArray(json.users) ? json.users : [];
+  return Array.isArray(json.employees) ? json.employees : [];
+}
+
+export async function upsertOsEmployee(
+  token: string,
+  employee: EmployeeProfile
+): Promise<EmployeeProfile | null> {
+  const res = await fetch('/api/fintable/os/employees', {
+    method: 'PUT',
+    headers: authHeaders(token),
+    body: JSON.stringify({ employee }),
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Błąd zapisu pracownika (${res.status})`);
+  }
+  const json = (await res.json()) as { employee?: EmployeeProfile };
+  return json.employee ?? null;
+}
+
+export async function deleteOsEmployee(
+  token: string,
+  employeeId: string
+): Promise<void> {
+  const res = await fetch(
+    `/api/fintable/os/employees?id=${encodeURIComponent(employeeId)}`,
+    {
+      method: 'DELETE',
+      headers: authHeaders(token),
+    }
+  );
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Błąd usuwania pracownika (${res.status})`);
+  }
 }
 
 export async function fetchDesktopForUser(
@@ -116,6 +216,7 @@ export async function saveStarterDesktopForUser(
   payload: {
     widgets?: OsDesktopWidgetConfig[];
     pages?: OsDesktopPage[];
+    osRoles?: OsFunctionalRole[];
     permissions?: OperatorPermissions;
     visibleTabs?: OsVisibleTabs;
     locked?: boolean;

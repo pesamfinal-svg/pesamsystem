@@ -7,6 +7,7 @@ import type {
   OperatorPermissions,
   OsDesktopPage,
   OsDesktopWidgetConfig,
+  OsFunctionalRole,
   OsVisibleTabs,
   SignaturePolicyConfig,
   StoredOsDesktop,
@@ -85,6 +86,7 @@ export async function PUT(
     const body = (await req.json()) as {
       widgets?: OsDesktopWidgetConfig[];
       pages?: OsDesktopPage[];
+      osRoles?: OsFunctionalRole[];
       permissions?: OperatorPermissions;
       visibleTabs?: OsVisibleTabs;
       locked?: boolean;
@@ -114,6 +116,7 @@ export async function PUT(
     if (
       !Array.isArray(body.widgets) &&
       !Array.isArray(body.pages) &&
+      !Array.isArray(body.osRoles) &&
       !body.permissions &&
       !body.visibleTabs &&
       typeof body.locked !== 'boolean'
@@ -134,6 +137,11 @@ export async function PUT(
         ? { pages: body.pages }
         : Array.isArray(existing?.pages)
           ? { pages: existing.pages }
+          : {}),
+      ...(Array.isArray(body.osRoles)
+        ? { osRoles: body.osRoles }
+        : Array.isArray(existing?.osRoles)
+          ? { osRoles: existing.osRoles }
           : {}),
       permissions: body.permissions ?? existing?.permissions ?? ({} as OperatorPermissions),
       visibleTabs: body.visibleTabs ?? existing?.visibleTabs ?? { settlements: false },

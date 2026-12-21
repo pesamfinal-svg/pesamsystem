@@ -2,9 +2,12 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   DEFAULT_VISIBLE_TABS,
+  computePermissionsFromOsRoles,
+  deriveInitialOsRolesFromPesam,
   isOsAdmin,
   mapPesamRoleToOperatorRole,
   pesamUserToOperator,
+  resolveDefaultUploadSiteId,
 } from './osAccess';
 
 test('isOsAdmin returns true for admin roleId, admin roleName, and manageRoles permission', () => {
@@ -132,4 +135,62 @@ test('mapPesamRoleToOperatorRole and pesamUserToOperator map PESAM roles correct
     email: 'biuro@pesam.pl',
   });
   assert.deepEqual(DEFAULT_VISIBLE_TABS, { settlements: false });
+});
+
+test('deriveInitialOsRolesFromPesam and computePermissionsFromOsRoles support multi-role OR union', () => {
+  assert.deepEqual(
+    deriveInitialOsRolesFromPesam({ uid: 'a', roleId: 'admin', roleName: 'Admin' }),
+    ['ADMIN']
+  );
+  assert.deepEqual(
+    deriveInitialOsRolesFromPesam({ uid: 'k', roleId: 'kier', roleName: 'Kierownik' }),
+    ['KIEROWNIK']
+  );
+  assert.deepEqual(
+    deriveInitialOsRolesFromPesam({ uid: 'mk', roleId: 'mp', roleName: 'Magazynier Kierowca' }),
+    ['MAGAZYNIER', 'KIEROWCA']
+  );
+
+  // Multi-role employee: driver + warehouse + admin gets union of all permissions
+  const unionPerms = computePermissionsFromOsRoles(['KIEROWCA', 'MAGAZYNIER', 'ADMIN']);
+  assert.equal(unionPerms.canUploadDocuments, true);
+  assert.equal(unionPerms.canSendToAccountingReview, true);
+  assert.equal(unionPerms.canManagePermissions, true);
+  assert.equal(unionPerms.canDeleteDocuments, true);
+  assert.equal(unionPerms.canApproveCorrections, true);
+
+  // Driver only has upload + send to accounting review
+  const driverPerms = computePermissionsFromOsRoles(['KIEROWCA']);
+  assert.equal(driverPerms.canUploadDocuments, true);
+  assert.equal(driverPerms.canSendToAccountingReview, true);
+  assert.equal(driverPerms.canManagePermissions, false);
+  assert.equal(driverPerms.canDeleteDocuments, false);
+});
+
+test('resolveDefaultUploadSiteId auto-selects Kierownik managed site and leaves Admin on auto', () => {
+  const sites = [
+    { id: 'site_1', name: 'Kielce przychodnia' },
+    { id: 'site_2', name: 'SZERZYNY basen' },
+  ];
+
+  // Kierownik with managed sites gets their first matching site automatically
+  assert.equal(
+    resolveDefaultUploadSiteId(['site_2', 'site_1'], sites, false, 'KIEROWNIK'),
+    'site_2'
+  );
+  // Non-admin with exactly 1 managed site also gets auto-selected
+  assert.equal(
+    resolveDefaultUploadSiteId(['site_1'], sites, false, 'PRACOWNIK'),
+    'site_1'
+  );
+  // Admin stays on auto-detect
+  assert.equal(
+    resolveDefaultUploadSiteId(['site_1'], sites, true, 'SZEF'),
+    ''
+  );
+  // Unknown site ID returns auto
+  assert.equal(
+    resolveDefaultUploadSiteId(['missing_site'], sites, false, 'KIEROWNIK'),
+    ''
+  );
 });

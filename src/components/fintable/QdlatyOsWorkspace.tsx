@@ -38,6 +38,7 @@ import {
   BUILTIN_WIDGET_CATALOG,
   addWidgetInstanceToDesktop,
   ensureWidgetGridRects,
+  filterVisiblePagesForViewer,
   getDefaultOsPagesForRole,
   getDefaultPermissionsForRole,
   isSystemAppKind,
@@ -53,6 +54,7 @@ import type {
   ConstructionSite,
   DocumentType,
   EmployeeProfile,
+  EmployeeSignatureReference,
   FunctionSignatureHit,
   IncomingDocumentRecord,
   OperatorPermissions,
@@ -63,6 +65,7 @@ import type {
   OsDesktopPage,
   OsDesktopWidgetConfig,
   OsDesktopWidgetKind,
+  OsFunctionalRole,
   OsRouterBuildResponse,
   OsVisibleTabs,
   OsWidgetSortField,
@@ -83,7 +86,7 @@ import {
   matchSavedFunctionOrInstantAction,
 } from '@/lib/fintable/workspaceFunctions';
 import { OsControlStrip, type OsStageView } from './OsControlStrip';
-import { OsPermissionsView } from './OsPermissionsView';
+import { OsStaffAndSettingsCockpit } from './OsStaffAndSettingsCockpit';
 import { OsShareFunctionModal } from './OsShareFunctionModal';
 import { OsUiBlockRenderer } from './OsUiBlockRenderer';
 import { SiteSettlementWorkspace } from './SiteSettlementWorkspace';
@@ -129,6 +132,11 @@ interface QdlatyOsWorkspaceProps {
   loggedInOperator: OperatorProfile;
   isAdmin: boolean;
   pesamUsers?: PesamOsUserSummary[];
+  availablePesamSites?: Array<{ id: string; name: string }>;
+  managedSiteIds?: string[];
+  preselectedUploadSiteId?: string;
+  onChangePreselectedUploadSiteId?: (siteId: string) => void;
+  onPasteFromClipboard?: (siteId?: string) => Promise<void> | void;
   editingTargetUid?: string;
   onSelectEditingTarget?: (uid: string) => void;
   onChangeActiveOperator: (operatorId: string) => void;
@@ -136,7 +144,7 @@ interface QdlatyOsWorkspaceProps {
   allUserSettings: Record<string, UserOsSettings>;
   onUpdateActiveWidgets: (widgets: OsDesktopWidgetConfig[]) => void;
   onUpdateActivePages?: (pages: OsDesktopPage[]) => void;
-  onUploadFileDirect?: (file: File) => void;
+  onUploadFileDirect?: (file: File, siteId?: string) => void;
   onDeleteDocument?: (documentId: string) => void;
   onResetActiveWidgets: () => void;
   onUpdateUserPermissions: (operatorId: string, permissions: OperatorPermissions) => void;
@@ -217,6 +225,16 @@ interface QdlatyOsWorkspaceProps {
     operatorId: string,
     nextWidgets: OsDesktopWidgetConfig[]
   ) => void;
+  onUpdateTargetUserPages?: (uid: string, pages: OsDesktopPage[]) => void;
+  onUpdateTargetUserOsRoles?: (uid: string, roles: OsFunctionalRole[]) => void;
+  onUpdateUserManagedSites?: (uid: string, managedSiteIds: string[]) => Promise<void>;
+  onUpsertEmployeeForPesamUser?: (
+    pesamUser: PesamOsUserSummary,
+    patch: Partial<Pick<EmployeeProfile, 'phone' | 'email' | 'deviceLabel' | 'deviceId'>>
+  ) => void;
+  onEnsureEmployeeForPesamUser?: (pesamUser: PesamOsUserSummary) => EmployeeProfile;
+  onAddSignatureToEmployee?: (employeeId: string, ref: EmployeeSignatureReference) => void;
+  onDeleteSignatureFromEmployee?: (employeeId: string, signatureId: string) => void;
   resetPersonalOnSave?: boolean;
   onChangeResetPersonalOnSave?: (val: boolean) => void;
 }
@@ -296,6 +314,11 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   loggedInOperator,
   isAdmin,
   pesamUsers = [],
+  availablePesamSites = [],
+  managedSiteIds = [],
+  preselectedUploadSiteId,
+  onChangePreselectedUploadSiteId,
+  onPasteFromClipboard,
   editingTargetUid,
   onSelectEditingTarget,
   onChangeActiveOperator: _onChangeActiveOperator,
@@ -358,6 +381,13 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   onClearOpenAppRequest,
   onShareWorkspaceFunction,
   onUpdateTargetUserWidgets,
+  onUpdateTargetUserPages,
+  onUpdateTargetUserOsRoles,
+  onUpdateUserManagedSites,
+  onUpsertEmployeeForPesamUser,
+  onEnsureEmployeeForPesamUser,
+  onAddSignatureToEmployee,
+  onDeleteSignatureFromEmployee,
   resetPersonalOnSave = true,
   onChangeResetPersonalOnSave,
 }) => {
@@ -369,15 +399,29 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   const isLayoutLocked = Boolean(activeSettings.locked);
   const canEditLayout = isAdmin || !isLayoutLocked;
 
-  // Wieloekranowe nazwane pulpity (styl Android)
-  const pages = useMemo<OsDesktopPage[]>(
+  // Tryb edycji domyślnie WYŁĄCZONY (czysty tryb pracy!)
+  const [isEditingDesktop, setIsEditingDesktop] = useState(false);
+
+  // Wieloekranowe nazwane pulpity (filtrowane pod kątem uprawnień i flagi enabled)
+  const rawPages = useMemo<OsDesktopPage[]>(
     () => resolveOsDesktopPages(activeSettings, activeOperator.role),
     [activeSettings, activeOperator.role]
   );
-  const [activePageId, setActivePageId] = useState<string>(pages[0]?.id ?? 'page_daily');
+  const pages = useMemo<OsDesktopPage[]>(
+    () =>
+      filterVisiblePagesForViewer(
+        rawPages,
+        perms,
+        isAdmin,
+        activeVisibleTabs,
+        isAdmin && isEditingDesktop
+      ),
+    [rawPages, perms, isAdmin, activeVisibleTabs, isEditingDesktop]
+  );
+  const [activePageId, setActivePageId] = useState<string>(pages[0]?.id ?? 'page_ingest');
   useEffect(() => {
-    if (!pages.some((p) => p.id === activePageId)) {
-      setActivePageId(pages[0]?.id ?? 'page_daily');
+    if (pages.length > 0 && !pages.some((p) => p.id === activePageId)) {
+      setActivePageId(pages[0].id);
     }
   }, [pages, activePageId]);
 
@@ -389,9 +433,6 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
     () => ensureWidgetGridRects(activePage?.widgets ?? []),
     [activePage]
   );
-
-  // Tryb edycji domyślnie WYŁĄCZONY (czysty tryb pracy!)
-  const [isEditingDesktop, setIsEditingDesktop] = useState(false);
 
   // Panel Asystenta AI domyślnie SCHOWANY na prawo
   const assistantPrefKey = `qdlaty_os_assistant_open_${loggedInOperator.id}`;
@@ -1414,9 +1455,13 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
         <OsDropzoneHero
           recentRecords={records}
           constructionSites={constructionSites}
+          managedSiteIds={managedSiteIds}
+          selectedSiteId={preselectedUploadSiteId}
+          onChangeSelectedSiteId={onChangePreselectedUploadSiteId}
           defaultSiteFilter={w.settings?.siteFilter}
           getAuthToken={getAuthToken}
           onUploadFileDirect={onUploadFileDirect}
+          onPasteFromClipboard={onPasteFromClipboard}
           onTriggerUpload={onTriggerUpload}
           onOpenRecentExplorer={(docId) => {
             setExplorerInitialFolder('ALL');
@@ -2164,6 +2209,62 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
         !isSystemAppKind(w.kind))
   );
 
+  const isShowingStaffCockpit =
+    (isAdmin || perms.canManagePermissions) &&
+    ((effectiveStageView === 'desktop' &&
+      openAppKind === null &&
+      activePage?.id === 'page_staff_settings') ||
+      (effectiveStageView === 'desktop' && openAppKind === 'APP_EMPLOYEES') ||
+      effectiveStageView === 'permissions');
+
+  const renderStaffCockpit = () => (
+    <OsStaffAndSettingsCockpit
+      pesamUsers={pesamUsers}
+      availableSites={availablePesamSites}
+      employees={employees}
+      allUserSettings={allUserSettings}
+      loggedInOperator={loggedInOperator}
+      selectedUid={editingPermOperatorId || loggedInOperator.id}
+      onSelectUid={(uid) => {
+        setEditingPermOperatorId(uid);
+        onSelectEditingTarget?.(uid);
+      }}
+      isAdmin={isAdmin}
+      canManagePermissions={isAdmin || perms.canManagePermissions}
+      signaturePolicy={signaturePolicy}
+      onUpdateSignaturePolicy={onUpdateSignaturePolicy}
+      onUpdateTargetUserPages={(uid, nextPages) => onUpdateTargetUserPages?.(uid, nextPages)}
+      onUpdateTargetUserOsRoles={(uid, nextRoles) => onUpdateTargetUserOsRoles?.(uid, nextRoles)}
+      onUpdateUserPermissions={onUpdateUserPermissions}
+      onUpdateUserVisibleTabs={(uid, nextTabs) => onUpdateUserVisibleTabs?.(uid, nextTabs)}
+      onUpdateUserLocked={(uid, nextLocked) => onUpdateUserLocked?.(uid, nextLocked)}
+      resetPersonalOnSave={resetPersonalOnSave}
+      onChangeResetPersonalOnSave={(val) => onChangeResetPersonalOnSave?.(val)}
+      onSaveUserSettingsToCloud={
+        onSaveStarterDesktop ? (uid) => onSaveStarterDesktop(uid) : async () => {}
+      }
+      onUpdateUserManagedSites={
+        onUpdateUserManagedSites ? onUpdateUserManagedSites : async () => {}
+      }
+      isSavingUserSettings={isSavingStarterDesktop}
+      onUpsertEmployeeForPesamUser={
+        onUpsertEmployeeForPesamUser ?? (() => {})
+      }
+      onAddSignatureToEmployee={onAddSignatureToEmployee ?? (() => {})}
+      onEnsureEmployeeForPesamUser={
+        onEnsureEmployeeForPesamUser ??
+        ((u) =>
+          onQuickAddEmployee({
+            pesamUid: u.uid,
+            name: u.displayName,
+            role: u.operatorRole,
+            ...(u.email ? { email: u.email } : {}),
+          }))
+      }
+      onDeleteSignatureFromEmployee={onDeleteSignatureFromEmployee ?? (() => {})}
+    />
+  );
+
   const renderEditToolbar = (w: OsDesktopWidgetConfig, showWidthToggle = false) => {
     if (!isEditingDesktop || !canEditLayout) return null;
     const idx = widgets.findIndex((item) => item.id === w.id);
@@ -2311,9 +2412,30 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           }}
         />
 
-        {/* MAIN STAGE BODY — pełna naturalna wysokość, zero ucinania wykresów! */}
-        <div className="flex-1 min-h-0 p-4 sm:p-5 overflow-y-auto space-y-5">
-          {effectiveStageView === 'desktop' && openAppKind !== null && (
+        {/* MAIN STAGE BODY — pełna naturalna wysokość, zero podwójnego scrolla na pulpicie Pracownicy i Ustawienia */}
+        <div
+          className={
+            isShowingStaffCockpit
+              ? 'flex-1 min-h-0 p-3 overflow-hidden flex flex-col'
+              : 'flex-1 min-h-0 p-4 sm:p-5 overflow-y-auto space-y-5'
+          }
+        >
+          {!isAdmin && pages.length === 0 && (
+            <div className="flex-1 flex items-center justify-center p-8">
+              <div className="max-w-md rounded-2xl border border-slate-200 bg-white p-8 text-center space-y-2 shadow-xs">
+                <h3 className="text-base font-extrabold text-slate-900">
+                  Brak aktywnych pulpitów biurowych dla Twojego konta
+                </h3>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  Administrator nie włączył obecnie żadnego pulpitu w module Biuro (QDŁATY OS) dla tego konta PESAM. Skontaktuj się z administratorem, jeśli potrzebujesz dostępu.
+                </p>
+              </div>
+            </div>
+          )}
+
+          {isShowingStaffCockpit && renderStaffCockpit()}
+
+          {!isShowingStaffCockpit && effectiveStageView === 'desktop' && openAppKind !== null && (
             <div className="space-y-3">
               {openAppKind === 'APP_DOCUMENT_EXPLORER' && (
                 <DocumentExplorerWorkspace
@@ -2355,7 +2477,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
             </div>
           )}
 
-          {effectiveStageView === 'desktop' && openAppKind === null && (
+          {!isShowingStaffCockpit && effectiveStageView === 'desktop' && openAppKind === null && pages.length > 0 && (
             <>
               {/* Wynik AI z możliwością przypięcia na konkretny nazwany pulpit */}
               {activeResult && (
@@ -2702,45 +2824,6 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
               }}
               onOpenOriginalModal={onOpenOriginalModal}
               isSyncingFirestore={isSyncingFirestore}
-            />
-          )}
-
-          {isAdmin && effectiveStageView === 'permissions' && (
-            <OsPermissionsView
-              signaturePolicy={signaturePolicy}
-              onUpdateSignaturePolicy={onUpdateSignaturePolicy}
-              pesamUsers={pesamUsers}
-              operators={operators}
-              targetOperator={targetOperator}
-              onSelectTargetOperator={(uid) => {
-                setEditingPermOperatorId(uid);
-                onSelectEditingTarget?.(uid);
-              }}
-              targetPerms={targetPerms}
-              targetWidgets={targetWidgets}
-              targetVisibleTabs={targetVisibleTabs}
-              targetLocked={targetLocked}
-              canManagePermissions={isAdmin || perms.canManagePermissions}
-              onUpdateUserPermissions={onUpdateUserPermissions}
-              onToggleTargetWidgetKind={(uid, kind, enabled) => {
-                const currentWidgets =
-                  allUserSettings[uid]?.widgets ?? targetWidgets;
-                const next = setWidgetPresenceOnDesktop(currentWidgets, kind, enabled);
-                onUpdateTargetUserWidgets?.(uid, next);
-              }}
-              onUpdateUserVisibleTabs={(uid, nextTabs) =>
-                onUpdateUserVisibleTabs?.(uid, nextTabs)
-              }
-              onUpdateUserLocked={(uid, nextLocked) =>
-                onUpdateUserLocked?.(uid, nextLocked)
-              }
-              resetPersonalOnSave={resetPersonalOnSave}
-              onChangeResetPersonalOnSave={(val) => onChangeResetPersonalOnSave?.(val)}
-              onSaveUserSettingsToCloud={
-                onSaveStarterDesktop ? (uid) => onSaveStarterDesktop(uid) : undefined
-              }
-              isSavingUserSettings={isSavingStarterDesktop}
-              roleLabels={ROLE_LABELS}
             />
           )}
 

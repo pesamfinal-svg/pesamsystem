@@ -30,13 +30,28 @@ export async function GET(req: Request) {
   }
 
   try {
-    const [usersSnap, rolesSnap, desktopsSnap] = await Promise.all([
+    const [usersSnap, rolesSnap, desktopsSnap, sitesSnap] = await Promise.all([
       adminDb.collection('users').get(),
       adminDb.collection('roles').get(),
       isRecipientsMode
         ? Promise.resolve(null)
         : adminDb.collection('qdlaty_os_desktops').select().get(),
+      isRecipientsMode
+        ? Promise.resolve(null)
+        : adminDb.collection('sites').get(),
     ]);
+
+    const siteNameMap = new Map<string, string>();
+    const availableSites: Array<{ id: string; name: string }> = [];
+    if (sitesSnap) {
+      for (const s of sitesSnap.docs) {
+        const sData = s.data() as { name?: string };
+        const name = typeof sData.name === 'string' && sData.name.trim() ? sData.name.trim() : s.id;
+        siteNameMap.set(s.id, name);
+        availableSites.push({ id: s.id, name });
+      }
+      availableSites.sort((a, b) => a.name.localeCompare(b.name, 'pl'));
+    }
 
     const rolesMap = new Map<
       string,
@@ -75,6 +90,15 @@ export async function GET(req: Request) {
             : {},
       };
 
+      const managedSiteIds = Array.isArray(data.managedSiteIds)
+        ? Array.from(new Set(data.managedSiteIds.map(String).filter(Boolean)))
+        : [];
+      const managedSiteNames = managedSiteIds.map((id) => siteNameMap.get(id) ?? id);
+      const assignedSitesArr = Array.isArray(data.assignedSites)
+        ? data.assignedSites.map(String)
+        : [];
+      const fullSiteAccess = assignedSitesArr.includes('ALL');
+
       return {
         uid: d.id,
         email: userLike.email ?? '',
@@ -86,19 +110,101 @@ export async function GET(req: Request) {
         operatorRole: mapPesamRoleToOperatorRole(userLike),
         isAdmin: isOsAdmin(userLike),
         hasDesktop: desktopUids.has(d.id),
+        managedSiteIds,
+        managedSiteNames,
+        assignedSitesCount: assignedSitesArr.length,
+        fullSiteAccess,
       };
     });
 
     users.sort((a, b) => a.displayName.localeCompare(b.displayName, 'pl'));
 
     return NextResponse.json(
-      { success: true, users },
+      { success: true, users, availableSites },
       { headers: NO_STORE_HEADERS }
     );
   } catch (err) {
     console.error('[os/users GET] error:', err);
     return NextResponse.json(
       { success: false, error: 'Nie udało się pobrać listy użytkowników PESAM.' },
+      { status: 500, headers: NO_STORE_HEADERS }
+    );
+  }
+}
+
+/**
+ * Punktowa, bezpieczna aktualizacja WYŁĄCZNIE pola `managedSiteIds`
+ * („Faktycznie zarządza budowami — podpisy i dokumenty”) w dokumencie użytkownika PESAM.
+ * Role, wyjątki uprawnień i assignedSites pozostają w 100% nienaruszone.
+ */
+export async function PATCH(req: Request) {
+  const actor = await resolveServerOsActor(req);
+  if (!actor.ok) return actor.response;
+
+  if (!actor.isAdmin) {
+    return NextResponse.json(
+      { success: false, error: 'Tylko administrator może zmieniać przypisane budowy kierowników.' },
+      { status: 403, headers: NO_STORE_HEADERS }
+    );
+  }
+
+  try {
+    const body = (await req.json()) as {
+      uid?: unknown;
+      managedSiteIds?: unknown;
+    };
+
+    const uid = typeof body.uid === 'string' ? body.uid.trim() : '';
+    if (!uid) {
+      return NextResponse.json(
+        { success: false, error: 'Brak identyfikatora użytkownika (uid).' },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    if (!Array.isArray(body.managedSiteIds)) {
+      return NextResponse.json(
+        { success: false, error: 'Pole managedSiteIds musi być tablicą identyfikatorów budów.' },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    const userRef = adminDb.collection('users').doc(uid);
+    const [userSnap, sitesSnap] = await Promise.all([
+      userRef.get(),
+      adminDb.collection('sites').get(),
+    ]);
+
+    if (!userSnap.exists) {
+      return NextResponse.json(
+        { success: false, error: 'Nie znaleziono użytkownika w systemie PESAM.' },
+        { status: 404, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    const siteNameMap = new Map<string, string>();
+    for (const s of sitesSnap.docs) {
+      const sData = s.data() as { name?: string };
+      siteNameMap.set(s.id, typeof sData.name === 'string' && sData.name.trim() ? sData.name.trim() : s.id);
+    }
+
+    const requestedIds = Array.from(
+      new Set(body.managedSiteIds.map((v) => String(v ?? '').trim()).filter(Boolean))
+    );
+    const validIds = requestedIds.filter((id) => siteNameMap.has(id));
+    const managedSiteNames = validIds.map((id) => siteNameMap.get(id) ?? id);
+
+    // Punktowy zapis wyłącznie pola managedSiteIds — bez ruszania ról ani uprawnień PESAM!
+    await userRef.update({ managedSiteIds: validIds });
+
+    return NextResponse.json(
+      { success: true, uid, managedSiteIds: validIds, managedSiteNames },
+      { headers: NO_STORE_HEADERS }
+    );
+  } catch (err) {
+    console.error('[os/users PATCH] error:', err);
+    return NextResponse.json(
+      { success: false, error: 'Nie udało się zaktualizować przypisanych budów.' },
       { status: 500, headers: NO_STORE_HEADERS }
     );
   }

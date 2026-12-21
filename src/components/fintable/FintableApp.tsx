@@ -5,6 +5,7 @@ import {
   ArrowLeft,
   Bot,
   CheckCircle2,
+  ClipboardPaste,
   Cloud,
   FileSearch,
   LogIn,
@@ -91,15 +92,23 @@ import {
   upsertPhysicalSignatureOnRecord,
 } from '@/lib/fintable/osDesktopEngine';
 import { useAuth } from '@/lib/auth/AuthContext';
-import { isOsAdmin, pesamUserToOperator } from '@/lib/fintable/osAccess';
 import {
+  isOsAdmin,
+  pesamUserToOperator,
+  resolveDefaultUploadSiteId,
+} from '@/lib/fintable/osAccess';
+import {
+  deleteOsEmployee,
   deleteSharedOsFunction,
   fetchDesktopForUser,
   fetchMyOsDesktop,
-  fetchOsUsersList,
+  fetchOsEmployees,
+  fetchOsUsersAndSites,
   fetchSharedOsFunctions,
   saveMyPersonalWidgets,
   saveStarterDesktopForUser,
+  updateUserManagedSites,
+  upsertOsEmployee,
   upsertSharedOsFunction,
 } from '@/lib/fintable/osDesktopStore';
 import { DEFAULT_WORKSPACE_FUNCTIONS } from '@/lib/fintable/workspaceFunctions';
@@ -123,6 +132,7 @@ import type {
   OsDesktopPage,
   OsDesktopWidgetConfig,
   OsDesktopWidgetKind,
+  OsFunctionalRole,
   OsVisibleTabs,
   PesamOsUserSummary,
   PhysicalSignatureVerification,
@@ -166,6 +176,7 @@ function storedDesktopToUserOsSettings(d: StoredOsDesktop): UserOsSettings {
     widgets: d.widgets,
     ...(Array.isArray(d.pages) ? { pages: d.pages } : {}),
     ...(typeof d.layoutVersion === 'number' ? { layoutVersion: d.layoutVersion } : {}),
+    ...(Array.isArray(d.osRoles) ? { osRoles: d.osRoles } : {}),
     permissions: d.permissions,
     visibleTabs: d.visibleTabs,
     ...(Array.isArray(d.personalWidgets) ? { personalWidgets: d.personalWidgets } : {}),
@@ -415,6 +426,9 @@ function FinTableWorkspace() {
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
   const [pesamUsers, setPesamUsers] = useState<PesamOsUserSummary[]>([]);
+  const [availablePesamSites, setAvailablePesamSites] = useState<Array<{ id: string; name: string }>>([]);
+  const [preselectedUploadSiteId, setPreselectedUploadSiteId] = useState<string>('');
+  const hasAutoSelectedSiteRef = useRef<boolean>(false);
   const [editingTargetUid, setEditingTargetUid] = useState<string>('');
   const [isSavingStarterDesktop, setIsSavingStarterDesktop] = useState(false);
   const [osInitialFullscreen, setOsInitialFullscreen] = useState<boolean | undefined>(undefined);
@@ -670,7 +684,7 @@ function FinTableWorkspace() {
     setEditingTargetUid((prev) => prev || loggedInOperator.id);
   }, [isAdmin, loggedInOperator]);
 
-  // Load current user's desktop (+ PESAM users list if admin) from Firestore API
+  // Load current user's desktop, employees/signatures (+ PESAM users & sites if admin) from Firestore API
   useEffect(() => {
     let cancelled = false;
     const loadOsFromServer = async () => {
@@ -690,9 +704,35 @@ function FinTableWorkspace() {
           setSignaturePolicy(myRes.signaturePolicy);
         }
         if (isAdmin) {
-          const usersList = await fetchOsUsersList(token);
+          const { users: usersList, availableSites } = await fetchOsUsersAndSites(token);
           if (!cancelled && usersList.length > 0) {
             setPesamUsers(usersList);
+          }
+          if (!cancelled && availableSites.length > 0) {
+            setAvailablePesamSites(availableSites);
+          }
+        }
+        // Synchronizuj bazę pracowników i wzorów podpisów SVG z Firestore (+ jednorazowa migracja z localStorage)
+        const remoteEmployees = await fetchOsEmployees(token).catch(() => []);
+        if (!cancelled) {
+          const localRaw = loadLocalEmployees();
+          if (remoteEmployees.length > 0) {
+            const byKey = new Map<string, EmployeeProfile>();
+            for (const re of remoteEmployees) {
+              byKey.set(re.pesamUid || re.id, re);
+            }
+            for (const le of localRaw) {
+              const k = le.pesamUid || le.id;
+              if (!byKey.has(k)) {
+                byKey.set(k, le);
+                void upsertOsEmployee(token, le).catch(() => {});
+              }
+            }
+            setEmployees(Array.from(byKey.values()));
+          } else if (localRaw.length > 0) {
+            for (const le of localRaw) {
+              void upsertOsEmployee(token, le).catch(() => {});
+            }
           }
         }
         const sharedFns = await fetchSharedOsFunctions(token).catch(() => []);
@@ -715,6 +755,22 @@ function FinTableWorkspace() {
       cancelled = true;
     };
   }, [user, pesamUser, isAdmin, getFintableAuthToken]);
+
+  // Automatyczny domyślny wybór budowy dla Kierownika (na podstawie managedSiteIds z PESAM)
+  useEffect(() => {
+    if (hasAutoSelectedSiteRef.current) return;
+    if (!pesamUser || constructionSites.length === 0) return;
+    const defaultSiteId = resolveDefaultUploadSiteId(
+      pesamUser.managedSiteIds,
+      constructionSites,
+      isAdmin,
+      loggedInOperator.role
+    );
+    if (defaultSiteId) {
+      setPreselectedUploadSiteId(defaultSiteId);
+      hasAutoSelectedSiteRef.current = true;
+    }
+  }, [pesamUser, constructionSites, isAdmin, loggedInOperator.role]);
 
   // When admin selects another PESAM user to configure their starter desktop, load it from Firestore
   useEffect(() => {
@@ -1021,18 +1077,89 @@ function FinTableWorkspace() {
     };
   }, [getFintableAuthToken]);
 
+  const persistEmployeeToCloud = useCallback(
+    (emp: EmployeeProfile) => {
+      void (async () => {
+        const token = await getFintableAuthToken();
+        if (!token) return;
+        await upsertOsEmployee(token, emp).catch((err) => {
+          console.warn('[FinTable] Nie udało się zapisać pracownika w chmurze:', err);
+        });
+      })();
+    },
+    [getFintableAuthToken]
+  );
+
   const handleAddEmployee = useCallback(
     (empData: Omit<EmployeeProfile, 'id' | 'signatureReferences' | 'createdAtIso'>): EmployeeProfile => {
       const created: EmployeeProfile = {
         ...empData,
-        id: `emp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+        id: empData.pesamUid || `emp_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
         signatureReferences: [],
         createdAtIso: new Date().toISOString(),
       };
-      setEmployees((prev) => [...prev, created]);
+      setEmployees((prev) => [...prev.filter((e) => e.id !== created.id), created]);
+      persistEmployeeToCloud(created);
       return created;
     },
-    []
+    [persistEmployeeToCloud]
+  );
+
+  const handleEnsureEmployeeForPesamUser = useCallback(
+    (u: PesamOsUserSummary): EmployeeProfile => {
+      const existing = employees.find(
+        (e) =>
+          e.pesamUid === u.uid ||
+          (u.email && e.email && e.email.toLowerCase() === u.email.toLowerCase())
+      );
+      if (existing) return existing;
+      return handleAddEmployee({
+        pesamUid: u.uid,
+        name: u.displayName,
+        role: u.operatorRole,
+        ...(u.email ? { email: u.email } : {}),
+      });
+    },
+    [employees, handleAddEmployee]
+  );
+
+  const handleUpsertEmployeeForPesamUser = useCallback(
+    (
+      u: PesamOsUserSummary,
+      patch: Partial<Pick<EmployeeProfile, 'phone' | 'email' | 'deviceLabel' | 'deviceId'>>
+    ) => {
+      setEmployees((prev) => {
+        const idx = prev.findIndex(
+          (e) =>
+            e.pesamUid === u.uid ||
+            (u.email && e.email && e.email.toLowerCase() === u.email.toLowerCase())
+        );
+        if (idx >= 0) {
+          const updated: EmployeeProfile = {
+            ...prev[idx],
+            pesamUid: u.uid,
+            name: u.displayName,
+            role: u.operatorRole,
+            ...patch,
+          };
+          persistEmployeeToCloud(updated);
+          return prev.map((e, i) => (i === idx ? updated : e));
+        }
+        const created: EmployeeProfile = {
+          id: u.uid,
+          pesamUid: u.uid,
+          name: u.displayName,
+          role: u.operatorRole,
+          ...(u.email ? { email: u.email } : {}),
+          ...patch,
+          signatureReferences: [],
+          createdAtIso: new Date().toISOString(),
+        };
+        persistEmployeeToCloud(created);
+        return [...prev, created];
+      });
+    },
+    [persistEmployeeToCloud]
   );
 
   const handleUpdateEmployee = useCallback(
@@ -1046,46 +1173,62 @@ function FinTableWorkspace() {
       >
     ) => {
       setEmployees((prev) =>
-        prev.map((emp) => (emp.id === employeeId ? { ...emp, ...patch } : emp))
+        prev.map((emp) => {
+          if (emp.id !== employeeId) return emp;
+          const updated = { ...emp, ...patch };
+          persistEmployeeToCloud(updated);
+          return updated;
+        })
       );
     },
-    []
+    [persistEmployeeToCloud]
   );
 
-  const handleDeleteEmployee = useCallback((employeeId: string) => {
-    setEmployees((prev) => prev.filter((emp) => emp.id !== employeeId));
-  }, []);
+  const handleDeleteEmployee = useCallback(
+    (employeeId: string) => {
+      const target = employees.find((e) => e.id === employeeId);
+      setEmployees((prev) => prev.filter((emp) => emp.id !== employeeId));
+      void (async () => {
+        const token = await getFintableAuthToken();
+        if (!token) return;
+        await deleteOsEmployee(token, target?.pesamUid || employeeId).catch(() => {});
+      })();
+    },
+    [employees, getFintableAuthToken]
+  );
 
   const handleAddSignatureToEmployee = useCallback(
     (employeeId: string, ref: EmployeeSignatureReference) => {
       setEmployees((prev) =>
-        prev.map((emp) =>
-          emp.id === employeeId
-            ? {
-                ...emp,
-                signatureReferences: [ref, ...emp.signatureReferences],
-              }
-            : emp
-        )
+        prev.map((emp) => {
+          if (emp.id !== employeeId) return emp;
+          const updated: EmployeeProfile = {
+            ...emp,
+            signatureReferences: [ref, ...emp.signatureReferences],
+          };
+          persistEmployeeToCloud(updated);
+          return updated;
+        })
       );
     },
-    []
+    [persistEmployeeToCloud]
   );
 
   const handleDeleteSignatureFromEmployee = useCallback(
     (employeeId: string, signatureId: string) => {
       setEmployees((prev) =>
-        prev.map((emp) =>
-          emp.id === employeeId
-            ? {
-                ...emp,
-                signatureReferences: emp.signatureReferences.filter((s) => s.id !== signatureId),
-              }
-            : emp
-        )
+        prev.map((emp) => {
+          if (emp.id !== employeeId) return emp;
+          const updated: EmployeeProfile = {
+            ...emp,
+            signatureReferences: emp.signatureReferences.filter((s) => s.id !== signatureId),
+          };
+          persistEmployeeToCloud(updated);
+          return updated;
+        })
       );
     },
-    []
+    [persistEmployeeToCloud]
   );
 
   const handleVerifyPhysicalSignature = useCallback(
@@ -1427,6 +1570,7 @@ function FinTableWorkspace() {
         const saved = await saveStarterDesktopForUser(token, targetUid, {
           widgets: resolved.widgets,
           ...(Array.isArray(resolved.pages) ? { pages: resolved.pages } : {}),
+          ...(Array.isArray(resolved.osRoles) ? { osRoles: resolved.osRoles } : {}),
           permissions: resolved.permissions,
           visibleTabs: resolved.visibleTabs ?? {
             settlements: targetOp.role === 'SZEF',
@@ -1490,6 +1634,84 @@ function FinTableWorkspace() {
       });
     },
     [isAdmin, pesamUsers, employees, osTargetOperator]
+  );
+
+  const handleUpdateTargetUserPages = useCallback(
+    (operatorId: string, nextPages: OsDesktopPage[]) => {
+      if (!isAdmin) return;
+      const foundPesam = pesamUsers.find((u) => u.uid === operatorId);
+      const targetOp: OperatorProfile = foundPesam
+        ? {
+            id: foundPesam.uid,
+            name: foundPesam.displayName,
+            role: foundPesam.operatorRole,
+            ...(foundPesam.email ? { email: foundPesam.email } : {}),
+          }
+        : osTargetOperator;
+      const flattened = nextPages.filter((p) => p.enabled !== false).flatMap((p) => p.widgets);
+      setUserOsSettingsMap((prev) => {
+        const current = resolveUserOsSettings(targetOp, prev);
+        return {
+          ...prev,
+          [operatorId]: {
+            ...current,
+            layoutVersion: OS_DESKTOP_LAYOUT_VERSION,
+            pages: nextPages,
+            widgets: flattened,
+            updatedAtIso: new Date().toISOString(),
+          },
+        };
+      });
+    },
+    [isAdmin, pesamUsers, osTargetOperator]
+  );
+
+  const handleUpdateTargetUserOsRoles = useCallback(
+    (operatorId: string, nextRoles: OsFunctionalRole[]) => {
+      if (!isAdmin) return;
+      const foundPesam = pesamUsers.find((u) => u.uid === operatorId);
+      const targetOp: OperatorProfile = foundPesam
+        ? {
+            id: foundPesam.uid,
+            name: foundPesam.displayName,
+            role: foundPesam.operatorRole,
+            ...(foundPesam.email ? { email: foundPesam.email } : {}),
+          }
+        : osTargetOperator;
+      setUserOsSettingsMap((prev) => {
+        const current = resolveUserOsSettings(targetOp, prev);
+        return {
+          ...prev,
+          [operatorId]: {
+            ...current,
+            osRoles: nextRoles,
+            updatedAtIso: new Date().toISOString(),
+          },
+        };
+      });
+    },
+    [isAdmin, pesamUsers, osTargetOperator]
+  );
+
+  const handleUpdateUserManagedSites = useCallback(
+    async (uid: string, managedSiteIds: string[]) => {
+      if (!isAdmin) return;
+      const token = await getFintableAuthToken();
+      if (!token) throw new Error('Brak sesji uwierzytelnienia.');
+      const res = await updateUserManagedSites(token, uid, managedSiteIds);
+      setPesamUsers((prev) =>
+        prev.map((u) =>
+          u.uid === uid
+            ? {
+                ...u,
+                managedSiteIds: res.managedSiteIds,
+                managedSiteNames: res.managedSiteNames,
+              }
+            : u
+        )
+      );
+    },
+    [isAdmin, getFintableAuthToken]
   );
 
   const handleImportLegacyLocalDesktops = useCallback(async () => {
@@ -1614,14 +1836,15 @@ function FinTableWorkspace() {
           matchedFromScore: prevVer.score,
         });
         setEmployees((prev) =>
-          prev.map((e) =>
-            e.id === emp.id
-              ? {
-                  ...e,
-                  signatureReferences: [...e.signatureReferences, savedVersionRef!],
-                }
-              : e
-          )
+          prev.map((e) => {
+            if (e.id !== emp.id) return e;
+            const updated: EmployeeProfile = {
+              ...e,
+              signatureReferences: [...e.signatureReferences, savedVersionRef!],
+            };
+            persistEmployeeToCloud(updated);
+            return updated;
+          })
         );
       }
 
@@ -1660,7 +1883,7 @@ function FinTableWorkspace() {
       );
       setTimeout(() => setActionBanner(null), 5000);
     },
-    [activePermissions.canApproveSignatures, activeOperator, employees]
+    [activePermissions.canApproveSignatures, activeOperator, employees, persistEmployeeToCloud]
   );
 
   const handleRejectSignatureDecision = useCallback(
@@ -1925,8 +2148,17 @@ function FinTableWorkspace() {
   }, []);
 
   const runAgentOnFile = useCallback(
-    async (filePayload: { base64: string; mimeType: string }, fileNameOverride?: string | null) => {
+    async (
+      filePayload: { base64: string; mimeType: string },
+      fileNameOverride?: string | null,
+      explicitSiteId?: string
+    ) => {
       const displayFileName = fileNameOverride ?? uploadedFileName;
+      const chosenSiteId =
+        explicitSiteId !== undefined ? explicitSiteId : preselectedUploadSiteId;
+      const chosenSite = chosenSiteId
+        ? constructionSites.find((s) => s.id === chosenSiteId) ?? null
+        : null;
       setIsAnalyzing(true);
       setAgentError(null);
       setPipelineState(createInitialPipelineState(displayFileName));
@@ -2010,7 +2242,20 @@ function FinTableWorkspace() {
         setPipelineState((prev) =>
           prev ? { ...prev, finishedAtMs: Date.now() } : prev
         );
-        setDocumentState(data.document);
+        const nextDocWithSite: ExtractedFinancialDocument = chosenSite
+          ? {
+              ...data.document,
+              siteMatch: {
+                rawText: chosenSite.name,
+                sourceLabel: 'Wybrano przed wgraniem',
+                matchedSiteId: chosenSite.id,
+                matchedSiteName: chosenSite.name,
+                matchedVia: 'EXACT_NAME',
+                status: 'CONFIRMED',
+              },
+            }
+          : data.document;
+        setDocumentState(nextDocWithSite);
         setAgentTrace(data.trace);
         setModelStrategyUsed(data.modelStrategy);
         setTotalDurationMs(data.totalDurationMs);
@@ -2034,6 +2279,23 @@ function FinTableWorkspace() {
               ? carryover.obiegPodpisow
               : baseRec.obiegPodpisow;
 
+          const preselectedRules = chosenSite
+            ? evaluateSitePurchaseRules(baseRec.tabelaPozycji, chosenSite)
+            : null;
+          const preselectedApproval =
+            chosenSite &&
+            !(
+              preservedObieg &&
+              (preservedObieg.status === 'PODPISANY_AUTOMATYCZNIE' ||
+                preservedObieg.status === 'PODPISANY_RECZNIE')
+            )
+              ? evaluateApprovalWorkflow({
+                  operator: activeOperator,
+                  assignedSite: chosenSite,
+                  timestampIso: baseRec.obiegPodpisow?.wprowadzil.czasIso ?? baseRec.meta.processedAtIso,
+                })
+              : preservedObieg;
+
           const rec: IncomingDocumentRecord = {
             ...baseRec,
             meta: {
@@ -2044,10 +2306,23 @@ function FinTableWorkspace() {
               originalSavedAtIso: savedAtIso,
               zrodloUrzadzenia: deviceOrigin,
             },
-            ...(preservedObieg ? { obiegPodpisow: preservedObieg } : {}),
+            ...(preselectedRules
+              ? {
+                  tabelaPozycji: preselectedRules.rowsWithAlerts,
+                  kontrolaZasadBudowy: preselectedRules.auditSummary,
+                }
+              : {}),
+            ...(preselectedApproval ? { obiegPodpisow: preselectedApproval } : {}),
             polaDodatkowe: {
               ...(carryover?.polaDodatkowe || {}),
               ...(baseRec.polaDodatkowe || {}),
+              ...(chosenSite
+                ? {
+                    przypisanaBudowa: chosenSite.name,
+                    budowaId: chosenSite.id,
+                    budowaDopasowanie: 'MANUAL_PRESELECT',
+                  }
+                : {}),
               needsSchemaBuilding: false,
               biuroNeedsConfirmation: false,
               aiProcessingStatus: 'READY',
@@ -2220,12 +2495,16 @@ function FinTableWorkspace() {
       uploadedFileName,
       activeOperator,
       productCategoryMemory,
+      preselectedUploadSiteId,
     ]
   );
 
   const handleUploadFile = useCallback(
-    async (file: File) => {
+    async (file: File, explicitSiteId?: string) => {
       setAgentError(null);
+      if (explicitSiteId !== undefined) {
+        setPreselectedUploadSiteId(explicitSiteId);
+      }
       if (activeWorkspace === 'os') {
         setOpenOsAppRequest('APP_UPLOAD');
       } else {
@@ -2254,10 +2533,36 @@ function FinTableWorkspace() {
           base64: dataUrl,
           mimeType: resolvedMime,
         },
-        file.name
+        file.name,
+        explicitSiteId
       );
     },
     [runAgentOnFile, activeWorkspace]
+  );
+
+  const handlePasteFromClipboard = useCallback(
+    async (siteId?: string) => {
+      try {
+        if (typeof navigator !== 'undefined' && navigator.clipboard?.read) {
+          const items = await navigator.clipboard.read();
+          for (const item of items) {
+            const imgType = item.types.find((t) => t.startsWith('image/'));
+            if (imgType) {
+              const blob = await item.getType(imgType);
+              const file = new File([blob], `zrzut_ekranu_${Date.now()}.png`, { type: imgType });
+              await handleUploadFile(file, siteId ?? preselectedUploadSiteId);
+              return;
+            }
+          }
+          showBanner('W schowku nie znaleziono obrazu. Zrób zrzut ekranu (Win+Shift+S) i wklej ponownie.');
+          return;
+        }
+      } catch {
+        // Fallback info below
+      }
+      showBanner('Naciśnij Ctrl+V na klawiaturze, aby wkleić zrzut ekranu ze schowka.');
+    },
+    [handleUploadFile, preselectedUploadSiteId, showBanner]
   );
 
   // Support Ctrl+V / Cmd+V screenshot or PDF paste anywhere in the workspace
@@ -2283,7 +2588,7 @@ function FinTableWorkspace() {
                 : new File([file], `zrzut_ekranu_${Date.now()}.png`, {
                     type: file.type || 'image/png',
                   });
-            handleUploadFile(namedFile);
+            void handleUploadFile(namedFile, preselectedUploadSiteId);
             return;
           }
         }
@@ -2291,7 +2596,7 @@ function FinTableWorkspace() {
     };
     window.addEventListener('paste', onPaste);
     return () => window.removeEventListener('paste', onPaste);
-  }, [handleUploadFile]);
+  }, [handleUploadFile, preselectedUploadSiteId]);
 
   const handleClearFile = () => {
     setUploadedFileName(null);
@@ -3042,7 +3347,61 @@ function FinTableWorkspace() {
               </button>
             </div>
           </div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            {constructionSites.length > 0 && (
+              <select
+                aria-label="Budowa dla wgrywanego dokumentu"
+                value={preselectedUploadSiteId}
+                onChange={(e) => setPreselectedUploadSiteId(e.target.value)}
+                className={`rounded-md border px-2.5 py-1.5 text-xs font-semibold max-w-[220px] cursor-pointer ${
+                  preselectedUploadSiteId &&
+                  (pesamUser?.managedSiteIds ?? []).includes(preselectedUploadSiteId)
+                    ? 'border-emerald-400 bg-emerald-50 text-emerald-950'
+                    : 'border-slate-300 bg-white text-slate-700'
+                }`}
+              >
+                <option value="">Budowa: rozpoznaj auto</option>
+                {(pesamUser?.managedSiteIds ?? []).length > 0 &&
+                constructionSites.some((s) => (pesamUser?.managedSiteIds ?? []).includes(s.id)) ? (
+                  <>
+                    <optgroup label="Twoje budowy">
+                      {constructionSites
+                        .filter((s) => (pesamUser?.managedSiteIds ?? []).includes(s.id))
+                        .map((s) => (
+                          <option key={s.id} value={s.id}>
+                            ★ {s.name}
+                          </option>
+                        ))}
+                    </optgroup>
+                    {constructionSites.some((s) => !(pesamUser?.managedSiteIds ?? []).includes(s.id)) && (
+                      <optgroup label="Pozostałe budowy (np. zastępstwo)">
+                        {constructionSites
+                          .filter((s) => !(pesamUser?.managedSiteIds ?? []).includes(s.id))
+                          .map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.name}
+                            </option>
+                          ))}
+                      </optgroup>
+                    )}
+                  </>
+                ) : (
+                  constructionSites.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.name}
+                    </option>
+                  ))
+                )}
+              </select>
+            )}
+            <button
+              type="button"
+              onClick={() => void handlePasteFromClipboard(preselectedUploadSiteId)}
+              className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-semibold text-indigo-900 bg-indigo-50 border border-indigo-200 hover:bg-indigo-100 rounded-md cursor-pointer whitespace-nowrap"
+            >
+              <ClipboardPaste className="w-3.5 h-3.5 text-indigo-700" />
+              Wklej zrzut
+            </button>
             {uploadedFileData && (
               <button
                 type="button"
@@ -3104,6 +3463,11 @@ function FinTableWorkspace() {
             replaySignal={replaySignal}
             magnifierHighlight={magnifierHighlight}
             focusRegion={focusRegion}
+            constructionSites={constructionSites}
+            managedSiteIds={pesamUser?.managedSiteIds ?? []}
+            selectedSiteId={preselectedUploadSiteId}
+            onChangeSelectedSiteId={setPreselectedUploadSiteId}
+            onPasteFromClipboard={(siteId) => handlePasteFromClipboard(siteId)}
             onSelectLine={(lineNo) => {
               setMagnifierHighlight(null);
               setSelectedLineNo(lineNo);
@@ -4006,6 +4370,11 @@ function FinTableWorkspace() {
             loggedInOperator={loggedInOperator}
             isAdmin={isAdmin}
             pesamUsers={pesamUsers}
+            availablePesamSites={availablePesamSites}
+            managedSiteIds={pesamUser?.managedSiteIds ?? []}
+            preselectedUploadSiteId={preselectedUploadSiteId}
+            onChangePreselectedUploadSiteId={setPreselectedUploadSiteId}
+            onPasteFromClipboard={(siteId) => handlePasteFromClipboard(siteId)}
             editingTargetUid={editingTargetUid || loggedInOperator.id}
             onSelectEditingTarget={(uid) => setEditingTargetUid(uid)}
             onChangeActiveOperator={(operatorId) => {
@@ -4017,9 +4386,9 @@ function FinTableWorkspace() {
             onUpdateActiveWidgets={handleUpdateActiveWidgets}
             onUpdateActivePages={handleUpdateActivePages}
             onResetActiveWidgets={handleResetActiveWidgets}
-            onUploadFileDirect={(file) => {
+            onUploadFileDirect={(file, siteId) => {
               setOpenOsAppRequest('APP_UPLOAD');
-              handleUploadFile(file);
+              void handleUploadFile(file, siteId);
             }}
             onDeleteDocument={(docId) => {
               setIncomingDocuments((prev) => prev.filter((r) => r.meta.documentId !== docId));
@@ -4114,6 +4483,13 @@ function FinTableWorkspace() {
             onClearOpenAppRequest={() => setOpenOsAppRequest(null)}
             onShareWorkspaceFunction={handleShareWorkspaceFunction}
             onUpdateTargetUserWidgets={handleUpdateTargetUserWidgets}
+            onUpdateTargetUserPages={handleUpdateTargetUserPages}
+            onUpdateTargetUserOsRoles={handleUpdateTargetUserOsRoles}
+            onUpdateUserManagedSites={handleUpdateUserManagedSites}
+            onUpsertEmployeeForPesamUser={handleUpsertEmployeeForPesamUser}
+            onEnsureEmployeeForPesamUser={handleEnsureEmployeeForPesamUser}
+            onAddSignatureToEmployee={handleAddSignatureToEmployee}
+            onDeleteSignatureFromEmployee={handleDeleteSignatureFromEmployee}
             resetPersonalOnSave={resetPersonalOnSave}
             onChangeResetPersonalOnSave={setResetPersonalOnSave}
           />

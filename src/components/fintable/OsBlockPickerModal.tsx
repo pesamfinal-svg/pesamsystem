@@ -70,6 +70,7 @@ export function OsBlockPickerModal({
     'ANALYTICS',
     'SYSTEM_CONFIG',
     'MESSENGER',
+    'STAFF_AND_SETTINGS',
   ];
 
   const fnItems =

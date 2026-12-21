@@ -4,9 +4,11 @@ import {
   OS_DESKTOP_LAYOUT_VERSION,
   addWidgetInstanceToDesktop,
   applyCorrectionToIncomingRecord,
+  buildDefaultPagesForOsRoles,
   buildNextEmployeeSignatureVersion,
   classifySignatureScore,
   ensureWidgetGridRects,
+  filterVisiblePagesForViewer,
   getDefaultOsPagesForRole,
   getDefaultOsWidgetsForRole,
   getDefaultPermissionsForRole,
@@ -571,9 +573,9 @@ test('Puzzle/Icon desktop engine packs 3x3 icons, toggles tileMode, and toggles 
   assert.equal(withDbAgain.some((w) => w.kind === 'APP_DATABASE'), true);
 });
 
-test('getDefaultOsPagesForRole returns 6 domain desktops for SZEF/BIURO and 5 for KIEROWNIK/ZAOPATRZENIE (including Messenger)', () => {
+test('getDefaultOsPagesForRole separates Pracownicy i Ustawienia from Kartoteki i OCR and applies role defaults', () => {
   const szefPages = getDefaultOsPagesForRole('SZEF');
-  assert.equal(szefPages.length, 6);
+  assert.equal(szefPages.length, 7);
   assert.deepEqual(
     szefPages.map((p) => p.name),
     [
@@ -583,23 +585,54 @@ test('getDefaultOsPagesForRole returns 6 domain desktops for SZEF/BIURO and 5 fo
       'Koszty i Raporty',
       'Kartoteki i OCR',
       'Messenger',
+      'Pracownicy i Ustawienia',
     ]
   );
+  const registryPage = szefPages.find((p) => p.id === 'page_registry');
+  assert.ok(registryPage);
+  assert.equal(registryPage.widgets.some((w) => w.kind === 'APP_EMPLOYEES'), false);
+  assert.ok(registryPage.widgets.some((w) => w.kind === 'APP_TEMPLATES'));
 
   const biuroPages = getDefaultOsPagesForRole('BIURO');
   assert.equal(biuroPages.length, 6);
+  assert.equal(biuroPages.some((p) => p.id === 'page_staff_settings'), false);
   assert.equal(biuroPages[4].id, 'page_registry');
   assert.equal(biuroPages[5].id, 'page_messenger');
 
   const kierPages = getDefaultOsPagesForRole('KIEROWNIK');
-  assert.equal(kierPages.length, 5);
-  assert.equal(kierPages.some((p) => p.id === 'page_registry'), false);
-  assert.equal(kierPages.some((p) => p.id === 'page_messenger'), true);
+  assert.equal(kierPages.length, 4);
+  assert.deepEqual(
+    kierPages.map((p) => p.id),
+    ['page_ingest', 'page_documents', 'page_sites', 'page_messenger']
+  );
 
   const zaopPages = getDefaultOsPagesForRole('ZAOPATRZENIE');
-  assert.equal(zaopPages.length, 5);
-  assert.equal(zaopPages.some((p) => p.id === 'page_registry'), false);
-  assert.equal(zaopPages.some((p) => p.id === 'page_messenger'), true);
+  assert.equal(zaopPages.length, 2);
+  assert.deepEqual(
+    zaopPages.map((p) => p.id),
+    ['page_ingest', 'page_messenger']
+  );
+});
+
+test('filterVisiblePagesForViewer hides disabled and empty desktops while multi-role union enables combined pages', () => {
+  const multiPages = buildDefaultPagesForOsRoles(['KIEROWCA', 'MAGAZYNIER', 'ADMIN']);
+  assert.equal(multiPages.length, 7);
+  assert.equal(multiPages.every((p) => p.enabled === true), true);
+
+  const toggled = multiPages.map((p) =>
+    p.id === 'page_analytics' || p.id === 'page_registry' ? { ...p, enabled: false } : p
+  );
+  const driverPerms = getDefaultPermissionsForRole('ZAOPATRZENIE');
+  const visible = filterVisiblePagesForViewer(toggled, driverPerms, false);
+  assert.equal(visible.some((p) => p.id === 'page_analytics'), false);
+  assert.equal(visible.some((p) => p.id === 'page_registry'), false);
+  assert.equal(visible.some((p) => p.id === 'page_staff_settings'), false); // lacks canManagePermissions
+  assert.equal(visible.some((p) => p.id === 'page_ingest'), true);
+  assert.equal(visible.some((p) => p.id === 'page_messenger'), true);
+
+  // Admin in edit mode still sees disabled pages
+  const adminEditView = filterVisiblePagesForViewer(toggled, getDefaultPermissionsForRole('SZEF'), true, undefined, true);
+  assert.equal(adminEditView.length, 7);
 });
 
 test('resolveOsDesktopPages migrates v1 layouts to v2 and preserves CUSTOM_FUNCTION widgets on Koszty i Raporty', () => {
@@ -636,15 +669,16 @@ test('resolveOsDesktopPages migrates v1 layouts to v2 and preserves CUSTOM_FUNCT
     'SZEF'
   );
 
-  assert.equal(migrated.length, 6);
+  assert.equal(migrated.length, 7);
   assert.ok(migrated.some((p) => p.id === 'page_messenger'));
+  assert.ok(migrated.some((p) => p.id === 'page_staff_settings'));
   const analyticsPage = migrated.find((p) => p.id === 'page_analytics');
   assert.ok(analyticsPage);
   const preserved = analyticsPage.widgets.filter((w) => w.kind === 'CUSTOM_FUNCTION');
   assert.equal(preserved.length, 1);
   assert.equal(preserved[0].customFunctionId, 'fn_custom_1');
 
-  // Once layoutVersion is already v2, user's custom page arrangement is returned as-is
+  // Once layoutVersion is already v2, user's custom page arrangement is kept + auto-adds Messenger & Staff for SZEF
   const v2CustomPages = [
     { id: 'my_custom', name: 'Mój pulpit', widgets: [] },
   ];
@@ -659,9 +693,10 @@ test('resolveOsDesktopPages migrates v1 layouts to v2 and preserves CUSTOM_FUNCT
     },
     'SZEF'
   );
-  assert.equal(kept.length, 2);
+  assert.equal(kept.length, 3);
   assert.equal(kept[0].name, 'Mój pulpit');
   assert.equal(kept[1].id, 'page_messenger');
+  assert.equal(kept[2].id, 'page_staff_settings');
 });
 
 test('addWidgetInstanceToDesktop supports multi-instance configurable widgets and guards single-instance ones', () => {

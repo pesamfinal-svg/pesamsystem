@@ -1,16 +1,20 @@
 'use client';
 
-import React, { useRef, useState } from 'react';
-import { FileText, Sparkles, Upload } from 'lucide-react';
+import React, { useMemo, useRef, useState } from 'react';
+import { ClipboardPaste, FileText, Sparkles, Upload } from 'lucide-react';
 import { captureCurrentDeviceOrigin } from '@/lib/fintable/deviceInfo';
 import type { ConstructionSite, IncomingDocumentRecord } from '@/lib/fintable/types';
 
 interface OsDropzoneHeroProps {
   recentRecords: IncomingDocumentRecord[];
   constructionSites?: ConstructionSite[];
+  managedSiteIds?: string[];
+  selectedSiteId?: string;
+  onChangeSelectedSiteId?: (siteId: string) => void;
   defaultSiteFilter?: string;
   getAuthToken?: () => Promise<string | null>;
-  onUploadFileDirect?: (file: File) => void;
+  onUploadFileDirect?: (file: File, siteId?: string) => void;
+  onPasteFromClipboard?: (siteId?: string) => Promise<void> | void;
   onTriggerUpload: () => void;
   onOpenRecentExplorer: (documentId?: string) => void;
 }
@@ -18,20 +22,46 @@ interface OsDropzoneHeroProps {
 export function OsDropzoneHero({
   recentRecords,
   constructionSites = [],
+  managedSiteIds = [],
+  selectedSiteId: controlledSiteId,
+  onChangeSelectedSiteId,
   defaultSiteFilter,
   getAuthToken,
   onUploadFileDirect,
+  onPasteFromClipboard,
   onTriggerUpload,
   onOpenRecentExplorer,
 }: OsDropzoneHeroProps) {
   const [isDragOver, setIsDragOver] = useState(false);
-  const [selectedSiteName, setSelectedSiteName] = useState<string>(
-    defaultSiteFilter && defaultSiteFilter !== 'ALL' && defaultSiteFilter !== 'UNASSIGNED'
-      ? defaultSiteFilter
-      : ''
-  );
+  const [localSiteId, setLocalSiteId] = useState<string>(() => {
+    if (defaultSiteFilter && defaultSiteFilter !== 'ALL' && defaultSiteFilter !== 'UNASSIGNED') {
+      return constructionSites.find((s) => s.name === defaultSiteFilter)?.id ?? '';
+    }
+    return '';
+  });
   const [queueStatus, setQueueStatus] = useState<string | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+
+  const effectiveSiteId = controlledSiteId !== undefined ? controlledSiteId : localSiteId;
+  const setEffectiveSiteId = (nextId: string) => {
+    if (onChangeSelectedSiteId) {
+      onChangeSelectedSiteId(nextId);
+    } else {
+      setLocalSiteId(nextId);
+    }
+  };
+
+  const { mySites, otherSites } = useMemo(() => {
+    const managedSet = new Set(managedSiteIds);
+    const mine = constructionSites.filter((s) => managedSet.has(s.id));
+    const others = constructionSites.filter((s) => !managedSet.has(s.id));
+    return { mySites: mine, otherSites: others };
+  }, [constructionSites, managedSiteIds]);
+
+  const selectedSiteName = useMemo(
+    () => constructionSites.find((s) => s.id === effectiveSiteId)?.name ?? '',
+    [constructionSites, effectiveSiteId]
+  );
 
   const registerWebTaskBestEffort = async (files: File[]) => {
     if (!getAuthToken || files.length === 0) return;
@@ -80,11 +110,39 @@ export function OsDropzoneHero({
         setTimeout(() => setQueueStatus(null), 3500);
       }
       for (const file of files) {
-        onUploadFileDirect(file);
+        onUploadFileDirect(file, effectiveSiteId);
       }
     } else {
       onTriggerUpload();
     }
+  };
+
+  const handlePasteClick = async () => {
+    if (onPasteFromClipboard) {
+      await onPasteFromClipboard(effectiveSiteId);
+      return;
+    }
+    try {
+      if (typeof navigator !== 'undefined' && navigator.clipboard?.read) {
+        const items = await navigator.clipboard.read();
+        for (const item of items) {
+          const imgType = item.types.find((t) => t.startsWith('image/'));
+          if (imgType) {
+            const blob = await item.getType(imgType);
+            const file = new File([blob], `zrzut_ekranu_${Date.now()}.png`, { type: imgType });
+            await handleFiles([file]);
+            return;
+          }
+        }
+        setQueueStatus('W schowku nie ma obrazu. Naciśnij Ctrl+V lub skopiuj zrzut ekranu.');
+        setTimeout(() => setQueueStatus(null), 3500);
+        return;
+      }
+    } catch {
+      // fallthrough
+    }
+    setQueueStatus('Naciśnij Ctrl+V na klawiaturze, aby wkleić zrzut ekranu.');
+    setTimeout(() => setQueueStatus(null), 3500);
   };
 
   return (
@@ -98,6 +156,27 @@ export function OsDropzoneHero({
         e.preventDefault();
         setIsDragOver(false);
         void handleFiles(e.dataTransfer.files);
+      }}
+      onPaste={(e) => {
+        const items = e.clipboardData?.items;
+        if (!items) return;
+        for (const item of Array.from(items)) {
+          if (item.kind === 'file') {
+            const file = item.getAsFile();
+            if (file) {
+              e.preventDefault();
+              e.stopPropagation();
+              const named =
+                file.name && file.name !== 'image.png'
+                  ? file
+                  : new File([file], `zrzut_ekranu_${Date.now()}.png`, {
+                      type: file.type || 'image/png',
+                    });
+              void handleFiles([named]);
+              return;
+            }
+          }
+        }
       }}
       className={`rounded-2xl border-2 border-dashed transition-all p-5 sm:p-6 flex flex-col lg:flex-row lg:items-center justify-between gap-4 ${
         isDragOver
@@ -138,7 +217,7 @@ export function OsDropzoneHero({
             </span>
           </div>
           <p className="text-xs text-slate-600">
-            Przeciągnij pliki tutaj — system zarejestruje zadanie, odczyta pozycje, sprawdzi rachunki i przypisze budowę.
+            Przeciągnij pliki, wybierz z dysku lub <strong>wklej zrzut ekranu (Ctrl+V)</strong> — system odczyta pozycje, sprawdzi rachunki i przypisze wybraną budowę.
           </p>
           {queueStatus && (
             <div className="text-[11px] font-bold text-blue-700">{queueStatus}</div>
@@ -149,19 +228,54 @@ export function OsDropzoneHero({
       <div className="flex flex-wrap items-center gap-2 shrink-0">
         {constructionSites.length > 0 && (
           <select
-            aria-label="Opcjonalna budowa dla wgrywanych plików"
-            value={selectedSiteName}
-            onChange={(e) => setSelectedSiteName(e.target.value)}
-            className="rounded-xl border border-slate-200 bg-white px-3 py-2 text-xs font-medium text-slate-700 max-w-[200px]"
+            aria-label="Budowa dla wgrywanych plików"
+            value={effectiveSiteId}
+            onChange={(e) => setEffectiveSiteId(e.target.value)}
+            className={`rounded-xl border px-3 py-2 text-xs font-semibold max-w-[230px] cursor-pointer ${
+              effectiveSiteId && mySites.some((s) => s.id === effectiveSiteId)
+                ? 'border-emerald-400 bg-emerald-50 text-emerald-950'
+                : 'border-slate-200 bg-white text-slate-700'
+            }`}
           >
             <option value="">Budowa: rozpoznaj auto</option>
-            {constructionSites.map((s) => (
-              <option key={s.id} value={s.name}>
-                {s.name}
-              </option>
-            ))}
+            {mySites.length > 0 ? (
+              <>
+                <optgroup label="Twoje budowy">
+                  {mySites.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      ★ {s.name}
+                    </option>
+                  ))}
+                </optgroup>
+                {otherSites.length > 0 && (
+                  <optgroup label="Pozostałe budowy (np. zastępstwo)">
+                    {otherSites.map((s) => (
+                      <option key={s.id} value={s.id}>
+                        {s.name}
+                      </option>
+                    ))}
+                  </optgroup>
+                )}
+              </>
+            ) : (
+              constructionSites.map((s) => (
+                <option key={s.id} value={s.id}>
+                  {s.name}
+                </option>
+              ))
+            )}
           </select>
         )}
+
+        <button
+          type="button"
+          onClick={() => void handlePasteClick()}
+          className="inline-flex items-center gap-1.5 px-3 py-2.5 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 text-xs font-bold transition cursor-pointer whitespace-nowrap"
+          title="Wklej zrzut ekranu ze schowka (lub naciśnij Ctrl+V)"
+        >
+          <ClipboardPaste className="w-4 h-4 text-indigo-700" />
+          Wklej zrzut (Ctrl+V)
+        </button>
 
         <button
           type="button"

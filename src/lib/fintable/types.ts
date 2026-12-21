@@ -1117,7 +1117,15 @@ export type OsDesktopDomainCategory =
   | 'SITES'
   | 'ANALYTICS'
   | 'SYSTEM_CONFIG'
-  | 'MESSENGER';
+  | 'MESSENGER'
+  | 'STAFF_AND_SETTINGS';
+
+export type OsFunctionalRole =
+  | 'ADMIN'
+  | 'BIURO'
+  | 'KIEROWNIK'
+  | 'MAGAZYNIER'
+  | 'KIEROWCA';
 
 export interface OsWidgetInstanceSettings {
   datePreset?: 'TODAY' | 'LAST_7_DAYS' | 'THIS_MONTH' | 'ALL';
@@ -1161,6 +1169,7 @@ export type OsDesktopWidgetKind =
   | 'ITEM_CATALOG'
   | 'RULE_ALERTS'
   | 'OS_MESSENGER'
+  | 'OS_STAFF_AND_SETTINGS'
   | 'CUSTOM_FUNCTION';
 
 export type OsWidgetSortField = 'date' | 'gross' | 'net' | 'supplier' | 'docNo' | 'name';
@@ -1199,6 +1208,7 @@ export type ContractorBusinessRole =
 export interface OsDesktopPage {
   id: string;
   name: string;
+  enabled?: boolean;
   widgets: OsDesktopWidgetConfig[];
 }
 
@@ -1249,6 +1259,7 @@ export interface UserOsSettings {
   widgets: OsDesktopWidgetConfig[];
   pages?: OsDesktopPage[];
   layoutVersion?: number;
+  osRoles?: OsFunctionalRole[];
   permissions: OperatorPermissions;
   visibleTabs?: OsVisibleTabs;
   personalWidgets?: OsDesktopWidgetConfig[];
@@ -1266,6 +1277,7 @@ export interface StoredOsDesktop {
   widgets: OsDesktopWidgetConfig[];
   pages?: OsDesktopPage[];
   layoutVersion?: number;
+  osRoles?: OsFunctionalRole[];
   permissions: OperatorPermissions;
   visibleTabs: OsVisibleTabs;
   personalWidgets?: OsDesktopWidgetConfig[];
@@ -1287,6 +1299,10 @@ export interface PesamOsUserSummary {
   operatorRole: OperatorRole;
   isAdmin: boolean;
   hasDesktop: boolean;
+  managedSiteIds?: string[];
+  managedSiteNames?: string[];
+  assignedSitesCount?: number;
+  fullSiteAccess?: boolean;
 }
 
 export interface QdlatyOsJsonPack {

@@ -28,6 +28,7 @@ import type {
   OsDesktopPage,
   OsDesktopWidgetConfig,
   OsDesktopWidgetKind,
+  OsFunctionalRole,
   OsVisibleTabs,
   OsWidgetGridRect,
   OsWidgetInstanceSettings,
@@ -140,6 +141,11 @@ export const OS_DOMAIN_META: Record<
     label: 'Messenger',
     shortLabel: 'Messenger',
     description: 'Komunikator z kierownikami (powiadomienia Push na aplikację, notatki głosowe → tekst, dopisywanie do JSON WZ i Łańcucha Wiedzy).',
+  },
+  STAFF_AND_SETTINGS: {
+    label: 'Pracownicy i Ustawienia',
+    shortLabel: 'Pracownicy',
+    description: 'Zarządzanie rolami OS, widocznością pulpitów, budowami kierowników, urządzeniami i wzorami podpisów SVG.',
   },
 };
 
@@ -538,6 +544,20 @@ export const BUILTIN_WIDGET_CATALOG: BuiltinWidgetCatalogEntry[] = [
     defaultColSpan: 2,
     defaultSortBy: 'date',
   },
+  {
+    kind: 'OS_STAFF_AND_SETTINGS',
+    category: 'WIDGET',
+    domain: 'STAFF_AND_SETTINGS',
+    tier: 'WIDGET',
+    requiredPermission: 'canManagePermissions',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Pracownicy, Pulpity i Podpisy',
+    description: 'Jednoekranowy panel zarządzania rolami OS, widocznością pulpitów, budowami kierowników, urządzeniami i wzorami podpisów SVG.',
+    purposeLabel: 'Konfiguracja dostępów i kartoteki podpisów wszystkich użytkowników PESAM w jednym miejscu.',
+    dataControlledLabel: 'Role OS, pulpity, klocki, budowy kierowników, telefony, urządzenia, podpisy SVG',
+    defaultColSpan: 2,
+    defaultSortBy: 'name',
+  },
 ];
 
 export function isWidgetAllowedForOperator(
@@ -812,35 +832,53 @@ export const DESKTOP_PAGE_TEMPLATES: {
   {
     id: 'tpl_registry',
     name: 'Kartoteki i OCR',
-    description: 'Wzorce dostawców, pracownicy i podpisy, analizator fiszek oraz reguły audytu.',
+    description: 'Wzorce dostawców, analizator fiszek, reguły audytu oraz aplikacja Android (APK).',
     domain: 'SYSTEM_CONFIG',
     buildWidgets: (role) => [
       ...(role === 'SZEF' || role === 'BIURO'
         ? [makeAppShortcutWidget('app_templates', 'APP_TEMPLATES')]
         : []),
-      makeAppShortcutWidget('app_employees', 'APP_EMPLOYEES'),
       makeAppShortcutWidget('app_upload', 'APP_UPLOAD'),
       ...(role === 'SZEF' || role === 'BIURO'
         ? [makeAppShortcutWidget('app_math_skills', 'APP_MATH_SKILLS')]
         : []),
+      ...(role === 'SZEF' ? [makeAppShortcutWidget('app_android_apk', 'APP_ANDROID_APK')] : []),
+    ],
+  },
+  {
+    id: 'tpl_staff_settings',
+    name: 'Pracownicy i Ustawienia',
+    description: 'Zarządzanie rolami OS, widocznością pulpitów, budowami kierowników, urządzeniami i podpisami SVG.',
+    domain: 'STAFF_AND_SETTINGS',
+    buildWidgets: () => [
+      makeExpandedWidget('w_staff_settings_main', 'OS_STAFF_AND_SETTINGS', 2),
     ],
   },
 ];
 
 /**
- * Domyślne 5 logicznych pulpitów domenowych (`layoutVersion: 2`):
- * 1. Wgrywanie i Potok
- * 2. Dokumenty i Obieg
- * 3. Budowy i Zasady
- * 4. Koszty i Raporty
- * 5. Kartoteki i OCR (tylko dla SZEF / BIURO)
+ * Zwraca komplet kanonicznych 7 pulpitów QDŁATY OS z flagą `enabled` wyznaczoną jako
+ * suma logiczna (OR) wszystkich ról przypisanych pracownikowi (np. ADMIN + MAGAZYNIER + KIEROWCA).
  */
-export function getDefaultOsPagesForRole(role: OperatorRole): OsDesktopPage[] {
-  const isOffice = role === 'SZEF' || role === 'BIURO';
-  const pages: OsDesktopPage[] = [
+export function buildDefaultPagesForOsRoles(roles: OsFunctionalRole[]): OsDesktopPage[] {
+  const roleSet = new Set<OsFunctionalRole>(roles.length > 0 ? roles : ['KIEROWCA']);
+  const isAdminRole = roleSet.has('ADMIN');
+  const isOffice = isAdminRole || roleSet.has('BIURO');
+  const isManager = isOffice || roleSet.has('KIEROWNIK');
+
+  const ingestEnabled = true;
+  const documentsEnabled = isManager;
+  const sitesEnabled = isManager;
+  const analyticsEnabled = isOffice;
+  const registryEnabled = isOffice;
+  const messengerEnabled = true;
+  const staffEnabled = isAdminRole;
+
+  return [
     {
       id: 'page_ingest',
       name: 'Wgrywanie i Potok',
+      enabled: ingestEnabled,
       widgets: [
         makeExpandedWidget('w_ing_dropzone', 'HERO_UPLOAD_DROPZONE', 2),
         makeExpandedWidget('w_ing_counter', 'INGEST_COUNTER_KPI', 2),
@@ -851,11 +889,12 @@ export function getDefaultOsPagesForRole(role: OperatorRole): OsDesktopPage[] {
     {
       id: 'page_documents',
       name: 'Dokumenty i Obieg',
+      enabled: documentsEnabled,
       widgets: [
         makeExpandedWidget('w_doc_queues', 'LIVE_QUEUES_BAR', 2),
         makeExpandedWidget('w_doc_explorer', 'APP_DOCUMENT_EXPLORER', 2),
         makeExpandedWidget('w_doc_catalog', 'ITEM_CATALOG', 2),
-        ...(isOffice || role === 'KIEROWNIK'
+        ...(isManager
           ? [makeExpandedWidget('w_doc_sig', 'SIGNATURE_APPROVALS', 2)]
           : []),
       ],
@@ -863,6 +902,7 @@ export function getDefaultOsPagesForRole(role: OperatorRole): OsDesktopPage[] {
     {
       id: 'page_sites',
       name: 'Budowy i Zasady',
+      enabled: sitesEnabled,
       widgets: [
         makeExpandedWidget('w_site_overview', 'SITES_OVERVIEW_GRID', 2),
         makeExpandedWidget('w_site_alerts', 'RULE_ALERTS', isOffice ? 1 : 2),
@@ -874,6 +914,7 @@ export function getDefaultOsPagesForRole(role: OperatorRole): OsDesktopPage[] {
     {
       id: 'page_analytics',
       name: 'Koszty i Raporty',
+      enabled: analyticsEnabled,
       widgets: [
         ...(isOffice
           ? [makeAppShortcutWidget('app_monthly_report', 'APP_MONTHLY_REPORT')]
@@ -882,60 +923,145 @@ export function getDefaultOsPagesForRole(role: OperatorRole): OsDesktopPage[] {
         makeExpandedWidget('w_an_suppliers', 'SUPPLIER_COSTS', 1),
       ],
     },
-  ];
-
-  if (isOffice) {
-    pages.push({
+    {
       id: 'page_registry',
       name: 'Kartoteki i OCR',
+      enabled: registryEnabled,
       widgets: [
         makeAppShortcutWidget('app_templates', 'APP_TEMPLATES'),
-        makeAppShortcutWidget('app_employees', 'APP_EMPLOYEES'),
         makeAppShortcutWidget('app_upload', 'APP_UPLOAD'),
         makeAppShortcutWidget('app_math_skills', 'APP_MATH_SKILLS'),
+        ...(isAdminRole ? [makeAppShortcutWidget('app_android_apk', 'APP_ANDROID_APK')] : []),
       ],
+    },
+    {
+      id: 'page_messenger',
+      name: 'Messenger',
+      enabled: messengerEnabled,
+      widgets: [makeExpandedWidget('w_messenger_main', 'OS_MESSENGER', 2)],
+    },
+    {
+      id: 'page_staff_settings',
+      name: 'Pracownicy i Ustawienia',
+      enabled: staffEnabled,
+      widgets: [makeExpandedWidget('w_staff_settings_main', 'OS_STAFF_AND_SETTINGS', 2)],
+    },
+  ];
+}
+
+/**
+ * Domyślne widoczne pulpity domenowe dla pojedynczej roli OperatorRole:
+ * - SZEF (Admin): wszystkie 7 pulpitów (łącznie z Pracownicy i Ustawienia)
+ * - BIURO: 6 pulpitów (bez Pracownicy i Ustawienia)
+ * - KIEROWNIK: Wgrywanie i Potok, Dokumenty i Obieg, Budowy i Zasady, Messenger
+ * - ZAOPATRZENIE / PRACOWNIK: Wgrywanie i Potok, Messenger
+ */
+export function getDefaultOsPagesForRole(role: OperatorRole): OsDesktopPage[] {
+  let roles: OsFunctionalRole[];
+  switch (role) {
+    case 'SZEF':
+      roles = ['ADMIN'];
+      break;
+    case 'BIURO':
+      roles = ['BIURO'];
+      break;
+    case 'KIEROWNIK':
+      roles = ['KIEROWNIK'];
+      break;
+    case 'ZAOPATRZENIE':
+      roles = ['MAGAZYNIER', 'KIEROWCA'];
+      break;
+    case 'PRACOWNIK':
+    default:
+      roles = ['KIEROWCA'];
+      break;
+  }
+  return buildDefaultPagesForOsRoles(roles).filter((p) => p.enabled !== false);
+}
+
+/**
+ * Filtruje pulpity i ich klocki dla konkretnego użytkownika —
+ * wyłączone pulpity (`enabled === false`) oraz pulpity bez dozwolonych klocków
+ * całkowicie znikają z górnego paska pracownika.
+ */
+export function filterVisiblePagesForViewer(
+  pages: OsDesktopPage[],
+  permissions: OperatorPermissions,
+  isAdmin: boolean,
+  visibleTabs?: OsVisibleTabs,
+  includeDisabledForEditor = false
+): OsDesktopPage[] {
+  if (includeDisabledForEditor) {
+    return pages;
+  }
+  const result: OsDesktopPage[] = [];
+  for (const p of pages) {
+    if (p.enabled === false) continue;
+    const allowedWidgets = (p.widgets ?? []).filter((w) =>
+      isWidgetAllowedForOperator(w.kind, permissions, isAdmin, visibleTabs)
+    );
+    if (allowedWidgets.length === 0) continue;
+    result.push({
+      ...p,
+      widgets: allowedWidgets,
     });
   }
-
-  pages.push({
-    id: 'page_messenger',
-    name: 'Messenger',
-    widgets: [makeExpandedWidget('w_messenger_main', 'OS_MESSENGER', 2)],
-  });
-
-  return pages;
+  return result;
 }
 
 /**
  * Zwraca aktywne nazwane pulpity użytkownika.
- * Automatycznie migruje starsze konta (`layoutVersion !== 2`) na czysty układ 5 pulpitów domenowych,
+ * Automatycznie migruje starsze konta (`layoutVersion !== 2`) na czysty układ domenowy,
  * zachowując 100% zapisanych własnych funkcji AI (`CUSTOM_FUNCTION`) na pulpicie „Koszty i Raporty”.
  */
 export function resolveOsDesktopPages(
   settings: UserOsSettings,
   role: OperatorRole
 ): OsDesktopPage[] {
+  const canManageStaff = role === 'SZEF' || Boolean(settings.permissions?.canManagePermissions);
+
   if (
     settings.layoutVersion === OS_DESKTOP_LAYOUT_VERSION &&
     Array.isArray(settings.pages) &&
     settings.pages.length > 0
   ) {
-    const resolved = settings.pages.map((p, idx) => ({
+    const resolved: OsDesktopPage[] = settings.pages.map((p, idx) => ({
       id: p.id || `page_${idx + 1}`,
       name: (p.name || `Pulpit ${idx + 1}`).trim(),
+      enabled: p.enabled !== false,
       widgets: Array.isArray(p.widgets) ? p.widgets : [],
     }));
     if (!resolved.some((p) => p.id === 'page_messenger')) {
       resolved.push({
         id: 'page_messenger',
         name: 'Messenger',
+        enabled: true,
         widgets: [makeExpandedWidget('w_messenger_main', 'OS_MESSENGER', 2)],
       });
+    }
+    if (canManageStaff && !resolved.some((p) => p.id === 'page_staff_settings')) {
+      resolved.push({
+        id: 'page_staff_settings',
+        name: 'Pracownicy i Ustawienia',
+        enabled: true,
+        widgets: [makeExpandedWidget('w_staff_settings_main', 'OS_STAFF_AND_SETTINGS', 2)],
+      });
+    }
+    const hasStaffPage = resolved.some((p) => p.id === 'page_staff_settings');
+    if (hasStaffPage) {
+      return resolved.map((p) =>
+        p.id === 'page_registry'
+          ? { ...p, widgets: p.widgets.filter((w) => w.kind !== 'APP_EMPLOYEES') }
+          : p
+      );
     }
     return resolved;
   }
 
-  const defaults = getDefaultOsPagesForRole(role);
+  const defaults =
+    Array.isArray(settings.osRoles) && settings.osRoles.length > 0
+      ? buildDefaultPagesForOsRoles(settings.osRoles).filter((p) => p.enabled !== false)
+      : getDefaultOsPagesForRole(role);
   const collectedCustomMap = new Map<string, OsDesktopWidgetConfig>();
 
   if (Array.isArray(settings.pages)) {
@@ -955,11 +1081,17 @@ export function resolveOsDesktopPages(
 
   const legacyCustom = Array.from(collectedCustomMap.values());
   if (legacyCustom.length > 0) {
-    const analyticsIdx = defaults.findIndex((p) => p.id === 'page_analytics');
-    if (analyticsIdx >= 0) {
-      defaults[analyticsIdx] = {
-        ...defaults[analyticsIdx],
-        widgets: [...defaults[analyticsIdx].widgets, ...legacyCustom],
+    let targetIdx = defaults.findIndex((p) => p.id === 'page_analytics');
+    if (targetIdx < 0) {
+      targetIdx = defaults.findIndex((p) => p.id === 'page_documents');
+    }
+    if (targetIdx < 0 && defaults.length > 0) {
+      targetIdx = 0;
+    }
+    if (targetIdx >= 0) {
+      defaults[targetIdx] = {
+        ...defaults[targetIdx],
+        widgets: [...defaults[targetIdx].widgets, ...legacyCustom],
       };
     }
   }
