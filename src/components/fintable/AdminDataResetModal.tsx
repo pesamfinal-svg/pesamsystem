@@ -19,6 +19,20 @@ interface ResetTargetMeta {
 
 const RESET_TARGETS: ResetTargetMeta[] = [
   {
+    id: 'ingest_tasks',
+    label: 'Monitor zadań Android / Web (ingest_tasks)',
+    description: 'Czyści historię zadań wgrywania oraz utknięte / błędne wpisy z Monitora zadań (nie usuwa poprawnych dokumentów WZ/FV).',
+    dangerLevel: 'NORMAL',
+    defaultChecked: true,
+  },
+  {
+    id: 'fintable_exception_documents',
+    label: 'Wyjątki odczytu / do Fiszek (fintable_documents — tylko wyjątki)',
+    description: 'Usuwa wyłącznie dokumenty widoczne jako wyjątki (nowy schemat, błąd kwot/VAT, korekta księgowa, brak przypisanej budowy). Poprawne WZ/FV zostają.',
+    dangerLevel: 'NORMAL',
+    defaultChecked: false,
+  },
+  {
     id: 'os_messenger_messages',
     label: 'Wiadomości z Messengera (os_messenger_messages)',
     description: 'Usuwa wszystkie wątki rozmów, ponaglenia o podpis i testowe wiadomości (zostawia dokumenty WZ/FV).',
@@ -183,7 +197,7 @@ export const AdminDataResetModal: React.FC<AdminDataResetModalProps> = ({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-xs">
+    <div className="fixed inset-0 z-[1200] flex items-center justify-center bg-slate-950/70 p-4 backdrop-blur-xs">
       <div className="w-full max-w-2xl max-h-[90vh] rounded-2xl bg-white border-2 border-rose-300 shadow-2xl overflow-hidden flex flex-col">
         <div className="bg-rose-900 text-white px-5 py-3.5 flex items-center justify-between gap-2">
           <div className="flex items-center gap-2">

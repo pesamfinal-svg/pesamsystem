@@ -16,6 +16,9 @@ import {
   SITE_DOSSIERS_COLLECTION,
   SITE_TAXONOMY_COLLECTION,
 } from '@/lib/fintable/server/siteDossierServer';
+import { getDocumentOriginStatus } from '@/lib/fintable/documentEnrichmentJs';
+import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
+import type { IncomingDocumentRecord } from '@/lib/fintable/types';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -25,6 +28,8 @@ const NO_STORE_HEADERS = { 'Cache-Control': 'no-store, max-age=0' };
 
 const ALLOWED_TARGETS = [
   'os_messenger_messages',
+  'ingest_tasks',
+  'fintable_exception_documents',
   'doc_messenger_notes',
   'doc_signatures',
   'site_dossier_ledger_only',
@@ -111,6 +116,42 @@ async function deleteSiteDossierLedgersOnly(): Promise<number> {
   return ledgerBlocksDeleted;
 }
 
+function isExceptionFintableDocument(data: Record<string, unknown>): boolean {
+  const rec = data as unknown as IncomingDocumentRecord;
+  const origin = getDocumentOriginStatus(rec);
+  const siteLabel = extractSiteLabel(rec);
+  return origin.needsBiuro || !siteLabel || siteLabel === 'Nieprzypisana';
+}
+
+async function deleteExceptionDocumentsInFintable(): Promise<number> {
+  let deleted = 0;
+  let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
+
+  while (true) {
+    let q = adminDb.collection('fintable_documents').limit(200);
+    if (lastDoc) q = q.startAfter(lastDoc);
+    const snap = await q.get();
+    if (snap.empty) break;
+
+    const batch = adminDb.batch();
+    let ops = 0;
+    for (const doc of snap.docs) {
+      const data = doc.data() as Record<string, unknown>;
+      if (!isExceptionFintableDocument(data)) continue;
+      batch.delete(doc.ref);
+      ops += 1;
+    }
+    if (ops > 0) {
+      await batch.commit();
+      deleted += ops;
+    }
+    lastDoc = snap.docs[snap.docs.length - 1] ?? null;
+    if (snap.docs.length < 200) break;
+  }
+
+  return deleted;
+}
+
 async function clearDocumentFieldInFintable(mode: 'messenger_notes' | 'signatures'): Promise<number> {
   let updated = 0;
   let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
@@ -169,18 +210,33 @@ export async function GET(req: Request) {
   }
 
   try {
-    const [msg, sr, sd, ai, docs, schemas, tax] = await Promise.all([
+    const [msg, tasks, sr, sd, ai, docs, schemas, tax] = await Promise.all([
       adminDb.collection('os_messenger_messages').select().limit(1000).get().catch(() => null),
+      adminDb.collection('ingest_tasks').select().limit(1000).get().catch(() => null),
       adminDb.collection('settlement_reports').select().limit(1000).get().catch(() => null),
       adminDb.collection(SITE_DOSSIERS_COLLECTION).select().limit(500).get().catch(() => null),
       adminDb.collection('executive_ai_reports').select().limit(500).get().catch(() => null),
-      adminDb.collection('fintable_documents').select('notatkiKomunikatora', 'manager_signature', 'obiegPodpisow').limit(1000).get().catch(() => null),
+      adminDb
+        .collection('fintable_documents')
+        .select(
+          'notatkiKomunikatora',
+          'manager_signature',
+          'obiegPodpisow',
+          'polaDodatkowe',
+          'obiegKorekty',
+          'audytMatematyczny',
+          'odbiorca'
+        )
+        .limit(1000)
+        .get()
+        .catch(() => null),
       adminDb.collection('executive_report_schemas').select().limit(500).get().catch(() => null),
       adminDb.collection(SITE_TAXONOMY_COLLECTION).select().limit(50).get().catch(() => null),
     ]);
 
     let docsWithNotes = 0;
     let docsWithSignatures = 0;
+    let exceptionDocsCount = 0;
     if (docs) {
       for (const d of docs.docs) {
         const data = d.data() as Record<string, unknown>;
@@ -189,6 +245,9 @@ export async function GET(req: Request) {
         }
         if (data.manager_signature || data.obiegPodpisow) {
           docsWithSignatures += 1;
+        }
+        if (isExceptionFintableDocument(data)) {
+          exceptionDocsCount += 1;
         }
       }
     }
@@ -205,6 +264,8 @@ export async function GET(req: Request) {
 
     const counts: Record<ResetTargetId, number> = {
       os_messenger_messages: msg?.size ?? 0,
+      ingest_tasks: tasks?.size ?? 0,
+      fintable_exception_documents: exceptionDocsCount,
       doc_messenger_notes: docsWithNotes,
       doc_signatures: docsWithSignatures,
       site_dossier_ledger_only: ledgerBlocksCount,
@@ -268,6 +329,8 @@ export async function POST(req: Request) {
         deletedCounts.site_dossiers_ledger_blocks = res.ledgerBlocksDeleted;
       } else if (target === 'site_dossier_ledger_only') {
         deletedCounts.site_dossier_ledger_only = await deleteSiteDossierLedgersOnly();
+      } else if (target === 'fintable_exception_documents') {
+        deletedCounts.fintable_exception_documents = await deleteExceptionDocumentsInFintable();
       } else if (target === 'doc_messenger_notes') {
         deletedCounts.doc_messenger_notes = await clearDocumentFieldInFintable('messenger_notes');
       } else if (target === 'doc_signatures') {

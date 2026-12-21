@@ -19,12 +19,8 @@ import {
   ShieldCheck,
   Sparkles,
   Tag,
-  Trash2,
   X,
 } from 'lucide-react';
-import { useAuth } from '@/lib/auth/AuthContext';
-import { isOsAdmin } from '@/lib/fintable/osAccess';
-import { AdminDataResetModal } from './AdminDataResetModal';
 import { ExecutiveReportRenderer } from './ExecutiveReportRenderer';
 import { PesamUserPicker } from './PesamUserPicker';
 import { ReportSchemaCreatorModal } from './ReportSchemaCreatorModal';
@@ -147,9 +143,6 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
   knownSites = [],
   initialFocusReportId = null,
 }) => {
-  const { user } = useAuth();
-  const isAdminUser = isOsAdmin(user);
-  const [adminResetOpen, setAdminResetOpen] = useState(false);
   const [reports, setReports] = useState<SettlementReportRecord[]>([]);
   const [currentUserUid, setCurrentUserUid] = useState<string>('');
   const [loading, setLoading] = useState(true);
@@ -505,16 +498,6 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
-          {isAdminUser && (
-            <button
-              type="button"
-              onClick={() => setAdminResetOpen(true)}
-              className="inline-flex items-center gap-1.5 rounded-xl border border-rose-300 bg-rose-50 hover:bg-rose-100 px-3 py-2 text-xs font-bold text-rose-800 cursor-pointer"
-            >
-              <Trash2 className="h-3.5 w-3.5" />
-              <span>Wyczyść dane (Admin)</span>
-            </button>
-          )}
           <button
             type="button"
             disabled={loading}
@@ -679,19 +662,6 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
           report={executiveReport}
           getAuthToken={getAuthToken}
           onClose={() => setExecutiveReport(null)}
-        />
-      )}
-
-      {adminResetOpen && (
-        <AdminDataResetModal
-          getAuthToken={getAuthToken}
-          onResetComplete={() => {
-            setExecutiveReport(null);
-            setReportHistory([]);
-            void loadReports();
-            void loadSchemas();
-          }}
-          onClose={() => setAdminResetOpen(false)}
         />
       )}
 

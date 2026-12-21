@@ -5,16 +5,22 @@ import {
   BellRing,
   Building2,
   CheckCheck,
+  CheckCircle2,
+  Crown,
   FileText,
+  HardHat,
   Link2,
   Loader2,
   MessageSquare,
   Mic,
+  Plus,
   RefreshCw,
   Search,
   Send,
   Smartphone,
   Square,
+  Store,
+  X,
 } from 'lucide-react';
 import {
   formatMessengerCategoryLabel,
@@ -62,6 +68,152 @@ function fmtTime(iso?: string): string {
   }
 }
 
+type ContactDepartment = 'OFFICE_AND_WAREHOUSE' | 'MANAGEMENT' | 'SITE_MANAGERS';
+type ThreadDocStatus = 'PENDING_SIGNATURE' | 'APPROVED' | 'GENERAL';
+type CaseFilter = 'ALL' | 'NEEDS_SIGNATURE' | 'APPROVED' | 'GENERAL';
+
+const DEPARTMENT_META: Record<
+  ContactDepartment,
+  { title: string; order: number }
+> = {
+  OFFICE_AND_WAREHOUSE: { title: '🏢 BIURO & MAGAZYN', order: 0 },
+  MANAGEMENT: { title: '👑 ZARZĄD & PRZEŁOŻENI', order: 1 },
+  SITE_MANAGERS: { title: '👷 KIEROWNICY BUDÓW', order: 2 },
+};
+
+function classifyDepartment(displayName: string, roleName: string): {
+  department: ContactDepartment;
+  isWarehouse: boolean;
+} {
+  const hay = `${displayName} ${roleName}`.toLowerCase();
+  const isWarehouse =
+    hay.includes('magazyn') || hay.includes('sprzęt') || hay.includes('sprzet') || hay.includes('logist');
+  const isOffice =
+    hay.includes('biur') || hay.includes('księg') || hay.includes('ksieg') || hay.includes('faktur') || hay.includes('sekretar');
+  const isManagement =
+    hay.includes('szef') ||
+    hay.includes('zarząd') ||
+    hay.includes('zarzad') ||
+    hay.includes('prezes') ||
+    hay.includes('dyrektor') ||
+    hay.includes('właściciel') ||
+    hay.includes('wlasciciel') ||
+    hay.includes('przełożon') ||
+    hay.includes('przelozon') ||
+    hay.includes('owner') ||
+    hay.includes('ceo') ||
+    hay.includes('admin');
+
+  if (isManagement && !isOffice && !isWarehouse) {
+    return { department: 'MANAGEMENT', isWarehouse: false };
+  }
+  if (isWarehouse) return { department: 'OFFICE_AND_WAREHOUSE', isWarehouse: true };
+  if (isOffice) return { department: 'OFFICE_AND_WAREHOUSE', isWarehouse: false };
+  return { department: 'SITE_MANAGERS', isWarehouse: false };
+}
+
+function shortCardTime(iso?: string): string {
+  if (!iso) return '';
+  try {
+    const d = new Date(iso);
+    const now = new Date();
+    const isToday =
+      d.getFullYear() === now.getFullYear() &&
+      d.getMonth() === now.getMonth() &&
+      d.getDate() === now.getDate();
+    if (isToday) {
+      return d.toLocaleTimeString('pl-PL', { hour: '2-digit', minute: '2-digit' });
+    }
+    return d.toLocaleDateString('pl-PL', { day: '2-digit', month: '2-digit' });
+  } catch {
+    return iso.slice(11, 16);
+  }
+}
+
+function inferStatusFromMessages(
+  isGeneral: boolean,
+  threadMsgs: OsMessengerMessage[]
+): ThreadDocStatus {
+  if (isGeneral) return 'GENERAL';
+  let latestSignActionIdx = -1;
+  let latestSignReminderIdx = -1;
+  let hasMissingSig = false;
+
+  threadMsgs.forEach((m, idx) => {
+    if (m.category === 'MISSING_SIGNATURE') hasMissingSig = true;
+    if (m.kind === 'SIGN_REMINDER') latestSignReminderIdx = idx;
+    if (m.kind === 'SYSTEM_ACTION') {
+      const lower = (m.text || '').toLowerCase();
+      if (lower.includes('podpis') || lower.includes('zatwierdz') || lower.includes('zaakcept')) {
+        latestSignActionIdx = idx;
+      }
+    }
+  });
+
+  if (latestSignActionIdx > latestSignReminderIdx && latestSignActionIdx >= 0) {
+    return 'APPROVED';
+  }
+  if (latestSignReminderIdx >= 0 || hasMissingSig) {
+    return 'PENDING_SIGNATURE';
+  }
+  return 'PENDING_SIGNATURE';
+}
+
+function DepartmentBadgeIcon({
+  department,
+  isWarehouse,
+}: {
+  department: ContactDepartment;
+  isWarehouse: boolean;
+}) {
+  if (isWarehouse) {
+    return (
+      <div className="w-9 h-9 rounded-full bg-blue-100 text-blue-700 flex items-center justify-center shrink-0">
+        <Store className="w-4 h-4" />
+      </div>
+    );
+  }
+  if (department === 'OFFICE_AND_WAREHOUSE') {
+    return (
+      <div className="w-9 h-9 rounded-full bg-emerald-100 text-emerald-700 flex items-center justify-center shrink-0">
+        <Building2 className="w-4 h-4" />
+      </div>
+    );
+  }
+  if (department === 'MANAGEMENT') {
+    return (
+      <div className="w-9 h-9 rounded-full bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+        <Crown className="w-4 h-4" />
+      </div>
+    );
+  }
+  return (
+    <div className="w-9 h-9 rounded-full bg-purple-100 text-purple-700 flex items-center justify-center shrink-0">
+      <HardHat className="w-4 h-4" />
+    </div>
+  );
+}
+
+interface CaseThread {
+  key: string;
+  isGeneral: boolean;
+  title: string;
+  subtitle: string;
+  status: ThreadDocStatus;
+  categoryLabel: string;
+  lastSenderLabel: string;
+  lastMessageText: string;
+  lastMessageAtIso: string;
+  unreadCount: number;
+  peerUid: string;
+  peerName: string;
+  peerRole: string;
+  documentId?: string;
+  documentNumber?: string;
+  siteName?: string;
+  messages: OsMessengerMessage[];
+}
+
 export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   constructionSites,
   records,
@@ -74,10 +226,17 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
+  const [mainTab, setMainTab] = useState<'DOCS' | 'PEOPLE'>('DOCS');
+  const [caseFilter, setCaseFilter] = useState<CaseFilter>('ALL');
   const [contactSearch, setContactSearch] = useState('');
   const [contactFilter, setContactFilter] = useState<'ALL' | 'WITH_APP' | 'MANAGERS'>('ALL');
+  const [activeThreadKey, setActiveThreadKey] = useState<string | null>(null);
   const [activePeerUid, setActivePeerUid] = useState<string | null>(null);
   const [activeDocSession, setActiveDocSession] = useState<string>('ALL');
+  const [readThreadKeys, setReadThreadKeys] = useState<Set<string>>(() => new Set());
+  const [docSignedOverrides, setDocSignedOverrides] = useState<Record<string, boolean>>({});
+  const [newChatOpen, setNewChatOpen] = useState(false);
+  const [newChatSearch, setNewChatSearch] = useState('');
 
   // Composer state
   const [draftText, setDraftText] = useState('');
@@ -180,6 +339,9 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
         throw new Error(json.error || 'Nie udało się zapisać decyzji.');
       }
       setDocPreviewOpen(false);
+      if (action === 'SIGN') {
+        setDocSignedOverrides((prev) => ({ ...prev, [documentId]: true }));
+      }
       setNoticeMsg(
         action === 'SIGN'
           ? 'Dokument został podpisany / zaakceptowany.'
@@ -251,6 +413,162 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
     }
   }, [activeContact]);
 
+  const recordsById = useMemo(() => {
+    const map = new Map<string, IncomingDocumentRecord>();
+    for (const r of records) {
+      if (r.meta?.documentId) map.set(r.meta.documentId, r);
+    }
+    return map;
+  }, [records]);
+
+  const allCaseThreads = useMemo<CaseThread[]>(() => {
+    if (!currentUserUid) return [];
+    const contactsByUid = new Map(contacts.map((c) => [c.uid, c]));
+    const grouped = new Map<string, OsMessengerMessage[]>();
+
+    for (const m of messages) {
+      if (m.senderUid !== currentUserUid && m.recipientUid !== currentUserUid) continue;
+      const peerUid = m.senderUid === currentUserUid ? m.recipientUid : m.senderUid;
+      const docKey = m.context?.documentId || m.context?.documentNumber;
+      const groupKey = docKey || `GENERAL:${peerUid}`;
+      const list = grouped.get(groupKey);
+      if (list) list.push(m);
+      else grouped.set(groupKey, [m]);
+    }
+
+    const result: CaseThread[] = [];
+    for (const [groupKey, threadMsgs] of grouped.entries()) {
+      const sorted = [...threadMsgs].sort((a, b) =>
+        String(a.createdAtIso || '').localeCompare(String(b.createdAtIso || ''))
+      );
+      const lastMsg = sorted[sorted.length - 1];
+      const isGeneral = groupKey.startsWith('GENERAL:');
+      const peerUid = lastMsg.senderUid === currentUserUid ? lastMsg.recipientUid : lastMsg.senderUid;
+      const peerContact = contactsByUid.get(peerUid);
+      const peerName =
+        peerContact?.displayName ||
+        (lastMsg.senderUid === currentUserUid ? lastMsg.recipientName : lastMsg.senderName) ||
+        'Pracownik';
+      const peerRole = peerContact?.roleName || 'Biuro';
+
+      const ctxMsg = [...sorted]
+        .reverse()
+        .find((m) => Boolean(m.context?.documentId || m.context?.documentNumber));
+      const ctx = ctxMsg?.context ?? lastMsg.context;
+      const documentId = ctx?.documentId;
+      const docRec = documentId ? recordsById.get(documentId) : undefined;
+
+      const title = isGeneral
+        ? peerName.toLowerCase().includes('biuro') || peerRole.toLowerCase().includes('biuro')
+          ? 'Biuro — Sprawy Ogólne'
+          : `${peerName} — Sprawy Ogólne`
+        : ctx?.documentNumber || docRec?.dokument?.numer || groupKey;
+
+      const siteName =
+        String(docRec?.polaDodatkowe?.przypisanaBudowa || '').trim() ||
+        ctx?.siteName ||
+        undefined;
+      const supplierName = String(docRec?.dostawca?.nazwa || '').trim() || undefined;
+      const docType = String(docRec?.dokument?.typ || ctx?.documentType || '').trim() || undefined;
+
+      const subtitle = isGeneral
+        ? [peerName, peerRole].filter(Boolean).join(' • ')
+        : [siteName, supplierName || docType].filter(Boolean).join(' • ') || peerName;
+
+      let status: ThreadDocStatus = 'GENERAL';
+      if (!isGeneral) {
+        if (documentId && Object.prototype.hasOwnProperty.call(docSignedOverrides, documentId)) {
+          status = docSignedOverrides[documentId] ? 'APPROVED' : 'PENDING_SIGNATURE';
+        } else if (docRec) {
+          const obieg = (docRec as unknown as { obiegPodpisow?: { status?: string } }).obiegPodpisow;
+          const mgr = (docRec as unknown as { manager_signature?: { is_signed?: boolean } }).manager_signature;
+          const signed =
+            Boolean(mgr?.is_signed) ||
+            obieg?.status === 'PODPISANY' ||
+            obieg?.status === 'PODPISANY_AUTOMATYCZNIE';
+          status = signed ? 'APPROVED' : 'PENDING_SIGNATURE';
+        } else {
+          status = inferStatusFromMessages(false, sorted);
+        }
+      }
+
+      const categoryLabel =
+        [...sorted]
+          .reverse()
+          .map(
+            (m) =>
+              formatMessengerCategoryLabel(m.category) ||
+              (m.kind === 'SIGN_REMINDER' ? 'Brakujący podpis WZ' : '')
+          )
+          .find(Boolean) || '';
+
+      const lastSenderLabel =
+        lastMsg.senderUid === currentUserUid
+          ? 'Ty'
+          : peerRole.toLowerCase().includes('biuro') || lastMsg.senderName.toLowerCase().includes('biuro')
+          ? 'Biuro'
+          : lastMsg.senderName.split(/\s+/)[0] || 'Biuro';
+
+      const unreadCount = readThreadKeys.has(groupKey)
+        ? 0
+        : sorted.filter((m) => m.recipientUid === currentUserUid && !m.readAtIso).length;
+
+      result.push({
+        key: groupKey,
+        isGeneral,
+        title,
+        subtitle,
+        status,
+        categoryLabel,
+        lastSenderLabel,
+        lastMessageText: String(lastMsg.text || '').replace(/\s+/g, ' ').trim(),
+        lastMessageAtIso: lastMsg.createdAtIso,
+        unreadCount,
+        peerUid,
+        peerName,
+        peerRole,
+        documentId,
+        documentNumber: ctx?.documentNumber || docRec?.dokument?.numer,
+        siteName,
+        messages: sorted,
+      });
+    }
+
+    return result.sort((a, b) => {
+      if ((a.unreadCount > 0) !== (b.unreadCount > 0)) return a.unreadCount > 0 ? -1 : 1;
+      if ((a.status === 'PENDING_SIGNATURE') !== (b.status === 'PENDING_SIGNATURE')) {
+        return a.status === 'PENDING_SIGNATURE' ? -1 : 1;
+      }
+      return String(b.lastMessageAtIso || '').localeCompare(String(a.lastMessageAtIso || ''));
+    });
+  }, [currentUserUid, contacts, messages, recordsById, docSignedOverrides, readThreadKeys]);
+
+  const caseCounts = useMemo(
+    () => ({
+      all: allCaseThreads.length,
+      pending: allCaseThreads.filter((t) => t.status === 'PENDING_SIGNATURE').length,
+      approved: allCaseThreads.filter((t) => t.status === 'APPROVED').length,
+      general: allCaseThreads.filter((t) => t.isGeneral).length,
+    }),
+    [allCaseThreads]
+  );
+
+  const filteredCaseThreads = useMemo(() => {
+    const q = contactSearch.trim().toLowerCase();
+    return allCaseThreads.filter((t) => {
+      if (caseFilter === 'NEEDS_SIGNATURE' && t.status !== 'PENDING_SIGNATURE') return false;
+      if (caseFilter === 'APPROVED' && t.status !== 'APPROVED') return false;
+      if (caseFilter === 'GENERAL' && !t.isGeneral) return false;
+      if (!q) return true;
+      return (
+        t.title.toLowerCase().includes(q) ||
+        t.subtitle.toLowerCase().includes(q) ||
+        t.lastMessageText.toLowerCase().includes(q) ||
+        t.categoryLabel.toLowerCase().includes(q)
+      );
+    });
+  }, [allCaseThreads, caseFilter, contactSearch]);
+
   const filteredContacts = useMemo(() => {
     const q = contactSearch.trim().toLowerCase();
     return contacts.filter((c) => {
@@ -264,6 +582,72 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
       );
     });
   }, [contacts, contactSearch, contactFilter]);
+
+  const groupedContacts = useMemo(() => {
+    const groups: Record<ContactDepartment, Array<OsMessengerContact & { isWarehouse: boolean }>> = {
+      OFFICE_AND_WAREHOUSE: [],
+      MANAGEMENT: [],
+      SITE_MANAGERS: [],
+    };
+    for (const c of filteredContacts) {
+      const { department, isWarehouse } = classifyDepartment(c.displayName, c.roleName);
+      groups[department].push({ ...c, isWarehouse });
+    }
+    return (Object.keys(DEPARTMENT_META) as ContactDepartment[])
+      .sort((a, b) => DEPARTMENT_META[a].order - DEPARTMENT_META[b].order)
+      .map((dept) => ({
+        dept,
+        title: DEPARTMENT_META[dept].title,
+        items: groups[dept].sort((a, b) => {
+          if ((a.unreadCount > 0) !== (b.unreadCount > 0)) return a.unreadCount > 0 ? -1 : 1;
+          return String(b.lastMessageAtIso || '').localeCompare(String(a.lastMessageAtIso || ''));
+        }),
+      }))
+      .filter((g) => g.items.length > 0);
+  }, [filteredContacts]);
+
+  const totalDocsUnread = useMemo(
+    () => allCaseThreads.reduce((s, t) => s + t.unreadCount, 0),
+    [allCaseThreads]
+  );
+  const totalPeopleUnread = useMemo(
+    () => contacts.reduce((s, c) => s + (c.unreadCount || 0), 0),
+    [contacts]
+  );
+
+  const activeCaseThread = useMemo(
+    () => (activeThreadKey ? allCaseThreads.find((t) => t.key === activeThreadKey) ?? null : null),
+    [activeThreadKey, allCaseThreads]
+  );
+
+  const newChatGroupedContacts = useMemo(() => {
+    const q = newChatSearch.trim().toLowerCase();
+    const list = q
+      ? contacts.filter(
+          (c) =>
+            c.displayName.toLowerCase().includes(q) ||
+            c.roleName.toLowerCase().includes(q) ||
+            c.email.toLowerCase().includes(q)
+        )
+      : contacts;
+    const groups: Record<ContactDepartment, Array<OsMessengerContact & { isWarehouse: boolean }>> = {
+      OFFICE_AND_WAREHOUSE: [],
+      MANAGEMENT: [],
+      SITE_MANAGERS: [],
+    };
+    for (const c of list) {
+      const { department, isWarehouse } = classifyDepartment(c.displayName, c.roleName);
+      groups[department].push({ ...c, isWarehouse });
+    }
+    return (Object.keys(DEPARTMENT_META) as ContactDepartment[])
+      .sort((a, b) => DEPARTMENT_META[a].order - DEPARTMENT_META[b].order)
+      .map((dept) => ({
+        dept,
+        title: DEPARTMENT_META[dept].title,
+        items: groups[dept],
+      }))
+      .filter((g) => g.items.length > 0);
+  }, [contacts, newChatSearch]);
 
   const peerMessages = useMemo(() => {
     if (!activePeerUid || !currentUserUid) return [];
@@ -323,11 +707,37 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   }, [records]);
 
   const handleSelectContact = (uid: string) => {
+    setActiveThreadKey(null);
     setActivePeerUid(uid);
     setActiveDocSession('ALL');
     const contact = contacts.find((c) => c.uid === uid);
     if (contact && contact.unreadCount > 0) {
       void loadData(uid);
+    }
+  };
+
+  const handleSelectCaseThread = (t: CaseThread) => {
+    setActiveThreadKey(t.key);
+    setActivePeerUid(t.peerUid);
+    setActiveDocSession(t.isGeneral ? 'GENERAL' : t.key);
+    if (!t.isGeneral && t.documentId) {
+      setAttachedDocId(t.documentId);
+    }
+    if (!t.isGeneral && t.siteName) {
+      setAttachedSiteName(t.siteName);
+    }
+    if (t.unreadCount > 0) {
+      setReadThreadKeys((prev) => {
+        const next = new Set(prev);
+        next.add(t.key);
+        return next;
+      });
+      const otherUnreadSamePeer = allCaseThreads.some(
+        (other) => other.key !== t.key && other.peerUid === t.peerUid && other.unreadCount > 0
+      );
+      if (!otherUnreadSamePeer) {
+        void loadData(t.peerUid);
+      }
     }
   };
 
@@ -540,111 +950,302 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
 
   return (
     <div className="flex flex-col md:flex-row h-[calc(100vh-155px)] min-h-[500px] bg-white overflow-hidden">
-      {/* LEWA KOLUMNA: Lista kontaktów */}
-      <aside className="w-full md:w-80 border-b md:border-b-0 md:border-r border-slate-200 flex flex-col bg-slate-50/70 shrink-0 max-h-56 md:max-h-none">
-        <div className="p-3 border-b border-slate-200 space-y-2 bg-white">
+      {/* LEWA KOLUMNA: Hybrydowy przełącznik (Sprawy & WZ / Osoby & Zespoły) */}
+      <aside className="w-full md:w-[340px] border-b md:border-b-0 md:border-r border-slate-200 flex flex-col bg-slate-50/80 shrink-0 max-h-72 md:max-h-none">
+        <div className="p-3 border-b border-slate-200 space-y-2.5 bg-white">
+          {/* Nagłówek + przycisk nowej konwersacji */}
+          <div className="flex items-center justify-between gap-2">
+            <div className="min-w-0">
+              <div className="text-xs font-black text-slate-900 truncate">Komunikator PESAM</div>
+              <div className="text-[10px] text-slate-500 truncate">Sprawy WZ/FV, Biuro &amp; Zespoły</div>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setNewChatSearch('');
+                setNewChatOpen(true);
+              }}
+              title="Nowa konwersacja"
+              className="w-7 h-7 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center shrink-0 cursor-pointer shadow-xs"
+            >
+              <Plus className="w-4 h-4" />
+            </button>
+          </div>
+
+          {/* 2 główne zakładki: Sprawy & WZ / Osoby & Zespoły */}
+          <div className="grid grid-cols-2 gap-1.5">
+            <button
+              type="button"
+              onClick={() => setMainTab('DOCS')}
+              className={`relative px-2 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer flex items-center justify-center gap-1 ${
+                mainTab === 'DOCS'
+                  ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <span className="truncate">📄 Sprawy &amp; WZ ({caseCounts.all})</span>
+              {totalDocsUnread > 0 && mainTab !== 'DOCS' && (
+                <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setMainTab('PEOPLE')}
+              className={`relative px-2 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer flex items-center justify-center gap-1 ${
+                mainTab === 'PEOPLE'
+                  ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+              }`}
+            >
+              <span className="truncate">💬 Osoby ({contacts.length})</span>
+              {totalPeopleUnread > 0 && mainTab !== 'PEOPLE' && (
+                <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
+              )}
+            </button>
+          </div>
+
+          {/* Wyszukiwarka kontekstowa */}
           <div className="relative">
             <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
             <input
               type="text"
               value={contactSearch}
               onChange={(e) => setContactSearch(e.target.value)}
-              placeholder="Szukaj kierownika lub osoby..."
-              className="w-full rounded-xl border border-slate-200 bg-slate-50 pl-8 pr-3 py-1.5 text-xs outline-none focus:ring-2 focus:ring-indigo-500"
+              placeholder={
+                mainTab === 'DOCS'
+                  ? 'Szukaj numeru WZ/FV, budowy...'
+                  : 'Szukaj osoby, magazynu, roli...'
+              }
+              className="w-full rounded-xl border border-slate-200 bg-slate-50 pl-8 pr-7 py-1.5 text-xs outline-none focus:ring-2 focus:ring-indigo-500"
             />
-          </div>
-          <div className="flex flex-wrap gap-1">
-            {(
-              [
-                { id: 'ALL', label: 'Wszyscy' },
-                { id: 'WITH_APP', label: 'Z aplikacją' },
-                { id: 'MANAGERS', label: 'Kierownicy' },
-              ] as const
-            ).map((f) => (
+            {contactSearch && (
               <button
-                key={f.id}
                 type="button"
-                onClick={() => setContactFilter(f.id)}
-                className={`px-2 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer ${
-                  contactFilter === f.id
-                    ? 'bg-slate-900 text-white border-slate-900'
-                    : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
-                }`}
+                onClick={() => setContactSearch('')}
+                className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600 cursor-pointer"
               >
-                {f.label}
+                <X className="w-3.5 h-3.5" />
               </button>
-            ))}
+            )}
           </div>
+
+          {/* Pasek filtrów zależny od zakładki */}
+          {mainTab === 'DOCS' ? (
+            <div className="flex flex-wrap gap-1">
+              {(
+                [
+                  { id: 'ALL', label: `Wszystkie (${caseCounts.all})` },
+                  { id: 'NEEDS_SIGNATURE', label: `⚠️ Podpis (${caseCounts.pending})` },
+                  { id: 'APPROVED', label: `✅ OK (${caseCounts.approved})` },
+                  { id: 'GENERAL', label: `💬 Ogólne (${caseCounts.general})` },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setCaseFilter(f.id)}
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer ${
+                    caseFilter === f.id
+                      ? 'bg-indigo-700 text-white border-indigo-700'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          ) : (
+            <div className="flex flex-wrap gap-1">
+              {(
+                [
+                  { id: 'ALL', label: 'Wszyscy' },
+                  { id: 'WITH_APP', label: 'Z aplikacją' },
+                  { id: 'MANAGERS', label: 'Kierownicy' },
+                ] as const
+              ).map((f) => (
+                <button
+                  key={f.id}
+                  type="button"
+                  onClick={() => setContactFilter(f.id)}
+                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer ${
+                    contactFilter === f.id
+                      ? 'bg-slate-900 text-white border-slate-900'
+                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                  }`}
+                >
+                  {f.label}
+                </button>
+              ))}
+            </div>
+          )}
         </div>
 
-        <div className="flex-1 overflow-y-auto divide-y divide-slate-100">
+        <div className="flex-1 overflow-y-auto p-2.5 space-y-2">
           {loading ? (
             <div className="p-6 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
               <Loader2 className="w-4 h-4 animate-spin" />
-              Ładowanie kontaktów...
+              Ładowanie komunikatora...
             </div>
-          ) : filteredContacts.length === 0 ? (
+          ) : mainTab === 'DOCS' ? (
+            filteredCaseThreads.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                Brak wątków dokumentów spełniających filtr.
+              </div>
+            ) : (
+              filteredCaseThreads.map((t) => {
+                const isActive = activeThreadKey === t.key;
+                const isPending = t.status === 'PENDING_SIGNATURE';
+                const isApproved = t.status === 'APPROVED';
+                return (
+                  <button
+                    key={t.key}
+                    type="button"
+                    onClick={() => handleSelectCaseThread(t)}
+                    className={`w-full text-left rounded-xl p-3 bg-white border transition cursor-pointer space-y-1.5 ${
+                      isActive
+                        ? 'ring-2 ring-indigo-500 border-indigo-400 shadow-xs'
+                        : isPending
+                        ? 'border-rose-300 hover:border-rose-400'
+                        : 'border-slate-200 hover:border-slate-300'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-1.5 min-w-0">
+                        {t.isGeneral ? (
+                          <MessageSquare className="w-4 h-4 text-blue-600 shrink-0" />
+                        ) : (
+                          <FileText
+                            className={`w-4 h-4 shrink-0 ${
+                              isPending ? 'text-rose-600' : 'text-emerald-600'
+                            }`}
+                          />
+                        )}
+                        <span className="text-xs font-extrabold text-slate-900 truncate">
+                          {t.title}
+                        </span>
+                      </div>
+                      <span className="text-[10px] text-slate-400 shrink-0">
+                        {shortCardTime(t.lastMessageAtIso)}
+                      </span>
+                    </div>
+
+                    <div className="text-[11px] text-slate-500 truncate">{t.subtitle}</div>
+
+                    {(!t.isGeneral || t.categoryLabel) && (
+                      <div className="flex flex-wrap items-center gap-1">
+                        {isPending && (
+                          <span className="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[9px] font-black uppercase tracking-wide">
+                            OCZEKUJE NA PODPIS
+                          </span>
+                        )}
+                        {isApproved && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[9px] font-black uppercase tracking-wide">
+                            ZATWIERDZONO
+                          </span>
+                        )}
+                        {t.categoryLabel && (
+                          <span className="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600 text-[9px] font-bold truncate max-w-full">
+                            {t.categoryLabel}
+                          </span>
+                        )}
+                      </div>
+                    )}
+
+                    <div className="pt-1.5 border-t border-slate-100 flex items-center justify-between gap-2">
+                      <span
+                        className={`text-[11px] truncate ${
+                          t.unreadCount > 0 ? 'font-bold text-slate-900' : 'text-slate-600'
+                        }`}
+                      >
+                        {t.lastSenderLabel}: {t.lastMessageText}
+                      </span>
+                      {t.unreadCount > 0 && (
+                        <span className="w-5 h-5 rounded-full bg-rose-600 text-white text-[10px] font-black flex items-center justify-center shrink-0">
+                          {t.unreadCount}
+                        </span>
+                      )}
+                    </div>
+                  </button>
+                );
+              })
+            )
+          ) : groupedContacts.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">
               Brak pasujących osób.
             </div>
           ) : (
-            filteredContacts.map((c) => {
-              const active = c.uid === activePeerUid;
-              return (
-                <button
-                  key={c.uid}
-                  type="button"
-                  onClick={() => handleSelectContact(c.uid)}
-                  className={`w-full text-left px-3 py-2.5 flex items-start gap-2.5 transition cursor-pointer ${
-                    active ? 'bg-indigo-50 border-l-4 border-indigo-600' : 'hover:bg-white border-l-4 border-transparent'
-                  }`}
-                >
-                  <div className="relative shrink-0">
-                    <div
-                      className={`w-9 h-9 rounded-full flex items-center justify-center text-xs font-black ${
-                        active ? 'bg-indigo-700 text-white' : 'bg-slate-200 text-slate-700'
+            groupedContacts.map((group) => (
+              <div key={group.dept} className="space-y-1.5">
+                <div className="px-1 pt-1.5 text-[10px] font-black tracking-wide text-slate-500 uppercase">
+                  {group.title}
+                </div>
+                {group.items.map((c) => {
+                  const active = !activeThreadKey && c.uid === activePeerUid;
+                  return (
+                    <button
+                      key={c.uid}
+                      type="button"
+                      onClick={() => handleSelectContact(c.uid)}
+                      className={`w-full text-left rounded-xl px-2.5 py-2 flex items-start gap-2.5 bg-white border transition cursor-pointer ${
+                        active
+                          ? 'ring-2 ring-indigo-500 border-indigo-400'
+                          : c.unreadCount > 0
+                          ? 'border-blue-300'
+                          : 'border-slate-200 hover:border-slate-300'
                       }`}
                     >
-                      {getInitials(c.displayName)}
-                    </div>
-                    {c.hasMobileApp && (
-                      <span
-                        title={`Aplikacja mobilna aktywna (${c.deviceModel || 'Android'})`}
-                        className="w-3 h-3 rounded-full bg-emerald-500 border-2 border-white absolute -bottom-0.5 -right-0.5"
-                      />
-                    )}
-                  </div>
-                  <div className="flex-1 min-w-0">
-                    <div className="flex items-center justify-between gap-1">
-                      <span className="text-xs font-extrabold text-slate-900 truncate">
-                        {c.displayName}
-                      </span>
-                      {c.unreadCount > 0 && (
-                        <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[9px] font-black shrink-0">
-                          {c.unreadCount}
-                        </span>
-                      )}
-                    </div>
-                    <div className="flex items-center gap-1.5 text-[10px] text-slate-500 mt-0.5">
-                      <span className="truncate">{c.roleName}</span>
-                      {c.hasMobileApp ? (
-                        <span className="inline-flex items-center gap-0.5 text-emerald-700 font-bold shrink-0">
-                          <Smartphone className="w-2.5 h-2.5" />
-                          Push
-                        </span>
-                      ) : (
-                        <span className="text-slate-400 shrink-0">WWW</span>
-                      )}
-                    </div>
-                    {c.lastMessagePreview && (
-                      <div className="text-[11px] text-slate-600 truncate mt-0.5">
-                        {c.lastMessagePreview}
+                      <div className="relative shrink-0">
+                        <DepartmentBadgeIcon
+                          department={group.dept}
+                          isWarehouse={c.isWarehouse}
+                        />
+                        {c.hasMobileApp && (
+                          <span
+                            title={`Aplikacja mobilna aktywna (${c.deviceModel || 'Android'})`}
+                            className="w-2.5 h-2.5 rounded-full bg-emerald-500 border-2 border-white absolute -bottom-0.5 -right-0.5"
+                          />
+                        )}
                       </div>
-                    )}
-                  </div>
-                </button>
-              );
-            })
+                      <div className="flex-1 min-w-0">
+                        <div className="flex items-center justify-between gap-1">
+                          <span className="text-xs font-extrabold text-slate-900 truncate">
+                            {c.displayName}
+                          </span>
+                          {c.lastMessageAtIso && (
+                            <span className="text-[10px] text-slate-400 shrink-0">
+                              {shortCardTime(c.lastMessageAtIso)}
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-1.5 text-[10px] mt-0.5">
+                          <span className="truncate font-semibold text-blue-600">
+                            {c.roleName}
+                          </span>
+                          {c.hasMobileApp ? (
+                            <span className="inline-flex items-center gap-0.5 text-emerald-700 font-bold shrink-0">
+                              <Smartphone className="w-2.5 h-2.5" />
+                              Push
+                            </span>
+                          ) : (
+                            <span className="text-slate-400 shrink-0">WWW</span>
+                          )}
+                        </div>
+                        <div className="flex items-center justify-between gap-1.5 mt-0.5">
+                          <span className="text-[11px] text-slate-600 truncate">
+                            {c.lastMessagePreview || 'Rozpocznij rozmowę'}
+                          </span>
+                          {c.unreadCount > 0 && (
+                            <span className="px-1.5 py-0.5 rounded-full bg-rose-600 text-white text-[9px] font-black shrink-0">
+                              {c.unreadCount}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            ))
           )}
         </div>
       </aside>
@@ -697,6 +1298,57 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                   Odśwież
                 </button>
               </div>
+
+              {/* Przyklejony nagłówek aktywnej sprawy WZ/FV z opcją podglądu i podpisu */}
+              {activeCaseThread && !activeCaseThread.isGeneral && activeCaseThread.documentId && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
+                  <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    <FileText
+                      className={`w-4 h-4 shrink-0 ${
+                        activeCaseThread.status === 'APPROVED' ? 'text-emerald-600' : 'text-rose-600'
+                      }`}
+                    />
+                    <span className="text-xs font-black text-slate-900 truncate">
+                      {activeCaseThread.title}
+                    </span>
+                    {activeCaseThread.status === 'APPROVED' ? (
+                      <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase">
+                        ZATWIERDZONO
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-black uppercase">
+                        OCZEKUJE NA PODPIS
+                      </span>
+                    )}
+                    {activeCaseThread.siteName && (
+                      <span className="text-[11px] text-slate-500 truncate">
+                        • {activeCaseThread.siteName}
+                      </span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void openDocumentPreview(activeCaseThread.documentId!)}
+                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-[11px] font-bold cursor-pointer shrink-0 ${
+                      activeCaseThread.status === 'APPROVED'
+                        ? 'border border-emerald-300 bg-white text-emerald-700 hover:bg-emerald-50'
+                        : 'bg-amber-500 hover:bg-amber-600 text-slate-950'
+                    }`}
+                  >
+                    {activeCaseThread.status === 'APPROVED' ? (
+                      <>
+                        <CheckCircle2 className="w-3.5 h-3.5" />
+                        Podgląd
+                      </>
+                    ) : (
+                      <>
+                        <FileText className="w-3.5 h-3.5" />
+                        Podgląd / Akceptuj
+                      </>
+                    )}
+                  </button>
+                </div>
+              )}
 
               {/* Podpięcie kontekstu: Budowa + Dokument WZ/FV */}
               <div className="flex flex-wrap items-center gap-2 text-[11px]">
@@ -1038,6 +1690,88 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
           </>
         )}
       </div>
+
+      {/* Modal nowej konwersacji (+) z wyszukiwarką i podziałem na działy */}
+      {newChatOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => setNewChatOpen(false)}
+        >
+          <div
+            className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-md max-h-[80vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-200 flex items-center justify-between gap-2">
+              <h3 className="text-sm font-black text-slate-900">Nowa konwersacja</h3>
+              <button
+                type="button"
+                onClick={() => setNewChatOpen(false)}
+                className="text-slate-400 hover:text-slate-700 p-1 rounded-lg hover:bg-slate-100 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="p-3 border-b border-slate-100">
+              <div className="relative">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  autoFocus
+                  value={newChatSearch}
+                  onChange={(e) => setNewChatSearch(e.target.value)}
+                  placeholder="Szukaj osoby, magazynu, zarządu..."
+                  className="w-full rounded-xl border border-slate-200 bg-slate-50 pl-8 pr-3 py-2 text-xs outline-none focus:ring-2 focus:ring-indigo-500"
+                />
+              </div>
+            </div>
+            <div className="flex-1 overflow-y-auto p-3 space-y-2">
+              {newChatGroupedContacts.length === 0 ? (
+                <div className="text-center py-8 text-xs text-slate-400">
+                  Brak pasujących kontaktów.
+                </div>
+              ) : (
+                newChatGroupedContacts.map((group) => (
+                  <div key={group.dept} className="space-y-1.5">
+                    <div className="px-1 pt-1 text-[10px] font-black tracking-wide text-slate-500 uppercase">
+                      {group.title}
+                    </div>
+                    {group.items.map((c) => (
+                      <button
+                        key={c.uid}
+                        type="button"
+                        onClick={() => {
+                          setNewChatOpen(false);
+                          setMainTab('PEOPLE');
+                          handleSelectContact(c.uid);
+                        }}
+                        className="w-full text-left rounded-xl px-2.5 py-2 flex items-center gap-2.5 border border-slate-200 hover:border-indigo-400 hover:bg-indigo-50/40 transition cursor-pointer"
+                      >
+                        <DepartmentBadgeIcon
+                          department={group.dept}
+                          isWarehouse={c.isWarehouse}
+                        />
+                        <div className="flex-1 min-w-0">
+                          <div className="text-xs font-extrabold text-slate-900 truncate">
+                            {c.displayName}
+                          </div>
+                          <div className="text-[10px] text-blue-600 font-semibold truncate">
+                            {c.roleName}
+                          </div>
+                        </div>
+                        {c.hasMobileApp && (
+                          <span className="inline-flex items-center gap-0.5 text-[10px] text-emerald-700 font-bold shrink-0">
+                            <Smartphone className="w-3 h-3" /> Push
+                          </span>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Modal podglądu i podpisu dokumentu */}
       {docPreviewOpen && (

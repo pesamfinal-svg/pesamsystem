@@ -53,12 +53,27 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.isImeVisible
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material3.ExtendedFloatingActionButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -888,7 +903,7 @@ private fun MainSegmentedTabButton(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalLayoutApi::class)
 @Composable
 fun MessengerScreen(
     apiService: PesamApiService,
@@ -898,6 +913,8 @@ fun MessengerScreen(
     onBack: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
+    val keyboardController = LocalSoftwareKeyboardController.current
+    val focusManager = LocalFocusManager.current
     var loading by remember { mutableStateOf(true) }
     var sending by remember { mutableStateOf(false) }
     var errorMsg by remember { mutableStateOf<String?>(null) }
@@ -909,9 +926,9 @@ fun MessengerScreen(
     var readThreadKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var readDirectPeerUids by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    // Nawigacja hybrydowa: 2 zakładki + wyszukiwarka + dialog nowej rozmowy
+    // Nawigacja uproszczona: 2 zakładki + filtr "Tylko do podpisu" + wyszukiwarka + FAB "Napisz"
     var selectedTab by remember { mutableStateOf(MessengerMainTab.DOCS) }
-    var selectedFilter by remember { mutableStateOf(MessengerThreadFilter.ALL) }
+    var onlyPendingSignature by remember { mutableStateOf(false) }
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var newChatDialogOpen by remember { mutableStateOf(false) }
@@ -1092,19 +1109,12 @@ fun MessengerScreen(
 
     val countAll = allThreads.size
     val countPending = remember(allThreads) { allThreads.count { it.status == ThreadDocStatus.PENDING_SIGNATURE } }
-    val countApproved = remember(allThreads) { allThreads.count { it.status == ThreadDocStatus.APPROVED } }
-    val countGeneral = remember(allThreads) { allThreads.count { it.isGeneral } }
 
     val normalizedQuery = searchQuery.trim().lowercase(PolishLocale)
 
-    val filteredThreads = remember(allThreads, selectedFilter, normalizedQuery) {
+    val filteredThreads = remember(allThreads, onlyPendingSignature, normalizedQuery) {
         allThreads.filter { t ->
-            val filterMatch = when (selectedFilter) {
-                MessengerThreadFilter.ALL -> true
-                MessengerThreadFilter.NEEDS_SIGNATURE -> t.status == ThreadDocStatus.PENDING_SIGNATURE
-                MessengerThreadFilter.APPROVED -> t.status == ThreadDocStatus.APPROVED
-                MessengerThreadFilter.GENERAL -> t.isGeneral
-            }
+            val filterMatch = !onlyPendingSignature || t.status == ThreadDocStatus.PENDING_SIGNATURE
             val queryMatch = normalizedQuery.isBlank() ||
                 t.title.lowercase(PolishLocale).contains(normalizedQuery) ||
                 t.subtitle.lowercase(PolishLocale).contains(normalizedQuery) ||
@@ -1149,7 +1159,8 @@ fun MessengerScreen(
     val chatMessages = activeThread?.messages ?: directPeerMessages
 
     val listState = rememberLazyListState()
-    LaunchedEffect(activeThread?.key, activeDirectPeer?.uid, chatMessages.size) {
+    val imeVisible = WindowInsets.isImeVisible
+    LaunchedEffect(activeThread?.key, activeDirectPeer?.uid, chatMessages.size, imeVisible) {
         if (chatMessages.isNotEmpty()) {
             listState.animateScrollToItem(chatMessages.lastIndex)
         }
@@ -1245,6 +1256,22 @@ fun MessengerScreen(
 
     Scaffold(
         containerColor = Slate950,
+        floatingActionButton = {
+            if (!inChat) {
+                ExtendedFloatingActionButton(
+                    onClick = {
+                        newChatQuery = ""
+                        newChatDialogOpen = true
+                    },
+                    containerColor = AccentMeldunek,
+                    contentColor = Slate950,
+                    icon = { Icon(Icons.Default.Edit, contentDescription = null) },
+                    text = { Text("Napisz", fontWeight = FontWeight.Bold) },
+                    shape = RoundedCornerShape(16.dp),
+                    modifier = Modifier.navigationBarsPadding()
+                )
+            }
+        },
         topBar = {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Slate900),
@@ -1302,25 +1329,6 @@ fun MessengerScreen(
                                 tint = Slate100
                             )
                         }
-                        Box(
-                            modifier = Modifier
-                                .padding(end = 6.dp)
-                                .size(38.dp)
-                                .clip(CircleShape)
-                                .background(AccentMeldunek)
-                                .clickable {
-                                    newChatQuery = ""
-                                    newChatDialogOpen = true
-                                },
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Icon(
-                                imageVector = Icons.Default.Add,
-                                contentDescription = "Nowa konwersacja",
-                                tint = Slate950,
-                                modifier = Modifier.size(22.dp)
-                            )
-                        }
                     }
                     IconButton(onClick = { load() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Odśwież", tint = Slate100)
@@ -1333,6 +1341,8 @@ fun MessengerScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(padding)
+                .consumeWindowInsets(padding)
+                .imePadding()
         ) {
             if (!isOnline) {
                 Box(modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
@@ -1399,7 +1409,7 @@ fun MessengerScreen(
                     }
                 }
 
-                // Główny przełącznik zakładek (Segmented Control)
+                // Główny przełącznik: tylko 2 czytelne zakładki (bez bombardowania chipami)
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1415,7 +1425,7 @@ fun MessengerScreen(
                         modifier = Modifier.weight(1f)
                     )
                     MainSegmentedTabButton(
-                        label = "💬 Osoby & Zespoły (${activeDirectRows.size})",
+                        label = "💬 Osoby (${activeDirectRows.size})",
                         selected = selectedTab == MessengerMainTab.PEOPLE,
                         unreadHint = totalDirectUnread,
                         onClick = { selectedTab = MessengerMainTab.PEOPLE },
@@ -1424,44 +1434,41 @@ fun MessengerScreen(
                 }
 
                 if (selectedTab == MessengerMainTab.DOCS) {
-                    // Pasek filtrowania spraw (FilterChips)
-                    LazyRow(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .background(Slate900)
-                            .padding(bottom = 10.dp),
-                        contentPadding = PaddingValues(horizontal = 16.dp),
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        val chips = listOf(
-                            MessengerThreadFilter.ALL to countAll,
-                            MessengerThreadFilter.NEEDS_SIGNATURE to countPending,
-                            MessengerThreadFilter.APPROVED to countApproved,
-                            MessengerThreadFilter.GENERAL to countGeneral
-                        )
-                        items(chips, key = { it.first.name }) { (filter, count) ->
-                            val selected = selectedFilter == filter
+                    // Jeden prosty przełącznik zamiast 4 zakładek — widoczny tylko gdy coś czeka na podpis
+                    if (countPending > 0 || onlyPendingSignature) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(Slate900)
+                                .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                             FilterChip(
-                                selected = selected,
-                                onClick = { selectedFilter = filter },
+                                selected = onlyPendingSignature,
+                                onClick = { onlyPendingSignature = !onlyPendingSignature },
                                 label = {
                                     Text(
-                                        text = "${filter.label} ($count)",
-                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                        maxLines = 1
+                                        text = if (onlyPendingSignature) {
+                                            "✓ Tylko do podpisu ($countPending) — pokaż wszystkie"
+                                        } else {
+                                            "⚠️ Tylko do podpisu ($countPending)"
+                                        },
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
                                     )
                                 },
                                 colors = FilterChipDefaults.filterChipColors(
-                                    containerColor = Slate950,
-                                    labelColor = Slate400,
-                                    selectedContainerColor = Slate100,
-                                    selectedLabelColor = Slate950
+                                    containerColor = StatusError.copy(alpha = 0.14f),
+                                    labelColor = StatusPendingText,
+                                    selectedContainerColor = StatusError.copy(alpha = 0.28f),
+                                    selectedLabelColor = Slate50
                                 ),
                                 border = FilterChipDefaults.filterChipBorder(
                                     enabled = true,
-                                    selected = selected,
-                                    borderColor = Slate700,
-                                    selectedBorderColor = Slate100
+                                    selected = onlyPendingSignature,
+                                    borderColor = StatusError.copy(alpha = 0.45f),
+                                    selectedBorderColor = StatusError
                                 ),
                                 shape = RoundedCornerShape(10.dp)
                             )
@@ -1485,10 +1492,8 @@ fun MessengerScreen(
                                 Text(
                                     text = when {
                                         normalizedQuery.isNotBlank() -> "Brak spraw pasujących do wyszukiwania."
-                                        selectedFilter == MessengerThreadFilter.ALL -> "Brak wątków dokumentów."
-                                        selectedFilter == MessengerThreadFilter.NEEDS_SIGNATURE -> "Brak dokumentów oczekujących na podpis."
-                                        selectedFilter == MessengerThreadFilter.APPROVED -> "Brak zatwierdzonych dokumentów w wiadomościach."
-                                        else -> "Brak ogólnych wątków z biurem."
+                                        onlyPendingSignature -> "Brak dokumentów oczekujących na podpis."
+                                        else -> "Brak wątków dokumentów."
                                     },
                                     color = Slate400,
                                     style = MaterialTheme.typography.bodyMedium
@@ -1497,7 +1502,7 @@ fun MessengerScreen(
                         }
                     } else {
                         LazyColumn(
-                            contentPadding = PaddingValues(16.dp),
+                            contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 88.dp),
                             verticalArrangement = Arrangement.spacedBy(12.dp)
                         ) {
                             items(filteredThreads, key = { it.key }) { thread ->
@@ -1557,7 +1562,7 @@ fun MessengerScreen(
                         }
                     } else {
                         LazyColumn(
-                            contentPadding = PaddingValues(16.dp),
+                            contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 88.dp),
                             verticalArrangement = Arrangement.spacedBy(10.dp)
                         ) {
                             groupedByDept.forEach { (dept, deptRows) ->
@@ -1611,7 +1616,14 @@ fun MessengerScreen(
                 } else {
                     LazyColumn(
                         state = listState,
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier
+                            .weight(1f)
+                            .pointerInput(Unit) {
+                                detectTapGestures(onTap = {
+                                    focusManager.clearFocus()
+                                    keyboardController?.hide()
+                                })
+                            },
                         contentPadding = PaddingValues(16.dp),
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
@@ -1703,49 +1715,70 @@ fun MessengerScreen(
                     }
                 }
 
-                // Pole odpowiedzi przypięte do bieżącej sprawy lub rozmowy 1:1
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(Slate900)
-                        .padding(12.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                // Pole odpowiedzi w stylu WhatsApp — zawsze nad klawiaturą
+                Surface(
+                    color = Slate900,
+                    tonalElevation = 4.dp,
+                    modifier = Modifier.fillMaxWidth()
                 ) {
-                    OutlinedTextField(
-                        value = draftText,
-                        onValueChange = { draftText = it },
-                        modifier = Modifier.weight(1f),
-                        placeholder = {
-                            val hint = when {
-                                activeThread != null && !activeThread.isGeneral ->
-                                    "Odpisz w sprawie ${activeThread.title}..."
-                                activeDirectPeer != null ->
-                                    "Napisz do ${activeDirectPeer.displayName.substringBefore(" ")}..."
-                                else -> "Odpisz..."
-                            }
-                            Text(hint, color = Slate400)
-                        },
-                        maxLines = 3,
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedTextColor = Slate50,
-                            unfocusedTextColor = Slate50,
-                            focusedBorderColor = AccentMeldunek,
-                            unfocusedBorderColor = Slate700
-                        )
-                    )
-                    IconButton(
-                        enabled = !sending && draftText.trim().isNotBlank() && isOnline,
-                        onClick = { sendReply() }
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
                     ) {
-                        if (sending) {
-                            CircularProgressIndicator(modifier = Modifier.size(20.dp), color = AccentMeldunek)
-                        } else {
-                            Icon(
-                                Icons.AutoMirrored.Filled.Send,
-                                contentDescription = "Wyślij",
-                                tint = if (draftText.trim().isNotBlank()) AccentMeldunek else Slate400
+                        OutlinedTextField(
+                            value = draftText,
+                            onValueChange = { draftText = it },
+                            modifier = Modifier.weight(1f),
+                            placeholder = {
+                                val hint = when {
+                                    activeThread != null && !activeThread.isGeneral ->
+                                        "Odpisz w sprawie ${activeThread.title}..."
+                                    activeDirectPeer != null ->
+                                        "Napisz do ${activeDirectPeer.displayName.substringBefore(" ")}..."
+                                    else -> "Napisz wiadomość..."
+                                }
+                                Text(hint, color = Slate400, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            },
+                            shape = RoundedCornerShape(24.dp),
+                            maxLines = 4,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
+                            keyboardActions = KeyboardActions(onSend = { sendReply() }),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = Slate50,
+                                unfocusedTextColor = Slate50,
+                                focusedContainerColor = Slate950,
+                                unfocusedContainerColor = Slate950,
+                                focusedBorderColor = AccentMeldunek,
+                                unfocusedBorderColor = Slate700
                             )
+                        )
+                        val canSend = !sending && draftText.trim().isNotBlank() && isOnline
+                        Box(
+                            modifier = Modifier
+                                .padding(bottom = 4.dp)
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(if (canSend) AccentMeldunek else Slate800)
+                                .clickable(enabled = canSend) { sendReply() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (sending) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    color = Slate950,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.Send,
+                                    contentDescription = "Wyślij",
+                                    tint = if (canSend) Slate950 else Slate400,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
                         }
                     }
                 }

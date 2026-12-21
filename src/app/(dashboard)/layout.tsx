@@ -5,8 +5,10 @@ import { useAuth } from "@/lib/auth/AuthContext";
 import { useRouter, usePathname } from "next/navigation";
 import { useEffect, useRef, useState } from "react";
 import Link from "next/link";
-import { ChevronDown, LogOut, Smartphone, Download, Shield } from "lucide-react";
+import { ChevronDown, LogOut, Smartphone, Download, Shield, Trash2 } from "lucide-react";
 import { hasPermission, PermissionKey } from "@/lib/auth/permissions";
+import { isOsAdmin } from "@/lib/fintable/osAccess";
+import { AdminDataResetModal } from "@/components/fintable/AdminDataResetModal";
 import { WarehouseChatWidget } from "@/components/ai/WarehouseChatWidget";
 import AndroidApkReleaseModal from "@/components/shared/AndroidApkReleaseModal";
 
@@ -28,6 +30,7 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     const [userMenuOpen, setUserMenuOpen] = useState(false);
     const [showApkModal, setShowApkModal] = useState(false);
     const [showPwaInfo, setShowPwaInfo] = useState(false);
+    const [showAdminResetModal, setShowAdminResetModal] = useState(false);
     const userMenuRef = useRef<HTMLDivElement | null>(null);
 
     useEffect(() => {
@@ -94,6 +97,8 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     };
 
     if (loading || !user) return <div className="p-10 text-center">Ładowanie systemu...</div>;
+
+    const isAdminUser = isOsAdmin(user);
 
     const handleLogout = async () => {
         await signOut();
@@ -347,6 +352,20 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                                     </div>
 
                                     <div className="border-t border-slate-100 pt-1">
+                                        {isAdminUser && (
+                                            <button
+                                                type="button"
+                                                role="menuitem"
+                                                onClick={() => {
+                                                    setUserMenuOpen(false);
+                                                    setShowAdminResetModal(true);
+                                                }}
+                                                className="w-full px-3.5 py-2 text-left text-xs font-semibold text-rose-700 hover:bg-rose-50 flex items-center gap-2.5 transition cursor-pointer"
+                                            >
+                                                <Trash2 className="w-4 h-4 shrink-0" />
+                                                <span>Wyczyść dane (Admin)</span>
+                                            </button>
+                                        )}
                                         <button
                                             type="button"
                                             role="menuitem"
@@ -370,6 +389,15 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 </main>
                 <WarehouseChatWidget isOpen={isChatOpen} onClose={() => setIsChatOpen(false)} />
                 <AndroidApkReleaseModal open={showApkModal} onClose={() => setShowApkModal(false)} />
+                {isAdminUser && showAdminResetModal && (
+                    <AdminDataResetModal
+                        getAuthToken={async () => (firebaseUser ? await firebaseUser.getIdToken() : null)}
+                        onResetComplete={() => {
+                            router.refresh();
+                        }}
+                        onClose={() => setShowAdminResetModal(false)}
+                    />
+                )}
 
                 {showPwaInfo && (
                     <div

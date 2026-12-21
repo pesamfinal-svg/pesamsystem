@@ -2238,7 +2238,6 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       selectedUid={editingPermOperatorId || loggedInOperator.id}
       onSelectUid={(uid) => {
         setEditingPermOperatorId(uid);
-        onSelectEditingTarget?.(uid);
       }}
       isAdmin={isAdmin}
       canManagePermissions={isAdmin || perms.canManagePermissions}
