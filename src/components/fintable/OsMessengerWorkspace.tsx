@@ -77,6 +77,7 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   const [contactSearch, setContactSearch] = useState('');
   const [contactFilter, setContactFilter] = useState<'ALL' | 'WITH_APP' | 'MANAGERS'>('ALL');
   const [activePeerUid, setActivePeerUid] = useState<string | null>(null);
+  const [activeDocSession, setActiveDocSession] = useState<string>('ALL');
 
   // Composer state
   const [draftText, setDraftText] = useState('');
@@ -162,7 +163,7 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
     });
   }, [contacts, contactSearch, contactFilter]);
 
-  const threadMessages = useMemo(() => {
+  const peerMessages = useMemo(() => {
     if (!activePeerUid || !currentUserUid) return [];
     return messages.filter(
       (m) =>
@@ -170,6 +171,40 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
         (m.senderUid === activePeerUid && m.recipientUid === currentUserUid)
     );
   }, [messages, activePeerUid, currentUserUid]);
+
+  const docSessions = useMemo(() => {
+    const map = new Map<string, { key: string; docId?: string; label: string; count: number }>();
+    let generalCount = 0;
+    for (const m of peerMessages) {
+      const docKey = m.context?.documentId || m.context?.documentNumber;
+      if (!docKey) {
+        generalCount += 1;
+        continue;
+      }
+      const existing = map.get(docKey);
+      if (existing) {
+        existing.count += 1;
+      } else {
+        map.set(docKey, {
+          key: docKey,
+          docId: m.context?.documentId,
+          label: m.context?.documentNumber || m.context?.documentId || 'Dokument',
+          count: 1,
+        });
+      }
+    }
+    return { items: Array.from(map.values()), generalCount };
+  }, [peerMessages]);
+
+  const threadMessages = useMemo(() => {
+    if (activeDocSession === 'ALL') return peerMessages;
+    if (activeDocSession === 'GENERAL') {
+      return peerMessages.filter((m) => !m.context?.documentId && !m.context?.documentNumber);
+    }
+    return peerMessages.filter(
+      (m) => (m.context?.documentId || m.context?.documentNumber) === activeDocSession
+    );
+  }, [peerMessages, activeDocSession]);
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -187,6 +222,7 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
 
   const handleSelectContact = (uid: string) => {
     setActivePeerUid(uid);
+    setActiveDocSession('ALL');
     const contact = contacts.find((c) => c.uid === uid);
     if (contact && contact.unreadCount > 0) {
       void loadData(uid);
@@ -611,6 +647,52 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                   ))}
                 </select>
               </div>
+
+              {docSessions.items.length > 0 && (
+                <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                  <button
+                    type="button"
+                    onClick={() => setActiveDocSession('ALL')}
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer ${
+                      activeDocSession === 'ALL'
+                        ? 'bg-indigo-700 text-white border-indigo-700'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    Wszystkie ({peerMessages.length})
+                  </button>
+                  {docSessions.items.map((ds) => (
+                    <button
+                      key={ds.key}
+                      type="button"
+                      onClick={() => {
+                        setActiveDocSession(ds.key);
+                        if (ds.docId) setAttachedDocId(ds.docId);
+                      }}
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer ${
+                        activeDocSession === ds.key
+                          ? 'bg-indigo-700 text-white border-indigo-700'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-indigo-50'
+                      }`}
+                    >
+                      📄 {ds.label} ({ds.count})
+                    </button>
+                  ))}
+                  {docSessions.generalCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setActiveDocSession('GENERAL')}
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer ${
+                        activeDocSession === 'GENERAL'
+                          ? 'bg-slate-800 text-white border-slate-800'
+                          : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      Ogólne ({docSessions.generalCount})
+                    </button>
+                  )}
+                </div>
+              )}
             </div>
 
             {/* Pasek wiadomości / komunikatów */}

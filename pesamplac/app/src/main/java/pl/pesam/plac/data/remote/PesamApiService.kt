@@ -142,9 +142,69 @@ interface PesamApiService {
         @Body request: OsMessengerSendRequest
     ): Response<OsMessengerSendResponse>
 
+    @GET("api/fintable/os/messenger/document")
+    suspend fun getMessengerDocument(
+        @Query("documentId") documentId: String
+    ): Response<OsMessengerDocPreviewResponse>
+
+    @POST("api/acceptances")
+    suspend fun submitDocumentAcceptance(
+        @Body request: AcceptanceActionRequest
+    ): Response<AcceptanceActionResponse>
+
     @POST("api/tarnow-generate-docx")
     suspend fun tarnowGenerateDocx(@Body request: TarnowDocxRequest): Response<ResponseBody>
 }
+
+data class OsMessengerDocItemDto(
+    val lp: Int = 1,
+    val name: String = "",
+    val quantity: Double = 0.0,
+    val unit: String = "szt",
+    val unitPriceNet: Double = 0.0,
+    val totalNet: Double = 0.0
+)
+
+data class OsMessengerDocPreviewDto(
+    val documentId: String = "",
+    val docType: String = "WZ",
+    val docNumber: String = "",
+    val issueDate: String = "",
+    val supplierName: String = "",
+    val supplierNip: String = "",
+    val siteName: String = "",
+    val totalNet: Double = 0.0,
+    val totalVat: Double = 0.0,
+    val totalGross: Double = 0.0,
+    val currency: String = "PLN",
+    val items: List<OsMessengerDocItemDto> = emptyList(),
+    val isSigned: Boolean = false,
+    val signatureStatus: String = "OCZEKUJE",
+    val signedBy: String = "",
+    val signedAt: String = "",
+    val driveFileId: String = "",
+    val storagePath: String = "",
+    val notesCount: Int = 0
+)
+
+data class OsMessengerDocPreviewResponse(
+    val success: Boolean = false,
+    val document: OsMessengerDocPreviewDto? = null,
+    val error: String? = null
+)
+
+data class AcceptanceActionRequest(
+    val action: String,
+    val collectionType: String = "FINTABLE_DOC",
+    val docId: String,
+    val comment: String? = null
+)
+
+data class AcceptanceActionResponse(
+    val success: Boolean = false,
+    val message: String? = null,
+    val error: String? = null
+)
 
 data class OsMessengerContextDto(
     val siteName: String? = null,

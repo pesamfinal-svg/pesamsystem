@@ -87,6 +87,7 @@ fun HubScreen(
     user: UserProfile,
     isOnline: Boolean,
     pendingSyncCount: Int,
+    messengerUnreadCount: Int = 0,
     serverConfig: PlacServerConfig,
     toastMessage: String?,
     onClearToast: () -> Unit,
@@ -328,10 +329,19 @@ fun HubScreen(
                                 color = Slate50
                             )
                             Text(
-                                text = "Pytania o WZ/FV, ponaglenia o podpis i szybka odpowiedź",
+                                text = if (messengerUnreadCount > 0) {
+                                    "Masz $messengerUnreadCount nieprzeczytane wiadomości — dotknij, aby otworzyć"
+                                } else {
+                                    "Pytania o WZ/FV, ponaglenia o podpis i szybka odpowiedź"
+                                },
                                 style = MaterialTheme.typography.bodySmall,
-                                color = Slate300
+                                color = if (messengerUnreadCount > 0) AccentZwrotBez else Slate300
                             )
+                        }
+                        if (messengerUnreadCount > 0) {
+                            Badge(containerColor = AccentZwrotBez, contentColor = Slate50) {
+                                Text("$messengerUnreadCount")
+                            }
                         }
                     }
                 }

@@ -137,10 +137,18 @@ private fun PesamPlacRoot(
     var showVoiceHub by remember { mutableStateOf(false) }
     var showSyncQueue by remember { mutableStateOf(initialOpenSyncQueue) }
     var showSettings by remember { mutableStateOf(false) }
+    var messengerUnreadCount by remember { mutableStateOf(0) }
 
     LaunchedEffect(authState.user?.uid) {
         if (authState.user != null) {
             container.repository.syncFcmToken()
+            try {
+                val res = container.apiService.getMessengerMessages()
+                val total = res.body()?.contacts?.sumOf { it.unreadCount } ?: 0
+                messengerUnreadCount = total
+            } catch (_: Exception) {
+                // fail-soft
+            }
         }
     }
 
@@ -182,6 +190,7 @@ private fun PesamPlacRoot(
                 user = user,
                 isOnline = isOnline,
                 pendingSyncCount = pendingCount,
+                messengerUnreadCount = messengerUnreadCount,
                 serverConfig = serverConfig,
                 toastMessage = toastMessage,
                 onClearToast = { mainVm.clearToast() },
@@ -253,7 +262,9 @@ private fun PesamPlacRoot(
         composable(PlacRoute.MESSENGER.route) {
             MessengerScreen(
                 apiService = container.apiService,
+                serverUrl = serverUrl,
                 isOnline = isOnline,
+                onUnreadChanged = { count -> messengerUnreadCount = count },
                 onBack = { navController.popBackStack() }
             )
         }
