@@ -27,10 +27,17 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
+import androidx.compose.material.icons.filled.Add
+import androidx.compose.material.icons.filled.Business
 import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.CheckCircle
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
+import androidx.compose.material.icons.filled.Engineering
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Storefront
+import androidx.compose.material.icons.filled.SupervisorAccount
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Badge
 import androidx.compose.material3.Button
@@ -63,6 +70,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -77,6 +85,7 @@ import pl.pesam.plac.data.remote.OsMessengerSendRequest
 import pl.pesam.plac.data.remote.PesamApiService
 import pl.pesam.plac.ui.components.PesamBanner
 import pl.pesam.plac.ui.theme.AccentMeldunek
+import pl.pesam.plac.ui.theme.AccentProtokol
 import pl.pesam.plac.ui.theme.AccentResztki
 import pl.pesam.plac.ui.theme.AccentZamowienia
 import pl.pesam.plac.ui.theme.AccentZwrotBez
@@ -94,8 +103,15 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+private val PolishLocale: Locale = Locale.forLanguageTag("pl-PL")
 private val StatusPendingText = Color(0xFFFCA5A5)
 private val StatusApprovedText = Color(0xFF6EE7B7)
+private val RoleSubtitleBlue = Color(0xFF60A5FA)
+
+private enum class MessengerMainTab {
+    DOCS,
+    PEOPLE
+}
 
 private enum class MessengerThreadFilter(val label: String) {
     ALL("Wszystkie Sprawy"),
@@ -108,6 +124,12 @@ private enum class ThreadDocStatus {
     PENDING_SIGNATURE,
     APPROVED,
     GENERAL
+}
+
+private enum class ContactDepartment(val title: String, val sortOrder: Int) {
+    OFFICE_AND_WAREHOUSE("🏢 BIURO & MAGAZYN", 0),
+    MANAGEMENT("👑 ZARZĄD & PRZEŁOŻENI", 1),
+    SITE_MANAGERS("👷 KIEROWNICY BUDÓW", 2)
 }
 
 private data class MessengerCaseThread(
@@ -127,6 +149,18 @@ private data class MessengerCaseThread(
     val context: OsMessengerContextDto?,
     val documentId: String?,
     val messages: List<OsMessengerMessageDto>
+)
+
+private data class DirectContactRow(
+    val uid: String,
+    val displayName: String,
+    val roleName: String,
+    val department: ContactDepartment,
+    val isWarehouse: Boolean,
+    val unreadCount: Int,
+    val lastMessageAtIso: String,
+    val lastMessageSenderLabel: String,
+    val lastMessagePreview: String
 )
 
 private fun categoryLabelPl(code: String?): String = when (code) {
@@ -156,7 +190,7 @@ private fun shortTime(iso: String): String {
 
 private fun shortCardTime(iso: String): String {
     if (iso.length < 16) return iso
-    val todayPrefix = rememberTodayIsoPrefix()
+    val todayPrefix = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
     return if (iso.startsWith(todayPrefix)) {
         iso.substring(11, 16)
     } else {
@@ -164,18 +198,31 @@ private fun shortCardTime(iso: String): String {
     }
 }
 
-private fun rememberTodayIsoPrefix(): String {
-    return SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date())
-}
-
 private fun fmtMoney(value: Double, currency: String = "PLN"): String {
-    return String.format(Locale("pl", "PL"), "%.2f %s", value, currency.ifBlank { "PLN" })
+    return String.format(PolishLocale, "%.2f %s", value, currency.ifBlank { "PLN" })
 }
 
 private fun resolveDocKey(ctx: OsMessengerContextDto?): String? {
     if (ctx == null) return null
     return ctx.documentId?.takeIf { it.isNotBlank() }
         ?: ctx.documentNumber?.takeIf { it.isNotBlank() }
+}
+
+private fun classifyDepartment(displayName: String, roleName: String): Pair<ContactDepartment, Boolean> {
+    val haystack = "$displayName $roleName".lowercase(PolishLocale)
+    val isWarehouse = haystack.contains("magazyn") || haystack.contains("sprzęt") || haystack.contains("sprzet") || haystack.contains("logist")
+    val isOffice = haystack.contains("biur") || haystack.contains("księg") || haystack.contains("ksieg") || haystack.contains("faktur") || haystack.contains("sekretar")
+    val isManagement = haystack.contains("szef") || haystack.contains("zarząd") || haystack.contains("zarzad") ||
+        haystack.contains("prezes") || haystack.contains("dyrektor") || haystack.contains("właściciel") ||
+        haystack.contains("wlasciciel") || haystack.contains("przełożon") || haystack.contains("przelozon") ||
+        haystack.contains("owner") || haystack.contains("ceo") || haystack.contains("admin")
+
+    return when {
+        isManagement && !isOffice && !isWarehouse -> ContactDepartment.MANAGEMENT to false
+        isWarehouse -> ContactDepartment.OFFICE_AND_WAREHOUSE to true
+        isOffice -> ContactDepartment.OFFICE_AND_WAREHOUSE to false
+        else -> ContactDepartment.SITE_MANAGERS to false
+    }
 }
 
 private fun inferStatusFromMessages(
@@ -196,7 +243,7 @@ private fun inferStatusFromMessages(
             latestSignReminderIdx = idx
         }
         if (msg.kind == "SYSTEM_ACTION") {
-            val lower = msg.text.lowercase(Locale("pl", "PL"))
+            val lower = msg.text.lowercase(PolishLocale)
             if (lower.contains("podpis") || lower.contains("zatwierdz") || lower.contains("zaakcept")) {
                 latestSignActionIdx = idx
             }
@@ -332,6 +379,208 @@ private fun buildCaseThreads(
     )
 }
 
+private fun buildDirectContactRows(
+    contacts: List<OsMessengerContactDto>,
+    messages: List<OsMessengerMessageDto>,
+    currentUserUid: String,
+    readDirectPeerUids: Set<String>,
+    includeAllContacts: Boolean
+): List<DirectContactRow> {
+    val msgsByPeer = HashMap<String, MutableList<OsMessengerMessageDto>>()
+    if (currentUserUid.isNotBlank()) {
+        for (m in messages) {
+            if (m.senderUid != currentUserUid && m.recipientUid != currentUserUid) continue
+            val peerUid = if (m.senderUid == currentUserUid) m.recipientUid else m.senderUid
+            msgsByPeer.getOrPut(peerUid) { mutableListOf() }.add(m)
+        }
+    }
+
+    val contactMap = LinkedHashMap<String, OsMessengerContactDto>()
+    for (c in contacts) {
+        if (c.uid.isNotBlank() && c.uid != currentUserUid) {
+            contactMap[c.uid] = c
+        }
+    }
+    // Dodaj ewentualnych nadawców wiadomości, których nie ma w bieżącej liście kontaktów
+    for ((peerUid, peerMsgs) in msgsByPeer) {
+        if (!contactMap.containsKey(peerUid)) {
+            val sample = peerMsgs.last()
+            val name = if (sample.senderUid == currentUserUid) sample.recipientName else sample.senderName
+            contactMap[peerUid] = OsMessengerContactDto(
+                uid = peerUid,
+                displayName = name.ifBlank { "Pracownik" },
+                roleName = "Pracownik"
+            )
+        }
+    }
+
+    return contactMap.values.mapNotNull { contact ->
+        val peerMsgs = msgsByPeer[contact.uid]?.sortedBy { it.createdAtIso }.orEmpty()
+        val hasHistory = peerMsgs.isNotEmpty() || !contact.lastMessagePreview.isNullOrBlank() || contact.unreadCount > 0
+        if (!includeAllContacts && !hasHistory) return@mapNotNull null
+
+        val lastMsg = peerMsgs.lastOrNull()
+        val (department, isWarehouse) = classifyDepartment(contact.displayName, contact.roleName)
+        val unreadCount = if (readDirectPeerUids.contains(contact.uid)) {
+            0
+        } else if (peerMsgs.isNotEmpty()) {
+            peerMsgs.count { it.recipientUid == currentUserUid && it.readAtIso.isNullOrBlank() }
+        } else {
+            contact.unreadCount
+        }
+
+        val senderLabel = when {
+            lastMsg == null -> ""
+            lastMsg.senderUid == currentUserUid -> "Ty"
+            isWarehouse -> "Magazyn"
+            department == ContactDepartment.OFFICE_AND_WAREHOUSE -> "Biuro"
+            else -> lastMsg.senderName.substringBefore(" ").ifBlank { contact.displayName.substringBefore(" ") }
+        }
+
+        val preview = lastMsg?.text?.replace("\n", " ")?.trim()
+            ?: contact.lastMessagePreview?.trim().orEmpty()
+
+        DirectContactRow(
+            uid = contact.uid,
+            displayName = contact.displayName.ifBlank { "Pracownik" },
+            roleName = contact.roleName.ifBlank { "Pracownik" },
+            department = department,
+            isWarehouse = isWarehouse,
+            unreadCount = unreadCount,
+            lastMessageAtIso = lastMsg?.createdAtIso ?: contact.lastMessageAtIso.orEmpty(),
+            lastMessageSenderLabel = senderLabel,
+            lastMessagePreview = preview
+        )
+    }.sortedWith(
+        compareBy<DirectContactRow> { it.department.sortOrder }
+            .thenByDescending { it.unreadCount > 0 }
+            .thenByDescending { it.lastMessageAtIso }
+            .thenBy { it.displayName.lowercase(PolishLocale) }
+    )
+}
+
+@Composable
+private fun DepartmentAvatar(row: DirectContactRow) {
+    val (icon: ImageVector, tint: Color) = when {
+        row.isWarehouse -> Icons.Default.Storefront to AccentZamowienia
+        row.department == ContactDepartment.OFFICE_AND_WAREHOUSE -> Icons.Default.Business to AccentMeldunek
+        row.department == ContactDepartment.MANAGEMENT -> Icons.Default.SupervisorAccount to AccentResztki
+        else -> Icons.Default.Engineering to AccentProtokol
+    }
+
+    Box(
+        modifier = Modifier
+            .size(46.dp)
+            .clip(CircleShape)
+            .background(tint.copy(alpha = 0.2f)),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = Slate50,
+            modifier = Modifier.size(22.dp)
+        )
+    }
+}
+
+@Composable
+private fun DirectContactCard(
+    row: DirectContactRow,
+    onClick: () -> Unit
+) {
+    val hasUnread = row.unreadCount > 0
+    val borderColor = if (hasUnread) {
+        AccentZamowienia.copy(alpha = 0.65f)
+    } else {
+        Slate800
+    }
+
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(16.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(16.dp),
+        color = Slate900,
+        border = BorderStroke(1.dp, borderColor)
+    ) {
+        Row(
+            modifier = Modifier.padding(14.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            DepartmentAvatar(row)
+            Column(modifier = Modifier.weight(1f)) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = row.displayName,
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = Slate50,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (row.lastMessageAtIso.isNotBlank()) {
+                        Text(
+                            text = shortCardTime(row.lastMessageAtIso),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Slate400
+                        )
+                    }
+                }
+                Spacer(Modifier.height(2.dp))
+                Text(
+                    text = row.roleName,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = RoleSubtitleBlue,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+                Spacer(Modifier.height(4.dp))
+                val previewText = when {
+                    row.lastMessagePreview.isNotBlank() && row.lastMessageSenderLabel.isNotBlank() ->
+                        "${row.lastMessageSenderLabel}: ${row.lastMessagePreview}"
+                    row.lastMessagePreview.isNotBlank() -> row.lastMessagePreview
+                    else -> "Kliknij, aby rozpocząć rozmowę"
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = previewText,
+                        style = MaterialTheme.typography.bodySmall,
+                        fontWeight = if (hasUnread) FontWeight.SemiBold else FontWeight.Normal,
+                        color = if (hasUnread) Slate50 else Slate300,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (hasUnread) {
+                        Badge(
+                            containerColor = StatusError,
+                            contentColor = Slate50,
+                            modifier = Modifier.size(22.dp)
+                        ) {
+                            Text(
+                                text = "${row.unreadCount}",
+                                fontSize = 11.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable
 private fun StatusPill(status: ThreadDocStatus) {
     when (status) {
@@ -403,7 +652,6 @@ private fun CaseThreadCard(
         border = BorderStroke(if (isPending) 1.2.dp else 1.dp, borderColor)
     ) {
         Column(modifier = Modifier.padding(14.dp)) {
-            // Wiersz 1: Ikona dokumentu + Numer / tytuł + Czas
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -437,7 +685,6 @@ private fun CaseThreadCard(
 
             Spacer(Modifier.height(4.dp))
 
-            // Wiersz 2: Podtytuł (Budowa • Dostawca / Towar)
             Text(
                 text = thread.subtitle,
                 style = MaterialTheme.typography.bodySmall,
@@ -446,7 +693,6 @@ private fun CaseThreadCard(
                 overflow = TextOverflow.Ellipsis
             )
 
-            // Wiersz 3: Pill statusu + Pill kategorii
             if (thread.status != ThreadDocStatus.GENERAL || thread.categoryLabel.isNotBlank()) {
                 Spacer(Modifier.height(10.dp))
                 Row(
@@ -477,7 +723,6 @@ private fun CaseThreadCard(
             HorizontalDivider(color = Slate800)
             Spacer(Modifier.height(10.dp))
 
-            // Wiersz 4: Ostatnia wiadomość + Badge nieprzeczytanych
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically,
@@ -601,6 +846,48 @@ private fun DocumentStickyHeader(
     }
 }
 
+@Composable
+private fun MainSegmentedTabButton(
+    label: String,
+    selected: Boolean,
+    unreadHint: Int,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier
+            .clip(RoundedCornerShape(10.dp))
+            .clickable(onClick = onClick),
+        shape = RoundedCornerShape(10.dp),
+        color = if (selected) Slate100 else Slate950,
+        border = BorderStroke(1.dp, if (selected) Slate100 else Slate700)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 10.dp, vertical = 10.dp),
+            horizontalArrangement = Arrangement.Center,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = label,
+                style = MaterialTheme.typography.labelMedium,
+                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                color = if (selected) Slate950 else Slate400,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (unreadHint > 0 && !selected) {
+                Spacer(Modifier.size(6.dp))
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(StatusError)
+                )
+            }
+        }
+    }
+}
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun MessengerScreen(
@@ -620,9 +907,19 @@ fun MessengerScreen(
     var messages by remember { mutableStateOf<List<OsMessengerMessageDto>>(emptyList()) }
     var docMetaMap by remember { mutableStateOf<Map<String, OsMessengerDocPreviewDto>>(emptyMap()) }
     var readThreadKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
+    var readDirectPeerUids by remember { mutableStateOf<Set<String>>(emptySet()) }
 
+    // Nawigacja hybrydowa: 2 zakładki + wyszukiwarka + dialog nowej rozmowy
+    var selectedTab by remember { mutableStateOf(MessengerMainTab.DOCS) }
     var selectedFilter by remember { mutableStateOf(MessengerThreadFilter.ALL) }
+    var searchOpen by remember { mutableStateOf(false) }
+    var searchQuery by remember { mutableStateOf("") }
+    var newChatDialogOpen by remember { mutableStateOf(false) }
+    var newChatQuery by remember { mutableStateOf("") }
+
+    // Aktywny czat: albo sprawa dokumentowa (`selectedThreadKey`), albo rozmowa 1:1 (`selectedDirectPeerUid`)
     var selectedThreadKey by remember { mutableStateOf<String?>(null) }
+    var selectedDirectPeerUid by remember { mutableStateOf<String?>(null) }
     var draftText by remember { mutableStateOf("") }
 
     // Document preview & sign dialog state
@@ -656,7 +953,6 @@ fun MessengerScreen(
         }
     }
 
-    // Dociąganie metadanych i realnego statusu podpisu dla dokumentów występujących w wiadomościach
     val uniqueDocIds = remember(messages) {
         messages
             .mapNotNull { it.context?.documentId?.takeIf { id -> id.isNotBlank() } }
@@ -767,8 +1063,31 @@ fun MessengerScreen(
         )
     }
 
-    LaunchedEffect(allThreads) {
-        onUnreadChanged(allThreads.sumOf { it.unreadCount })
+    val activeDirectRows = remember(contacts, messages, currentUserUid, readDirectPeerUids) {
+        buildDirectContactRows(
+            contacts = contacts,
+            messages = messages,
+            currentUserUid = currentUserUid,
+            readDirectPeerUids = readDirectPeerUids,
+            includeAllContacts = false
+        )
+    }
+
+    val allDirectoryRows = remember(contacts, messages, currentUserUid, readDirectPeerUids) {
+        buildDirectContactRows(
+            contacts = contacts,
+            messages = messages,
+            currentUserUid = currentUserUid,
+            readDirectPeerUids = readDirectPeerUids,
+            includeAllContacts = true
+        )
+    }
+
+    val totalDocsUnread = remember(allThreads) { allThreads.sumOf { it.unreadCount } }
+    val totalDirectUnread = remember(activeDirectRows) { activeDirectRows.sumOf { it.unreadCount } }
+
+    LaunchedEffect(totalDocsUnread, totalDirectUnread) {
+        onUnreadChanged(maxOf(totalDocsUnread, totalDirectUnread))
     }
 
     val countAll = allThreads.size
@@ -776,12 +1095,34 @@ fun MessengerScreen(
     val countApproved = remember(allThreads) { allThreads.count { it.status == ThreadDocStatus.APPROVED } }
     val countGeneral = remember(allThreads) { allThreads.count { it.isGeneral } }
 
-    val filteredThreads = remember(allThreads, selectedFilter) {
-        when (selectedFilter) {
-            MessengerThreadFilter.ALL -> allThreads
-            MessengerThreadFilter.NEEDS_SIGNATURE -> allThreads.filter { it.status == ThreadDocStatus.PENDING_SIGNATURE }
-            MessengerThreadFilter.APPROVED -> allThreads.filter { it.status == ThreadDocStatus.APPROVED }
-            MessengerThreadFilter.GENERAL -> allThreads.filter { it.isGeneral }
+    val normalizedQuery = searchQuery.trim().lowercase(PolishLocale)
+
+    val filteredThreads = remember(allThreads, selectedFilter, normalizedQuery) {
+        allThreads.filter { t ->
+            val filterMatch = when (selectedFilter) {
+                MessengerThreadFilter.ALL -> true
+                MessengerThreadFilter.NEEDS_SIGNATURE -> t.status == ThreadDocStatus.PENDING_SIGNATURE
+                MessengerThreadFilter.APPROVED -> t.status == ThreadDocStatus.APPROVED
+                MessengerThreadFilter.GENERAL -> t.isGeneral
+            }
+            val queryMatch = normalizedQuery.isBlank() ||
+                t.title.lowercase(PolishLocale).contains(normalizedQuery) ||
+                t.subtitle.lowercase(PolishLocale).contains(normalizedQuery) ||
+                t.lastMessageText.lowercase(PolishLocale).contains(normalizedQuery) ||
+                t.categoryLabel.lowercase(PolishLocale).contains(normalizedQuery)
+            filterMatch && queryMatch
+        }
+    }
+
+    val filteredDirectRows = remember(activeDirectRows, normalizedQuery) {
+        if (normalizedQuery.isBlank()) {
+            activeDirectRows
+        } else {
+            activeDirectRows.filter { r ->
+                r.displayName.lowercase(PolishLocale).contains(normalizedQuery) ||
+                    r.roleName.lowercase(PolishLocale).contains(normalizedQuery) ||
+                    r.lastMessagePreview.lowercase(PolishLocale).contains(normalizedQuery)
+            }
         }
     }
 
@@ -789,15 +1130,33 @@ fun MessengerScreen(
         selectedThreadKey?.let { key -> allThreads.firstOrNull { it.key == key } }
     }
 
-    val listState = rememberLazyListState()
-    LaunchedEffect(activeThread?.key, activeThread?.messages?.size) {
-        val count = activeThread?.messages?.size ?: 0
-        if (count > 0) {
-            listState.animateScrollToItem(count - 1)
+    val activeDirectPeer = remember(allDirectoryRows, selectedDirectPeerUid) {
+        selectedDirectPeerUid?.let { uid -> allDirectoryRows.firstOrNull { it.uid == uid } }
+    }
+
+    val directPeerMessages = remember(messages, activeDirectPeer, currentUserUid) {
+        if (activeDirectPeer == null || currentUserUid.isBlank()) {
+            emptyList()
+        } else {
+            messages.filter {
+                (it.senderUid == currentUserUid && it.recipientUid == activeDirectPeer.uid) ||
+                    (it.senderUid == activeDirectPeer.uid && it.recipientUid == currentUserUid)
+            }.sortedBy { it.createdAtIso }
         }
     }
 
-    fun openThread(thread: MessengerCaseThread) {
+    val inChat = activeThread != null || activeDirectPeer != null
+    val chatMessages = activeThread?.messages ?: directPeerMessages
+
+    val listState = rememberLazyListState()
+    LaunchedEffect(activeThread?.key, activeDirectPeer?.uid, chatMessages.size) {
+        if (chatMessages.isNotEmpty()) {
+            listState.animateScrollToItem(chatMessages.lastIndex)
+        }
+    }
+
+    fun openCaseThread(thread: MessengerCaseThread) {
+        selectedDirectPeerUid = null
         selectedThreadKey = thread.key
         if (thread.unreadCount > 0) {
             readThreadKeys = readThreadKeys + thread.key
@@ -805,6 +1164,7 @@ fun MessengerScreen(
                 it.key != thread.key && it.peerUid == thread.peerUid && it.unreadCount > 0
             }
             if (!otherUnreadForSamePeer) {
+                readDirectPeerUids = readDirectPeerUids + thread.peerUid
                 scope.launch {
                     try {
                         apiService.getMessengerMessages(withUid = thread.peerUid)
@@ -816,26 +1176,57 @@ fun MessengerScreen(
         }
     }
 
+    fun openDirectChat(row: DirectContactRow) {
+        selectedThreadKey = null
+        selectedDirectPeerUid = row.uid
+        if (row.unreadCount > 0) {
+            readDirectPeerUids = readDirectPeerUids + row.uid
+            allThreads
+                .filter { it.peerUid == row.uid }
+                .forEach { readThreadKeys = readThreadKeys + it.key }
+            scope.launch {
+                try {
+                    apiService.getMessengerMessages(withUid = row.uid)
+                } catch (_: Exception) {
+                    // Lokalnie już oznaczone jako przeczytane
+                }
+            }
+        }
+    }
+
     fun sendReply() {
-        val thread = activeThread ?: return
         val text = draftText.trim()
         if (text.isBlank() || sending) return
+
+        val req = when {
+            activeThread != null -> OsMessengerSendRequest(
+                recipientUid = activeThread.peerUid,
+                recipientName = activeThread.peerName,
+                recipientRole = activeThread.peerRole,
+                kind = "TEXT",
+                text = text,
+                sendPush = true,
+                linkToKnowledge = false,
+                context = activeThread.context
+            )
+            activeDirectPeer != null -> OsMessengerSendRequest(
+                recipientUid = activeDirectPeer.uid,
+                recipientName = activeDirectPeer.displayName,
+                recipientRole = activeDirectPeer.roleName,
+                kind = "TEXT",
+                text = text,
+                sendPush = true,
+                linkToKnowledge = false,
+                context = null
+            )
+            else -> return
+        }
+
         scope.launch {
             sending = true
             errorMsg = null
             try {
-                val res = apiService.sendMessengerMessage(
-                    OsMessengerSendRequest(
-                        recipientUid = thread.peerUid,
-                        recipientName = thread.peerName,
-                        recipientRole = thread.peerRole,
-                        kind = "TEXT",
-                        text = text,
-                        sendPush = true,
-                        linkToKnowledge = false,
-                        context = thread.context
-                    )
-                )
+                val res = apiService.sendMessengerMessage(req)
                 val body = res.body()
                 val sent = body?.message
                 if (res.isSuccessful && body?.success == true && sent != null) {
@@ -859,10 +1250,10 @@ fun MessengerScreen(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Slate900),
                 navigationIcon = {
                     IconButton(onClick = {
-                        if (activeThread != null) {
-                            selectedThreadKey = null
-                        } else {
-                            onBack()
+                        when {
+                            activeThread != null -> selectedThreadKey = null
+                            activeDirectPeer != null -> selectedDirectPeerUid = null
+                            else -> onBack()
                         }
                     }) {
                         Icon(
@@ -875,7 +1266,11 @@ fun MessengerScreen(
                 title = {
                     Column {
                         Text(
-                            text = activeThread?.title ?: "Wątki Dokumentów & Biuro",
+                            text = when {
+                                activeThread != null -> activeThread.title
+                                activeDirectPeer != null -> activeDirectPeer.displayName
+                                else -> "Komunikator PESAM"
+                            },
                             style = MaterialTheme.typography.titleMedium,
                             fontWeight = FontWeight.Bold,
                             color = Slate50,
@@ -883,7 +1278,11 @@ fun MessengerScreen(
                             overflow = TextOverflow.Ellipsis
                         )
                         Text(
-                            text = activeThread?.subtitle ?: "PESAM PLAC • Sprawy rozbite per WZ/FV",
+                            text = when {
+                                activeThread != null -> activeThread.subtitle
+                                activeDirectPeer != null -> activeDirectPeer.roleName
+                                else -> "Biuro, Magazyn & Kierownicy"
+                            },
                             style = MaterialTheme.typography.bodySmall,
                             color = Slate400,
                             maxLines = 1,
@@ -892,6 +1291,37 @@ fun MessengerScreen(
                     }
                 },
                 actions = {
+                    if (!inChat) {
+                        IconButton(onClick = {
+                            searchOpen = !searchOpen
+                            if (!searchOpen) searchQuery = ""
+                        }) {
+                            Icon(
+                                imageVector = if (searchOpen) Icons.Default.Close else Icons.Default.Search,
+                                contentDescription = "Szukaj",
+                                tint = Slate100
+                            )
+                        }
+                        Box(
+                            modifier = Modifier
+                                .padding(end = 6.dp)
+                                .size(38.dp)
+                                .clip(CircleShape)
+                                .background(AccentMeldunek)
+                                .clickable {
+                                    newChatQuery = ""
+                                    newChatDialogOpen = true
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Add,
+                                contentDescription = "Nowa konwersacja",
+                                tint = Slate950,
+                                modifier = Modifier.size(22.dp)
+                            )
+                        }
+                    }
                     IconButton(onClick = { load() }) {
                         Icon(Icons.Default.Refresh, contentDescription = "Odśwież", tint = Slate100)
                     }
@@ -920,97 +1350,240 @@ fun MessengerScreen(
                 }
             }
 
-            if (loading && messages.isEmpty()) {
+            if (loading && messages.isEmpty() && contacts.isEmpty()) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
                     CircularProgressIndicator(color = AccentMeldunek)
                 }
-            } else if (activeThread == null) {
-                // Pasek filtrowania spraw (FilterChips)
-                LazyRow(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(Slate900)
-                        .padding(vertical = 10.dp),
-                    contentPadding = PaddingValues(horizontal = 16.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
-                ) {
-                    val chips = listOf(
-                        MessengerThreadFilter.ALL to countAll,
-                        MessengerThreadFilter.NEEDS_SIGNATURE to countPending,
-                        MessengerThreadFilter.APPROVED to countApproved,
-                        MessengerThreadFilter.GENERAL to countGeneral
-                    )
-                    items(chips, key = { it.first.name }) { (filter, count) ->
-                        val selected = selectedFilter == filter
-                        FilterChip(
-                            selected = selected,
-                            onClick = { selectedFilter = filter },
-                            label = {
+            } else if (!inChat) {
+                // Opcjonalny pasek wyszukiwania
+                if (searchOpen) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Slate900)
+                            .padding(horizontal = 16.dp, vertical = 6.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            modifier = Modifier.fillMaxWidth(),
+                            placeholder = {
                                 Text(
-                                    text = "${filter.label} ($count)",
-                                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
-                                    maxLines = 1
+                                    if (selectedTab == MessengerMainTab.DOCS) {
+                                        "Szukaj numeru WZ/FV, budowy..."
+                                    } else {
+                                        "Szukaj osoby, magazynu, roli..."
+                                    },
+                                    color = Slate400
                                 )
                             },
-                            colors = FilterChipDefaults.filterChipColors(
-                                containerColor = Slate950,
-                                labelColor = Slate400,
-                                selectedContainerColor = Slate100,
-                                selectedLabelColor = Slate950
+                            singleLine = true,
+                            leadingIcon = {
+                                Icon(Icons.Default.Search, contentDescription = null, tint = Slate400)
+                            },
+                            trailingIcon = {
+                                if (searchQuery.isNotBlank()) {
+                                    IconButton(onClick = { searchQuery = "" }) {
+                                        Icon(Icons.Default.Close, contentDescription = "Wyczyść", tint = Slate400)
+                                    }
+                                }
+                            },
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = Slate50,
+                                unfocusedTextColor = Slate50,
+                                focusedBorderColor = AccentMeldunek,
+                                unfocusedBorderColor = Slate700
                             ),
-                            border = FilterChipDefaults.filterChipBorder(
-                                enabled = true,
-                                selected = selected,
-                                borderColor = Slate700,
-                                selectedBorderColor = Slate100
-                            ),
-                            shape = RoundedCornerShape(10.dp)
+                            shape = RoundedCornerShape(12.dp)
                         )
                     }
                 }
-                HorizontalDivider(color = Slate800)
 
-                if (filteredThreads.isEmpty()) {
-                    Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                        Column(
-                            horizontalAlignment = Alignment.CenterHorizontally,
-                            modifier = Modifier.padding(24.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.ChatBubbleOutline,
-                                contentDescription = null,
-                                tint = Slate400,
-                                modifier = Modifier.size(40.dp)
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            Text(
-                                text = when (selectedFilter) {
-                                    MessengerThreadFilter.ALL -> "Brak wątków dokumentów i wiadomości."
-                                    MessengerThreadFilter.NEEDS_SIGNATURE -> "Brak dokumentów oczekujących na podpis."
-                                    MessengerThreadFilter.APPROVED -> "Brak zatwierdzonych dokumentów w wiadomościach."
-                                    MessengerThreadFilter.GENERAL -> "Brak ogólnych wątków z biurem."
+                // Główny przełącznik zakładek (Segmented Control)
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Slate900)
+                        .padding(horizontal = 16.dp, vertical = 10.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    MainSegmentedTabButton(
+                        label = "📄 Sprawy & WZ ($countAll)",
+                        selected = selectedTab == MessengerMainTab.DOCS,
+                        unreadHint = totalDocsUnread,
+                        onClick = { selectedTab = MessengerMainTab.DOCS },
+                        modifier = Modifier.weight(1f)
+                    )
+                    MainSegmentedTabButton(
+                        label = "💬 Osoby & Zespoły (${activeDirectRows.size})",
+                        selected = selectedTab == MessengerMainTab.PEOPLE,
+                        unreadHint = totalDirectUnread,
+                        onClick = { selectedTab = MessengerMainTab.PEOPLE },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                if (selectedTab == MessengerMainTab.DOCS) {
+                    // Pasek filtrowania spraw (FilterChips)
+                    LazyRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Slate900)
+                            .padding(bottom = 10.dp),
+                        contentPadding = PaddingValues(horizontal = 16.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        val chips = listOf(
+                            MessengerThreadFilter.ALL to countAll,
+                            MessengerThreadFilter.NEEDS_SIGNATURE to countPending,
+                            MessengerThreadFilter.APPROVED to countApproved,
+                            MessengerThreadFilter.GENERAL to countGeneral
+                        )
+                        items(chips, key = { it.first.name }) { (filter, count) ->
+                            val selected = selectedFilter == filter
+                            FilterChip(
+                                selected = selected,
+                                onClick = { selectedFilter = filter },
+                                label = {
+                                    Text(
+                                        text = "${filter.label} ($count)",
+                                        fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                        maxLines = 1
+                                    )
                                 },
-                                color = Slate400,
-                                style = MaterialTheme.typography.bodyMedium
+                                colors = FilterChipDefaults.filterChipColors(
+                                    containerColor = Slate950,
+                                    labelColor = Slate400,
+                                    selectedContainerColor = Slate100,
+                                    selectedLabelColor = Slate950
+                                ),
+                                border = FilterChipDefaults.filterChipBorder(
+                                    enabled = true,
+                                    selected = selected,
+                                    borderColor = Slate700,
+                                    selectedBorderColor = Slate100
+                                ),
+                                shape = RoundedCornerShape(10.dp)
                             )
                         }
                     }
+                    HorizontalDivider(color = Slate800)
+
+                    if (filteredThreads.isEmpty()) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(24.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.Description,
+                                    contentDescription = null,
+                                    tint = Slate400,
+                                    modifier = Modifier.size(40.dp)
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = when {
+                                        normalizedQuery.isNotBlank() -> "Brak spraw pasujących do wyszukiwania."
+                                        selectedFilter == MessengerThreadFilter.ALL -> "Brak wątków dokumentów."
+                                        selectedFilter == MessengerThreadFilter.NEEDS_SIGNATURE -> "Brak dokumentów oczekujących na podpis."
+                                        selectedFilter == MessengerThreadFilter.APPROVED -> "Brak zatwierdzonych dokumentów w wiadomościach."
+                                        else -> "Brak ogólnych wątków z biurem."
+                                    },
+                                    color = Slate400,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            contentPadding = PaddingValues(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            items(filteredThreads, key = { it.key }) { thread ->
+                                CaseThreadCard(
+                                    thread = thread,
+                                    onClick = { openCaseThread(thread) }
+                                )
+                            }
+                        }
+                    }
                 } else {
-                    LazyColumn(
-                        contentPadding = PaddingValues(16.dp),
-                        verticalArrangement = Arrangement.spacedBy(12.dp)
-                    ) {
-                        items(filteredThreads, key = { it.key }) { thread ->
-                            CaseThreadCard(
-                                thread = thread,
-                                onClick = { openThread(thread) }
-                            )
+                    HorizontalDivider(color = Slate800)
+                    val groupedByDept = remember(filteredDirectRows) {
+                        ContactDepartment.entries
+                            .map { dept -> dept to filteredDirectRows.filter { it.department == dept } }
+                            .filter { it.second.isNotEmpty() }
+                    }
+
+                    if (groupedByDept.isEmpty()) {
+                        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                            Column(
+                                horizontalAlignment = Alignment.CenterHorizontally,
+                                modifier = Modifier.padding(24.dp)
+                            ) {
+                                Icon(
+                                    Icons.Default.ChatBubbleOutline,
+                                    contentDescription = null,
+                                    tint = Slate400,
+                                    modifier = Modifier.size(40.dp)
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                Text(
+                                    text = if (normalizedQuery.isNotBlank()) {
+                                        "Brak rozmów pasujących do wyszukiwania."
+                                    } else {
+                                        "Brak aktywnych rozmów bezpośrednich."
+                                    },
+                                    color = Slate400,
+                                    style = MaterialTheme.typography.bodyMedium
+                                )
+                                Spacer(Modifier.height(14.dp))
+                                Button(
+                                    onClick = {
+                                        newChatQuery = ""
+                                        newChatDialogOpen = true
+                                    },
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = AccentMeldunek,
+                                        contentColor = Slate950
+                                    )
+                                ) {
+                                    Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(18.dp))
+                                    Spacer(Modifier.size(6.dp))
+                                    Text("Nowa rozmowa", fontWeight = FontWeight.Bold)
+                                }
+                            }
+                        }
+                    } else {
+                        LazyColumn(
+                            contentPadding = PaddingValues(16.dp),
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            groupedByDept.forEach { (dept, deptRows) ->
+                                item(key = "header_${dept.name}") {
+                                    Text(
+                                        text = dept.title,
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Slate300,
+                                        letterSpacing = 0.6.sp,
+                                        modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                                    )
+                                }
+                                items(deptRows, key = { "direct_${it.uid}" }) { row ->
+                                    DirectContactCard(
+                                        row = row,
+                                        onClick = { openDirectChat(row) }
+                                    )
+                                }
+                            }
                         }
                     }
                 }
             } else {
-                // Przyklejony nagłówek dokumentu z akcją podglądu / podpisu
-                if (!activeThread.isGeneral && activeThread.documentId != null) {
+                // Przyklejony nagłówek dokumentu w widoku sprawy WZ/FV
+                if (activeThread != null && !activeThread.isGeneral && activeThread.documentId != null) {
                     DocumentStickyHeader(
                         thread = activeThread,
                         docMeta = docMetaMap[activeThread.documentId],
@@ -1018,56 +1591,119 @@ fun MessengerScreen(
                     )
                 }
 
-                LazyColumn(
-                    state = listState,
-                    modifier = Modifier.weight(1f),
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    items(activeThread.messages, key = { it.id }) { msg ->
-                        val isMine = msg.senderUid == currentUserUid
-                        val cat = categoryLabelPl(msg.category)
-                        val kind = kindLabelPl(msg.kind)
-                        val tag = listOf(kind, cat).filter { it.isNotBlank() }.joinToString(" • ")
+                if (chatMessages.isEmpty()) {
+                    Box(
+                        modifier = Modifier
+                            .weight(1f)
+                            .fillMaxWidth(),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Text(
+                            text = if (activeDirectPeer != null) {
+                                "Napisz pierwszą wiadomość do: ${activeDirectPeer.displayName}"
+                            } else {
+                                "Brak wiadomości w tym wątku."
+                            },
+                            color = Slate400,
+                            style = MaterialTheme.typography.bodyMedium
+                        )
+                    }
+                } else {
+                    LazyColumn(
+                        state = listState,
+                        modifier = Modifier.weight(1f),
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        items(chatMessages, key = { it.id }) { msg ->
+                            val isMine = msg.senderUid == currentUserUid
+                            val cat = categoryLabelPl(msg.category)
+                            val kind = kindLabelPl(msg.kind)
+                            val tag = listOf(kind, cat).filter { it.isNotBlank() }.joinToString(" • ")
+                            val msgDocId = if (activeDirectPeer != null) {
+                                msg.context?.documentId?.takeIf { it.isNotBlank() }
+                            } else {
+                                null
+                            }
 
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start
-                        ) {
-                            Surface(
-                                modifier = Modifier.widthIn(max = 310.dp),
-                                shape = RoundedCornerShape(16.dp),
-                                color = if (isMine) AccentMeldunek else Slate900,
-                                border = if (isMine) null else BorderStroke(1.dp, Slate700)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = if (isMine) Arrangement.End else Arrangement.Start
                             ) {
-                                Column(modifier = Modifier.padding(12.dp)) {
-                                    if (tag.isNotBlank()) {
+                                Surface(
+                                    modifier = Modifier.widthIn(max = 310.dp),
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = if (isMine) AccentMeldunek else Slate900,
+                                    border = if (isMine) null else BorderStroke(1.dp, Slate700)
+                                ) {
+                                    Column(modifier = Modifier.padding(12.dp)) {
+                                        if (tag.isNotBlank()) {
+                                            Text(
+                                                text = tag.uppercase(PolishLocale),
+                                                style = MaterialTheme.typography.labelSmall,
+                                                color = if (isMine) Slate100 else AccentZwrotBez,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Spacer(Modifier.height(4.dp))
+                                        }
                                         Text(
-                                            text = tag.uppercase(Locale("pl", "PL")),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = if (isMine) Slate100 else AccentZwrotBez,
-                                            fontWeight = FontWeight.Bold
+                                            text = msg.text,
+                                            style = MaterialTheme.typography.bodyMedium,
+                                            color = Slate50
                                         )
+                                        if (activeDirectPeer != null) {
+                                            val ctx = msg.context
+                                            if (ctx != null && (!ctx.siteName.isNullOrBlank() || !ctx.documentNumber.isNullOrBlank())) {
+                                                Spacer(Modifier.height(6.dp))
+                                                val ctxLine = listOfNotNull(
+                                                    ctx.siteName?.takeIf { it.isNotBlank() },
+                                                    ctx.documentNumber?.takeIf { it.isNotBlank() }
+                                                ).joinToString(" • ")
+                                                Text(
+                                                    text = ctxLine,
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = Slate300
+                                                )
+                                            }
+                                            if (msgDocId != null) {
+                                                Spacer(Modifier.height(8.dp))
+                                                OutlinedButton(
+                                                    onClick = { openDocumentPreview(msgDocId) },
+                                                    contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                                                    border = BorderStroke(
+                                                        1.dp,
+                                                        if (isMine) Slate100.copy(alpha = 0.7f) else AccentResztki
+                                                    )
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.Description,
+                                                        contentDescription = null,
+                                                        tint = if (isMine) Slate50 else AccentResztki,
+                                                        modifier = Modifier.size(16.dp)
+                                                    )
+                                                    Spacer(Modifier.size(6.dp))
+                                                    Text(
+                                                        text = "Otwórz dokument / Podpisz",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = if (isMine) Slate50 else AccentResztki
+                                                    )
+                                                }
+                                            }
+                                        }
                                         Spacer(Modifier.height(4.dp))
+                                        Text(
+                                            text = shortTime(msg.createdAtIso),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (isMine) Slate100.copy(alpha = 0.75f) else Slate400
+                                        )
                                     }
-                                    Text(
-                                        text = msg.text,
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        color = Slate50
-                                    )
-                                    Spacer(Modifier.height(4.dp))
-                                    Text(
-                                        text = shortTime(msg.createdAtIso),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = if (isMine) Slate100.copy(alpha = 0.75f) else Slate400
-                                    )
                                 }
                             }
                         }
                     }
                 }
 
-                // Pole odpowiedzi przypięte wyłącznie do tego wątku sprawy
+                // Pole odpowiedzi przypięte do bieżącej sprawy lub rozmowy 1:1
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
@@ -1081,14 +1717,14 @@ fun MessengerScreen(
                         onValueChange = { draftText = it },
                         modifier = Modifier.weight(1f),
                         placeholder = {
-                            Text(
-                                if (!activeThread.isGeneral) {
+                            val hint = when {
+                                activeThread != null && !activeThread.isGeneral ->
                                     "Odpisz w sprawie ${activeThread.title}..."
-                                } else {
-                                    "Odpisz do biura..."
-                                },
-                                color = Slate400
-                            )
+                                activeDirectPeer != null ->
+                                    "Napisz do ${activeDirectPeer.displayName.substringBefore(" ")}..."
+                                else -> "Odpisz..."
+                            }
+                            Text(hint, color = Slate400)
                         },
                         maxLines = 3,
                         colors = OutlinedTextFieldDefaults.colors(
@@ -1115,6 +1751,104 @@ fun MessengerScreen(
                 }
             }
         }
+    }
+
+    // Dialog nowej konwersacji (+) z wyszukiwarką i podziałem na działy
+    if (newChatDialogOpen) {
+        val normNewQuery = newChatQuery.trim().lowercase(PolishLocale)
+        val matchingDirectory = remember(allDirectoryRows, normNewQuery) {
+            if (normNewQuery.isBlank()) {
+                allDirectoryRows
+            } else {
+                allDirectoryRows.filter { r ->
+                    r.displayName.lowercase(PolishLocale).contains(normNewQuery) ||
+                        r.roleName.lowercase(PolishLocale).contains(normNewQuery)
+                }
+            }
+        }
+        val groupedDirectory = remember(matchingDirectory) {
+            ContactDepartment.entries
+                .map { dept -> dept to matchingDirectory.filter { it.department == dept } }
+                .filter { it.second.isNotEmpty() }
+        }
+
+        AlertDialog(
+            onDismissRequest = { newChatDialogOpen = false },
+            containerColor = Slate900,
+            title = {
+                Text("Nowa konwersacja", color = Slate50, fontWeight = FontWeight.Bold)
+            },
+            text = {
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    OutlinedTextField(
+                        value = newChatQuery,
+                        onValueChange = { newChatQuery = it },
+                        modifier = Modifier.fillMaxWidth(),
+                        placeholder = { Text("Szukaj osoby, działu, magazynu...", color = Slate400) },
+                        singleLine = true,
+                        leadingIcon = {
+                            Icon(Icons.Default.Search, contentDescription = null, tint = Slate400)
+                        },
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedTextColor = Slate50,
+                            unfocusedTextColor = Slate50,
+                            focusedBorderColor = AccentMeldunek,
+                            unfocusedBorderColor = Slate700
+                        ),
+                        shape = RoundedCornerShape(12.dp)
+                    )
+
+                    if (groupedDirectory.isEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 20.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Text("Brak pasujących kontaktów.", color = Slate400)
+                        }
+                    } else {
+                        LazyColumn(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .heightIn(max = 360.dp),
+                            verticalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            groupedDirectory.forEach { (dept, deptRows) ->
+                                item(key = "dir_header_${dept.name}") {
+                                    Text(
+                                        text = dept.title,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = Slate300,
+                                        modifier = Modifier.padding(top = 6.dp, bottom = 2.dp)
+                                    )
+                                }
+                                items(deptRows, key = { "dir_${it.uid}" }) { row ->
+                                    DirectContactCard(
+                                        row = row.copy(lastMessagePreview = ""),
+                                        onClick = {
+                                            newChatDialogOpen = false
+                                            selectedTab = MessengerMainTab.PEOPLE
+                                            openDirectChat(row)
+                                        }
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {},
+            dismissButton = {
+                TextButton(onClick = { newChatDialogOpen = false }) {
+                    Text("Zamknij", color = Slate300)
+                }
+            }
+        )
     }
 
     if (docDialogOpen) {
