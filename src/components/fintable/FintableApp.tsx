@@ -427,6 +427,7 @@ function FinTableWorkspace() {
   const [authReady, setAuthReady] = useState(false);
   const [pesamUsers, setPesamUsers] = useState<PesamOsUserSummary[]>([]);
   const [availablePesamSites, setAvailablePesamSites] = useState<Array<{ id: string; name: string }>>([]);
+  const [isRefreshingPesamUsers, setIsRefreshingPesamUsers] = useState(false);
   const [preselectedUploadSiteId, setPreselectedUploadSiteId] = useState<string>('');
   const hasAutoSelectedSiteRef = useRef<boolean>(false);
   const [editingTargetUid, setEditingTargetUid] = useState<string>('');
@@ -1692,6 +1693,28 @@ function FinTableWorkspace() {
     },
     [isAdmin, pesamUsers, osTargetOperator]
   );
+
+  const handleRefreshPesamUsers = useCallback(async (): Promise<number> => {
+    if (!isAdmin) return 0;
+    const token = await getFintableAuthToken();
+    if (!token) return 0;
+    setIsRefreshingPesamUsers(true);
+    try {
+      const { users: usersList, availableSites } = await fetchOsUsersAndSites(token);
+      if (usersList.length > 0) {
+        setPesamUsers(usersList);
+      }
+      if (availableSites.length > 0) {
+        setAvailablePesamSites(availableSites);
+      }
+      return usersList.length;
+    } catch (err) {
+      console.warn('[FinTable] Nie udało się odświeżyć listy użytkowników PESAM:', err);
+      return 0;
+    } finally {
+      setIsRefreshingPesamUsers(false);
+    }
+  }, [isAdmin, getFintableAuthToken]);
 
   const handleUpdateUserManagedSites = useCallback(
     async (uid: string, managedSiteIds: string[]) => {
@@ -4486,6 +4509,8 @@ function FinTableWorkspace() {
             onUpdateTargetUserPages={handleUpdateTargetUserPages}
             onUpdateTargetUserOsRoles={handleUpdateTargetUserOsRoles}
             onUpdateUserManagedSites={handleUpdateUserManagedSites}
+            onRefreshPesamUsers={handleRefreshPesamUsers}
+            isRefreshingPesamUsers={isRefreshingPesamUsers}
             onUpsertEmployeeForPesamUser={handleUpsertEmployeeForPesamUser}
             onEnsureEmployeeForPesamUser={handleEnsureEmployeeForPesamUser}
             onAddSignatureToEmployee={handleAddSignatureToEmployee}

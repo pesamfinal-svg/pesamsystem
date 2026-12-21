@@ -15,6 +15,7 @@ import {
   Monitor,
   Phone,
   Plus,
+  RefreshCw,
   Save,
   Search,
   Shield,
@@ -88,6 +89,8 @@ interface OsStaffAndSettingsCockpitProps {
   onChangeResetPersonalOnSave: (val: boolean) => void;
   onSaveUserSettingsToCloud: (uid: string) => Promise<void> | void;
   onUpdateUserManagedSites: (uid: string, managedSiteIds: string[]) => Promise<void>;
+  onRefreshPesamUsers?: () => Promise<number>;
+  isRefreshingPesamUsers?: boolean;
   isSavingUserSettings?: boolean;
   onUpsertEmployeeForPesamUser: (
     pesamUser: PesamOsUserSummary,
@@ -207,6 +210,8 @@ export function OsStaffAndSettingsCockpit({
   onChangeResetPersonalOnSave,
   onSaveUserSettingsToCloud,
   onUpdateUserManagedSites,
+  onRefreshPesamUsers,
+  isRefreshingPesamUsers = false,
   isSavingUserSettings = false,
   onUpsertEmployeeForPesamUser,
   onAddSignatureToEmployee,
@@ -696,6 +701,26 @@ export function OsStaffAndSettingsCockpit({
               <X className="w-3 h-3 shrink-0" />
               <span className="truncate">{errorMsg}</span>
             </span>
+          )}
+
+          {onRefreshPesamUsers && (
+            <button
+              type="button"
+              disabled={isRefreshingPesamUsers}
+              onClick={async () => {
+                const count = await onRefreshPesamUsers();
+                if (count > 0) {
+                  flashStatus(`Odświeżono listę z PESAM (${count} osób).`);
+                } else {
+                  flashError('Nie udało się odświeżyć listy z PESAM.');
+                }
+              }}
+              className="inline-flex items-center gap-1.5 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 disabled:opacity-50 px-3 py-1.5 text-xs font-semibold text-blue-900 cursor-pointer whitespace-nowrap"
+              title="Pobierz aktualną listę użytkowników i budów bezpośrednio z głównego systemu PESAM"
+            >
+              <RefreshCw className={`w-3.5 h-3.5 text-blue-700 ${isRefreshingPesamUsers ? 'animate-spin' : ''}`} />
+              {isRefreshingPesamUsers ? 'Wczytuję…' : 'Odśwież z PESAM'}
+            </button>
           )}
 
           <button

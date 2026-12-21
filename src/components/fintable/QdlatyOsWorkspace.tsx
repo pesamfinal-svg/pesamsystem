@@ -228,6 +228,8 @@ interface QdlatyOsWorkspaceProps {
   onUpdateTargetUserPages?: (uid: string, pages: OsDesktopPage[]) => void;
   onUpdateTargetUserOsRoles?: (uid: string, roles: OsFunctionalRole[]) => void;
   onUpdateUserManagedSites?: (uid: string, managedSiteIds: string[]) => Promise<void>;
+  onRefreshPesamUsers?: () => Promise<number>;
+  isRefreshingPesamUsers?: boolean;
   onUpsertEmployeeForPesamUser?: (
     pesamUser: PesamOsUserSummary,
     patch: Partial<Pick<EmployeeProfile, 'phone' | 'email' | 'deviceLabel' | 'deviceId'>>
@@ -384,6 +386,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   onUpdateTargetUserPages,
   onUpdateTargetUserOsRoles,
   onUpdateUserManagedSites,
+  onRefreshPesamUsers,
+  isRefreshingPesamUsers = false,
   onUpsertEmployeeForPesamUser,
   onEnsureEmployeeForPesamUser,
   onAddSignatureToEmployee,
@@ -2217,6 +2221,13 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       (effectiveStageView === 'desktop' && openAppKind === 'APP_EMPLOYEES') ||
       effectiveStageView === 'permissions');
 
+  useEffect(() => {
+    if (isShowingStaffCockpit && isAdmin && onRefreshPesamUsers) {
+      void onRefreshPesamUsers();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isShowingStaffCockpit, isAdmin]);
+
   const renderStaffCockpit = () => (
     <OsStaffAndSettingsCockpit
       pesamUsers={pesamUsers}
@@ -2246,6 +2257,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       onUpdateUserManagedSites={
         onUpdateUserManagedSites ? onUpdateUserManagedSites : async () => {}
       }
+      onRefreshPesamUsers={onRefreshPesamUsers}
+      isRefreshingPesamUsers={isRefreshingPesamUsers}
       isSavingUserSettings={isSavingStarterDesktop}
       onUpsertEmployeeForPesamUser={
         onUpsertEmployeeForPesamUser ?? (() => {})
