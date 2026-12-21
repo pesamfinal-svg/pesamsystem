@@ -429,6 +429,7 @@ function FinTableWorkspace() {
   const [availablePesamSites, setAvailablePesamSites] = useState<Array<{ id: string; name: string }>>([]);
   const [isRefreshingPesamUsers, setIsRefreshingPesamUsers] = useState(false);
   const [preselectedUploadSiteId, setPreselectedUploadSiteId] = useState<string>('');
+  const [uploadHasPhysicalSignature, setUploadHasPhysicalSignature] = useState<boolean>(false);
   const hasAutoSelectedSiteRef = useRef<boolean>(false);
   const [editingTargetUid, setEditingTargetUid] = useState<string>('');
   const [isSavingStarterDesktop, setIsSavingStarterDesktop] = useState(false);
@@ -2349,6 +2350,7 @@ function FinTableWorkspace() {
               needsSchemaBuilding: false,
               biuroNeedsConfirmation: false,
               aiProcessingStatus: 'READY',
+              ...(uploadHasPhysicalSignature ? { podpisFizycznyNaSkanie: true } : {}),
             },
           };
           setActiveIncomingDocId(rec.meta.documentId);
@@ -2519,6 +2521,7 @@ function FinTableWorkspace() {
       activeOperator,
       productCategoryMemory,
       preselectedUploadSiteId,
+      uploadHasPhysicalSignature,
     ]
   );
 
@@ -3417,6 +3420,22 @@ function FinTableWorkspace() {
                 )}
               </select>
             )}
+            <label
+              className={`inline-flex items-center gap-1.5 rounded-md border px-2.5 py-1.5 text-xs font-semibold cursor-pointer whitespace-nowrap select-none ${
+                uploadHasPhysicalSignature
+                  ? 'border-emerald-400 bg-emerald-50 text-emerald-900'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-50'
+              }`}
+              title="Zaznacz, jeśli na skanie WZ jest już podpis fizyczny — system nie będzie wysyłać prośby o podpis cyfrowy do kierownika."
+            >
+              <input
+                type="checkbox"
+                checked={uploadHasPhysicalSignature}
+                onChange={(e) => setUploadHasPhysicalSignature(e.target.checked)}
+                className="accent-emerald-600"
+              />
+              <span>Podpis fizyczny na skanie</span>
+            </label>
             <button
               type="button"
               onClick={() => void handlePasteFromClipboard(preselectedUploadSiteId)}

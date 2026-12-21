@@ -17,6 +17,7 @@ import {
   appendSiteKnowledgeBlockInFirestore,
   refreshSiteDossierInFirestore,
 } from '@/lib/fintable/server/siteDossierServer';
+import { notifySiteManagersViaMessenger } from '@/lib/fintable/server/messengerNotify';
 import type {
   IncomingDocumentRecord,
   SettlementSchema,
@@ -441,16 +442,56 @@ export async function POST(req: Request) {
 
     if (body.action === 'UPSERT_DOCUMENT' && body.document?.meta?.documentId) {
       const safeId = sanitizeId(body.document.meta.documentId);
-      await adminDb.collection('fintable_documents').doc(safeId).set(body.document, { merge: true });
+      const docRef = adminDb.collection('fintable_documents').doc(safeId);
+      const existingSnap = await docRef.get().catch(() => null);
+      const isNewDocument = !existingSnap?.exists;
+
+      const hasPhysicalSignature =
+        body.document.polaDodatkowe?.podpisFizycznyNaSkanie === true ||
+        body.document.obiegPodpisow?.status === 'PODPISANY_AUTOMATYCZNIE' ||
+        body.document.obiegPodpisow?.status === 'PODPISANY_RECZNIE';
+
+      const docTs = new Date().toISOString();
+      const uploaderName = auth.actor.name || auth.actor.email || 'Biuro';
+      const docPayload: Record<string, unknown> = { ...body.document };
+
+      if (hasPhysicalSignature && body.document.polaDodatkowe?.podpisFizycznyNaSkanie === true) {
+        docPayload.manager_signature = {
+          is_signed: true,
+          signed_at: docTs,
+          signed_by: uploaderName,
+          signed_by_uid: auth.actor.uid || 'biuro',
+          physical_signature_on_scan: true,
+        };
+        docPayload.obiegPodpisow = {
+          ...(body.document.obiegPodpisow ?? {}),
+          status: 'PODPISANY_AUTOMATYCZNIE',
+          wprowadzil: {
+            osoba: uploaderName,
+            rola: 'BIURO',
+            ...(auth.actor.email ? { email: auth.actor.email } : {}),
+            czasIso: docTs,
+          },
+          podpisal: `${uploaderName} (podpis fizyczny na skanie)`,
+          podpisanoIso: docTs,
+          powodStatusu: 'Na skanie jest już podpis fizyczny — podpis cyfrowy nie jest wymagany.',
+        };
+      }
+
+      await docRef.set(docPayload, { merge: true });
       const docSite = extractSiteLabel(body.document);
+      const docSiteId =
+        typeof body.document.polaDodatkowe?.budowaId === 'string'
+          ? body.document.polaDodatkowe.budowaId
+          : null;
+
       if (docSite && docSite !== 'Nieprzypisana') {
-        const docTs = new Date().toISOString();
         const docDate = String(body.document.dokument?.dataWystawienia || docTs).slice(0, 7);
         await appendSiteKnowledgeBlockInFirestore(docSite, {
           timestampIso: docTs,
           monthKey: /^\d{4}-\d{2}$/.test(docDate) ? docDate : docTs.slice(0, 7),
           eventType: 'DOC_ASSIGNED',
-          actor: auth.actor.name || auth.actor.email || 'Biuro',
+          actor: uploaderName,
           summaryPl: `Zapisano dokument ${body.document.dokument?.typ || 'DOK'} ${body.document.dokument?.numer || safeId} od ${body.document.dostawca?.nazwa || 'Dostawca'} (${Number(body.document.podsumowanie?.razemNetto ?? 0).toFixed(2)} zł netto).`,
           refs: {
             documentIds: [safeId],
@@ -463,6 +504,21 @@ export async function POST(req: Request) {
           },
         }).catch(() => {});
         await refreshSiteDossierInFirestore(docSite).catch(() => {});
+
+        // Automatyczny push + Messenger do Kierownika Budowy (tylko dla NOWYCH dokumentów bez podpisu fizycznego)
+        if (isNewDocument && !hasPhysicalSignature) {
+          await notifySiteManagersViaMessenger({
+            siteId: docSiteId,
+            siteName: docSite,
+            documentId: safeId,
+            documentNumber: body.document.dokument?.numer || safeId,
+            documentType: body.document.dokument?.typ || 'WZ',
+            supplierName: body.document.dostawca?.nazwa || undefined,
+            senderUid: auth.actor.uid || 'biuro',
+            senderName: uploaderName,
+            senderRole: auth.actor.role || 'Biuro',
+          }).catch(() => {});
+        }
       }
       return NextResponse.json({ success: true, id: safeId }, { headers: NO_STORE_HEADERS });
     }

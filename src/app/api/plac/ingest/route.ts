@@ -8,6 +8,7 @@ import { verifyDocumentMath, normalizeNip } from '@/lib/fintable/mathEngine';
 import { synthesizeContractorTemplate } from '@/lib/fintable/templateSynthesizer';
 import { mergeWithPresetTemplates } from '@/lib/fintable/presetTemplates';
 import { buildIncomingDocumentRecord } from '@/lib/fintable/incomingDocumentBuilder';
+import { notifySiteManagersViaMessenger } from '@/lib/fintable/server/messengerNotify';
 import { getTodayWarsaw, getYearMonth } from '@/lib/shared/date-utils';
 import { createPendingSiteExpense, detectRepairIntentFromNote } from '@/lib/shared/site-expense-sync';
 import {
@@ -595,6 +596,23 @@ async function persistDocuments(opts: {
     });
 
     await adminDb.collection('fintable_documents').doc(safeFtId).set(ftPayload, { merge: true });
+
+    // Automatyczne powiadomienie Kierownika Budowy (Messenger + Push FCM), gdy dokument wymaga podpisu
+    if (!uploader.isAssignedSiteManager && (effectiveSiteId || (effectiveSiteName && effectiveSiteName !== 'Nieprzypisana'))) {
+      await notifySiteManagersViaMessenger({
+        siteId: effectiveSiteId,
+        siteName: effectiveSiteName,
+        documentId: safeFtId,
+        documentNumber: docNum,
+        documentType: record.dokument?.typ || 'WZ',
+        supplierName: record.dostawca?.nazwa || undefined,
+        senderUid: uploader.uid || 'driver',
+        senderName: uploader.fullName,
+        senderRole: 'Kierowca',
+      }).catch((err) => {
+        console.warn('[plac/ingest] auto notify site manager warning:', err);
+      });
+    }
 
     await adminDb
       .collection('documentAudits')
