@@ -8,6 +8,7 @@
 // - Wymaga jawnej frazy potwierdzającej `confirmPhrase === 'WYCZYSC'`.
 
 import { NextResponse } from 'next/server';
+import { FieldValue } from 'firebase-admin/firestore';
 import { adminDb } from '@/lib/firebase/admin';
 import { resolveServerOsActor } from '@/lib/fintable/server/osAuthServer';
 import {
@@ -23,6 +24,10 @@ export const maxDuration = 60;
 const NO_STORE_HEADERS = { 'Cache-Control': 'no-store, max-age=0' };
 
 const ALLOWED_TARGETS = [
+  'os_messenger_messages',
+  'doc_messenger_notes',
+  'doc_signatures',
+  'site_dossier_ledger_only',
   'settlement_reports',
   'site_dossiers',
   'executive_ai_reports',
@@ -79,6 +84,80 @@ async function deleteSiteDossiersWithLedgers(): Promise<{ dossiersDeleted: numbe
   return { dossiersDeleted, ledgerBlocksDeleted };
 }
 
+async function deleteSiteDossierLedgersOnly(): Promise<number> {
+  let ledgerBlocksDeleted = 0;
+
+  while (true) {
+    const snap = await adminDb.collection(SITE_DOSSIERS_COLLECTION).limit(50).get();
+    if (snap.empty) break;
+    let deletedInPass = 0;
+    for (const doc of snap.docs) {
+      while (true) {
+        const subSnap = await doc.ref.collection(SITE_DOSSIER_LEDGER_SUBCOL).limit(200).get();
+        if (subSnap.empty) break;
+        const batch = adminDb.batch();
+        for (const subDoc of subSnap.docs) {
+          batch.delete(subDoc.ref);
+        }
+        await batch.commit();
+        ledgerBlocksDeleted += subSnap.docs.length;
+        deletedInPass += subSnap.docs.length;
+        if (subSnap.docs.length < 200) break;
+      }
+    }
+    if (deletedInPass === 0 || snap.docs.length < 50) break;
+  }
+
+  return ledgerBlocksDeleted;
+}
+
+async function clearDocumentFieldInFintable(mode: 'messenger_notes' | 'signatures'): Promise<number> {
+  let updated = 0;
+  let lastDoc: FirebaseFirestore.QueryDocumentSnapshot | null = null;
+
+  while (true) {
+    let q = adminDb.collection('fintable_documents').limit(200);
+    if (lastDoc) q = q.startAfter(lastDoc);
+    const snap = await q.get();
+    if (snap.empty) break;
+
+    const batch = adminDb.batch();
+    let ops = 0;
+    for (const doc of snap.docs) {
+      const data = doc.data() as Record<string, unknown>;
+      if (mode === 'messenger_notes') {
+        const pola = (data.polaDodatkowe && typeof data.polaDodatkowe === 'object'
+          ? data.polaDodatkowe
+          : {}) as Record<string, unknown>;
+        const hasNotes = Array.isArray(data.notatkiKomunikatora) && data.notatkiKomunikatora.length > 0;
+        const hasLast = Boolean(pola.ostatniaNotatkaKomunikatora);
+        if (!hasNotes && !hasLast) continue;
+        batch.update(doc.ref, {
+          notatkiKomunikatora: FieldValue.delete(),
+          'polaDodatkowe.ostatniaNotatkaKomunikatora': FieldValue.delete(),
+        });
+        ops += 1;
+      } else {
+        const hasSig = Boolean(data.manager_signature || data.obiegPodpisow);
+        if (!hasSig) continue;
+        batch.update(doc.ref, {
+          manager_signature: FieldValue.delete(),
+          obiegPodpisow: FieldValue.delete(),
+        });
+        ops += 1;
+      }
+    }
+    if (ops > 0) {
+      await batch.commit();
+      updated += ops;
+    }
+    lastDoc = snap.docs[snap.docs.length - 1] ?? null;
+    if (snap.docs.length < 200) break;
+  }
+
+  return updated;
+}
+
 export async function GET(req: Request) {
   const actor = await resolveServerOsActor(req);
   if (!actor.ok) return actor.response;
@@ -90,16 +169,45 @@ export async function GET(req: Request) {
   }
 
   try {
-    const [sr, sd, ai, docs, schemas, tax] = await Promise.all([
+    const [msg, sr, sd, ai, docs, schemas, tax] = await Promise.all([
+      adminDb.collection('os_messenger_messages').select().limit(1000).get().catch(() => null),
       adminDb.collection('settlement_reports').select().limit(1000).get().catch(() => null),
       adminDb.collection(SITE_DOSSIERS_COLLECTION).select().limit(500).get().catch(() => null),
       adminDb.collection('executive_ai_reports').select().limit(500).get().catch(() => null),
-      adminDb.collection('fintable_documents').select().limit(1000).get().catch(() => null),
+      adminDb.collection('fintable_documents').select('notatkiKomunikatora', 'manager_signature', 'obiegPodpisow').limit(1000).get().catch(() => null),
       adminDb.collection('executive_report_schemas').select().limit(500).get().catch(() => null),
       adminDb.collection(SITE_TAXONOMY_COLLECTION).select().limit(50).get().catch(() => null),
     ]);
 
+    let docsWithNotes = 0;
+    let docsWithSignatures = 0;
+    if (docs) {
+      for (const d of docs.docs) {
+        const data = d.data() as Record<string, unknown>;
+        if (Array.isArray(data.notatkiKomunikatora) && data.notatkiKomunikatora.length > 0) {
+          docsWithNotes += 1;
+        }
+        if (data.manager_signature || data.obiegPodpisow) {
+          docsWithSignatures += 1;
+        }
+      }
+    }
+
+    let ledgerBlocksCount = 0;
+    if (sd) {
+      const ledgerSnaps = await Promise.all(
+        sd.docs.slice(0, 100).map((d) =>
+          d.ref.collection(SITE_DOSSIER_LEDGER_SUBCOL).select().limit(500).get().catch(() => null)
+        )
+      );
+      ledgerBlocksCount = ledgerSnaps.reduce((sum, s) => sum + (s?.size ?? 0), 0);
+    }
+
     const counts: Record<ResetTargetId, number> = {
+      os_messenger_messages: msg?.size ?? 0,
+      doc_messenger_notes: docsWithNotes,
+      doc_signatures: docsWithSignatures,
+      site_dossier_ledger_only: ledgerBlocksCount,
       settlement_reports: sr?.size ?? 0,
       site_dossiers: sd?.size ?? 0,
       executive_ai_reports: ai?.size ?? 0,
@@ -158,6 +266,12 @@ export async function POST(req: Request) {
         const res = await deleteSiteDossiersWithLedgers();
         deletedCounts.site_dossiers = res.dossiersDeleted;
         deletedCounts.site_dossiers_ledger_blocks = res.ledgerBlocksDeleted;
+      } else if (target === 'site_dossier_ledger_only') {
+        deletedCounts.site_dossier_ledger_only = await deleteSiteDossierLedgersOnly();
+      } else if (target === 'doc_messenger_notes') {
+        deletedCounts.doc_messenger_notes = await clearDocumentFieldInFintable('messenger_notes');
+      } else if (target === 'doc_signatures') {
+        deletedCounts.doc_signatures = await clearDocumentFieldInFintable('signatures');
       } else {
         deletedCounts[target] = await deleteCollectionBatched(target);
       }

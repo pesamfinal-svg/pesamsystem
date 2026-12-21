@@ -19,6 +19,34 @@ interface ResetTargetMeta {
 
 const RESET_TARGETS: ResetTargetMeta[] = [
   {
+    id: 'os_messenger_messages',
+    label: 'Wiadomości z Messengera (os_messenger_messages)',
+    description: 'Usuwa wszystkie wątki rozmów, ponaglenia o podpis i testowe wiadomości (zostawia dokumenty WZ/FV).',
+    dangerLevel: 'NORMAL',
+    defaultChecked: true,
+  },
+  {
+    id: 'doc_messenger_notes',
+    label: 'Notatki Messengera w dokumentach WZ/FV (notatkiKomunikatora)',
+    description: 'Czyści wyłącznie dopisane notatki z Messengera wewnątrz dokumentów — same WZ/FV zostają nietknięte!',
+    dangerLevel: 'NORMAL',
+    defaultChecked: false,
+  },
+  {
+    id: 'doc_signatures',
+    label: 'Podpisy i akceptacje na WZ/FV (obiegPodpisow / manager_signature)',
+    description: 'Resetuje stan podpisu na dokumentach do ponownych testów — same WZ/FV zostają nietknięte!',
+    dangerLevel: 'NORMAL',
+    defaultChecked: false,
+  },
+  {
+    id: 'site_dossier_ledger_only',
+    label: 'Tylko Księga / Łańcuch Wiedzy SHA-256 (site_dossiers/*/ledger)',
+    description: 'Usuwa wyłącznie wpisy Księgi (bloki SHA-256), zostawiając teczki JSON budów i dokumenty WZ/FV.',
+    dangerLevel: 'NORMAL',
+    defaultChecked: false,
+  },
+  {
     id: 'settlement_reports',
     label: 'Rozliczenia WZ ↔ FV i pieczątki (settlement_reports)',
     description: 'Historia parowań, pieczątek Biura/Dyrektora/Prezesa oraz powiadomień rozliczeniowych.',
@@ -56,7 +84,7 @@ const RESET_TARGETS: ResetTargetMeta[] = [
   {
     id: 'fintable_documents',
     label: 'Dokumenty wgrane w QDŁATY OS (fintable_documents)',
-    description: 'UWAGA: usuwa wgrane WZ/FV/Paragony z bazy JSON QDŁATY OS!',
+    description: 'UWAGA: usuwa wgrane WZ/FV/Paragony z bazy JSON QDŁATY OS! Zostaw odznaczone, jeśli chcesz zachować WZ.',
     dangerLevel: 'HIGH',
     defaultChecked: false,
   },
