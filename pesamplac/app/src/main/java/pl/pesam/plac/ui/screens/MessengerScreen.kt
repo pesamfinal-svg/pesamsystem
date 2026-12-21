@@ -84,7 +84,7 @@ import pl.pesam.plac.ui.theme.Slate800
 import pl.pesam.plac.ui.theme.Slate900
 import pl.pesam.plac.ui.theme.Slate950
 import pl.pesam.plac.ui.theme.StatusError
-import pl.pesam.plac.ui.theme.StatusSuccess
+import pl.pesam.plac.ui.theme.StatusOnline
 import java.util.Locale
 
 private data class DocSessionChip(
@@ -693,7 +693,7 @@ fun MessengerScreen(
                             } else {
                                 "Status: OCZEKUJE NA PODPIS"
                             },
-                            color = if (doc.isSigned) StatusSuccess else AccentZwrotBez,
+                            color = if (doc.isSigned) StatusOnline else AccentZwrotBez,
                             fontWeight = FontWeight.Bold
                         )
                         if (doc.supplierName.isNotBlank()) {
@@ -717,12 +717,42 @@ fun MessengerScreen(
                             HorizontalDivider(color = Slate700)
                             Text("Pozycje (${doc.items.size}):", color = Slate300, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
                             doc.items.forEach { item ->
-                                Text(
-                                    text = "${item.lp}. ${item.name} — ${item.quantity} ${item.unit} (${fmtMoney(item.totalNet, doc.currency)} netto)",
-                                    color = Slate100,
-                                    style = MaterialTheme.typography.bodySmall
-                                )
+                                Surface(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    shape = RoundedCornerShape(10.dp),
+                                    color = Slate950,
+                                    border = BorderStroke(1.dp, Slate800)
+                                ) {
+                                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                                        Text(
+                                            text = "${item.lp}. ${item.name}",
+                                            color = Slate50,
+                                            fontWeight = FontWeight.SemiBold,
+                                            style = MaterialTheme.typography.bodySmall
+                                        )
+                                        Spacer(Modifier.height(2.dp))
+                                        Text(
+                                            text = buildString {
+                                                append("Ilość: ${item.quantity} ${item.unit}")
+                                                if (item.unitPriceNet > 0) {
+                                                    append("  •  Cena: ${fmtMoney(item.unitPriceNet, doc.currency)}")
+                                                }
+                                                if (item.totalNet > 0) {
+                                                    append("  •  Wartość: ${fmtMoney(item.totalNet, doc.currency)}")
+                                                }
+                                            },
+                                            color = Slate300,
+                                            style = MaterialTheme.typography.labelSmall
+                                        )
+                                    }
+                                }
                             }
+                        } else {
+                            Text(
+                                "Brak odczytanych pozycji na tym dokumencie.",
+                                color = Slate400,
+                                style = MaterialTheme.typography.bodySmall
+                            )
                         }
                         if (showDisputeInput) {
                             OutlinedTextField(
@@ -754,7 +784,7 @@ fun MessengerScreen(
                     } else {
                         Button(
                             enabled = !docActionBusy,
-                            colors = ButtonDefaults.buttonColors(containerColor = StatusSuccess),
+                            colors = ButtonDefaults.buttonColors(containerColor = StatusOnline),
                             onClick = { submitAcceptance("SIGN", doc.documentId) }
                         ) {
                             Text(if (docActionBusy) "Podpisuję..." else "Podpisz / Akceptuj")

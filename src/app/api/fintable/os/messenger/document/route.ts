@@ -1,8 +1,8 @@
 // src/app/api/fintable/os/messenger/document/route.ts
 //
-// Bezpieczny odczyt podglądu dokumentu (nagłówek, pozycje, kwoty, stan podpisu,
-// ścieżka oryginału PDF/skanu i notatki komunikatora) na potrzeby podglądu i podpisu
-// bezpośrednio z poziomu aplikacji mobilnej (MessengerScreen).
+// Bezpieczny odczyt podglądu dokumentu (nagłówek, pozycje z `tabelaPozycji`, kwoty z `podsumowanie`,
+// stan podpisu, ścieżka oryginału PDF/skanu i liczba notatek komunikatora) na potrzeby podglądu
+// i świadomego podpisu w Messengerze (WWW oraz aplikacja mobilna Android).
 
 import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
@@ -17,6 +17,44 @@ function sanitizeId(raw: string): string {
   return String(raw || '')
     .replace(/[^a-zA-Z0-9_-]/g, '_')
     .slice(0, 120);
+}
+
+function parseMaybeNumber(val: unknown): number | null {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string') {
+    const cleaned = val.replace(/\s+/g, '').replace(',', '.').replace(/[^0-9.\-]/g, '');
+    if (!cleaned) return null;
+    const n = Number(cleaned);
+    if (Number.isFinite(n)) return n;
+  }
+  return null;
+}
+
+function pickStr(sources: Array<Record<string, unknown>>, keys: string[]): string {
+  for (const k of keys) {
+    for (const src of sources) {
+      for (const [rk, rv] of Object.entries(src)) {
+        if (rk.toLowerCase().includes(k) && rv != null && String(rv).trim() !== '') {
+          return String(rv).trim();
+        }
+      }
+    }
+  }
+  return '';
+}
+
+function pickNum(sources: Array<Record<string, unknown>>, keys: string[]): number | null {
+  for (const k of keys) {
+    for (const src of sources) {
+      for (const [rk, rv] of Object.entries(src)) {
+        if (rk.toLowerCase().includes(k)) {
+          const parsed = parseMaybeNumber(rv);
+          if (parsed !== null) return parsed;
+        }
+      }
+    }
+  }
+  return null;
 }
 
 export async function GET(req: Request) {
@@ -51,18 +89,45 @@ export async function GET(req: Request) {
     const obiegPodpisow = (d.obiegPodpisow && typeof d.obiegPodpisow === 'object' ? d.obiegPodpisow : {}) as Record<string, unknown>;
     const managerSig = (d.manager_signature && typeof d.manager_signature === 'object' ? d.manager_signature : {}) as Record<string, unknown>;
 
-    const rawItems = Array.isArray(d.pozycje) ? d.pozycje : [];
-    const items = rawItems.slice(0, 60).map((it, idx) => {
+    const rawTabela = Array.isArray(d.tabelaPozycji) ? d.tabelaPozycji : [];
+    const items = rawTabela.slice(0, 80).map((it, idx) => {
       const row = (it && typeof it === 'object' ? it : {}) as Record<string, unknown>;
+      const z = (row.zWydruku && typeof row.zWydruku === 'object' ? row.zWydruku : {}) as Record<string, unknown>;
+      const v = (row.wirtualneWyliczone && typeof row.wirtualneWyliczone === 'object' ? row.wirtualneWyliczone : {}) as Record<string, unknown>;
+      const sources = [z, v, row];
+
+      const lp = typeof row.lp === 'number' ? row.lp : idx + 1;
+      const name = pickStr(sources, ['nazwa', 'towar', 'usług', 'uslug', 'opis', 'name']) || `Pozycja #${lp}`;
+      const quantity = pickNum(sources, ['ilość', 'ilosc', 'il.', 'qty', 'quantity']) ?? 0;
+      const unit = pickStr(sources, ['j.m', 'jm', 'jedn', 'unit']) || 'szt';
+      const unitPriceNet = pickNum(sources, ['cena_netto', 'cena netto', 'cenanetto', 'cena', 'price']) ?? 0;
+      const totalNet =
+        pickNum(sources, ['wartość_netto', 'wartosc_netto', 'wartość netto', 'wartosc netto', 'wartość', 'wartosc', 'netto', 'total']) ??
+        (quantity > 0 && unitPriceNet > 0 ? Number((quantity * unitPriceNet).toFixed(2)) : 0);
+
       return {
-        lp: typeof row.lp === 'number' ? row.lp : idx + 1,
-        name: String(row.nazwa || row.rawName || ''),
-        quantity: typeof row.ilosc === 'number' ? row.ilosc : 0,
-        unit: String(row.jednostka || 'szt'),
-        unitPriceNet: typeof row.cenaNetto === 'number' ? row.cenaNetto : 0,
-        totalNet: typeof row.wartoscNetto === 'number' ? row.wartoscNetto : 0,
+        lp,
+        name,
+        quantity,
+        unit,
+        unitPriceNet,
+        totalNet,
       };
     });
+
+    const itemsNetSum = items.reduce((sum, item) => sum + (Number.isFinite(item.totalNet) ? item.totalNet : 0), 0);
+    const totalNet =
+      parseMaybeNumber(podsumowanie.razemNetto) ??
+      parseMaybeNumber(podsumowanie.sumaNetto) ??
+      Number(itemsNetSum.toFixed(2));
+    const totalVat =
+      parseMaybeNumber(podsumowanie.razemVat) ??
+      parseMaybeNumber(podsumowanie.sumaVat) ??
+      0;
+    const totalGross =
+      parseMaybeNumber(podsumowanie.razemBrutto) ??
+      parseMaybeNumber(podsumowanie.sumaBrutto) ??
+      (totalNet > 0 ? Number((totalNet + totalVat).toFixed(2)) : 0);
 
     const isSigned =
       Boolean(managerSig.is_signed) ||
@@ -87,10 +152,10 @@ export async function GET(req: Request) {
           supplierName: String(dostawca.nazwa || ''),
           supplierNip: String(dostawca.nip || ''),
           siteName: String(polaDodatkowe.przypisanaBudowa || ''),
-          totalNet: Number(podsumowanie.sumaNetto ?? 0),
-          totalVat: Number(podsumowanie.sumaVat ?? 0),
-          totalGross: Number(podsumowanie.sumaBrutto ?? 0),
-          currency: String(podsumowanie.waluta || 'PLN'),
+          totalNet,
+          totalVat,
+          totalGross,
+          currency: String(dokument.waluta || podsumowanie.waluta || 'PLN'),
           items,
           isSigned,
           signatureStatus: String(obiegPodpisow.status || (isSigned ? 'PODPISANY' : 'OCZEKUJE')),

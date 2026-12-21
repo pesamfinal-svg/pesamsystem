@@ -91,6 +91,108 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   const [sending, setSending] = useState(false);
   const [linkingId, setLinkingId] = useState<string | null>(null);
 
+  // Document preview & signing modal state
+  const [docPreviewOpen, setDocPreviewOpen] = useState(false);
+  const [docPreviewLoading, setDocPreviewLoading] = useState(false);
+  const [docPreviewError, setDocPreviewError] = useState<string | null>(null);
+  const [docActionBusy, setDocActionBusy] = useState(false);
+  const [showDisputeInput, setShowDisputeInput] = useState(false);
+  const [disputeComment, setDisputeComment] = useState('');
+  const [docPreview, setDocPreview] = useState<{
+    documentId: string;
+    docType: string;
+    docNumber: string;
+    issueDate: string;
+    supplierName: string;
+    supplierNip: string;
+    siteName: string;
+    totalNet: number;
+    totalVat: number;
+    totalGross: number;
+    currency: string;
+    items: Array<{
+      lp: number;
+      name: string;
+      quantity: number;
+      unit: string;
+      unitPriceNet: number;
+      totalNet: number;
+    }>;
+    isSigned: boolean;
+    signatureStatus: string;
+    signedBy: string;
+  } | null>(null);
+
+  const openDocumentPreview = async (documentId: string) => {
+    setDocPreviewOpen(true);
+    setDocPreviewLoading(true);
+    setDocPreviewError(null);
+    setDocPreview(null);
+    setShowDisputeInput(false);
+    setDisputeComment('');
+    try {
+      const token = getAuthToken ? await getAuthToken() : null;
+      const res = await fetch(
+        `/api/fintable/os/messenger/document?documentId=${encodeURIComponent(documentId)}`,
+        {
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+          cache: 'no-store',
+        }
+      );
+      const json = (await res.json()) as {
+        success?: boolean;
+        document?: NonNullable<typeof docPreview>;
+        error?: string;
+      };
+      if (!res.ok || !json.success || !json.document) {
+        throw new Error(json.error || 'Nie udało się pobrać podglądu dokumentu.');
+      }
+      setDocPreview(json.document);
+    } catch (err) {
+      setDocPreviewError(err instanceof Error ? err.message : 'Błąd ładowania dokumentu.');
+    } finally {
+      setDocPreviewLoading(false);
+    }
+  };
+
+  const submitDocAcceptance = async (action: 'SIGN' | 'DISPUTE', documentId: string) => {
+    setDocActionBusy(true);
+    setDocPreviewError(null);
+    try {
+      const token = getAuthToken ? await getAuthToken() : null;
+      const res = await fetch('/api/acceptances', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          action,
+          collectionType: 'FINTABLE_DOC',
+          docId: documentId,
+          ...(action === 'DISPUTE' && disputeComment.trim()
+            ? { comment: disputeComment.trim() }
+            : {}),
+        }),
+      });
+      const json = (await res.json()) as { success?: boolean; error?: string };
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się zapisać decyzji.');
+      }
+      setDocPreviewOpen(false);
+      setNoticeMsg(
+        action === 'SIGN'
+          ? 'Dokument został podpisany / zaakceptowany.'
+          : 'Zgłoszono uwagę / odrzucenie dokumentu.'
+      );
+      setTimeout(() => setNoticeMsg(null), 4000);
+    } catch (err) {
+      setDocPreviewError(err instanceof Error ? err.message : 'Błąd zapisu decyzji.');
+    } finally {
+      setDocActionBusy(false);
+    }
+  };
+
   // Voice recording state
   const [isRecording, setIsRecording] = useState(false);
   const [recordingSec, setRecordingSec] = useState(0);
@@ -763,10 +865,24 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                               </span>
                             )}
                             {m.context.documentNumber && (
-                              <span className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 ${isMine ? 'bg-white/15' : 'bg-slate-100'}`}>
-                                <FileText className="w-2.5 h-2.5" />
-                                {m.context.documentNumber}
-                              </span>
+                              m.context.documentId ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void openDocumentPreview(m.context!.documentId!)}
+                                  title="Otwórz podgląd pozycji i podpisz dokument"
+                                  className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 cursor-pointer underline-offset-2 hover:underline ${
+                                    isMine ? 'bg-white/20 hover:bg-white/30' : 'bg-indigo-50 text-indigo-800 hover:bg-indigo-100'
+                                  }`}
+                                >
+                                  <FileText className="w-2.5 h-2.5" />
+                                  {m.context.documentNumber} · Podgląd / Podpisz
+                                </button>
+                              ) : (
+                                <span className={`inline-flex items-center gap-0.5 rounded px-1.5 py-0.5 ${isMine ? 'bg-white/15' : 'bg-slate-100'}`}>
+                                  <FileText className="w-2.5 h-2.5" />
+                                  {m.context.documentNumber}
+                                </span>
+                              )
                             )}
                           </div>
                         )}
@@ -922,6 +1038,183 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
           </>
         )}
       </div>
+
+      {/* Modal podglądu i podpisu dokumentu */}
+      {docPreviewOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => { if (!docActionBusy) setDocPreviewOpen(false); }}
+        >
+          <div
+            className="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-2xl max-h-[85vh] flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-black text-slate-900">
+                  {docPreview ? `${docPreview.docType} ${docPreview.docNumber}` : 'Podgląd dokumentu'}
+                </h3>
+                {docPreview?.supplierName && (
+                  <p className="text-xs text-slate-500">{docPreview.supplierName}</p>
+                )}
+              </div>
+              <button
+                type="button"
+                disabled={docActionBusy}
+                onClick={() => setDocPreviewOpen(false)}
+                className="text-xs font-bold text-slate-500 hover:text-slate-800 px-2 py-1 rounded-lg hover:bg-slate-100 cursor-pointer"
+              >
+                Zamknij
+              </button>
+            </div>
+
+            <div className="p-5 overflow-y-auto space-y-3 text-xs">
+              {docPreviewLoading ? (
+                <div className="py-10 flex items-center justify-center gap-2 text-slate-500">
+                  <Loader2 className="w-4 h-4 animate-spin" />
+                  Pobieram pozycje dokumentu...
+                </div>
+              ) : docPreviewError ? (
+                <div className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-rose-800 font-semibold">
+                  {docPreviewError}
+                </div>
+              ) : docPreview ? (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-black ${
+                        docPreview.isSigned
+                          ? 'bg-emerald-100 text-emerald-800'
+                          : 'bg-amber-100 text-amber-800'
+                      }`}
+                    >
+                      {docPreview.isSigned
+                        ? `PODPISANY${docPreview.signedBy ? ` (${docPreview.signedBy})` : ''}`
+                        : 'OCZEKUJE NA PODPIS'}
+                    </span>
+                    {docPreview.siteName && (
+                      <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-semibold">
+                        Budowa: {docPreview.siteName}
+                      </span>
+                    )}
+                    {docPreview.issueDate && (
+                      <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-semibold">
+                        Data: {docPreview.issueDate}
+                      </span>
+                    )}
+                  </div>
+
+                  {docPreview.items.length > 0 ? (
+                    <div className="border border-slate-200 rounded-xl overflow-hidden">
+                      <table className="w-full text-left border-collapse">
+                        <thead className="bg-slate-50 text-[10px] uppercase tracking-wide text-slate-500">
+                          <tr>
+                            <th className="px-3 py-2 font-bold">Lp</th>
+                            <th className="px-3 py-2 font-bold">Pozycja</th>
+                            <th className="px-3 py-2 font-bold text-right">Ilość</th>
+                            <th className="px-3 py-2 font-bold text-right">Cena netto</th>
+                            <th className="px-3 py-2 font-bold text-right">Wartość netto</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {docPreview.items.map((it) => (
+                            <tr key={`${it.lp}-${it.name}`} className="hover:bg-slate-50/70">
+                              <td className="px-3 py-2 text-slate-400 font-mono">{it.lp}</td>
+                              <td className="px-3 py-2 font-semibold text-slate-900">{it.name}</td>
+                              <td className="px-3 py-2 text-right font-mono text-slate-700 whitespace-nowrap">
+                                {it.quantity} {it.unit}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono text-slate-700 whitespace-nowrap">
+                                {it.unitPriceNet.toFixed(2)} {docPreview.currency}
+                              </td>
+                              <td className="px-3 py-2 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                                {it.totalNet.toFixed(2)} {docPreview.currency}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  ) : (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-3 text-slate-500">
+                      Brak odczytanych pozycji na tym dokumencie.
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center justify-end gap-4 pt-1 font-mono text-xs">
+                    <span className="text-slate-600">
+                      Netto: <strong className="text-slate-900">{docPreview.totalNet.toFixed(2)} {docPreview.currency}</strong>
+                    </span>
+                    <span className="text-slate-600">
+                      VAT: <strong className="text-slate-900">{docPreview.totalVat.toFixed(2)} {docPreview.currency}</strong>
+                    </span>
+                    <span className="text-slate-800">
+                      Brutto: <strong className="text-indigo-800">{docPreview.totalGross.toFixed(2)} {docPreview.currency}</strong>
+                    </span>
+                  </div>
+
+                  {showDisputeInput && !docPreview.isSigned && (
+                    <div className="space-y-1.5 pt-1">
+                      <label className="text-[11px] font-bold text-rose-700">Powód / uwaga do dokumentu</label>
+                      <textarea
+                        rows={2}
+                        value={disputeComment}
+                        onChange={(e) => setDisputeComment(e.target.value)}
+                        placeholder="Opisz, co się nie zgadza (ilość, cena, budowa)..."
+                        className="w-full rounded-xl border border-rose-300 px-3 py-2 text-xs outline-none focus:ring-2 focus:ring-rose-500"
+                      />
+                    </div>
+                  )}
+                </>
+              ) : null}
+            </div>
+
+            {docPreview && !docPreview.isSigned && (
+              <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-end gap-2">
+                {showDisputeInput ? (
+                  <>
+                    <button
+                      type="button"
+                      disabled={docActionBusy}
+                      onClick={() => setShowDisputeInput(false)}
+                      className="px-3 py-1.5 rounded-lg text-xs font-bold text-slate-600 hover:bg-slate-200 cursor-pointer"
+                    >
+                      Anuluj
+                    </button>
+                    <button
+                      type="button"
+                      disabled={docActionBusy || !disputeComment.trim()}
+                      onClick={() => void submitDocAcceptance('DISPUTE', docPreview.documentId)}
+                      className="px-3.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-xs font-black text-white cursor-pointer disabled:opacity-40"
+                    >
+                      {docActionBusy ? 'Zapisuję...' : 'Wyślij uwagę'}
+                    </button>
+                  </>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      disabled={docActionBusy}
+                      onClick={() => setShowDisputeInput(true)}
+                      className="px-3 py-1.5 rounded-lg border border-rose-300 text-rose-700 hover:bg-rose-50 text-xs font-bold cursor-pointer"
+                    >
+                      Odrzuć / Uwaga
+                    </button>
+                    <button
+                      type="button"
+                      disabled={docActionBusy}
+                      onClick={() => void submitDocAcceptance('SIGN', docPreview.documentId)}
+                      className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-xs font-black text-white cursor-pointer disabled:opacity-40"
+                    >
+                      {docActionBusy ? 'Podpisuję...' : 'Podpisz / Akceptuj'}
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 };

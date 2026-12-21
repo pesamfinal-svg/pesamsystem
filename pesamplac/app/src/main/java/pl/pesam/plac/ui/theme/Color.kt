@@ -25,6 +25,7 @@ val AccentInwentaryzacja = Color(0xFF06B6D4) // Cyan
 
 // Semantic Status Colors
 val StatusOnline = Color(0xFF10B981)
+val StatusSuccess = Color(0xFF10B981)
 val StatusOffline = Color(0xFFF59E0B)
 val StatusError = Color(0xFFEF4444)
 val StatusWarning = Color(0xFFF59E0B)
