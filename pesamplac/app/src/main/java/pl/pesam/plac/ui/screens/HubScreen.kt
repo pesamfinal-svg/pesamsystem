@@ -22,6 +22,7 @@ import androidx.compose.material.icons.automirrored.filled.ExitToApp
 import androidx.compose.material.icons.filled.Archive
 import androidx.compose.material.icons.filled.Assignment
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.ChatBubbleOutline
 import androidx.compose.material.icons.filled.CloudQueue
 import androidx.compose.material.icons.filled.Inventory2
 import androidx.compose.material.icons.filled.Layers
@@ -276,6 +277,58 @@ fun HubScreen(
                             )
                             Text(
                                 text = "Zapytaj o zamówienia, sprzęt lub wydaj polecenie głosowe",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Slate300
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Messenger card (visible to everyone logged in)
+            item {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(20.dp))
+                        .clickable { onOpenRoute(PlacRoute.MESSENGER) },
+                    shape = RoundedCornerShape(20.dp),
+                    color = Slate900,
+                    border = BorderStroke(1.dp, AccentMeldunek.copy(alpha = 0.6f))
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(AccentMeldunek.copy(alpha = 0.2f), Slate900)
+                                )
+                            )
+                            .padding(16.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(14.dp)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(50.dp)
+                                .clip(RoundedCornerShape(14.dp))
+                                .background(AccentMeldunek),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ChatBubbleOutline,
+                                contentDescription = "Wiadomości z Biura",
+                                tint = Slate50,
+                                modifier = Modifier.size(26.dp)
+                            )
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Wiadomości z Biura (Messenger)",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = Slate50
+                            )
+                            Text(
+                                text = "Pytania o WZ/FV, ponaglenia o podpis i szybka odpowiedź",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = Slate300
                             )

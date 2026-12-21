@@ -17,13 +17,16 @@ import {
   Square,
 } from 'lucide-react';
 import {
+  formatMessengerCategoryLabel,
   formatMessengerKindLabel,
+  MESSENGER_CASE_CATEGORIES,
   MESSENGER_QUICK_TEMPLATES,
 } from '@/lib/fintable/messengerHelpers';
 import type {
   ConstructionSite,
   IncomingDocumentRecord,
   OperatorProfile,
+  OsMessengerCategory,
   OsMessengerContact,
   OsMessengerMessage,
   OsMessengerMessageKind,
@@ -78,6 +81,7 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   // Composer state
   const [draftText, setDraftText] = useState('');
   const [draftKind, setDraftKind] = useState<OsMessengerMessageKind>('TEXT');
+  const [draftCategory, setDraftCategory] = useState<OsMessengerCategory | ''>('');
   const [transcribedFromVoice, setTranscribedFromVoice] = useState(false);
   const [sendPush, setSendPush] = useState(true);
   const [linkToKnowledge, setLinkToKnowledge] = useState(false);
@@ -212,6 +216,7 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
           recipientName: activeContact.displayName,
           recipientRole: activeContact.roleName,
           kind: draftKind,
+          ...(draftCategory ? { category: draftCategory } : {}),
           text: draftText.trim(),
           transcribedFromVoice,
           sendPush,
@@ -242,6 +247,7 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
       setMessages((prev) => [...prev, json.message!]);
       setDraftText('');
       setDraftKind('TEXT');
+      setDraftCategory('');
       setTranscribedFromVoice(false);
 
       const parts: string[] = ['Wysłano wiadomość'];
@@ -591,6 +597,19 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                     </option>
                   ))}
                 </select>
+                <select
+                  value={draftCategory}
+                  onChange={(e) => setDraftCategory(e.target.value as OsMessengerCategory | '')}
+                  className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-semibold text-slate-800 max-w-[250px]"
+                  title="Kategoria sprawy (zapisywana w notatkiKomunikatora i Teczce Budowy)"
+                >
+                  <option value="">Kategoria: automatycznie</option>
+                  {MESSENGER_CASE_CATEGORIES.map((cat) => (
+                    <option key={cat.id} value={cat.id}>
+                      {cat.label}
+                    </option>
+                  ))}
+                </select>
               </div>
             </div>
 
@@ -634,15 +653,16 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                             : 'bg-white border border-slate-200 text-slate-900 rounded-bl-sm'
                         }`}
                       >
-                        {(m.kind !== 'TEXT' || m.transcribedFromVoice) && (
+                        {(m.kind !== 'TEXT' || m.transcribedFromVoice || m.category) && (
                           <div
-                            className={`text-[10px] font-black uppercase tracking-wide flex items-center gap-1 ${
+                            className={`text-[10px] font-black uppercase tracking-wide flex flex-wrap items-center gap-1 ${
                               isMine ? 'text-indigo-200' : 'text-indigo-700'
                             }`}
                           >
                             {m.kind === 'SIGN_REMINDER' && <BellRing className="w-3 h-3" />}
                             {m.transcribedFromVoice && <Mic className="w-3 h-3" />}
                             {formatMessengerKindLabel(m.kind)}
+                            {m.category ? ` · ${formatMessengerCategoryLabel(m.category)}` : ''}
                             {m.transcribedFromVoice ? ' · Transkrypcja' : ''}
                           </div>
                         )}
@@ -721,6 +741,7 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                   onClick={() => {
                     setDraftText(tpl.text);
                     setDraftKind(tpl.kind);
+                    setDraftCategory(tpl.category);
                     setTranscribedFromVoice(false);
                   }}
                   className="px-2 py-0.5 rounded-full border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-300 text-[10px] font-bold text-slate-700 cursor-pointer"

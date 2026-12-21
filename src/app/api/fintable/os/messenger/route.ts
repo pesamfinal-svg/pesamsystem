@@ -21,7 +21,9 @@ import {
 import {
   buildDocumentNoteAppendPayload,
   buildMessengerThreadId,
+  formatMessengerCategoryLabel,
   formatMessengerKindLabel,
+  MESSENGER_CASE_CATEGORIES,
   resolveMessengerTaxonomyKey,
 } from '@/lib/fintable/messengerHelpers';
 import {
@@ -30,6 +32,7 @@ import {
 } from '@/lib/fintable/server/siteDossierServer';
 import type {
   DocumentMessengerNote,
+  OsMessengerCategory,
   OsMessengerContact,
   OsMessengerMessage,
   OsMessengerMessageKind,
@@ -104,8 +107,10 @@ async function linkMessageToDocumentAndSite(
 
   // 2. Dopisanie do Żywej Teczki JSON Budowy i Łańcucha Wiedzy SHA-256
   if (msg.context?.siteName && msg.context.siteName !== 'Nieprzypisana') {
-    taxonomyKey = resolveMessengerTaxonomyKey(msg.kind);
+    taxonomyKey = resolveMessengerTaxonomyKey(msg.kind, msg.category);
     const kindLabel = formatMessengerKindLabel(msg.kind);
+    const categoryLabel = formatMessengerCategoryLabel(msg.category);
+    const categoryPrefix = categoryLabel ? ` [${categoryLabel}]` : '';
     const docRefLabel = msg.context.documentNumber ? ` (${msg.context.documentNumber})` : '';
 
     const block = await appendSiteKnowledgeBlockInFirestore(msg.context.siteName, {
@@ -113,7 +118,7 @@ async function linkMessageToDocumentAndSite(
       monthKey: msg.createdAtIso.slice(0, 7),
       eventType: 'CUSTOM_ENTRY_ADDED',
       actor: msg.senderName,
-      summaryPl: `Messenger · ${kindLabel}${docRefLabel} → ${msg.recipientName}: ${msg.text.slice(0, 200)}`,
+      summaryPl: `Messenger · ${kindLabel}${categoryPrefix}${docRefLabel} → ${msg.recipientName}: ${msg.text.slice(0, 200)}`,
       refs: {
         taxonomyKey,
         ...(msg.context.documentId ? { documentIds: [msg.context.documentId] } : {}),
@@ -122,6 +127,7 @@ async function linkMessageToDocumentAndSite(
       payload: {
         messengerMessageId: msg.id,
         kind: msg.kind,
+        ...(msg.category ? { category: msg.category } : {}),
         senderUid: msg.senderUid,
         recipientUid: msg.recipientUid,
         transcribedFromVoice: Boolean(msg.transcribedFromVoice),
@@ -139,7 +145,7 @@ async function linkMessageToDocumentAndSite(
         allowCreateNewSection: false,
         entry: {
           source: 'USER_MANUAL',
-          title: `Messenger: ${kindLabel}${docRefLabel}`,
+          title: `Messenger: ${kindLabel}${categoryPrefix}${docRefLabel}`,
           summary: `${msg.senderName} → ${msg.recipientName}: ${msg.text.slice(0, 500)}`,
           monthKey: msg.createdAtIso.slice(0, 7),
           evidenceDocs: msg.context.documentNumber ? [msg.context.documentNumber] : undefined,
@@ -316,6 +322,7 @@ export async function POST(req: Request) {
       recipientName?: string;
       recipientRole?: string;
       kind?: OsMessengerMessageKind;
+      category?: OsMessengerCategory;
       text?: string;
       transcribedFromVoice?: boolean;
       context?: OsMessengerMessage['context'];
@@ -361,6 +368,12 @@ export async function POST(req: Request) {
     const kind: OsMessengerMessageKind =
       body.kind && validKinds.has(body.kind) ? body.kind : 'TEXT';
 
+    const validCategories = new Set<OsMessengerCategory>(
+      MESSENGER_CASE_CATEGORIES.map((c) => c.id)
+    );
+    const category: OsMessengerCategory | undefined =
+      body.category && validCategories.has(body.category) ? body.category : undefined;
+
     const nowIso = new Date().toISOString();
     const msgId = `msg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
     const threadId = buildMessengerThreadId(currentUserUid, recipientUid);
@@ -379,6 +392,7 @@ export async function POST(req: Request) {
       recipientName: String(body.recipientName || 'Użytkownik').trim(),
       recipientRole: String(body.recipientRole || 'Pracownik').trim(),
       kind,
+      ...(category ? { category } : {}),
       text,
       ...(body.transcribedFromVoice ? { transcribedFromVoice: true } : {}),
       ...(body.context && (body.context.siteName || body.context.documentId || body.context.documentNumber)
@@ -419,7 +433,12 @@ export async function POST(req: Request) {
               threadId,
               messageId: msgId,
               kind,
+              senderName: message.senderName,
+              title: `${message.senderName} · ${formatMessengerKindLabel(kind)}`,
+              body: text.slice(0, 180),
+              ...(category ? { category } : {}),
               ...(message.context?.documentId ? { documentId: message.context.documentId } : {}),
+              ...(message.context?.documentNumber ? { documentNumber: message.context.documentNumber } : {}),
               ...(message.context?.siteName ? { siteName: message.context.siteName } : {}),
             },
           });

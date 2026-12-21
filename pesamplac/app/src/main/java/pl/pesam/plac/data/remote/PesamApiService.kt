@@ -132,9 +132,77 @@ interface PesamApiService {
     @POST("api/plac/fcm-token")
     suspend fun registerFcmToken(@Body request: FcmTokenRegisterRequest): Response<GenericTaskResponse>
 
+    @GET("api/fintable/os/messenger")
+    suspend fun getMessengerMessages(
+        @Query("withUid") withUid: String? = null
+    ): Response<OsMessengerResponse>
+
+    @POST("api/fintable/os/messenger")
+    suspend fun sendMessengerMessage(
+        @Body request: OsMessengerSendRequest
+    ): Response<OsMessengerSendResponse>
+
     @POST("api/tarnow-generate-docx")
     suspend fun tarnowGenerateDocx(@Body request: TarnowDocxRequest): Response<ResponseBody>
 }
+
+data class OsMessengerContextDto(
+    val siteName: String? = null,
+    val documentId: String? = null,
+    val documentNumber: String? = null,
+    val documentType: String? = null
+)
+
+data class OsMessengerContactDto(
+    val uid: String = "",
+    val displayName: String = "",
+    val roleName: String = "Pracownik",
+    val unreadCount: Int = 0,
+    val lastMessageAtIso: String? = null,
+    val lastMessagePreview: String? = null
+)
+
+data class OsMessengerMessageDto(
+    val id: String = "",
+    val threadId: String = "",
+    val senderUid: String = "",
+    val senderName: String = "",
+    val recipientUid: String = "",
+    val recipientName: String = "",
+    val kind: String = "TEXT",
+    val category: String? = null,
+    val text: String = "",
+    val createdAtIso: String = "",
+    val readAtIso: String? = null,
+    val context: OsMessengerContextDto? = null
+)
+
+data class OsMessengerResponse(
+    val success: Boolean = false,
+    val currentUserUid: String = "",
+    val contacts: List<OsMessengerContactDto> = emptyList(),
+    val messages: List<OsMessengerMessageDto> = emptyList(),
+    val error: String? = null
+)
+
+data class OsMessengerSendRequest(
+    val action: String = "SEND_MESSAGE",
+    val recipientUid: String,
+    val recipientName: String,
+    val recipientRole: String = "Pracownik",
+    val kind: String = "TEXT",
+    val category: String? = null,
+    val text: String,
+    val sendPush: Boolean = true,
+    val linkToKnowledge: Boolean = false,
+    val context: OsMessengerContextDto? = null
+)
+
+data class OsMessengerSendResponse(
+    val success: Boolean = false,
+    val message: OsMessengerMessageDto? = null,
+    val error: String? = null
+)
 
 data class IngestTaskRegisterRequest(
     val taskId: String,

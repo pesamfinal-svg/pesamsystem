@@ -48,7 +48,34 @@ class PesamFirebaseMessagingService : FirebaseMessagingService() {
     override fun onMessageReceived(message: RemoteMessage) {
         super.onMessageReceived(message)
         val data = message.data
-        if (data["type"] != TYPE_RETRY_INGEST_TASK) return
+        when (data["type"]) {
+            TYPE_OS_MESSENGER -> {
+                val messageId = data["messageId"].orEmpty().ifBlank { System.currentTimeMillis().toString() }
+                val title = data["title"].orEmpty()
+                    .ifBlank { message.notification?.title.orEmpty() }
+                    .ifBlank { "Nowa wiadomość z Biura" }
+                val body = data["body"].orEmpty()
+                    .ifBlank { message.notification?.body.orEmpty() }
+                    .ifBlank { "Otwórz aplikację, aby przeczytać wiadomość." }
+                val siteName = data["siteName"].orEmpty()
+                val docNumber = data["documentNumber"].orEmpty()
+                val threadId = data["threadId"].orEmpty()
+                showMessengerNotification(
+                    context = applicationContext,
+                    messageId = messageId,
+                    threadId = threadId,
+                    title = title,
+                    body = body,
+                    siteName = siteName,
+                    docNumber = docNumber
+                )
+                return
+            }
+            TYPE_RETRY_INGEST_TASK -> {
+                // pokračujemy poniższą obsługą ponowienia wysyłki
+            }
+            else -> return
+        }
 
         val taskId = data["taskId"].orEmpty()
         val siteName = data["siteName"].orEmpty().ifBlank { "Nieprzypisana" }
@@ -86,9 +113,72 @@ class PesamFirebaseMessagingService : FirebaseMessagingService() {
     companion object {
         private const val TAG = "PesamFcmService"
         const val TYPE_RETRY_INGEST_TASK = "PESAM_RETRY_INGEST_TASK"
+        const val TYPE_OS_MESSENGER = "OS_MESSENGER"
         const val CHANNEL_ID = "pesam_retry_requests"
+        const val CHANNEL_ID_MESSENGER = "pesam_messenger"
         const val EXTRA_OPEN_SYNC_QUEUE = "extra_open_sync_queue"
+        const val EXTRA_OPEN_MESSENGER = "extra_open_messenger"
+        const val EXTRA_THREAD_ID = "extra_thread_id"
         const val EXTRA_TASK_ID = "extra_task_id"
+
+        fun showMessengerNotification(
+            context: Context,
+            messageId: String,
+            threadId: String = "",
+            title: String,
+            body: String,
+            siteName: String = "",
+            docNumber: String = ""
+        ) {
+            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                ?: return
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val channel = NotificationChannel(
+                    CHANNEL_ID_MESSENGER,
+                    "Wiadomości z Biura (Messenger)",
+                    NotificationManager.IMPORTANCE_HIGH
+                ).apply {
+                    description = "Pytania, ponaglenia o podpis WZ i wiadomości z Biura PESAM."
+                }
+                nm.createNotificationChannel(channel)
+            }
+
+            val intent = Intent(context, MainActivity::class.java).apply {
+                flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                putExtra(EXTRA_OPEN_MESSENGER, true)
+                putExtra(EXTRA_THREAD_ID, threadId)
+            }
+            val pi = PendingIntent.getActivity(
+                context,
+                messageId.hashCode(),
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+            )
+
+            val contextSuffix = listOfNotNull(
+                siteName.takeIf { it.isNotBlank() }?.let { "Budowa: $it" },
+                docNumber.takeIf { it.isNotBlank() }?.let { "Dok: $it" }
+            ).joinToString(" • ")
+
+            val fullText = if (contextSuffix.isNotBlank()) "$body\n$contextSuffix" else body
+
+            val notification = NotificationCompat.Builder(context, CHANNEL_ID_MESSENGER)
+                .setSmallIcon(R.mipmap.ic_launcher)
+                .setContentTitle(title)
+                .setContentText(body)
+                .setStyle(NotificationCompat.BigTextStyle().bigText(fullText))
+                .setPriority(NotificationCompat.PRIORITY_HIGH)
+                .setAutoCancel(true)
+                .setContentIntent(pi)
+                .build()
+
+            try {
+                nm.notify(messageId.hashCode(), notification)
+            } catch (sec: SecurityException) {
+                Log.w(TAG, "Brak uprawnienia POST_NOTIFICATIONS", sec)
+            }
+        }
 
         fun showRetryRequestNotification(
             context: Context,

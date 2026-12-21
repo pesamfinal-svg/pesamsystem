@@ -2024,12 +2024,21 @@ export type OsMessengerMessageKind =
   | 'VOICE_NOTE'
   | 'SYSTEM_ACTION';
 
+export type OsMessengerCategory =
+  | 'MISSING_SIGNATURE'
+  | 'MISSING_SCAN'
+  | 'QTY_ITEMS_CHECK'
+  | 'PRICE_DISCOUNT_CHECK'
+  | 'SITE_ASSIGNMENT'
+  | 'GENERAL_NOTE';
+
 export interface DocumentMessengerNote {
   id: string;
   createdAtIso: string;
   from: string;
   to: string;
   kind: OsMessengerMessageKind;
+  category?: OsMessengerCategory;
   text: string;
   transcribedFromVoice?: boolean;
 }
@@ -2059,6 +2068,7 @@ export interface OsMessengerMessage {
   recipientName: string;
   recipientRole: string;
   kind: OsMessengerMessageKind;
+  category?: OsMessengerCategory;
   text: string;
   transcribedFromVoice?: boolean;
   context?: {

@@ -1,9 +1,17 @@
 package pl.pesam.plac
 
+import android.Manifest
+import android.content.Intent
+import android.content.pm.PackageManager
+import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.ui.platform.LocalContext
+import androidx.core.content.ContextCompat
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Spacer
@@ -37,6 +45,7 @@ import pl.pesam.plac.ui.screens.HubScreen
 import pl.pesam.plac.ui.screens.InwentaryzacjaScreen
 import pl.pesam.plac.ui.screens.LoginScreen
 import pl.pesam.plac.ui.screens.MeldunekScreen
+import pl.pesam.plac.ui.screens.MessengerScreen
 import pl.pesam.plac.ui.screens.ProtokolScreen
 import pl.pesam.plac.ui.screens.ResztkiScreen
 import pl.pesam.plac.ui.screens.TarnowScreen
@@ -57,16 +66,49 @@ class MainActivity : ComponentActivity() {
             PesamFirebaseMessagingService.EXTRA_OPEN_SYNC_QUEUE,
             false
         ) == true
+        val openMessengerFromPush = intent?.getBooleanExtra(
+            PesamFirebaseMessagingService.EXTRA_OPEN_MESSENGER,
+            false
+        ) == true
         setContent {
             PesamPlacTheme {
-                PesamPlacRoot(container = container, initialOpenSyncQueue = openSyncFromPush)
+                PesamPlacRoot(
+                    container = container,
+                    initialOpenSyncQueue = openSyncFromPush,
+                    initialOpenMessenger = openMessengerFromPush
+                )
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
     }
 }
 
 @Composable
-private fun PesamPlacRoot(container: AppContainer, initialOpenSyncQueue: Boolean = false) {
+private fun PesamPlacRoot(
+    container: AppContainer,
+    initialOpenSyncQueue: Boolean = false,
+    initialOpenMessenger: Boolean = false
+) {
+    val context = LocalContext.current
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { /* wynik nie blokuje działania aplikacji */ }
+
+    LaunchedEffect(Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
     val mainVm: MainViewModel = viewModel(factory = MainViewModel.Factory(container))
     val meldunekVm: MeldunekViewModel = viewModel(factory = MeldunekViewModel.Factory(container))
     val modulesVm: ModulesViewModel = viewModel(factory = ModulesViewModel.Factory(container))
@@ -122,6 +164,14 @@ private fun PesamPlacRoot(container: AppContainer, initialOpenSyncQueue: Boolean
     }
 
     val navController = rememberNavController()
+
+    LaunchedEffect(initialOpenMessenger) {
+        if (initialOpenMessenger) {
+            navController.navigate(PlacRoute.MESSENGER.route) {
+                launchSingleTop = true
+            }
+        }
+    }
 
     NavHost(
         navController = navController,
@@ -195,6 +245,14 @@ private fun PesamPlacRoot(container: AppContainer, initialOpenSyncQueue: Boolean
         composable(PlacRoute.TARNOW.route) {
             TarnowScreen(
                 viewModel = modulesVm,
+                isOnline = isOnline,
+                onBack = { navController.popBackStack() }
+            )
+        }
+
+        composable(PlacRoute.MESSENGER.route) {
+            MessengerScreen(
+                apiService = container.apiService,
                 isOnline = isOnline,
                 onBack = { navController.popBackStack() }
             )

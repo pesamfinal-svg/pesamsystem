@@ -32,9 +32,21 @@ test('buildDocumentNoteAppendPayload returns clean JSON note structure for WZ/FV
   assert.equal(note.transcribedFromVoice, true);
 });
 
-test('quick templates and taxonomy mapping cover reminder and question kinds', () => {
+test('quick templates and taxonomy mapping cover reminder, question and 6 categories', () => {
   assert.ok(MESSENGER_QUICK_TEMPLATES.length >= 3);
   assert.ok(MESSENGER_QUICK_TEMPLATES.some((t) => t.kind === 'SIGN_REMINDER'));
   assert.equal(resolveMessengerTaxonomyKey('SIGN_REMINDER'), 'site_incidents');
   assert.equal(resolveMessengerTaxonomyKey('DOC_QUESTION'), 'material_checks');
+  assert.equal(
+    resolveMessengerTaxonomyKey('DOC_QUESTION', 'PRICE_DISCOUNT_CHECK'),
+    'special_agreements'
+  );
+  assert.equal(
+    resolveMessengerTaxonomyKey('DOC_QUESTION', 'SITE_ASSIGNMENT'),
+    'subcontractors_notes'
+  );
+  assert.equal(
+    resolveMessengerTaxonomyKey('DOC_QUESTION', 'MISSING_SCAN'),
+    'site_incidents'
+  );
 });

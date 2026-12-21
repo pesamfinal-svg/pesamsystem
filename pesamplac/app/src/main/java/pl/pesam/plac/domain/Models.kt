@@ -1,4 +1,4 @@
-﻿package pl.pesam.plac.domain
+package pl.pesam.plac.domain
 
 import androidx.compose.runtime.Immutable
 
@@ -66,7 +66,8 @@ enum class PlacRoute(val route: String) {
     ZWROT_BEZ_PROTOKOLU("plac/zwrot-bez-protokolu"),
     RESZTKI("plac/resztki"),
     INWENTARYZACJA("plac/inwentaryzacja"),
-    TARNOW("plac/tarnow")
+    TARNOW("plac/tarnow"),
+    MESSENGER("plac/messenger")
 }
 
 object SyncStatus {
