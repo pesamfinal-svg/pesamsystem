@@ -256,6 +256,62 @@ test('Corpus 12: empty incomingHeaders never match any template blindly', () => 
   assert.equal(decision.matchedTemplate, null);
 });
 
+test('Corpus 18: explicit thermal receipt template (THERMAL_NO_HEADERS_FINGERPRINT) unlocks FAST_PATH without opening table templates', () => {
+  const thermalFp = checkHeaderFingerprint([], ['__THERMAL_NO_HEADERS__']);
+  assert.equal(thermalFp.matches, true);
+  assert.equal(thermalFp.matchTier, 'STRICT');
+
+  const bpTemplate: ContractorTemplate = {
+    ...OGRODNIK_TEMPLATE,
+    id: 'tpl_bp_wz_thermal',
+    contractorNip: '8721045231',
+    contractorName: 'PETRO-TRANS Sp. z o.o.',
+    documentType: 'WZ',
+    templateName: 'PETRO-TRANS bp (WZ termiczna)',
+    columns: [
+      {
+        sourceHeader: '__THERMAL_NO_HEADERS__',
+        canonicalField: 'custom',
+        dataType: 'string',
+        required: false,
+        verbalRule: 'Paragon termiczny bez wiersza nagłówków kolumn',
+        columnSource: 'PRINTED',
+      },
+    ],
+    extractionRules: {
+      ...OGRODNIK_TEMPLATE.extractionRules,
+      versioning: {
+        schemaVersion: 1,
+        lifecycleStatus: 'ACTIVE',
+        approvedByHuman: true,
+        verifiedDocumentCount: 2,
+        headerFingerprint: '__THERMAL_NO_HEADERS__',
+        documentSignature: {
+          documentType: 'WZ',
+          titlePatterns: ['DOKUMENT WZ', 'WYDANIE ZEWNETRZNE'],
+          numberPrefixes: ['WZ'],
+          booleanFeatures: {
+            hasVatRateColumn: false,
+            hasGrossColumns: true,
+            hasVatSummaryTable: false,
+          },
+        },
+      },
+    },
+  };
+
+  const decision = routeIncomingDocument({
+    sellerNip: '872-10-45-231',
+    rawHeaderLine: 'DOKUMENT WZ WYDANIE ZEWNETRZNE',
+    documentNumber: 'WZ/2026/12/00848',
+    detectedDocType: 'WZ',
+    rawHeaders: [],
+    knownTemplates: [bpTemplate],
+  });
+  assert.equal(decision.allowFastPath, true);
+  assert.equal(decision.matchedTemplate?.id, 'tpl_bp_wz_thermal');
+});
+
 test('Corpus 13: INNY wildcard is disabled in FAST_PATH both for docType and templateType', () => {
   const baseHeaders = OGRODNIK_TEMPLATE.columns
     .filter((c) => c.columnSource !== 'VIRTUAL')

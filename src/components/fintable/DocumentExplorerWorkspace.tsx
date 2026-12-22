@@ -1238,69 +1238,7 @@ export function DocumentExplorerWorkspace({
             </div>
 
             {rightTab === 'scan' ? (
-              <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4">
-                {/* Podgląd oryginału z zoomem */}
-                <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-                  <div className="px-3 py-1.5 border-b border-slate-100 bg-slate-50 flex items-center justify-between text-[11px]">
-                    <span className="font-semibold text-slate-600">Oryginał dokumentu</span>
-                    <div className="flex items-center gap-1">
-                      <button
-                        type="button"
-                        onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.2).toFixed(1))))}
-                        className="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 cursor-pointer"
-                      >
-                        −
-                      </button>
-                      <span className="font-mono w-10 text-center">{Math.round(zoom * 100)}%</span>
-                      <button
-                        type="button"
-                        onClick={() => setZoom((z) => Math.min(2.6, Number((z + 0.2).toFixed(1))))}
-                        className="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 cursor-pointer"
-                      >
-                        +
-                      </button>
-                    </div>
-                  </div>
-                  <div
-                    className="h-[340px] overflow-auto bg-slate-100 flex items-center justify-center p-2"
-                    onWheel={(e) => {
-                      if (e.ctrlKey || e.metaKey) {
-                        e.preventDefault();
-                        setZoom((z) =>
-                          Math.max(0.6, Math.min(2.6, Number((z + (e.deltaY < 0 ? 0.15 : -0.15)).toFixed(2))))
-                        );
-                      }
-                    }}
-                  >
-                    {loadingPreview ? (
-                      <div className="flex items-center gap-2 text-xs text-slate-500">
-                        <Loader2 className="w-4 h-4 animate-spin" />
-                        Ładowanie oryginału...
-                      </div>
-                    ) : previewUrl ? (
-                      previewMime.includes('pdf') ? (
-                        <iframe
-                          src={previewUrl}
-                          title={activeDoc.dokument.numer}
-                          className="w-full h-full border-0 rounded bg-white"
-                        />
-                      ) : (
-                        <img
-                          src={previewUrl}
-                          alt={activeDoc.dokument.numer}
-                          style={{ transform: `scale(${zoom})`, transformOrigin: 'top center' }}
-                          className="max-w-full rounded shadow-sm bg-white transition-transform"
-                        />
-                      )
-                    ) : (
-                      <div className="text-center text-xs text-slate-500 space-y-1.5">
-                        <FileText className="w-8 h-8 text-slate-300 mx-auto" />
-                        <div>Brak lokalnego pliku obrazu — zobacz pozycje w zakładce „Drzewko JSON”.</div>
-                      </div>
-                    )}
-                  </div>
-                </div>
-
+              <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3">
                 {/* Wątek Obiegu i Messengera (Kierowca -> Kierownik -> Księgowa) */}
                 <div className="rounded-xl border border-slate-200 bg-white p-3.5 space-y-3 text-xs">
                   <div className="flex items-center justify-between gap-2">
@@ -1580,6 +1518,68 @@ export function DocumentExplorerWorkspace({
                       </form>
                     );
                   })()}
+                </div>
+
+                {/* Podgląd oryginału z zoomem */}
+                <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                  <div className="px-3 py-1.5 border-b border-slate-100 bg-slate-50 flex items-center justify-between text-[11px]">
+                    <span className="font-semibold text-slate-600">Oryginał dokumentu</span>
+                    <div className="flex items-center gap-1">
+                      <button
+                        type="button"
+                        onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.2).toFixed(1))))}
+                        className="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 cursor-pointer"
+                      >
+                        −
+                      </button>
+                      <span className="font-mono w-10 text-center">{Math.round(zoom * 100)}%</span>
+                      <button
+                        type="button"
+                        onClick={() => setZoom((z) => Math.min(2.6, Number((z + 0.2).toFixed(1))))}
+                        className="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 cursor-pointer"
+                      >
+                        +
+                      </button>
+                    </div>
+                  </div>
+                  <div
+                    className="h-[380px] overflow-auto bg-slate-100 flex items-center justify-center p-2"
+                    onWheel={(e) => {
+                      if (e.ctrlKey || e.metaKey) {
+                        e.preventDefault();
+                        setZoom((z) =>
+                          Math.max(0.6, Math.min(2.6, Number((z + (e.deltaY < 0 ? 0.15 : -0.15)).toFixed(2))))
+                        );
+                      }
+                    }}
+                  >
+                    {loadingPreview ? (
+                      <div className="flex items-center gap-2 text-xs text-slate-500">
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        Ładowanie oryginału...
+                      </div>
+                    ) : previewUrl ? (
+                      previewMime.includes('pdf') ? (
+                        <iframe
+                          src={previewUrl}
+                          title={activeDoc.dokument.numer}
+                          className="w-full h-full border-0 rounded bg-white"
+                        />
+                      ) : (
+                        <img
+                          src={previewUrl}
+                          alt={activeDoc.dokument.numer}
+                          style={{ transform: `scale(${zoom})`, transformOrigin: 'top center' }}
+                          className="max-w-full rounded shadow-sm bg-white transition-transform"
+                        />
+                      )
+                    ) : (
+                      <div className="text-center text-xs text-slate-500 space-y-1.5">
+                        <FileText className="w-8 h-8 text-slate-300 mx-auto" />
+                        <div>Brak lokalnego pliku obrazu — zobacz pozycje w zakładce „Drzewko JSON”.</div>
+                      </div>
+                    )}
+                  </div>
                 </div>
               </div>
             ) : (

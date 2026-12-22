@@ -758,6 +758,7 @@ test('Etap 2: Koszty i Raporty strips duplicated approval/alert widgets and defa
 
   const docs = szefPages.find((p) => p.id === 'page_documents');
   assert.ok(docs);
+  assert.equal(docs.widgets.some((w) => w.kind === 'LIVE_QUEUES_BAR'), false);
   assert.equal(docs.widgets.find((w) => w.kind === 'APP_DOCUMENT_EXPLORER')?.tileMode, 'EXPANDED');
   assert.equal(docs.widgets.find((w) => w.kind === 'ITEM_CATALOG')?.tileMode, 'ICON');
   assert.equal(docs.widgets.find((w) => w.kind === 'SIGNATURE_APPROVALS')?.tileMode, 'ICON');

@@ -492,6 +492,23 @@ export function verifyDocumentMath(
 
     if (mode === 'NETTO_DRIVEN') {
       const lineNet = getLineNetBig(line, mode);
+      const hasGrossAnchoredReverseVat =
+        typeof line.grossValue === 'number' &&
+        Number.isFinite(line.grossValue) &&
+        typeof line.vatValue === 'number' &&
+        Number.isFinite(line.vatValue) &&
+        typeof line.netValue === 'number' &&
+        Number.isFinite(line.netValue) &&
+        vatDec.gt(ZERO) &&
+        bigRound2(new Big(line.netValue).plus(line.vatValue)).eq(
+          bigRound2(new Big(line.grossValue))
+        ) &&
+        bigRound2(
+          new Big(line.grossValue).times(vatDec).div(new Big(1).plus(vatDec))
+        )
+          .minus(bigRound2(new Big(line.vatValue)))
+          .abs()
+          .lte(new Big(0.01));
 
       if (line.unitNetPrice !== undefined && line.netValue !== undefined) {
         const expectedNet = useDiscountOnUnitPrice
@@ -555,6 +572,25 @@ export function verifyDocumentMath(
             diagnosticNote: hiddenCause.diagnosticNote,
           };
           checks.push(net4dpCheck);
+        } else if (hasGrossAnchoredReverseVat && delta.lte(new Big(0.01))) {
+          lineHasRoundingInfo = true;
+          checks.push({
+            id: `line-net-${lineNo}`,
+            skillId: 'LINE_REVERSE_NET_FROM_GROSS',
+            scope: 'LINE',
+            lineNo,
+            targetField: 'lineItems[].netValue',
+            label: `Poz. ${lineNo}: Wartość netto (liczenie „w stu” od brutto)`,
+            formula: `${fmtMoney(line.grossValue ?? 0)} − VAT(${fmtMoney(line.vatValue ?? 0)})`,
+            expected: fmtMoney(round2(expectedNet)),
+            actual: fmtMoney(round2(actualNet)),
+            delta: round2(delta),
+            passed: true,
+            severity: 'INFO',
+            reasonCode: 'ROUNDING_AMPLIFIED_BY_QUANTITY',
+            diagnosticNote:
+              'Wartość netto wyznaczona od ceny/kwoty brutto metodą „w stu” (np. stacje paliw z 3-miejscową ceną netto); Netto + VAT = Brutto co do grosza.',
+          });
         } else {
           allHardInvariantsPassed = false;
           lineHasError = true;
@@ -727,11 +763,13 @@ export function verifyDocumentMath(
           const qualifiesForRoundingInfo =
             cause.passesCauseTest && cause.passesScaledTolerance && lineGrossHardOk;
 
-          if (qualifiesForRoundingInfo) {
+          if (qualifiesForRoundingInfo || (hasGrossAnchoredReverseVat && deltaVat.lte(new Big(0.01)))) {
             lineHasRoundingInfo = true;
             const infoCheck: MathCheckDetail = {
               id: `line-vat-${lineNo}`,
-              skillId: 'LINE_VAT_ROUNDED_UNIT_GROSS_PAIR',
+              skillId: qualifiesForRoundingInfo
+                ? 'LINE_VAT_ROUNDED_UNIT_GROSS_PAIR'
+                : 'LINE_REVERSE_NET_FROM_GROSS',
               scope: 'LINE',
               lineNo,
               targetField: 'lineItems[].vatValue',
@@ -743,7 +781,9 @@ export function verifyDocumentMath(
               passed: true,
               severity: 'INFO',
               reasonCode: 'ROUNDING_AMPLIFIED_BY_QUANTITY',
-              diagnosticNote: cause.diagnosticNote,
+              diagnosticNote: qualifiesForRoundingInfo
+                ? cause.diagnosticNote
+                : 'Kwota VAT wyliczona metodą „w stu” od wartości brutto (Brutto × stawka / (1 + stawka)); Netto + VAT = Brutto co do grosza.',
             };
             checks.push(infoCheck);
           } else {
@@ -1075,10 +1115,17 @@ export function verifyDocumentMath(
 
   let vatMode: VatAggregationMode = doc.vatAggregationMode ?? 'PER_BUCKET';
   const allZeroVat = Array.from(bucketNetMap.values()).every((b) => b.rate === 0);
-  if (allZeroVat && doc.summary.totalVat === 0) {
+  const hasSummaryTotalNet =
+    typeof doc.summary.totalNet === 'number' && Number.isFinite(doc.summary.totalNet);
+  const hasSummaryTotalVat =
+    typeof doc.summary.totalVat === 'number' && Number.isFinite(doc.summary.totalVat);
+  const hasSummaryTotalGross =
+    typeof doc.summary.totalGross === 'number' && Number.isFinite(doc.summary.totalGross);
+
+  if (allZeroVat && (!hasSummaryTotalVat || doc.summary.totalVat === 0)) {
     vatMode = 'EXEMPT';
-  } else if (doc.summary.totalVat !== undefined) {
-    const docVat = bigRound2(new Big(doc.summary.totalVat));
+  } else if (hasSummaryTotalVat) {
+    const docVat = bigRound2(new Big(doc.summary.totalVat!));
     const diffBucket = docVat.minus(bucketTotalVat).abs();
     const diffLine = docVat.minus(sumLineVatDirect).abs();
     if (doc.vatAggregationMode === 'PER_BUCKET' && diffBucket.lte(diffLine)) {
@@ -1103,8 +1150,8 @@ export function verifyDocumentMath(
   let deltaVat = 0;
   let deltaGross = 0;
 
-  if (doc.summary.totalNet !== undefined) {
-    const actualNet = bigRound2(new Big(doc.summary.totalNet));
+  if (hasSummaryTotalNet) {
+    const actualNet = bigRound2(new Big(doc.summary.totalNet!));
     const dNet = actualNet.minus(computedNet).abs();
     deltaNet = round2(actualNet.minus(computedNet));
     const passed = dNet.eq(ZERO);
@@ -1118,7 +1165,7 @@ export function verifyDocumentMath(
       formula:
         'Σ(Netto_pozycji)' + (globalDisc.gt(0) ? ` - ${fmtMoney(round2(globalDisc))}` : ''),
       expected: fmtMoney(round2(computedNet)),
-      actual: fmtMoney(doc.summary.totalNet),
+      actual: fmtMoney(doc.summary.totalNet!),
       delta: round2(dNet),
       passed,
       severity: passed ? 'PASS' : 'ERROR',
@@ -1126,8 +1173,8 @@ export function verifyDocumentMath(
     });
   }
 
-  if (doc.summary.totalVat !== undefined) {
-    const actualVat = bigRound2(new Big(doc.summary.totalVat));
+  if (hasSummaryTotalVat) {
+    const actualVat = bigRound2(new Big(doc.summary.totalVat!));
     // If line VAT values exist, pkt 2 requires Σ(VAT_pozycji) == Razem_VAT co do grosza
     const expectedVatForCheck = hasPerLineVatValues ? bigRound2(sumLineVatDirect) : computedVat;
     const dVat = actualVat.minus(expectedVatForCheck).abs();
@@ -1144,7 +1191,7 @@ export function verifyDocumentMath(
         : `Suma VAT (${vatMode === 'PER_LINE' ? 'od pozycji' : 'wg stawek'}) vs Razem VAT`,
       formula: hasPerLineVatValues ? 'Σ(VAT_pozycji)' : 'Σ(round2(Netto_stawki × Stawka))',
       expected: fmtMoney(round2(expectedVatForCheck)),
-      actual: fmtMoney(doc.summary.totalVat),
+      actual: fmtMoney(doc.summary.totalVat!),
       delta: round2(dVat),
       passed,
       severity: passed ? 'PASS' : 'ERROR',
@@ -1152,8 +1199,8 @@ export function verifyDocumentMath(
     });
   }
 
-  if (doc.summary.totalGross !== undefined) {
-    const actualGross = bigRound2(new Big(doc.summary.totalGross));
+  if (hasSummaryTotalGross) {
+    const actualGross = bigRound2(new Big(doc.summary.totalGross!));
     if (hasPerLineGrossValues) {
       const expectedLineGrossSum = bigRound2(sumLineGross);
       const dLineGross = actualGross.minus(expectedLineGrossSum).abs();
@@ -1167,7 +1214,7 @@ export function verifyDocumentMath(
         label: 'Suma kolumny Brutto pozycji vs Razem Brutto',
         formula: 'Σ(Brutto_pozycji)',
         expected: fmtMoney(round2(expectedLineGrossSum)),
-        actual: fmtMoney(doc.summary.totalGross),
+        actual: fmtMoney(doc.summary.totalGross!),
         delta: round2(dLineGross),
         passed: passedLineGross,
         severity: passedLineGross ? 'PASS' : 'ERROR',
@@ -1188,7 +1235,7 @@ export function verifyDocumentMath(
       label: 'Weryfikacja końcowa Brutto (Netto + VAT)',
       formula: `${fmtMoney(round2(computedNet))} + ${fmtMoney(round2(computedVat))}`,
       expected: fmtMoney(round2(expectedFinalGross)),
-      actual: fmtMoney(doc.summary.totalGross),
+      actual: fmtMoney(doc.summary.totalGross!),
       delta: round2(dGross),
       passed: passedGross,
       severity: passedGross ? 'PASS' : 'ERROR',
@@ -1197,13 +1244,9 @@ export function verifyDocumentMath(
   }
 
   // Hard invariant pkt 2: Razem_Netto + Razem_VAT == Razem_Brutto (0 tolerance)
-  if (
-    doc.summary.totalNet !== undefined &&
-    doc.summary.totalVat !== undefined &&
-    doc.summary.totalGross !== undefined
-  ) {
-    const declaredSum = bigRound2(new Big(doc.summary.totalNet).plus(doc.summary.totalVat));
-    const declaredGross = bigRound2(new Big(doc.summary.totalGross));
+  if (hasSummaryTotalNet && hasSummaryTotalVat && hasSummaryTotalGross) {
+    const declaredSum = bigRound2(new Big(doc.summary.totalNet!).plus(doc.summary.totalVat!));
+    const declaredGross = bigRound2(new Big(doc.summary.totalGross!));
     const dDeclared = declaredGross.minus(declaredSum).abs();
     const passed = dDeclared.eq(ZERO);
     if (!passed) allHardInvariantsPassed = false;
@@ -1213,9 +1256,9 @@ export function verifyDocumentMath(
       scope: 'DOCUMENT',
       targetField: 'summary.totalGross',
       label: 'Tożsamość podsumowania (Razem Netto + Razem VAT = Razem Brutto)',
-      formula: `${fmtMoney(doc.summary.totalNet)} + ${fmtMoney(doc.summary.totalVat)}`,
+      formula: `${fmtMoney(doc.summary.totalNet!)} + ${fmtMoney(doc.summary.totalVat!)}`,
       expected: fmtMoney(round2(declaredSum)),
-      actual: fmtMoney(doc.summary.totalGross),
+      actual: fmtMoney(doc.summary.totalGross!),
       delta: round2(dDeclared),
       passed,
       severity: passed ? 'PASS' : 'ERROR',

@@ -799,10 +799,9 @@ export const DESKTOP_PAGE_TEMPLATES: {
   {
     id: 'tpl_documents',
     name: 'Dokumenty i Obieg',
-    description: 'Kolejki dnia, Centrum Dokumentów z segregacją i wyszukiwarka materiałów.',
+    description: 'Centrum Dokumentów z folderami obiegu, filtrami, podpisami i zmianą budowy na jednym ekranie.',
     domain: 'DOCUMENTS',
     buildWidgets: (role) => [
-      makeExpandedWidget('w_doc_queues', 'LIVE_QUEUES_BAR', 2),
       makeExpandedWidget('w_doc_explorer', 'APP_DOCUMENT_EXPLORER', 2),
       makeAppShortcutWidget('w_doc_catalog', 'ITEM_CATALOG'),
       ...(role === 'SZEF' || role === 'BIURO' || role === 'KIEROWNIK'
@@ -898,7 +897,6 @@ export function buildDefaultPagesForOsRoles(roles: OsFunctionalRole[]): OsDeskto
       name: 'Dokumenty i Obieg',
       enabled: documentsEnabled,
       widgets: [
-        makeExpandedWidget('w_doc_queues', 'LIVE_QUEUES_BAR', 2),
         makeExpandedWidget('w_doc_explorer', 'APP_DOCUMENT_EXPLORER', 2),
         makeAppShortcutWidget('w_doc_catalog', 'ITEM_CATALOG'),
         ...(isManager
@@ -1058,6 +1056,15 @@ export function resolveOsDesktopPages(
     return resolved.map((p) => {
       if (p.id === 'page_registry' && hasStaffPage) {
         return { ...p, widgets: p.widgets.filter((w) => w.kind !== 'APP_EMPLOYEES') };
+      }
+      if (p.id === 'page_documents') {
+        const hasExplorer = p.widgets.some((w) => w.kind === 'APP_DOCUMENT_EXPLORER');
+        return {
+          ...p,
+          widgets: hasExplorer
+            ? p.widgets.filter((w) => w.kind !== 'LIVE_QUEUES_BAR')
+            : p.widgets,
+        };
       }
       if (p.id === 'page_analytics') {
         return {

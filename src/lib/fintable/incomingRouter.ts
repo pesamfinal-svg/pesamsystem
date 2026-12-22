@@ -246,11 +246,20 @@ function singleHeaderMatches(incHeader: string, tplHeader: string): boolean {
  * Detects column additions (e.g., new "Rabat %" column), removals, or renamings (layout drift),
  * while tolerating benign OCR abbreviations and merged adjacent columns (e.g. "Ilość jm.").
  */
+export const THERMAL_NO_HEADERS_FINGERPRINT = '__THERMAL_NO_HEADERS__';
+
 export function checkHeaderFingerprint(
   incomingHeaders: string[],
   templateHeaders: string[]
 ): { matches: boolean; matchTier?: 'STRICT' | 'OCR_TOLERANT'; reason?: string } {
   const inc = incomingHeaders.map(normalizeHeaderText).filter(Boolean);
+  if (
+    inc.length === 0 &&
+    templateHeaders.length === 1 &&
+    templateHeaders[0] === THERMAL_NO_HEADERS_FINGERPRINT
+  ) {
+    return { matches: true, matchTier: 'STRICT' };
+  }
   const tpl = templateHeaders.map(normalizeHeaderText).filter(Boolean);
 
   if (inc.length === 0 || tpl.length === 0) {

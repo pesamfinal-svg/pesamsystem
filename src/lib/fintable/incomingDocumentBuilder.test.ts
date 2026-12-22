@@ -296,3 +296,75 @@ test('Module 2 buildIncomingDocumentRecord does not assign przypisanaBudowa on N
   assert.equal(recConfirmed.polaDodatkowe.budowaId, 'site_tc_debica');
   assert.equal(recConfirmed.polaDodatkowe.budowaDoPotwierdzenia, undefined);
 });
+
+test('BP fuel thermal WZ (null net/vat) and FV (3-decimal net price with reverse-VAT gross rounding) verify cleanly', () => {
+  const bpWz: ExtractedFinancialDocument = {
+    documentType: 'WZ',
+    documentNumber: 'WZ/2026/12/00847',
+    issueDate: '22-12-2026',
+    currency: 'PLN',
+    seller: { name: 'PETRO-TRANS Sp. z o.o.', nip: '872-10-45-231', address: 'Dębica' },
+    buyer: { name: 'PESAM Sp. z o.o. Sp.k.', nip: '', address: 'Dębica' },
+    mathMode: 'BRUTTO_DRIVEN',
+    vatAggregationMode: 'EXEMPT',
+    rawHeaders: [],
+    lineItems: [
+      {
+        lineNo: 1,
+        productName: 'ON (Diesel)',
+        quantity: 42.15,
+        unit: 'l',
+        vatRateLabel: '0%',
+        vatRateDecimal: 0,
+        unitNetPrice: 6.29,
+        netValue: 265.12,
+        unitGrossPrice: 6.29,
+        grossValue: 265.12,
+      },
+    ],
+    summary: {
+      totalNet: null as unknown as undefined,
+      totalVat: null as unknown as undefined,
+      totalGross: 265.12,
+      vatBuckets: [],
+    },
+  };
+  const wzReport = verifyDocumentMath(bpWz);
+  assert.equal(wzReport.isVerified, true);
+
+  const bpFv: ExtractedFinancialDocument = {
+    documentType: 'FAKTURA_VAT',
+    documentNumber: 'FV/2026/12/03381',
+    issueDate: '22-12-2026',
+    deliveryDate: '22-12-2026',
+    currency: 'PLN',
+    seller: { name: 'PETRO-TRANS Sp. z o.o.', nip: '872-10-45-231', address: 'Dębica' },
+    buyer: { name: 'PESAM Sp. z o.o. Sp.k.', nip: '', address: 'Dębica' },
+    mathMode: 'NETTO_DRIVEN',
+    vatAggregationMode: 'PER_LINE',
+    rawHeaders: [],
+    lineItems: [
+      {
+        lineNo: 1,
+        productName: 'Olej napędowy (ON)',
+        quantity: 42.15,
+        unit: 'l',
+        vatRateLabel: '23%',
+        vatRateDecimal: 0.23,
+        unitNetPrice: 5.114,
+        netValue: 215.55,
+        vatValue: 49.57,
+        grossValue: 265.12,
+      },
+    ],
+    summary: {
+      totalNet: 215.55,
+      totalVat: 49.57,
+      totalGross: 265.12,
+      vatBuckets: [{ vatRateLabel: '23%', vatRateDecimal: 0.23, netTotal: 215.55, vatTotal: 49.57, grossTotal: 265.12 }],
+    },
+  };
+  const fvReport = verifyDocumentMath(bpFv);
+  assert.equal(fvReport.isVerified, true);
+  assert.equal(fvReport.hasRoundingAnnotation, true);
+});
