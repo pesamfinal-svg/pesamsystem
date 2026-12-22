@@ -51,6 +51,7 @@ import {
   getDepartmentIdFromCategory,
   normalizeProductKey,
 } from '@/lib/fintable/categoryCatalog';
+import { hasSameDocumentContent } from '@/lib/fintable/documentDeduplication';
 import {
   clearAllDocumentOriginalFiles,
   deleteDocumentOriginalFile,
@@ -414,8 +415,27 @@ function FinTableWorkspace() {
   const [openOsAppRequest, setOpenOsAppRequest] = useState<OsDesktopWidgetKind | null>(null);
   const [resetPersonalOnSave, setResetPersonalOnSave] = useState<boolean>(true);
   const [showAndroidApkModal, setShowAndroidApkModal] = useState(false);
+  const [pendingSiteConflictHint, setPendingSiteConflictHint] = useState<{
+    rawText: string;
+    sourceLabel: string;
+    chosenSiteId: string;
+    chosenSiteName: string;
+    aiSuggestedSiteId?: string;
+    aiSuggestedSiteName?: string;
+    isConflict: boolean;
+    documentId: string;
+  } | null>(null);
+  const [pendingDraftTemplateAlert, setPendingDraftTemplateAlert] = useState<{
+    template: ContractorTemplate;
+    documentId?: string;
+    documentNumber?: string;
+    isAmbiguous?: boolean;
+    reason?: string;
+  } | null>(null);
+  const [isNotifyingDraftTemplate, setIsNotifyingDraftTemplate] = useState(false);
   const reanalyzeCarryoverRef = useRef<{
     replaceDocId: string;
+    originalRecord?: IncomingDocumentRecord;
     obiegPodpisow?: IncomingDocumentRecord['obiegPodpisow'];
     polaDodatkowe?: IncomingDocumentRecord['polaDodatkowe'];
   } | null>(null);
@@ -2007,6 +2027,160 @@ function FinTableWorkspace() {
    * Reopens ANY saved document (from QDŁATY OS, Baza dokumentów, Spływające Dokumenty, or OriginalDocumentModal)
    * back into the full split-view Kartka dokumentu + colorful Fiszki workspace.
    */
+  const resetUploadWorkspaceState = useCallback(() => {
+    setDocumentState(null);
+    setUploadedFileName(null);
+    setUploadedMimeType(null);
+    setUploadedPreviewUrl(null);
+    setUploadedFileData(null);
+    setAgentTrace([]);
+    setPipelineState(null);
+    setActiveIncomingDocId(null);
+    setSelectedLineNo(null);
+    setMagnifierHighlight(null);
+    setHasPendingDocumentEdits(false);
+    setAgentError(null);
+    setPendingSiteConflictHint(null);
+    setPendingDraftTemplateAlert(null);
+  }, []);
+
+  const handleReassignDocumentSite = useCallback(
+    async (params: {
+      documentId: string;
+      targetSiteId: string;
+      targetSiteName: string;
+      addAliasText?: string;
+    }) => {
+      const { documentId, targetSiteId, targetSiteName, addAliasText } = params;
+      setIncomingDocuments((prev) =>
+        prev.map((rec) =>
+          rec.meta.documentId === documentId
+            ? {
+                ...rec,
+                polaDodatkowe: {
+                  ...(rec.polaDodatkowe ?? {}),
+                  przypisanaBudowa: targetSiteName,
+                  budowaId: targetSiteId || null,
+                  budowaDopasowanie: 'MANUAL_REASSIGNED',
+                  budowaDoPotwierdzenia: false,
+                },
+              }
+            : rec
+        )
+      );
+      if (activeIncomingDocId === documentId && documentState) {
+        setDocumentState({
+          ...documentState,
+          siteMatch: {
+            rawText: addAliasText || documentState.siteMatch?.rawText || targetSiteName,
+            sourceLabel: 'Przepisano ręcznie',
+            matchedSiteId: targetSiteId,
+            matchedSiteName: targetSiteName,
+            matchedVia: addAliasText ? 'ALIAS' : 'EXACT_NAME',
+            status: 'CONFIRMED',
+          },
+        });
+      }
+      if (addAliasText?.trim() && targetSiteId) {
+        handleAddAliasToSite(targetSiteId, addAliasText.trim());
+      }
+      setPendingSiteConflictHint((prev) =>
+        prev && prev.documentId === documentId ? null : prev
+      );
+      try {
+        const token = await getFintableAuthToken();
+        if (token) {
+          const res = await fetch('/api/fintable/os/sync-documents', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              action: 'REASSIGN_DOCUMENT_SITE',
+              documentId,
+              targetSiteId,
+              targetSiteName,
+              ...(addAliasText?.trim() ? { addAliasText: addAliasText.trim() } : {}),
+            }),
+          });
+          if (!res.ok) {
+            const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+            setAgentError(errJson.error || 'Nie udało się zapisać zmiany budowy na serwerze.');
+            return;
+          }
+        }
+        setActionBanner(
+          `Przepisano dokument na budowę „${targetSiteName}”${addAliasText?.trim() ? ` i dopisano alias „${addAliasText.trim()}”` : ''}. Ślad zapisano w Księdze Budowy.`
+        );
+        setTimeout(() => setActionBanner(null), 4500);
+      } catch (err) {
+        setAgentError(
+          err instanceof Error ? err.message : 'Błąd zapisu zmiany budowy.'
+        );
+      }
+    },
+    [activeIncomingDocId, documentState, getFintableAuthToken]
+  );
+
+  const handleNotifyDraftTemplate = useCallback(async () => {
+    if (!pendingDraftTemplateAlert) return;
+    setIsNotifyingDraftTemplate(true);
+    try {
+      const token = await getFintableAuthToken();
+      if (!token) {
+        setAgentError('Zaloguj się, aby wysłać powiadomienie do Księgowej.');
+        return;
+      }
+      const tpl = pendingDraftTemplateAlert.template;
+      const res = await fetch('/api/fintable/os/sync-documents', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({
+          action: 'NOTIFY_DRAFT_TEMPLATE',
+          templateInfo: {
+            templateId: tpl.id,
+            templateName: tpl.templateName,
+            documentType: tpl.documentType,
+            supplierName: tpl.contractorName,
+            schemaVersion: getTemplateSchemaVersion(tpl),
+            ...(pendingDraftTemplateAlert.documentId
+              ? { documentId: pendingDraftTemplateAlert.documentId }
+              : {}),
+            ...(pendingDraftTemplateAlert.documentNumber
+              ? { documentNumber: pendingDraftTemplateAlert.documentNumber }
+              : {}),
+            ...(pendingDraftTemplateAlert.reason
+              ? { reason: pendingDraftTemplateAlert.reason }
+              : {}),
+          },
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        success?: boolean;
+        notifiedCount?: number;
+        error?: string;
+      };
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się wysłać wiadomości w Messengerze.');
+      }
+      setActionBanner(
+        `Wysłano powiadomienie o wzorcu DRAFT „${tpl.templateName}” w Messengerze (odbiorców: ${json.notifiedCount ?? 0}).`
+      );
+      setTimeout(() => setActionBanner(null), 4500);
+      setPendingDraftTemplateAlert(null);
+    } catch (err) {
+      setAgentError(
+        err instanceof Error ? err.message : 'Błąd wysyłki powiadomienia o wzorcu.'
+      );
+    } finally {
+      setIsNotifyingDraftTemplate(false);
+    }
+  }, [pendingDraftTemplateAlert, getFintableAuthToken]);
+
   const handleOpenDocumentInWorkspace = useCallback(
     async (documentId: string, lineNo?: number | null) => {
       const rec = incomingDocuments.find((r) => r.meta.documentId === documentId);
@@ -2070,13 +2244,30 @@ function FinTableWorkspace() {
   const handleSendDocumentToAccounting = useCallback(
     (documentId: string, reason: string) => {
       if (!activePermissions.canSendToAccountingReview) return;
+      let updatedToPersist: IncomingDocumentRecord | null = null;
       setIncomingDocuments((prev) =>
-        prev.map((rec) =>
-          rec.meta.documentId === documentId
-            ? requestAccountingCorrection(rec, activeOperator, reason)
-            : rec
-        )
+        prev.map((rec) => {
+          if (rec.meta.documentId !== documentId) return rec;
+          const next = requestAccountingCorrection(rec, activeOperator, reason);
+          updatedToPersist = next;
+          return next;
+        })
       );
+      if (updatedToPersist) {
+        const docToSave = updatedToPersist;
+        void (async () => {
+          const token = await getFintableAuthToken();
+          if (!token) return;
+          await fetch('/api/fintable/os/sync-documents', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ action: 'UPSERT_DOCUMENT', document: docToSave }),
+          }).catch(() => {});
+        })();
+      }
       const docNo =
         incomingDocuments.find((r) => r.meta.documentId === documentId)?.dokument.numer ??
         documentId;
@@ -2085,7 +2276,7 @@ function FinTableWorkspace() {
       );
       setTimeout(() => setActionBanner(null), 4500);
     },
-    [activePermissions.canSendToAccountingReview, activeOperator, incomingDocuments]
+    [activePermissions.canSendToAccountingReview, activeOperator, incomingDocuments, getFintableAuthToken]
   );
 
   const handleApproveCorrectionQuick = useCallback(
@@ -2095,39 +2286,56 @@ function FinTableWorkspace() {
         return;
       }
       const now = new Date().toISOString();
+      let updatedToPersist: IncomingDocumentRecord | null = null;
       setIncomingDocuments((prev) =>
-        prev.map((rec) =>
-          rec.meta.documentId === documentId
-            ? {
-                ...rec,
-                obiegKorekty: {
-                  ...(rec.obiegKorekty ?? {}),
-                  status: 'ZATWIERDZONY_PO_KOREKCIE',
-                  approvedByName: activeOperator.name,
-                  approvedByRole: activeOperator.role,
-                  approvedAtIso: now,
-                  correctionNote: note?.trim() || 'Zatwierdzono korektę księgową.',
-                  history: [
-                    ...(rec.obiegKorekty?.history ?? []),
-                    {
-                      atIso: now,
-                      actorName: activeOperator.name,
-                      actorRole: activeOperator.role,
-                      action: 'ZATWIERDZONO_KOREKTE',
-                      note: note?.trim() || 'Zatwierdzono korektę księgową.',
-                      previousGross: rec.podsumowanie.razemBrutto,
-                      newGross: rec.podsumowanie.razemBrutto,
-                    },
-                  ],
+        prev.map((rec) => {
+          if (rec.meta.documentId !== documentId) return rec;
+          const next: IncomingDocumentRecord = {
+            ...rec,
+            obiegKorekty: {
+              ...(rec.obiegKorekty ?? {}),
+              status: 'ZATWIERDZONY_PO_KOREKCIE',
+              approvedByName: activeOperator.name,
+              approvedByRole: activeOperator.role,
+              approvedAtIso: now,
+              correctionNote: note?.trim() || 'Zatwierdzono korektę księgową.',
+              history: [
+                ...(rec.obiegKorekty?.history ?? []),
+                {
+                  atIso: now,
+                  actorName: activeOperator.name,
+                  actorRole: activeOperator.role,
+                  action: 'ZATWIERDZONO_KOREKTE',
+                  note: note?.trim() || 'Zatwierdzono korektę księgową.',
+                  previousGross: rec.podsumowanie.razemBrutto,
+                  newGross: rec.podsumowanie.razemBrutto,
                 },
-              }
-            : rec
-        )
+              ],
+            },
+          };
+          updatedToPersist = next;
+          return next;
+        })
       );
+      if (updatedToPersist) {
+        const docToSave = updatedToPersist;
+        void (async () => {
+          const token = await getFintableAuthToken();
+          if (!token) return;
+          await fetch('/api/fintable/os/sync-documents', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ action: 'UPSERT_DOCUMENT', document: docToSave }),
+          }).catch(() => {});
+        })();
+      }
       setActionBanner(`Księgowość (${activeOperator.name}) zatwierdziła dokument w obiegu korekt.`);
       setTimeout(() => setActionBanner(null), 4500);
     },
-    [activePermissions.canApproveCorrections, activeOperator]
+    [activePermissions.canApproveCorrections, activeOperator, getFintableAuthToken]
   );
 
   // Selectable operators for admin "Wprowadza:" switcher (strictly sourced from PESAM users)
@@ -2158,7 +2366,8 @@ function FinTableWorkspace() {
       templates,
       documentState.seller.nip,
       documentState.documentType,
-      documentState.seller.name
+      documentState.seller.name,
+      { rawHeaders: documentState.rawHeaders }
     );
   }, [templates, documentState]);
 
@@ -2208,7 +2417,8 @@ function FinTableWorkspace() {
     async (
       filePayload: { base64: string; mimeType: string },
       fileNameOverride?: string | null,
-      explicitSiteId?: string
+      explicitSiteId?: string,
+      ingestTaskId?: string
     ) => {
       const displayFileName = fileNameOverride ?? uploadedFileName;
       const chosenSiteId =
@@ -2216,6 +2426,7 @@ function FinTableWorkspace() {
       const chosenSite = chosenSiteId
         ? constructionSites.find((s) => s.id === chosenSiteId) ?? null
         : null;
+      let resolvedSavedDocId: string | null = null;
       setIsAnalyzing(true);
       setAgentError(null);
       setPipelineState(createInitialPipelineState(displayFileName));
@@ -2299,6 +2510,7 @@ function FinTableWorkspace() {
         setPipelineState((prev) =>
           prev ? { ...prev, finishedAtMs: Date.now() } : prev
         );
+        const rawAiSiteMatch = data.document.siteMatch;
         const nextDocWithSite: ExtractedFinancialDocument = chosenSite
           ? {
               ...data.document,
@@ -2329,12 +2541,15 @@ function FinTableWorkspace() {
           reanalyzeCarryoverRef.current = null;
 
           const baseRec = data.incomingDocumentRecord;
-          const preservedObieg =
+          const canPreserveCarryoverSignature =
             carryover?.obiegPodpisow &&
             (carryover.obiegPodpisow.status === 'PODPISANY_AUTOMATYCZNIE' ||
-              carryover.obiegPodpisow.status === 'PODPISANY_RECZNIE')
-              ? carryover.obiegPodpisow
-              : baseRec.obiegPodpisow;
+              carryover.obiegPodpisow.status === 'PODPISANY_RECZNIE') &&
+            (!carryover.originalRecord ||
+              hasSameDocumentContent(carryover.originalRecord, baseRec));
+          const preservedObieg = canPreserveCarryoverSignature
+            ? carryover!.obiegPodpisow
+            : baseRec.obiegPodpisow;
 
           const preselectedRules = chosenSite
             ? evaluateSitePurchaseRules(baseRec.tabelaPozycji, chosenSite)
@@ -2386,6 +2601,7 @@ function FinTableWorkspace() {
               ...(uploadHasPhysicalSignature ? { podpisFizycznyNaSkanie: true } : {}),
             },
           };
+          resolvedSavedDocId = rec.meta.documentId;
           setActiveIncomingDocId(rec.meta.documentId);
           const recDedupKey = `${rec.dokument.typ}::${normalizeNip(rec.dostawca?.nip || '')}::${(rec.dokument.numer || '').trim().toUpperCase()}`;
           setIncomingDocuments((prev) =>
@@ -2525,6 +2741,51 @@ function FinTableWorkspace() {
           }
         }
 
+        if (chosenSite && rawAiSiteMatch?.rawText?.trim()) {
+          const normClue = normalizeSiteText(rawAiSiteMatch.rawText);
+          const knownForChosen = [chosenSite.name, ...(chosenSite.aliases ?? [])].map(normalizeSiteText);
+          const alreadyKnown = Boolean(normClue && knownForChosen.includes(normClue));
+          if (!alreadyKnown && normClue) {
+            const isConflict = Boolean(
+              rawAiSiteMatch.matchedSiteId && rawAiSiteMatch.matchedSiteId !== chosenSite.id
+            );
+            setPendingSiteConflictHint({
+              rawText: rawAiSiteMatch.rawText.trim(),
+              sourceLabel: rawAiSiteMatch.sourceLabel || 'Skan',
+              chosenSiteId: chosenSite.id,
+              chosenSiteName: chosenSite.name,
+              aiSuggestedSiteId: rawAiSiteMatch.matchedSiteId,
+              aiSuggestedSiteName: rawAiSiteMatch.matchedSiteName,
+              isConflict,
+              documentId: resolvedSavedDocId || data.incomingDocumentRecord?.meta.documentId || '',
+            });
+          } else {
+            setPendingSiteConflictHint(null);
+          }
+        } else {
+          setPendingSiteConflictHint(null);
+        }
+
+        const isDraftTpl =
+          data.generatedTemplate &&
+          getTemplateLifecycleStatus(data.generatedTemplate) === 'DRAFT';
+        const isAmbiguousTpl = (data.routerDiagnostics?.ambiguousTemplateIds?.length ?? 0) > 1;
+        if (data.generatedTemplate && (isDraftTpl || isAmbiguousTpl)) {
+          setPendingDraftTemplateAlert({
+            template: data.generatedTemplate,
+            documentId: resolvedSavedDocId || data.incomingDocumentRecord?.meta.documentId,
+            documentNumber: data.document.documentNumber,
+            isAmbiguous: isAmbiguousTpl,
+            reason: isAmbiguousTpl
+              ? data.routerDiagnostics?.driftReason
+              : data.isNewVersionFromDrift
+                ? data.routerDiagnostics?.driftReason || 'Wykryto zmianę układu kolumn.'
+                : 'Nowy wzorzec dostawcy oczekuje na akceptację.',
+          });
+        } else {
+          setPendingDraftTemplateAlert(null);
+        }
+
         showBanner(
           (data.mathReport.isVerified
             ? data.mathReport.hasRoundingAnnotation
@@ -2533,13 +2794,63 @@ function FinTableWorkspace() {
             : 'Agent AI wyekstrahował dokument i wykrył rozbieżności (BŁĄD_DO_WERYFIKACJI) — sprawdź szczegóły.') +
             autoSavedMessage
         );
+
+        if (ingestTaskId) {
+          void (async () => {
+            try {
+              const token = await getFintableAuthToken();
+              if (!token) return;
+              await fetch('/api/plac/ingest-tasks', {
+                method: 'PATCH',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({
+                  taskId: ingestTaskId,
+                  status: data.mathReport.isVerified ? 'COMPLETED' : 'NEEDS_BIURO_REVIEW',
+                  resultDocumentId: resolvedSavedDocId ?? null,
+                  extractedDocNumber: data.document.documentNumber ?? null,
+                  contractorName: data.document.seller?.name ?? null,
+                  totalGross: data.document.summary?.totalGross ?? null,
+                  durationMs: data.totalDurationMs,
+                }),
+              });
+            } catch {
+              // Nie blokuj UI po udanej analizie
+            }
+          })();
+        }
       } catch (err) {
         setPipelineState((prev) =>
           prev ? { ...prev, finishedAtMs: Date.now() } : prev
         );
-        setAgentError(
-          err instanceof Error ? err.message : 'Nieoczekiwany błąd komunikacji z agentem AI.'
-        );
+        const errMessage =
+          err instanceof Error ? err.message : 'Nieoczekiwany błąd komunikacji z agentem AI.';
+        setAgentError(errMessage);
+        if (ingestTaskId) {
+          void (async () => {
+            try {
+              const token = await getFintableAuthToken();
+              if (!token) return;
+              await fetch('/api/plac/ingest-tasks', {
+                method: 'PATCH',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({
+                  taskId: ingestTaskId,
+                  status: 'FAILED',
+                  stage: 'OCR_PIPELINE',
+                  errorMessage: errMessage,
+                }),
+              });
+            } catch {
+              // cichy fallback
+            }
+          })();
+        }
       } finally {
         setIsAnalyzing(false);
       }
@@ -2559,8 +2870,8 @@ function FinTableWorkspace() {
   );
 
   const handleUploadFile = useCallback(
-    async (file: File, explicitSiteId?: string) => {
-      setAgentError(null);
+    async (file: File, explicitSiteId?: string, ingestTaskId?: string) => {
+      resetUploadWorkspaceState();
       if (explicitSiteId !== undefined) {
         setPreselectedUploadSiteId(explicitSiteId);
       }
@@ -2593,10 +2904,11 @@ function FinTableWorkspace() {
           mimeType: resolvedMime,
         },
         file.name,
-        explicitSiteId
+        explicitSiteId,
+        ingestTaskId
       );
     },
-    [runAgentOnFile, activeWorkspace]
+    [runAgentOnFile, activeWorkspace, resetUploadWorkspaceState]
   );
 
   const handlePasteFromClipboard = useCallback(
@@ -2613,7 +2925,8 @@ function FinTableWorkspace() {
               return;
             }
           }
-          showBanner('W schowku nie znaleziono obrazu. Zrób zrzut ekranu (Win+Shift+S) i wklej ponownie.');
+
+        showBanner('W schowku nie znaleziono obrazu. Zrób zrzut ekranu (Win+Shift+S) i wklej ponownie.');
           return;
         }
       } catch {
@@ -2687,6 +3000,7 @@ function FinTableWorkspace() {
           }
           return [saved, ...prev];
         });
+
         showBanner(`Zapisano wzorzec JSON dla ${saved.contractorName} w bazie Firestore.`);
       } else {
         const localSaved: ContractorTemplate = { ...templateToSave, source: 'builtin' };
@@ -2697,6 +3011,7 @@ function FinTableWorkspace() {
           }
           return [localSaved, ...prev];
         });
+
         showBanner(
           `Zapisano wzorzec JSON dla ${localSaved.contractorName} lokalnie. Zaloguj się przez Google, aby zsynchronizować z Firestore.`
         );
@@ -2941,6 +3256,7 @@ function FinTableWorkspace() {
   const handleUpdateDocumentApproval = useCallback(
     (documentId: string, nextStatus: 'PODPISANY_RECZNIE' | 'ZAKWESTIONOWANY') => {
       const nowIso = new Date().toISOString();
+      let updatedToPersist: IncomingDocumentRecord | null = null;
       setIncomingDocuments((prev) =>
         prev.map((rec) => {
           if (rec.meta.documentId !== documentId) return rec;
@@ -2953,7 +3269,7 @@ function FinTableWorkspace() {
             },
             powodStatusu: '',
           };
-          return {
+          const next: IncomingDocumentRecord = {
             ...rec,
             obiegPodpisow: {
               ...base,
@@ -2966,15 +3282,32 @@ function FinTableWorkspace() {
                   : `Zakwestionowano przez ${activeOperator.name} (${activeOperator.role}).`,
             },
           };
+          updatedToPersist = next;
+          return next;
         })
       );
+      if (updatedToPersist) {
+        const docToSave = updatedToPersist;
+        void (async () => {
+          const token = await getFintableAuthToken();
+          if (!token) return;
+          await fetch('/api/fintable/os/sync-documents', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({ action: 'UPSERT_DOCUMENT', document: docToSave }),
+          }).catch(() => {});
+        })();
+      }
       showBanner(
         nextStatus === 'PODPISANY_RECZNIE'
           ? `Dokument podpisany przez ${activeOperator.name}.`
           : `Oznaczono dokument jako zakwestionowany.`
       );
     },
-    [activeOperator, showBanner]
+    [activeOperator, showBanner, getFintableAuthToken]
   );
 
   const handleReassignLineCategory = useCallback(
@@ -3588,7 +3921,121 @@ function FinTableWorkspace() {
               isLive
             />
           ) : documentState && mathReport && generatedTemplate ? (
-            <FiszkaWorkspace
+            <div className="space-y-2.5">
+              {pendingSiteConflictHint && (
+                <div
+                  role="region"
+                  aria-label="Konflikt lub alias budowy"
+                  className={`rounded-lg border px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                    pendingSiteConflictHint.isConflict
+                      ? 'bg-rose-50 border-rose-300 text-rose-950'
+                      : 'bg-amber-50 border-amber-300 text-amber-950'
+                  }`}
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="font-semibold">
+                      {pendingSiteConflictHint.isConflict
+                        ? `Uwaga: konflikt budowy — wybrano „${pendingSiteConflictHint.chosenSiteName}”, a na skanie (${pendingSiteConflictHint.sourceLabel}) jest „${pendingSiteConflictHint.rawText}” (pasuje do „${pendingSiteConflictHint.aiSuggestedSiteName}”).`
+                        : `Na skanie (${pendingSiteConflictHint.sourceLabel}) wykryto „${pendingSiteConflictHint.rawText}” — nie ma go jeszcze jako aliasu dla „${pendingSiteConflictHint.chosenSiteName}”.`}
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        handleAddAliasToSite(
+                          pendingSiteConflictHint.chosenSiteId,
+                          pendingSiteConflictHint.rawText
+                        );
+                        setPendingSiteConflictHint(null);
+                      }}
+                      className="px-2.5 py-1 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white font-semibold cursor-pointer"
+                    >
+                      {pendingSiteConflictHint.isConflict
+                        ? `Zostań przy „${pendingSiteConflictHint.chosenSiteName}” i dopisz alias`
+                        : `Dopisz alias „${pendingSiteConflictHint.rawText}”`}
+                    </button>
+                    {pendingSiteConflictHint.isConflict &&
+                      pendingSiteConflictHint.aiSuggestedSiteId &&
+                      pendingSiteConflictHint.aiSuggestedSiteName &&
+                      pendingSiteConflictHint.documentId && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void handleReassignDocumentSite({
+                              documentId: pendingSiteConflictHint.documentId,
+                              targetSiteId: pendingSiteConflictHint.aiSuggestedSiteId!,
+                              targetSiteName: pendingSiteConflictHint.aiSuggestedSiteName!,
+                            })
+                          }
+                          className="px-2.5 py-1 rounded-md bg-white border border-rose-300 hover:bg-rose-100 text-rose-900 font-semibold cursor-pointer"
+                        >
+                          Przepisz na „{pendingSiteConflictHint.aiSuggestedSiteName}”
+                        </button>
+                      )}
+                    <button
+                      type="button"
+                      onClick={() => setPendingSiteConflictHint(null)}
+                      className="px-2 py-1 rounded-md border border-slate-300 bg-white text-slate-600 cursor-pointer"
+                    >
+                      Pomiń
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              {pendingDraftTemplateAlert && (
+                <div
+                  role="region"
+                  aria-label="Zatwierdzenie wzorca DRAFT"
+                  className="rounded-lg border border-indigo-300 bg-indigo-50 px-3.5 py-2.5 text-xs text-indigo-950 flex flex-wrap items-center justify-between gap-2"
+                >
+                  <div className="min-w-0 flex-1 space-y-0.5">
+                    <div className="font-semibold">
+                      {pendingDraftTemplateAlert.isAmbiguous
+                        ? `Kolizja aktywnych wzorców: ${pendingDraftTemplateAlert.template.contractorName}`
+                        : `Nowy wzorzec DRAFT: „${pendingDraftTemplateAlert.template.templateName}” v${getTemplateSchemaVersion(pendingDraftTemplateAlert.template)}`}
+                    </div>
+                    {pendingDraftTemplateAlert.reason && (
+                      <div className="text-[11px] text-indigo-800">
+                        {pendingDraftTemplateAlert.reason}
+                      </div>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      disabled={isSavingTemplate}
+                      onClick={() => {
+                        void handleApproveTemplate(pendingDraftTemplateAlert.template);
+                        setPendingDraftTemplateAlert(null);
+                      }}
+                      className="px-2.5 py-1 rounded-md bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white font-semibold cursor-pointer"
+                    >
+                      Zatwierdź wzorzec (ACTIVE)
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isNotifyingDraftTemplate}
+                      onClick={() => void handleNotifyDraftTemplate()}
+                      className="px-2.5 py-1 rounded-md bg-white border border-indigo-300 hover:bg-indigo-100 disabled:opacity-50 text-indigo-900 font-semibold cursor-pointer"
+                    >
+                      {isNotifyingDraftTemplate
+                        ? 'Wysyłanie…'
+                        : 'Wyślij do Księgowej (Messenger)'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPendingDraftTemplateAlert(null)}
+                      className="px-2 py-1 rounded-md border border-slate-300 bg-white text-slate-600 cursor-pointer"
+                    >
+                      Zamknij
+                    </button>
+                  </div>
+                </div>
+              )}
+
+              <FiszkaWorkspace
               activeFiszka={activeFiszka}
               onSelectFiszka={handleSelectFiszka}
               isExpanded={isPanelExpanded}
@@ -3655,7 +4102,8 @@ function FinTableWorkspace() {
                         )
                       );
                       setHasPendingDocumentEdits(false);
-                      showBanner(
+
+        showBanner(
                         `Księgowość (${activeOperator.name}) zapisała i zatwierdziła korektę dokumentu ${corrected.dokument.numer}.`
                       );
                     }
@@ -3701,6 +4149,7 @@ function FinTableWorkspace() {
                 });
               }}
             />
+            </div>
           ) : (
             <div className="space-y-4">
               <section
@@ -3776,6 +4225,7 @@ function FinTableWorkspace() {
           setActiveWorkspace('upload');
           setActiveTab('analyzer');
         }
+
         showBanner(
           `Wzorzec ${tpl.contractorName} (NIP: ${tpl.contractorNip}) gotowy — wgraj teraz dokument tego kontrahenta.`
         );
@@ -3836,6 +4286,7 @@ function FinTableWorkspace() {
         const idsToDelete = incomingDocuments.map((r) => r.meta.documentId);
         setIncomingDocuments([]);
         void clearAllDocumentOriginalFiles();
+
         showBanner('Usuwanie dokumentów z bazy Firestore...');
         void (async () => {
           const token = await getFintableAuthToken();
@@ -3849,7 +4300,8 @@ function FinTableWorkspace() {
             body: JSON.stringify({ action: 'DELETE_DOCUMENTS_BULK', documentIds: idsToDelete }),
           }).catch(() => {});
           window.dispatchEvent(new Event('pesam-acceptances-updated'));
-          showBanner(`Usunięto trwale ${idsToDelete.length} dokumentów z bazy Firestore.`);
+
+        showBanner(`Usunięto trwale ${idsToDelete.length} dokumentów z bazy Firestore.`);
         })();
       }}
       onRequestUpload={() => {
@@ -3883,12 +4335,14 @@ function FinTableWorkspace() {
             ? rec.polaDodatkowe.storagePath
             : '';
         if (!storagePath) {
-          showBanner('Ten rekord nie ma zapisanego zdjęcia w Firebase Storage.');
+
+        showBanner('Ten rekord nie ma zapisanego zdjęcia w Firebase Storage.');
           return;
         }
         void (async () => {
           try {
-            showBanner(`Ładowanie skanu ${rec.dokument.numer} do Analizatora FinTable...`);
+
+        showBanner(`Ładowanie skanu ${rec.dokument.numer} do Analizatora FinTable...`);
             const token = await getFintableAuthToken();
             const res = await fetch(
               `/api/shared/document-preview?path=${encodeURIComponent(storagePath)}`,
@@ -3908,6 +4362,7 @@ function FinTableWorkspace() {
             const fileName = rec.meta.originalFileName || `${rec.dokument.numer}.jpg`;
             reanalyzeCarryoverRef.current = {
               replaceDocId: rec.meta.documentId,
+              originalRecord: rec,
               obiegPodpisow: rec.obiegPodpisow,
               polaDodatkowe: rec.polaDodatkowe,
             };
@@ -3923,7 +4378,8 @@ function FinTableWorkspace() {
             }
             void runAgentOnFile({ base64: dataUrl, mimeType }, fileName);
           } catch (err) {
-            showBanner(
+
+        showBanner(
               err instanceof Error
                 ? err.message
                 : 'Nie udało się uruchomić analizy w FinTable.'
@@ -4461,9 +4917,9 @@ function FinTableWorkspace() {
             onUpdateActiveWidgets={handleUpdateActiveWidgets}
             onUpdateActivePages={handleUpdateActivePages}
             onResetActiveWidgets={handleResetActiveWidgets}
-            onUploadFileDirect={(file, siteId) => {
+            onUploadFileDirect={(file, siteId, ingestTaskId) => {
               setOpenOsAppRequest('APP_UPLOAD');
-              void handleUploadFile(file, siteId);
+              void handleUploadFile(file, siteId, ingestTaskId);
             }}
             onDeleteDocument={(docId) => {
               setIncomingDocuments((prev) => prev.filter((r) => r.meta.documentId !== docId));
@@ -4482,6 +4938,7 @@ function FinTableWorkspace() {
                 window.dispatchEvent(new Event('pesam-acceptances-updated'));
               })();
             }}
+            onReassignDocumentSite={handleReassignDocumentSite}
             onUpdateUserPermissions={handleUpdateOperatorPermissions}
             onUpdateUserVisibleTabs={handleUpdateUserVisibleTabs}
             onUpdateUserLocked={handleUpdateUserLocked}
@@ -4530,6 +4987,7 @@ function FinTableWorkspace() {
             onApproveSignatureDecision={handleApproveSignatureDecision}
             onRejectSignatureDecision={handleRejectSignatureDecision}
             onTriggerUpload={() => {
+              resetUploadWorkspaceState();
               setOpenOsAppRequest('APP_UPLOAD');
               setTimeout(() => globalUploadRef.current?.click(), 50);
             }}
@@ -4637,7 +5095,8 @@ function FinTableWorkspace() {
                     : rec
                 )
               );
-              showBanner(`Podpięto oryginalny skan „${info.fileName}” i zapisano jego nazwę w JSON dokumentu.`);
+
+        showBanner(`Podpięto oryginalny skan „${info.fileName}” i zapisano jego nazwę w JSON dokumentu.`);
             }}
           />
         );

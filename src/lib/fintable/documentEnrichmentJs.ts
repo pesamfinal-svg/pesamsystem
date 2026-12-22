@@ -110,6 +110,41 @@ export function detectMatchingMode(
   return 'QUANTITY_ONLY';
 }
 
+export type WzLogisticsSubtype =
+  | 'WZ_Z_CENAMI'
+  | 'WZ_ILOSCIOWA'
+  | 'CMR_LIST_PRZEWOZOWY'
+  | 'KWIT_WAGOWY';
+
+/**
+ * Klasyfikuje dokument typu `WZ` na zamknięty podtyp logistyczny
+ * bez zmiany głównego enuma `DocumentType`.
+ */
+export function detectWzLogisticsSubtype(
+  record: IncomingDocumentRecord
+): WzLogisticsSubtype | null {
+  if (record.dokument?.typ !== 'WZ') return null;
+
+  const haystack = [
+    record.dokument.numer ?? '',
+    record.meta?.templateName ?? '',
+    String(record.polaDodatkowe?.podtypKod ?? ''),
+  ]
+    .join(' ')
+    .toUpperCase();
+
+  if (/\bCMR\b|LIST\s*PRZEWOZOWY/.test(haystack)) {
+    return 'CMR_LIST_PRZEWOZOWY';
+  }
+  if (/KWIT\s*WAGOWY|WAGOW|POTWIERDZENIE\s*WAGI/.test(haystack)) {
+    return 'KWIT_WAGOWY';
+  }
+  if (detectMatchingMode(record) === 'QUANTITY_ONLY') {
+    return 'WZ_ILOSCIOWA';
+  }
+  return 'WZ_Z_CENAMI';
+}
+
 /**
  * Generuje krótki, 1-zdaniowy ludzki opis dokumentu na bazie kategorii i pierwszych pozycji (0 zł AI).
  */

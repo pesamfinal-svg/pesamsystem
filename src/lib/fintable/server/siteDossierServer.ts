@@ -4,6 +4,7 @@
 // oraz Kanonicznego Rejestru Taksonomii (`site_dossier_taxonomy/default`).
 
 import { adminDb } from '@/lib/firebase/admin';
+import { deduplicateIncomingDocuments } from '@/lib/fintable/documentDeduplication';
 import type { SiteExpenseLike } from '@/lib/fintable/reportToolsEngine';
 import {
   appendAiReportToDossier,
@@ -272,12 +273,13 @@ export async function refreshSiteDossierInFirestore(
     ? settlementsSnap.docs.map((d) => ({ ...(d.data() as SettlementReportRecord), id: d.id }))
     : [];
 
-  const documents: IncomingDocumentRecord[] = docsSnap
+  const rawDocuments: IncomingDocumentRecord[] = docsSnap
     ? docsSnap.docs.map((d) => {
         const raw = d.data() as IncomingDocumentRecord;
         return { ...raw, meta: { ...raw.meta, documentId: raw.meta?.documentId || d.id } };
       })
     : [];
+  const documents = deduplicateIncomingDocuments(rawDocuments);
 
   const expenses: SiteExpenseLike[] = expensesSnap
     ? expensesSnap.docs.map((d) => {

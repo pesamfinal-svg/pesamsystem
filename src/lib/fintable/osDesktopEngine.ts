@@ -751,6 +751,12 @@ export function getDefaultOsWidgetsForRole(role: OperatorRole): OsDesktopWidgetC
   }
 }
 
+const ANALYTICS_FORBIDDEN_DUPLICATE_KINDS = new Set<OsDesktopWidgetKind>([
+  'APPROVAL_CORRECTIONS',
+  'SIGNATURE_APPROVALS',
+  'RULE_ALERTS',
+]);
+
 function makeExpandedWidget(
   id: string,
   kind: Exclude<OsDesktopWidgetKind, 'CUSTOM_FUNCTION'>,
@@ -786,8 +792,8 @@ export const DESKTOP_PAGE_TEMPLATES: {
     buildWidgets: () => [
       makeExpandedWidget('w_ing_dropzone', 'HERO_UPLOAD_DROPZONE', 2),
       makeExpandedWidget('w_ing_counter', 'INGEST_COUNTER_KPI', 2),
-      makeExpandedWidget('w_ing_tasks', 'MOBILE_TASK_MONITOR', 2),
-      makeExpandedWidget('w_ing_exc', 'OCR_EXCEPTIONS_QUEUE', 2),
+      makeExpandedWidget('w_ing_tasks', 'MOBILE_TASK_MONITOR', 1),
+      makeExpandedWidget('w_ing_exc', 'OCR_EXCEPTIONS_QUEUE', 1),
     ],
   },
   {
@@ -798,9 +804,9 @@ export const DESKTOP_PAGE_TEMPLATES: {
     buildWidgets: (role) => [
       makeExpandedWidget('w_doc_queues', 'LIVE_QUEUES_BAR', 2),
       makeExpandedWidget('w_doc_explorer', 'APP_DOCUMENT_EXPLORER', 2),
-      makeExpandedWidget('w_doc_catalog', 'ITEM_CATALOG', 2),
+      makeAppShortcutWidget('w_doc_catalog', 'ITEM_CATALOG'),
       ...(role === 'SZEF' || role === 'BIURO' || role === 'KIEROWNIK'
-        ? [makeExpandedWidget('w_doc_sig', 'SIGNATURE_APPROVALS', 2)]
+        ? [makeAppShortcutWidget('w_doc_sig', 'SIGNATURE_APPROVALS')]
         : []),
     ],
   },
@@ -883,8 +889,8 @@ export function buildDefaultPagesForOsRoles(roles: OsFunctionalRole[]): OsDeskto
       widgets: [
         makeExpandedWidget('w_ing_dropzone', 'HERO_UPLOAD_DROPZONE', 2),
         makeExpandedWidget('w_ing_counter', 'INGEST_COUNTER_KPI', 2),
-        makeExpandedWidget('w_ing_tasks', 'MOBILE_TASK_MONITOR', 2),
-        makeExpandedWidget('w_ing_exc', 'OCR_EXCEPTIONS_QUEUE', 2),
+        makeExpandedWidget('w_ing_tasks', 'MOBILE_TASK_MONITOR', 1),
+        makeExpandedWidget('w_ing_exc', 'OCR_EXCEPTIONS_QUEUE', 1),
       ],
     },
     {
@@ -894,9 +900,9 @@ export function buildDefaultPagesForOsRoles(roles: OsFunctionalRole[]): OsDeskto
       widgets: [
         makeExpandedWidget('w_doc_queues', 'LIVE_QUEUES_BAR', 2),
         makeExpandedWidget('w_doc_explorer', 'APP_DOCUMENT_EXPLORER', 2),
-        makeExpandedWidget('w_doc_catalog', 'ITEM_CATALOG', 2),
+        makeAppShortcutWidget('w_doc_catalog', 'ITEM_CATALOG'),
         ...(isManager
-          ? [makeExpandedWidget('w_doc_sig', 'SIGNATURE_APPROVALS', 2)]
+          ? [makeAppShortcutWidget('w_doc_sig', 'SIGNATURE_APPROVALS')]
           : []),
       ],
     },
@@ -1049,14 +1055,18 @@ export function resolveOsDesktopPages(
       });
     }
     const hasStaffPage = resolved.some((p) => p.id === 'page_staff_settings');
-    if (hasStaffPage) {
-      return resolved.map((p) =>
-        p.id === 'page_registry'
-          ? { ...p, widgets: p.widgets.filter((w) => w.kind !== 'APP_EMPLOYEES') }
-          : p
-      );
-    }
-    return resolved;
+    return resolved.map((p) => {
+      if (p.id === 'page_registry' && hasStaffPage) {
+        return { ...p, widgets: p.widgets.filter((w) => w.kind !== 'APP_EMPLOYEES') };
+      }
+      if (p.id === 'page_analytics') {
+        return {
+          ...p,
+          widgets: p.widgets.filter((w) => !ANALYTICS_FORBIDDEN_DUPLICATE_KINDS.has(w.kind)),
+        };
+      }
+      return p;
+    });
   }
 
   const defaults =

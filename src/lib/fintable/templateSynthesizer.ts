@@ -5,6 +5,7 @@ import {
   normalizeTargetField,
 } from './formulaEvaluator';
 import {
+  checkHeaderFingerprint,
   computeHeaderFingerprint,
   extractDocumentNumberPrefix,
   getTemplateDocumentSignature,
@@ -947,8 +948,22 @@ export function synthesizeContractorTemplate(
             : '.'
         }`;
 
+  const isNewDriftVersion = Boolean(options?.isNewVersionFromDrift && existing);
+  const headerFingerprint = computeHeaderFingerprint(
+    printedColumns.map((c) => c.sourceHeader)
+  );
+  const existingFingerprint = existing
+    ? existing.extractionRules.versioning?.headerFingerprint ||
+      computeHeaderFingerprint(
+        existing.columns.filter((c) => c.columnSource !== 'VIRTUAL').map((c) => c.sourceHeader)
+      )
+    : '';
+  const canReuseExistingBlueprint = Boolean(
+    !isNewDriftVersion && existing && existingFingerprint === headerFingerprint
+  );
+
   const synthesizedBlueprint: LayoutBlueprint =
-    existing?.extractionRules?.layoutBlueprint ??
+    (canReuseExistingBlueprint ? existing?.extractionRules?.layoutBlueprint : undefined) ??
     doc.proposedLayoutBlueprint ?? {
       tableStartAnchor: rawHeaders.join(' | '),
       tableEndAnchor: 'Razem / Suma / Do zapłaty',
@@ -974,9 +989,6 @@ export function synthesizeContractorTemplate(
   }
   const mergedCustomRules = Array.from(mergedCustomRulesMap.values()).slice(0, 20);
 
-  const headerFingerprint = computeHeaderFingerprint(
-    printedColumns.map((c) => c.sourceHeader)
-  );
   const printedFields = new Set(printedColumns.map((c) => c.canonicalField));
   const prevVersioning = existing?.extractionRules?.versioning;
   const existingSig = existing ? getTemplateDocumentSignature(existing) : null;
@@ -1015,7 +1027,6 @@ export function synthesizeContractorTemplate(
 
   const isVerifiedPass = Boolean(mathReport?.isVerified);
   const promoteThreshold = options?.autoApproveThreshold ?? 2;
-  const isNewDriftVersion = Boolean(options?.isNewVersionFromDrift && existing);
 
   let schemaVersion = 1;
   let lifecycleStatus: TemplateLifecycleStatus = 'DRAFT';
@@ -1089,18 +1100,24 @@ export function synthesizeContractorTemplate(
 }
 
 /**
- * Promotes a DRAFT/DEPRECATED template version to ACTIVE (approvedByHuman: true)
- * and marks any previously ACTIVE version for the same (NIP, documentType) as DEPRECATED.
+ * Promotes a DRAFT/DEPRECATED template version to ACTIVE (approvedByHuman: true).
+ * In KEEP_PARALLEL_ACTIVE mode (default), other ACTIVE layouts with a DIFFERENT headerFingerprint
+ * stay ACTIVE so suppliers can maintain multiple layouts for the same (NIP, documentType).
+ * In REPLACE_PREVIOUS mode (or when headerFingerprint matches), previous ACTIVE versions become DEPRECATED.
  */
 export function approveTemplateVersion(
   target: ContractorTemplate,
-  allTemplates: ContractorTemplate[]
+  allTemplates: ContractorTemplate[],
+  mode: 'KEEP_PARALLEL_ACTIVE' | 'REPLACE_PREVIOUS' = 'KEEP_PARALLEL_ACTIVE'
 ): { approved: ContractorTemplate; deprecatedOthers: ContractorTemplate[] } {
   const targetNip = normalizeNip(target.contractorNip);
   const targetVer = getTemplateSchemaVersion(target);
   const printedHeaders = target.columns
     .filter((c) => c.columnSource !== 'VIRTUAL')
     .map((c) => c.sourceHeader);
+  const targetFingerprint =
+    target.extractionRules.versioning?.headerFingerprint ||
+    computeHeaderFingerprint(printedHeaders);
 
   const approved: ContractorTemplate = {
     ...target,
@@ -1114,9 +1131,7 @@ export function approveTemplateVersion(
           2,
           target.extractionRules.versioning?.verifiedDocumentCount ?? target.sampleCount ?? 1
         ),
-        headerFingerprint:
-          target.extractionRules.versioning?.headerFingerprint ||
-          computeHeaderFingerprint(printedHeaders),
+        headerFingerprint: targetFingerprint,
         documentSignature: getTemplateDocumentSignature(target),
         createdAtIso: target.extractionRules.versioning?.createdAtIso ?? new Date().toISOString(),
       },
@@ -1134,6 +1149,12 @@ export function approveTemplateVersion(
       const otherHeaders = tpl.columns
         .filter((c) => c.columnSource !== 'VIRTUAL')
         .map((c) => c.sourceHeader);
+      const otherFingerprint =
+        tpl.extractionRules.versioning?.headerFingerprint ||
+        computeHeaderFingerprint(otherHeaders);
+      const shouldDeprecate = mode === 'REPLACE_PREVIOUS' || otherFingerprint === targetFingerprint;
+      if (!shouldDeprecate) continue;
+
       deprecatedOthers.push({
         ...tpl,
         extractionRules: {
@@ -1144,9 +1165,7 @@ export function approveTemplateVersion(
             approvedByHuman: tpl.extractionRules.versioning?.approvedByHuman ?? true,
             verifiedDocumentCount:
               tpl.extractionRules.versioning?.verifiedDocumentCount ?? tpl.sampleCount ?? 1,
-            headerFingerprint:
-              tpl.extractionRules.versioning?.headerFingerprint ||
-              computeHeaderFingerprint(otherHeaders),
+            headerFingerprint: otherFingerprint,
             documentSignature: getTemplateDocumentSignature(tpl),
             createdAtIso: tpl.extractionRules.versioning?.createdAtIso,
             replacedByVersion: targetVer,
@@ -1707,61 +1726,79 @@ export function validateContractorTemplateJson(jsonStr: string): {
 
 /**
  * Finds an existing contractor template strictly matching BOTH contractor NIP (or full exact name
- * when NIP is missing) AND documentType. Never reuses a WZ template for a FAKTURA_VAT or vice versa,
- * and NEVER treats "BRAK" as a real tax ID.
+ * when NIP is missing) AND documentType (no 'INNY' wildcard). Optionally prefers an explicit
+ * templateId or the layout variant whose headerFingerprint matches rawHeaders.
  */
 export function findMatchingContractorTemplate(
   templates: ContractorTemplate[],
   sellerNip: string,
   documentType: ContractorTemplate['documentType'],
-  sellerName?: string
+  sellerName?: string,
+  options?: { templateId?: string; rawHeaders?: string[] }
 ): ContractorTemplate | null {
+  if (options?.templateId) {
+    const byId = templates.find((t) => t.id === options.templateId);
+    if (byId) return byId;
+  }
+
+  if (documentType === 'INNY') return null;
+
   const normNip = normalizeNip(sellerNip);
   const normName = (sellerName ?? '').trim().toLowerCase().replace(/\s+/g, ' ');
 
-  const isDocTypeCompatible = (tplType: ContractorTemplate['documentType']) =>
-    tplType === documentType || tplType === 'INNY' || documentType === 'INNY';
-
+  let candidates: ContractorTemplate[] = [];
   if (isValidTaxId(normNip)) {
-    // Prefer exact (NIP, documentType) match, then INNY wildcard
-    const exactMatch = templates.find(
+    candidates = templates.filter(
       (t) =>
         isValidTaxId(t.contractorNip) &&
         normalizeNip(t.contractorNip) === normNip &&
         t.documentType === documentType
     );
-    if (exactMatch) return exactMatch;
-
-    const innyMatch = templates.find(
-      (t) =>
-        isValidTaxId(t.contractorNip) &&
-        normalizeNip(t.contractorNip) === normNip &&
-        isDocTypeCompatible(t.documentType)
-    );
-    return innyMatch ?? null;
-  }
-
-  if (
+  } else if (
     normName.length >= 4 &&
     !/^(nieznany sprzedawca|brak|magazyn\b|budowa\b|komentarz\b)/i.test(normName)
   ) {
-    const exactByName = templates.find(
+    candidates = templates.filter(
       (t) =>
         t.contractorName.trim().toLowerCase().replace(/\s+/g, ' ') === normName &&
         t.documentType === documentType
     );
-    if (exactByName) return exactByName;
-
-    return (
-      templates.find(
-        (t) =>
-          t.contractorName.trim().toLowerCase().replace(/\s+/g, ' ') === normName &&
-          isDocTypeCompatible(t.documentType)
-      ) ?? null
-    );
   }
 
-  return null;
+  if (candidates.length === 0) return null;
+
+  const statusRank = (s: TemplateLifecycleStatus) => (s === 'ACTIVE' ? 3 : s === 'DRAFT' ? 2 : 1);
+  candidates.sort((a, b) => {
+    const statusDiff = statusRank(getTemplateLifecycleStatus(b)) - statusRank(getTemplateLifecycleStatus(a));
+    if (statusDiff !== 0) return statusDiff;
+    return getTemplateSchemaVersion(b) - getTemplateSchemaVersion(a);
+  });
+
+  if (options?.rawHeaders && options.rawHeaders.length > 0) {
+    const tierRank = (tier?: 'STRICT' | 'OCR_TOLERANT') =>
+      tier === 'STRICT' ? 2 : tier === 'OCR_TOLERANT' ? 1 : 0;
+    const fpMatches = candidates
+      .map((tpl) => {
+        const printed = tpl.columns
+          .filter((c) => c.columnSource !== 'VIRTUAL')
+          .map((c) => c.sourceHeader);
+        return { tpl, fp: checkHeaderFingerprint(options.rawHeaders!, printed) };
+      })
+      .filter((entry) => entry.fp.matches)
+      .sort((a, b) => {
+        const statusDiff =
+          statusRank(getTemplateLifecycleStatus(b.tpl)) - statusRank(getTemplateLifecycleStatus(a.tpl));
+        if (statusDiff !== 0) return statusDiff;
+        const tierDiff = tierRank(b.fp.matchTier) - tierRank(a.fp.matchTier);
+        if (tierDiff !== 0) return tierDiff;
+        return getTemplateSchemaVersion(b.tpl) - getTemplateSchemaVersion(a.tpl);
+      });
+    if (fpMatches.length > 0) {
+      return fpMatches[0].tpl;
+    }
+  }
+
+  return candidates[0];
 }
 
 

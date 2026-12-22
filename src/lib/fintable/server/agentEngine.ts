@@ -508,7 +508,7 @@ export function buildTemplateGuidancePrompt(template: ContractorTemplate): strin
   const colLines = printedCols
     .map((c, idx) =>
       c.canonicalField === 'custom'
-        ? `  Kolumna ${idx + 1}: Odczytaj z nagłówka na dokumencie "${c.sourceHeader}" -> wpisz w tablicę \`extraFields\` jako \`{ "header": "${c.sourceHeader}", "value": "<wartość>" }\` (${c.dataType}, OBOWIĄZKOWO dla każdego wiersza z wartością): ${c.verbalRule}`
+        ? `  Kolumna ${idx + 1}: Odczytaj z nagłówka na dokumencie "${c.sourceHeader}" -> wpisz w tablicę \`extraFields\` jako \`{ "header": "${c.sourceHeader}", "value": "<wartość>" }\` (${c.dataType}, ${c.required ? 'wymagane' : 'opcjonalne — odczytaj tylko jeśli występuje na tym dokumencie'}): ${c.verbalRule}`
         : `  Kolumna ${idx + 1}: Odczytaj z nagłówka na dokumencie "${c.sourceHeader}" -> wpisz w pole JSON \`${c.canonicalField}\` (${c.dataType}${c.required ? ', wymagane' : ''}): ${c.verbalRule}`
     )
     .join('\n');
@@ -1730,6 +1730,11 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
 
   const customRuleCount = matchedTemplate?.extractionRules.customMetadataRules?.length ?? 0;
 
+  const isAmbiguousTemplates = Boolean(
+    routing.diagnostics.ambiguousTemplateIds &&
+      routing.diagnostics.ambiguousTemplateIds.length > 1
+  );
+
   const routerSummary = matchedTemplate
     ? (() => {
         const ver = getTemplateSchemaVersion(matchedTemplate);
@@ -1745,13 +1750,15 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
               : 'tryb precyzyjny gemini-4-hydrogen'
         }`;
       })()
-    : driftedFromTemplate
-      ? `WYKRYTO DRIFT UKŁADU KOLUMN względem "${driftedFromTemplate.templateName}" (${routing.diagnostics.driftReason ?? 'zmiana kolumn'}) → eskalacja do Modułu 1 (nowa wersja v${getTemplateSchemaVersion(driftedFromTemplate) + 1} DRAFT)`
-      : routing.diagnostics.docTypeStatus === 'AMBIGUOUS'
-        ? `Niejednoznaczny typ dokumentu (${rawTitleHeader || skeleton.documentNumber}) → bezpieczna eskalacja do gemini-4-hydrogen`
-        : otherTypesForSameNip.length > 0
-          ? `Kontrahent NIP ${skeleton.seller.nip} znany (${otherTypesForSameNip.map((t) => t.documentType).join(', ')}), ale brak wzorca dla typu ${skeleton.documentType} — pierwszy skan Modułem 1`
-          : `Brak zapisanego wzorca dla NIP ${skeleton.seller.nip || 'brak'} (${skeleton.documentType}) — pierwszy skan Modułem 1 (gemini-4-hydrogen)`;
+    : isAmbiguousTemplates
+      ? `KOLIZJA WZORCÓW: ${routing.diagnostics.driftReason ?? 'Pasują równorzędnie 2 aktywne wzorce'} → bezpieczna eskalacja do gemini-4-hydrogen`
+      : driftedFromTemplate
+        ? `WYKRYTO DRIFT UKŁADU KOLUMN względem "${driftedFromTemplate.templateName}" (${routing.diagnostics.driftReason ?? 'zmiana kolumn'}) → eskalacja do Modułu 1 (nowa wersja v${getTemplateSchemaVersion(driftedFromTemplate) + 1} DRAFT)`
+        : routing.diagnostics.docTypeStatus === 'AMBIGUOUS'
+          ? `Niejednoznaczny typ dokumentu (${rawTitleHeader || skeleton.documentNumber}) → bezpieczna eskalacja do gemini-4-hydrogen`
+          : otherTypesForSameNip.length > 0
+            ? `Kontrahent NIP ${skeleton.seller.nip} znany (${otherTypesForSameNip.map((t) => t.documentType).join(', ')}), ale brak wzorca dla typu ${skeleton.documentType} — pierwszy skan Modułem 1`
+            : `Brak zapisanego wzorca dla NIP ${skeleton.seller.nip || 'brak'} (${skeleton.documentType}) — pierwszy skan Modułem 1 (gemini-4-hydrogen)`;
 
   trace.push({
     stepNo: 2,
@@ -1761,7 +1768,7 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
     durationMs: Math.max(1, Date.now() - lookupStart),
     inputSummary: `NIP ${skeleton.seller.nip || 'brak'} · ${skeleton.documentType} · "${rawTitleHeader || skeleton.documentNumber}" · ${skeleton.rawHeaders.length} kol.`,
     outputSummary: routerSummary,
-    status: driftedFromTemplate || routing.diagnostics.docTypeStatus === 'AMBIGUOUS' ? 'warning' : 'success',
+    status: isAmbiguousTemplates || driftedFromTemplate || routing.diagnostics.docTypeStatus === 'AMBIGUOUS' ? 'warning' : 'success',
   });
 
   const routerElapsedMs = Math.max(1, Date.now() - stage1Start);
@@ -1771,12 +1778,14 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
 
   emitProgress({
     nodeId: 'module0_router',
-    status: driftedFromTemplate || routing.diagnostics.docTypeStatus === 'AMBIGUOUS' ? 'warning' : 'done',
+    status: isAmbiguousTemplates || driftedFromTemplate || routing.diagnostics.docTypeStatus === 'AMBIGUOUS' ? 'warning' : 'done',
     detail: matchedTemplate
       ? `NIP ${skeleton.seller.nip} · ${matchedTemplate.templateName} v${getTemplateSchemaVersion(matchedTemplate)} (${getTemplateLifecycleStatus(matchedTemplate)})`
-      : driftedFromTemplate
-        ? `Wykryto zmianę kolumn vs ${driftedFromTemplate.templateName} → Moduł 1`
-        : `NIP ${skeleton.seller.nip || 'brak'} (${skeleton.documentType}) · brak aktywnego wzorca`,
+      : isAmbiguousTemplates
+        ? routing.diagnostics.driftReason ?? 'Kolizja aktywnych wzorców → Moduł 1'
+        : driftedFromTemplate
+          ? `Wykryto zmianę kolumn vs ${driftedFromTemplate.templateName} → Moduł 1`
+          : `NIP ${skeleton.seller.nip || 'brak'} (${skeleton.documentType}) · brak aktywnego wzorca`,
     engine: '0 zł AI · NIP O(1) + Levenshtein',
     branchTaken: chosenBranch,
     durationMs: routerElapsedMs,
@@ -3095,7 +3104,9 @@ Dane dokumentu:
 
   // Resolve assigned ConstructionSite object for approval workflow + 0-AI boss rule enforcement
   const matchedSiteObj: ConstructionSite | null =
-    normalizedDoc.siteMatch && normalizedDoc.siteMatch.status !== 'REJECTED'
+    normalizedDoc.siteMatch &&
+    (normalizedDoc.siteMatch.status === 'AUTO_MATCHED' ||
+      normalizedDoc.siteMatch.status === 'CONFIRMED')
       ? constructionSites.find(
           (s) =>
             (normalizedDoc.siteMatch?.matchedSiteId && s.id === normalizedDoc.siteMatch.matchedSiteId) ||

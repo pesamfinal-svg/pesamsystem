@@ -177,3 +177,130 @@ export async function notifySiteManagersViaMessenger(
 
   return result;
 }
+
+export interface NotifyDraftTemplateParams {
+  templateId: string;
+  templateName: string;
+  documentType: string;
+  supplierName: string;
+  schemaVersion: number;
+  documentId?: string;
+  documentNumber?: string;
+  reason?: string;
+  senderUid?: string;
+  senderName: string;
+  senderRole: string;
+}
+
+export async function notifyAccountantsNewDraftTemplateViaMessenger(
+  params: NotifyDraftTemplateParams
+): Promise<{ notifiedCount: number; pushSent: number }> {
+  const result = { notifiedCount: 0, pushSent: 0 };
+
+  try {
+    const usersSnap = await adminDb.collection('users').limit(100).get().catch(() => null);
+    if (!usersSnap || usersSnap.empty) return result;
+
+    const senderUid = String(params.senderUid || 'system').trim() || 'system';
+    const roleMatchRe = /biuro|ksi[eę]gow|admin|szef/i;
+    const recipients = usersSnap.docs
+      .filter((d) => {
+        if (d.id === senderUid) return false;
+        const data = d.data() as Record<string, unknown>;
+        const roleCombined = [data.role, data.roleId, data.roleName]
+          .filter((v): v is string => typeof v === 'string')
+          .join(' ');
+        return roleMatchRe.test(roleCombined);
+      })
+      .slice(0, 5);
+
+    if (recipients.length === 0) return result;
+
+    const nowIso = new Date().toISOString();
+    const reasonSuffix = params.reason ? ` Powód: ${params.reason}.` : '';
+    const docSuffix = params.documentNumber ? ` (dok. ${params.documentNumber})` : '';
+    const text = `Nowy wzorzec DRAFT „${params.templateName}” v${params.schemaVersion} dla ${params.supplierName} (${params.documentType})${docSuffix} wymaga zatwierdzenia w zakładce Wzorce.${reasonSuffix}`;
+
+    for (const uDoc of recipients) {
+      const recipientUid = uDoc.id;
+      const u = uDoc.data() as Record<string, unknown>;
+      const uFn = typeof u.firstName === 'string' ? u.firstName.trim() : '';
+      const uLn = typeof u.lastName === 'string' ? u.lastName.trim() : '';
+      const recipientName =
+        [uFn, uLn].filter(Boolean).join(' ').trim() ||
+        (typeof u.email === 'string' ? u.email.trim() : 'Księgowość / Biuro');
+      const recipientTokens = extractFcmTokens(u.fcmTokens);
+      const threadId = buildMessengerThreadId(senderUid, recipientUid);
+      const msgId = `msg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+      const message: OsMessengerMessage = {
+        id: msgId,
+        threadId,
+        senderUid,
+        senderName: params.senderName,
+        senderRole: params.senderRole,
+        recipientUid,
+        recipientName,
+        recipientRole: 'Biuro',
+        kind: 'DOC_QUESTION',
+        category: 'GENERAL_NOTE',
+        text,
+        context: {
+          ...(params.documentId ? { documentId: params.documentId } : {}),
+          ...(params.documentNumber ? { documentNumber: params.documentNumber } : {}),
+          documentType: params.documentType,
+        },
+        readAtIso: null,
+        createdAtIso: nowIso,
+      };
+
+      const uniqueTokens = Array.from(new Set(recipientTokens.map((t) => t.token.trim())));
+      if (uniqueTokens.length > 0) {
+        try {
+          const pushRes = await adminMessaging.sendEachForMulticast({
+            tokens: uniqueTokens,
+            notification: {
+              title: `${params.senderName} · Nowy wzorzec DRAFT`,
+              body: text.slice(0, 180),
+            },
+            data: {
+              type: 'OS_MESSENGER',
+              threadId,
+              messageId: msgId,
+              kind: 'DOC_QUESTION',
+              category: 'GENERAL_NOTE',
+              senderName: params.senderName,
+              title: `${params.senderName} · Nowy wzorzec DRAFT`,
+              body: text.slice(0, 180),
+              ...(params.documentId ? { documentId: params.documentId } : {}),
+              ...(params.documentNumber ? { documentNumber: params.documentNumber } : {}),
+            },
+          });
+          message.pushDelivery = {
+            requested: true,
+            attemptedTokens: uniqueTokens.length,
+            sentCount: pushRes.successCount,
+            failedCount: pushRes.failureCount,
+          };
+          result.pushSent += pushRes.successCount;
+        } catch (pushErr) {
+          console.warn('[messengerNotify] draft template FCM push warning:', pushErr);
+          message.pushDelivery = {
+            requested: true,
+            attemptedTokens: uniqueTokens.length,
+            sentCount: 0,
+            failedCount: uniqueTokens.length,
+            error: pushErr instanceof Error ? pushErr.message : 'Błąd wysyłki FCM',
+          };
+        }
+      }
+
+      await adminDb.collection('os_messenger_messages').doc(msgId).set(message);
+      result.notifiedCount += 1;
+    }
+  } catch (err) {
+    console.warn('[messengerNotify] notifyAccountantsNewDraftTemplate fail-soft warning:', err);
+  }
+
+  return result;
+}

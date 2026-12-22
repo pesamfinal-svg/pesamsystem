@@ -6,6 +6,7 @@ import {
   getSubcategoryById,
   tryDeterministicConstructionCategory,
 } from './categoryCatalog';
+import { deduplicateIncomingDocuments } from './documentDeduplication';
 import { mapRawHeaderToCanonical } from './templateSynthesizer';
 import { compareDocumentDates } from '../shared/date-utils';
 import type {
@@ -246,6 +247,7 @@ function asNumber(val: string | number | null): number | null {
 }
 
 export function computeDatabaseKpis(records: IncomingDocumentRecord[]): DatabaseKpiSummary {
+  const uniqueRecords = deduplicateIncomingDocuments(records);
   let net = new Big(0);
   let vat = new Big(0);
   let gross = new Big(0);
@@ -259,7 +261,7 @@ export function computeDatabaseKpis(records: IncomingDocumentRecord[]): Database
   const suppliers = new Set<string>();
   const sites = new Set<string>();
 
-  for (const rec of records) {
+  for (const rec of uniqueRecords) {
     net = net.plus(toBig(rec.podsumowanie.razemNetto));
     vat = vat.plus(toBig(rec.podsumowanie.razemVat));
     gross = gross.plus(toBig(rec.podsumowanie.razemBrutto));
@@ -296,7 +298,7 @@ export function computeDatabaseKpis(records: IncomingDocumentRecord[]): Database
     if (site !== 'Nieprzypisana budowa') sites.add(site.toLowerCase());
   }
 
-  const documentCount = records.length;
+  const documentCount = uniqueRecords.length;
   return {
     documentCount,
     verifiedCount,

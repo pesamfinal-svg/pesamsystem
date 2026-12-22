@@ -13,7 +13,7 @@ interface OsDropzoneHeroProps {
   onChangeSelectedSiteId?: (siteId: string) => void;
   defaultSiteFilter?: string;
   getAuthToken?: () => Promise<string | null>;
-  onUploadFileDirect?: (file: File, siteId?: string) => void;
+  onUploadFileDirect?: (file: File, siteId?: string, ingestTaskId?: string) => void;
   onPasteFromClipboard?: (siteId?: string) => Promise<void> | void;
   onTriggerUpload: () => void;
   onOpenRecentExplorer: (documentId?: string) => void;
@@ -63,12 +63,11 @@ export function OsDropzoneHero({
     [constructionSites, effectiveSiteId]
   );
 
-  const registerWebTaskBestEffort = async (files: File[]) => {
+  const registerWebTaskBestEffort = async (files: File[], taskId: string) => {
     if (!getAuthToken || files.length === 0) return;
     try {
       const token = await getAuthToken();
       if (!token) return;
-      const taskId = `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
       const deviceOrigin = captureCurrentDeviceOrigin();
       const networkType =
         typeof navigator !== 'undefined' && navigator.onLine === false ? 'OFFLINE' : 'WIFI';
@@ -102,15 +101,15 @@ export function OsDropzoneHero({
     const files = fileList ? Array.from(fileList).filter((f) => f.size > 0) : [];
     if (files.length === 0) return;
 
-    void registerWebTaskBestEffort(files);
-
     if (onUploadFileDirect) {
       if (files.length > 1) {
         setQueueStatus(`Przekazano ${files.length} plików do odczytu…`);
         setTimeout(() => setQueueStatus(null), 3500);
       }
       for (const file of files) {
-        onUploadFileDirect(file, effectiveSiteId);
+        const taskId = `web_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+        void registerWebTaskBestEffort([file], taskId);
+        onUploadFileDirect(file, effectiveSiteId, taskId);
       }
     } else {
       onTriggerUpload();

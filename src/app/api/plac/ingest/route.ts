@@ -6,6 +6,7 @@ import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { runFinancialDocumentAgent } from '@/lib/fintable/server/agentEngine';
 import { verifyDocumentMath, normalizeNip } from '@/lib/fintable/mathEngine';
 import { synthesizeContractorTemplate } from '@/lib/fintable/templateSynthesizer';
+import { buildDocumentBusinessKey } from '@/lib/fintable/documentDeduplication';
 import { buildIncomingDocumentRecord } from '@/lib/fintable/incomingDocumentBuilder';
 import { notifySiteManagersViaMessenger } from '@/lib/fintable/server/messengerNotify';
 import { getTodayWarsaw, getYearMonth } from '@/lib/shared/date-utils';
@@ -576,32 +577,58 @@ async function persistDocuments(opts: {
 
     const safeFtId = sanitizeDocId(record.meta.documentId);
     record.meta.documentId = safeFtId;
-    createdDocIds.push(safeFtId);
 
-    const ftPayload = stripUndefinedDeep({
-      ...record,
-      manager_signature: uploader.isAssignedSiteManager
-        ? {
-            is_signed: true,
-            signed_at: nowIso,
-            signed_by: uploader.fullName,
-            signed_by_uid: uploader.uid,
-            auto_signed_on_upload: true,
-          }
-        : {
-            is_signed: false,
-          },
-      updated_at: nowIso,
-    });
+    // Duplicate guard: never overwrite an existing Firestore JSON or create a second copy
+    const incomingKey = buildDocumentBusinessKey(record);
+    let reusedExistingFtId: string | null = null;
+    if (incomingKey && docNum) {
+      const dupSnap = await adminDb
+        .collection('fintable_documents')
+        .where('dokument.numer', '==', docNum)
+        .limit(10)
+        .get()
+        .catch(() => null);
+      if (dupSnap) {
+        const existingDup = dupSnap.docs.find((d) => {
+          const existingRec = d.data() as IncomingDocumentRecord;
+          return buildDocumentBusinessKey(existingRec) === incomingKey;
+        });
+        if (existingDup) {
+          reusedExistingFtId = existingDup.id;
+        }
+      }
+    }
 
-    await adminDb.collection('fintable_documents').doc(safeFtId).set(ftPayload, { merge: true });
+    const effectiveFtId = reusedExistingFtId || safeFtId;
+    record.meta.documentId = effectiveFtId;
+    createdDocIds.push(effectiveFtId);
+
+    if (!reusedExistingFtId) {
+      const ftPayload = stripUndefinedDeep({
+        ...record,
+        manager_signature: uploader.isAssignedSiteManager
+          ? {
+              is_signed: true,
+              signed_at: nowIso,
+              signed_by: uploader.fullName,
+              signed_by_uid: uploader.uid,
+              auto_signed_on_upload: true,
+            }
+          : {
+              is_signed: false,
+            },
+        updated_at: nowIso,
+      });
+
+      await adminDb.collection('fintable_documents').doc(effectiveFtId).set(ftPayload, { merge: true });
+    }
 
     // Automatyczne powiadomienie Kierownika Budowy (Messenger + Push FCM), gdy dokument wymaga podpisu
-    if (!uploader.isAssignedSiteManager && (effectiveSiteId || (effectiveSiteName && effectiveSiteName !== 'Nieprzypisana'))) {
+    if (!reusedExistingFtId && !uploader.isAssignedSiteManager && (effectiveSiteId || (effectiveSiteName && effectiveSiteName !== 'Nieprzypisana'))) {
       await notifySiteManagersViaMessenger({
         siteId: effectiveSiteId,
         siteName: effectiveSiteName,
-        documentId: safeFtId,
+        documentId: effectiveFtId,
         documentNumber: docNum,
         documentType: record.dokument?.typ || 'WZ',
         supplierName: record.dostawca?.nazwa || undefined,
@@ -619,7 +646,7 @@ async function persistDocuments(opts: {
       .set(
         stripUndefinedDeep({
           ownerId: uploader.uid || 'driver',
-          fintableDocId: safeFtId,
+          fintableDocId: effectiveFtId,
           documentNumber: docNum,
           documentType: p.document.type === 'WZ' ? 'WZ' : 'FAKTURA_VAT',
           contractorNip: normalizeNip(p.document.seller?.nip || '').slice(0, 20),

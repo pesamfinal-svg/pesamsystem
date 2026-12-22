@@ -661,6 +661,7 @@ export interface RouterDiagnostics {
   titleEditDistance?: number;
   headerFingerprintMatched: boolean;
   driftReason?: string;
+  ambiguousTemplateIds?: string[];
   circuitBreakerTriggered?: boolean;
 }
 
@@ -1906,6 +1907,7 @@ export type SiteKnowledgeEventType =
   | 'AI_REPORT_GENERATED'
   | 'CUSTOM_ENTRY_ADDED'
   | 'SITE_EXPENSE_RECORDED'
+  | 'DOC_SITE_REASSIGNED'
   | 'DOSSIER_REBUILT';
 
 export interface SiteKnowledgeBlock {

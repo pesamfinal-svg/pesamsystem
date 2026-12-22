@@ -4,6 +4,7 @@ import {
   buildDeterministicDocumentSummary,
   detectDocumentShortage,
   detectMatchingMode,
+  detectWzLogisticsSubtype,
   extractDocumentSeries,
   getDocumentOriginStatus,
   inferContractorBusinessRole,
@@ -104,6 +105,34 @@ test('extractDocumentSeries, detectDocumentShortage, detectMatchingMode and dete
   const summary = buildDeterministicDocumentSummary(wz);
   assert.ok(summary.includes('2 poz.'));
   assert.ok(summary.includes('PACA PCV'));
+});
+
+test('detectWzLogisticsSubtype distinguishes WZ_Z_CENAMI, WZ_ILOSCIOWA, CMR_LIST_PRZEWOZOWY, and KWIT_WAGOWY', () => {
+  assert.equal(detectWzLogisticsSubtype(makeWzRecord()), 'WZ_Z_CENAMI');
+
+  const qtyOnly = makeWzRecord({
+    tabelaPozycji: [
+      { lp: 1, zWydruku: { 'Nazwa towaru': 'CEGŁA', Ilość: 10 }, wirtualneWyliczone: {} },
+    ],
+    podsumowanie: { razemNetto: null, razemVat: null, razemBrutto: null, koszykiVat: [] },
+  });
+  assert.equal(detectWzLogisticsSubtype(qtyOnly), 'WZ_ILOSCIOWA');
+
+  const cmr = makeWzRecord({
+    dokument: { typ: 'WZ', numer: 'CMR/12/2026', dataWystawienia: '2026-12-10', waluta: 'PLN' },
+  });
+  assert.equal(detectWzLogisticsSubtype(cmr), 'CMR_LIST_PRZEWOZOWY');
+
+  const weightSlip = makeWzRecord({
+    dokument: { typ: 'WZ', numer: 'KW/55/2026', dataWystawienia: '2026-12-10', waluta: 'PLN' },
+    polaDodatkowe: { podtypKod: 'KWIT_WAGOWY' },
+  });
+  assert.equal(detectWzLogisticsSubtype(weightSlip), 'KWIT_WAGOWY');
+
+  const fv = makeWzRecord({
+    dokument: { typ: 'FAKTURA_VAT', numer: 'FV/1/2026', dataWystawienia: '2026-12-10', waluta: 'PLN' },
+  });
+  assert.equal(detectWzLogisticsSubtype(fv), null);
 });
 
 test('inferContractorBusinessRole detects subcontractor vs supplier and respects manual override', () => {

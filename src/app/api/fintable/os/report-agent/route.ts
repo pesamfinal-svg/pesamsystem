@@ -10,6 +10,7 @@
 
 import { NextResponse } from 'next/server';
 import { GoogleGenAI } from '@google/genai';
+import { deduplicateIncomingDocuments } from '@/lib/fintable/documentDeduplication';
 import { adminDb } from '@/lib/firebase/admin';
 import { getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
@@ -330,11 +331,11 @@ Zwróć wyłącznie JSON:
         : Promise.resolve(null),
     ]);
 
-    const allDocs: IncomingDocumentRecord[] = [];
+    const rawDocs: IncomingDocumentRecord[] = [];
     if (docsSnap) {
       for (const d of docsSnap.docs) {
         const raw = d.data() as IncomingDocumentRecord;
-        allDocs.push({
+        rawDocs.push({
           ...raw,
           meta: {
             ...raw.meta,
@@ -343,6 +344,7 @@ Zwróć wyłącznie JSON:
         });
       }
     }
+    const allDocs = deduplicateIncomingDocuments(rawDocs);
 
     // 4a. Agregacja kosztów
     const tCosts = Date.now();

@@ -8,6 +8,7 @@ import type {
 
 export const AUTO_MATCH_EMBEDDING_THRESHOLD = 0.9;
 export const CONFIRM_EMBEDDING_THRESHOLD = 0.55;
+export const AMBIGUOUS_SCORE_DELTA = 0.05;
 
 export function normalizeSiteText(input: string): string {
   return input
@@ -36,30 +37,34 @@ export function cosineSimilarity(a: number[], b: number[]): number {
 }
 
 /**
- * Checks whether an extracted phrase deterministically matches a site's canonical name or one of its aliases.
+ * Returns all sites whose canonical name (preferred) or alias matches the extracted phrase deterministically.
+ */
+export function findExactSiteMatches(
+  rawText: string,
+  sites: ConstructionSite[]
+): Array<{ site: ConstructionSite; matchedVia: 'EXACT_NAME' | 'ALIAS' }> {
+  const normQuery = normalizeSiteText(rawText);
+  if (!normQuery) return [];
+
+  const nameMatches = sites
+    .filter((site) => normalizeSiteText(site.name) === normQuery)
+    .map((site) => ({ site, matchedVia: 'EXACT_NAME' as const }));
+  if (nameMatches.length > 0) return nameMatches;
+
+  return sites
+    .filter((site) => (site.aliases ?? []).some((alias) => normalizeSiteText(alias) === normQuery))
+    .map((site) => ({ site, matchedVia: 'ALIAS' as const }));
+}
+
+/**
+ * Checks whether an extracted phrase deterministically matches a single unambiguous site's canonical name or alias.
  */
 export function findExactSiteMatch(
   rawText: string,
   sites: ConstructionSite[]
 ): { site: ConstructionSite; matchedVia: 'EXACT_NAME' | 'ALIAS' } | null {
-  const normQuery = normalizeSiteText(rawText);
-  if (!normQuery) return null;
-
-  for (const site of sites) {
-    if (normalizeSiteText(site.name) === normQuery) {
-      return { site, matchedVia: 'EXACT_NAME' };
-    }
-  }
-
-  for (const site of sites) {
-    for (const alias of site.aliases ?? []) {
-      if (normalizeSiteText(alias) === normQuery) {
-        return { site, matchedVia: 'ALIAS' };
-      }
-    }
-  }
-
-  return null;
+  const matches = findExactSiteMatches(rawText, sites);
+  return matches.length === 1 ? matches[0] : null;
 }
 
 /**
@@ -69,8 +74,8 @@ export function findExactSiteMatch(
  */
 export function computeTokenContainmentFloor(rawText: string, site: ConstructionSite): number {
   const normQuery = normalizeSiteText(rawText);
-  if (!normQuery || normQuery.length < 3) return 0;
-  const queryTokens = normQuery.split(' ').filter((t) => t.length >= 3);
+  if (!normQuery || normQuery.length < 2) return 0;
+  const queryTokens = normQuery.split(' ').filter((t) => t.length >= 2);
   if (queryTokens.length === 0) return 0;
 
   const targetPool = [site.name, ...(site.aliases ?? []), site.addressHint ?? '']
@@ -108,8 +113,9 @@ export function classifySiteMatchFromScores(
   input: ClassifySiteMatchInput
 ): SiteMatchResult {
   const rawText = input.rawText.trim();
-  const exact = findExactSiteMatch(rawText, input.sites);
-  if (exact) {
+  const exactMatches = findExactSiteMatches(rawText, input.sites);
+  if (exactMatches.length === 1) {
+    const exact = exactMatches[0];
     return {
       rawText,
       sourceLabel: input.sourceLabel,
@@ -127,6 +133,24 @@ export function classifySiteMatchFromScores(
       ],
     };
   }
+  if (exactMatches.length > 1) {
+    return {
+      rawText,
+      sourceLabel: input.sourceLabel,
+      ...(input.bbox ? { bbox: input.bbox } : {}),
+      ...(input.ruleKey ? { ruleKey: input.ruleKey } : {}),
+      ...(input.suggestedRule ? { suggestedRule: input.suggestedRule } : {}),
+      matchedVia: 'SEMANTIC_AMBIGUOUS',
+      similarityScore: 1,
+      status: 'NEEDS_CONFIRMATION',
+      ...(input.aiReason ? { aiReason: input.aiReason } : {}),
+      candidateSites: exactMatches.map((m) => ({
+        siteId: m.site.id,
+        siteName: m.site.name,
+        score: 1,
+      })),
+    };
+  }
 
   const ranked: SiteCandidateSuggestion[] = input.sites
     .map((site) => {
@@ -142,6 +166,29 @@ export function classifySiteMatchFromScores(
     .sort((a, b) => b.score - a.score);
 
   const top = ranked[0];
+  const second = ranked[1];
+  const isAmbiguousTop = Boolean(
+    top &&
+      second &&
+      top.score >= CONFIRM_EMBEDDING_THRESHOLD &&
+      second.score >= CONFIRM_EMBEDDING_THRESHOLD &&
+      top.score - second.score <= AMBIGUOUS_SCORE_DELTA
+  );
+  if (isAmbiguousTop) {
+    return {
+      rawText,
+      sourceLabel: input.sourceLabel,
+      ...(input.bbox ? { bbox: input.bbox } : {}),
+      ...(input.ruleKey ? { ruleKey: input.ruleKey } : {}),
+      ...(input.suggestedRule ? { suggestedRule: input.suggestedRule } : {}),
+      matchedVia: 'SEMANTIC_AMBIGUOUS',
+      similarityScore: top.score,
+      status: 'NEEDS_CONFIRMATION',
+      ...(input.aiReason ? { aiReason: input.aiReason } : {}),
+      candidateSites: ranked.slice(0, 3),
+    };
+  }
+
   if (top && top.score >= AUTO_MATCH_EMBEDDING_THRESHOLD) {
     return {
       rawText,
@@ -182,7 +229,7 @@ export function classifySiteMatchFromScores(
     ...(input.bbox ? { bbox: input.bbox } : {}),
     ...(input.ruleKey ? { ruleKey: input.ruleKey } : {}),
     ...(input.suggestedRule ? { suggestedRule: input.suggestedRule } : {}),
-    ...(top ? { matchedSiteId: top.siteId, matchedSiteName: top.siteName, similarityScore: top.score } : {}),
+    ...(top ? { similarityScore: top.score } : {}),
     matchedVia: 'UNMATCHED',
     status: input.aiLooksLikeSiteClue ? 'NEEDS_CONFIRMATION' : 'REJECTED',
     ...(input.aiReason ? { aiReason: input.aiReason } : {}),

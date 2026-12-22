@@ -144,8 +144,14 @@ interface QdlatyOsWorkspaceProps {
   allUserSettings: Record<string, UserOsSettings>;
   onUpdateActiveWidgets: (widgets: OsDesktopWidgetConfig[]) => void;
   onUpdateActivePages?: (pages: OsDesktopPage[]) => void;
-  onUploadFileDirect?: (file: File, siteId?: string) => void;
+  onUploadFileDirect?: (file: File, siteId?: string, ingestTaskId?: string) => void;
   onDeleteDocument?: (documentId: string) => void;
+  onReassignDocumentSite?: (params: {
+    documentId: string;
+    targetSiteId: string;
+    targetSiteName: string;
+    addAliasText?: string;
+  }) => Promise<void> | void;
   onResetActiveWidgets: () => void;
   onUpdateUserPermissions: (operatorId: string, permissions: OperatorPermissions) => void;
   onUpdateUserVisibleTabs?: (operatorId: string, visibleTabs: OsVisibleTabs) => void;
@@ -330,6 +336,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   onUpdateActivePages,
   onUploadFileDirect,
   onDeleteDocument,
+  onReassignDocumentSite,
   onResetActiveWidgets,
   onUpdateUserPermissions,
   onUpdateUserVisibleTabs,
@@ -1593,6 +1600,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           onSendToAccountingReview={onSendToAccountingReview}
           onApproveCorrection={onApproveCorrection}
           onDeleteDocument={onDeleteDocument}
+          onReassignDocumentSite={onReassignDocumentSite}
         />
       );
     }
@@ -2464,6 +2472,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                   onSendToAccountingReview={onSendToAccountingReview}
                   onApproveCorrection={onApproveCorrection}
                   onDeleteDocument={onDeleteDocument}
+                  onReassignDocumentSite={onReassignDocumentSite}
                 />
               )}
               {openAppKind === 'APP_MONTHLY_REPORT' && (
@@ -2614,6 +2623,12 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                       const isSitesPageLower =
                         activePage?.id === 'page_sites' &&
                         (w.kind === 'RULE_ALERTS' || w.kind === 'SITE_SETTLEMENT_STATUS');
+                      const isStandaloneFullPageWidget =
+                        w.kind === 'APP_DOCUMENT_EXPLORER' ||
+                        w.kind === 'OS_MESSENGER' ||
+                        w.kind === 'OS_STAFF_AND_SETTINGS';
+                      const shouldCapViewportHeight =
+                        !customH && !isStandaloneFullPageWidget && !isSitesPageLower && analyticalWidgets.length > 1;
                       return (
                         <div
                           key={w.id}
@@ -2674,7 +2689,11 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                           </div>
                           <div
                             className={`flex-1 overflow-y-auto ${
-                              !customH && isSitesPageLower ? 'max-h-[34vh]' : ''
+                              !customH && isSitesPageLower
+                                ? 'max-h-[34vh]'
+                                : shouldCapViewportHeight
+                                  ? 'max-h-[44vh]'
+                                  : ''
                             }`}
                             style={customH ? { height: `${customH}px` } : undefined}
                           >

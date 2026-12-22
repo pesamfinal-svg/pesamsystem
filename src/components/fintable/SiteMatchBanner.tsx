@@ -23,13 +23,13 @@ export function SiteMatchBanner({
   onOpenSitesManager,
 }: SiteMatchBannerProps) {
   const [selectedSiteId, setSelectedSiteId] = useState<string>(
-    siteMatch.matchedSiteId || constructionSites[0]?.id || ''
+    siteMatch.matchedSiteId || ''
   );
   const [createMode, setCreateMode] = useState<boolean>(constructionSites.length === 0);
   const [newSiteName, setNewSiteName] = useState<string>(siteMatch.rawText);
 
   useEffect(() => {
-    setSelectedSiteId(siteMatch.matchedSiteId || constructionSites[0]?.id || '');
+    setSelectedSiteId(siteMatch.matchedSiteId || '');
     setCreateMode(constructionSites.length === 0);
     setNewSiteName(siteMatch.rawText);
   }, [siteMatch.rawText, siteMatch.matchedSiteId, constructionSites]);
@@ -90,10 +90,10 @@ export function SiteMatchBanner({
   }
 
   // NEEDS_CONFIRMATION
-  const suggestedSite =
-    constructionSites.find((s) => s.id === selectedSiteId) ??
-    constructionSites.find((s) => s.id === siteMatch.matchedSiteId) ??
-    constructionSites[0];
+  const suggestedSite = siteMatch.matchedSiteId
+    ? constructionSites.find((s) => s.id === siteMatch.matchedSiteId)
+    : undefined;
+  const strongCandidates = (siteMatch.candidateSites ?? []).filter((c) => c.score >= 0.55);
 
   return (
     <div
@@ -109,6 +109,14 @@ export function SiteMatchBanner({
               {suggestedSite && !createMode ? (
                 <>
                   Czy „{siteMatch.rawText}” ({siteMatch.sourceLabel}) oznacza budowę „{suggestedSite.name}”?
+                </>
+              ) : strongCandidates.length > 1 && !createMode ? (
+                <>
+                  Skrót „{siteMatch.rawText}” ({siteMatch.sourceLabel}) pasuje do kilku budów — wybierz właściwą:
+                </>
+              ) : !createMode ? (
+                <>
+                  Znaleziono „{siteMatch.rawText}” ({siteMatch.sourceLabel}) — brak pewnego dopasowania, wybierz budowę:
                 </>
               ) : (
                 <>
@@ -171,6 +179,9 @@ export function SiteMatchBanner({
             onChange={(e) => setSelectedSiteId(e.target.value)}
             className="px-2.5 py-1.5 text-xs bg-white border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-amber-600"
           >
+            {!siteMatch.matchedSiteId && (
+              <option value="">— wybierz budowę —</option>
+            )}
             {constructionSites.map((s) => {
               const candScore = siteMatch.candidateSites?.find((c) => c.siteId === s.id)?.score;
               return (

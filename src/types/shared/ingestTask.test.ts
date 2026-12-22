@@ -240,3 +240,23 @@ test('computeIngestTelemetryBreakdown groups by user and device manufacturer/mod
   assert.equal(web.manufacturer, 'Biuro Web');
   assert.equal(web.model, 'Przeglądarka');
 });
+
+test('BIURO_WEB / BIURO_UPLOAD finalized statuses are terminal and never escalate', () => {
+  const oldIso = '2026-12-19T10:00:00.000Z';
+  const laterMs = Date.parse('2026-12-19T14:00:00.000Z');
+
+  for (const status of ['COMPLETED', 'NEEDS_BIURO_REVIEW', 'CANCELLED'] as const) {
+    const t = makeTask({
+      source: 'BIURO_WEB',
+      mode: 'BIURO_UPLOAD',
+      status,
+      registeredAtIso: oldIso,
+      capturedAtIso: oldIso,
+      stagedFiles: [],
+      failedAttempts: 0,
+    });
+    assert.equal(isIngestTaskFinal(t.status), true);
+    assert.equal(shouldEscalateIngestTaskToMessenger(t, laterMs), false);
+    assert.equal(hasStagedCloudFiles(t), false);
+  }
+});

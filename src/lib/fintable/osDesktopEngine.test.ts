@@ -716,4 +716,51 @@ test('addWidgetInstanceToDesktop supports multi-instance configurable widgets an
   assert.equal(list.filter((w) => w.kind === 'HERO_UPLOAD_DROPZONE').length, 1);
 });
 
+test('Etap 2: Koszty i Raporty strips duplicated approval/alert widgets and default pages fit single viewport', () => {
+  const savedWithDuplicates = resolveOsDesktopPages(
+    {
+      operatorId: 'u_biuro',
+      layoutVersion: OS_DESKTOP_LAYOUT_VERSION,
+      widgets: [],
+      pages: [
+        {
+          id: 'page_analytics',
+          name: 'Koszty i Raporty',
+          enabled: true,
+          widgets: [
+            { id: 'w1', kind: 'SITE_COSTS', title: 'Koszty budów', colSpan: 1, sortBy: 'gross', sortDir: 'desc', tileMode: 'EXPANDED' },
+            { id: 'w2', kind: 'SUPPLIER_COSTS', title: 'Dostawcy', colSpan: 1, sortBy: 'gross', sortDir: 'desc', tileMode: 'EXPANDED' },
+            { id: 'w3', kind: 'APPROVAL_CORRECTIONS', title: 'Podpisy', colSpan: 2, sortBy: 'date', sortDir: 'desc', tileMode: 'EXPANDED' },
+            { id: 'w4', kind: 'SIGNATURE_APPROVALS', title: 'Weryfikacja podpisów', colSpan: 1, sortBy: 'date', sortDir: 'desc', tileMode: 'EXPANDED' },
+            { id: 'w5', kind: 'RULE_ALERTS', title: 'Alerty', colSpan: 1, sortBy: 'date', sortDir: 'desc', tileMode: 'EXPANDED' },
+            { id: 'w6', kind: 'CUSTOM_FUNCTION', title: 'Moja funkcja AI', colSpan: 2, sortBy: 'date', sortDir: 'desc', customFunctionId: 'fn_1', tileMode: 'EXPANDED' },
+          ],
+        },
+      ],
+      permissions: getDefaultPermissionsForRole('BIURO'),
+      updatedAtIso: '2026-12-22T00:00:00.000Z',
+    },
+    'BIURO'
+  );
+
+  const analyticsPage = savedWithDuplicates.find((p) => p.id === 'page_analytics');
+  assert.ok(analyticsPage);
+  assert.deepEqual(
+    analyticsPage.widgets.map((w) => w.kind),
+    ['SITE_COSTS', 'SUPPLIER_COSTS', 'CUSTOM_FUNCTION']
+  );
+
+  const szefPages = getDefaultOsPagesForRole('SZEF');
+  const ingest = szefPages.find((p) => p.id === 'page_ingest');
+  assert.ok(ingest);
+  assert.equal(ingest.widgets.find((w) => w.kind === 'MOBILE_TASK_MONITOR')?.colSpan, 1);
+  assert.equal(ingest.widgets.find((w) => w.kind === 'OCR_EXCEPTIONS_QUEUE')?.colSpan, 1);
+
+  const docs = szefPages.find((p) => p.id === 'page_documents');
+  assert.ok(docs);
+  assert.equal(docs.widgets.find((w) => w.kind === 'APP_DOCUMENT_EXPLORER')?.tileMode, 'EXPANDED');
+  assert.equal(docs.widgets.find((w) => w.kind === 'ITEM_CATALOG')?.tileMode, 'ICON');
+  assert.equal(docs.widgets.find((w) => w.kind === 'SIGNATURE_APPROVALS')?.tileMode, 'ICON');
+});
+
 

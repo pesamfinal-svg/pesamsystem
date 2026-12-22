@@ -9,6 +9,7 @@
 // - VERIFY_PRICE_WZ_GE_FV (cena WZ >= cena FV = zgodne z rabatem; FV > WZ = alert!)
 // - SEPARATE_TRANSPORT_AND_PALLETS (wydzielenie transportu / HDS / kaucji paletowych)
 
+import { deduplicateIncomingDocuments } from './documentDeduplication';
 import { extractSiteLabel } from './documentsDatabaseAnalytics';
 import { normalizeNip } from './mathEngine';
 import {
@@ -414,7 +415,9 @@ export function runDeterministicSettlement(params: {
   executorModel?: string;
 }): SettlementRunResult {
   const startedAt = Date.now();
-  const { siteName, supplierNip, supplierName, invoices, wzDocs, schema } = params;
+  const { siteName, supplierNip, supplierName, schema } = params;
+  const invoices = deduplicateIncomingDocuments(params.invoices);
+  const wzDocs = deduplicateIncomingDocuments(params.wzDocs);
   const semanticHints = params.semanticHints || [];
   const trace: SettlementTraceStep[] = [];
   let stepNo = 1;

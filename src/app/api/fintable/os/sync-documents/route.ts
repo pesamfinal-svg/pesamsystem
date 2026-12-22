@@ -11,13 +11,21 @@
 import { NextResponse } from 'next/server';
 import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
+import {
+  buildDocumentBusinessKey,
+  deduplicateIncomingDocuments,
+  hasSameDocumentContent,
+} from '@/lib/fintable/documentDeduplication';
 import { normalizeNip } from '@/lib/fintable/mathEngine';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import {
   appendSiteKnowledgeBlockInFirestore,
   refreshSiteDossierInFirestore,
 } from '@/lib/fintable/server/siteDossierServer';
-import { notifySiteManagersViaMessenger } from '@/lib/fintable/server/messengerNotify';
+import {
+  notifyAccountantsNewDraftTemplateViaMessenger,
+  notifySiteManagersViaMessenger,
+} from '@/lib/fintable/server/messengerNotify';
 import {
   UNREADABLE_DOCUMENT_DATE_LABEL,
   resolveDocumentMonthKey,
@@ -248,37 +256,20 @@ export async function GET(req: Request) {
     const byId = new Map<string, IncomingDocumentRecord>();
     const seenDocKey = new Set<string>();
 
-    // 1. Primary FinTable synced JSON documents (deduplicated by typ::nip::numer, preferring verified/non-zero)
-    const keyToDocId = new Map<string, string>();
+    // 1. Primary FinTable synced JSON documents (deduplicated non-destructively on read)
+    const rawFtDocs: IncomingDocumentRecord[] = [];
     if (ftDocsSnap) {
       for (const d of ftDocsSnap.docs) {
         const rec = d.data() as IncomingDocumentRecord;
         if (!rec?.meta?.documentId || !rec?.dokument?.numer) continue;
-        const docKey = `${rec.dokument.typ}::${normalizeNip(rec.dostawca?.nip || '')}::${rec.dokument.numer.trim().toUpperCase()}`;
-        const existingId = keyToDocId.get(docKey);
-        if (existingId) {
-          const existing = byId.get(existingId);
-          const existingScore =
-            (existing?.audytMatematyczny?.status === 'SPÓJNY_MATEMATYCZNIE' ? 10 : 0) +
-            (Number(existing?.podsumowanie?.razemBrutto || 0) > 0 ? 5 : 0);
-          const newScore =
-            (rec.audytMatematyczny?.status === 'SPÓJNY_MATEMATYCZNIE' ? 10 : 0) +
-            (Number(rec.podsumowanie?.razemBrutto || 0) > 0 ? 5 : 0);
-          if (
-            newScore > existingScore ||
-            (newScore === existingScore &&
-              (rec.meta.processedAtIso || '').localeCompare(existing?.meta?.processedAtIso || '') > 0)
-          ) {
-            byId.delete(existingId);
-            byId.set(rec.meta.documentId, rec);
-            keyToDocId.set(docKey, rec.meta.documentId);
-          }
-        } else {
-          byId.set(rec.meta.documentId, rec);
-          keyToDocId.set(docKey, rec.meta.documentId);
-          seenDocKey.add(docKey);
-        }
+        rawFtDocs.push(rec);
       }
+    }
+    const dedupedFtDocs = deduplicateIncomingDocuments(rawFtDocs);
+    for (const rec of dedupedFtDocs) {
+      byId.set(rec.meta.documentId, rec);
+      const docKey = buildDocumentBusinessKey(rec);
+      if (docKey) seenDocKey.add(docKey);
     }
 
     // 2. Driver-app uploaded WZ / invoices from documentAudits
@@ -287,10 +278,10 @@ export async function GET(req: Request) {
         const raw = d.data() as Record<string, unknown>;
         if (!raw.documentNumber) continue;
         const mapped = mapDriverAuditToIncomingRecord(d.id, raw, siteNameMap);
-        const dedupKey = `${mapped.dokument.typ}::${normalizeNip(mapped.dostawca.nip)}::${mapped.dokument.numer.trim().toUpperCase()}`;
-        if (!byId.has(mapped.meta.documentId) && !seenDocKey.has(dedupKey)) {
+        const dedupKey = buildDocumentBusinessKey(mapped);
+        if (!byId.has(mapped.meta.documentId) && (!dedupKey || !seenDocKey.has(dedupKey))) {
           byId.set(mapped.meta.documentId, mapped);
-          seenDocKey.add(dedupKey);
+          if (dedupKey) seenDocKey.add(dedupKey);
         }
       }
     }
@@ -303,10 +294,10 @@ export async function GET(req: Request) {
           d.data() as ReconciledDelivery,
           siteNameMap
         );
-        const dedupKey = `${mapped.dokument.typ}::${normalizeNip(mapped.dostawca.nip)}::${mapped.dokument.numer.trim().toUpperCase()}`;
-        if (!byId.has(mapped.meta.documentId) && !seenDocKey.has(dedupKey)) {
+        const dedupKey = buildDocumentBusinessKey(mapped);
+        if (!byId.has(mapped.meta.documentId) && (!dedupKey || !seenDocKey.has(dedupKey))) {
           byId.set(mapped.meta.documentId, mapped);
-          seenDocKey.add(dedupKey);
+          if (dedupKey) seenDocKey.add(dedupKey);
         }
       }
     }
@@ -354,12 +345,28 @@ export async function POST(req: Request) {
         | 'DELETE_DOCUMENTS_BULK'
         | 'UPSERT_SCHEMA'
         | 'DELETE_SCHEMA'
-        | 'APPROVE_SETTLEMENT';
+        | 'APPROVE_SETTLEMENT'
+        | 'REASSIGN_DOCUMENT_SITE'
+        | 'NOTIFY_DRAFT_TEMPLATE';
       document?: IncomingDocumentRecord;
       documentId?: string;
       documentIds?: string[];
       schema?: SettlementSchema;
       schemaId?: string;
+      allowUpdateExisting?: boolean;
+      targetSiteId?: string;
+      targetSiteName?: string;
+      addAliasText?: string;
+      templateInfo?: {
+        templateId: string;
+        templateName: string;
+        documentType: string;
+        supplierName: string;
+        schemaVersion: number;
+        documentId?: string;
+        documentNumber?: string;
+        reason?: string;
+      };
       settledDocuments?: IncomingDocumentRecord[];
       settlementReport?: Record<string, unknown>;
     };
@@ -449,6 +456,35 @@ export async function POST(req: Request) {
       const docRef = adminDb.collection('fintable_documents').doc(safeId);
       const existingSnap = await docRef.get().catch(() => null);
       const isNewDocument = !existingSnap?.exists;
+      const incomingKey = buildDocumentBusinessKey(body.document);
+
+      // Block creating a duplicate document with the same (type, seller NIP/name, number)
+      if (isNewDocument && incomingKey && body.document.dokument?.numer) {
+        const dupSnap = await adminDb
+          .collection('fintable_documents')
+          .where('dokument.numer', '==', body.document.dokument.numer)
+          .limit(10)
+          .get()
+          .catch(() => null);
+        if (dupSnap) {
+          const existingDup = dupSnap.docs.find((d) => {
+            const existingRec = d.data() as IncomingDocumentRecord;
+            return buildDocumentBusinessKey(existingRec) === incomingKey;
+          });
+          if (existingDup) {
+            const dupData = existingDup.data() as IncomingDocumentRecord;
+            return NextResponse.json(
+              {
+                success: false,
+                duplicate: true,
+                existingDocumentId: dupData.meta?.documentId || existingDup.id,
+                error: 'Dokument o tym numerze i NIP dostawcy już istnieje w bazie.',
+              },
+              { status: 409, headers: NO_STORE_HEADERS }
+            );
+          }
+        }
+      }
 
       const hasPhysicalSignature =
         body.document.polaDodatkowe?.podpisFizycznyNaSkanie === true ||
@@ -458,6 +494,27 @@ export async function POST(req: Request) {
       const docTs = new Date().toISOString();
       const uploaderName = auth.actor.name || auth.actor.email || 'Biuro';
       const docPayload: Record<string, unknown> = { ...body.document };
+
+      // Strict signature guard on updating an existing document: never keep old signature on modified content
+      if (!isNewDocument && existingSnap?.exists && body.document.polaDodatkowe?.podpisFizycznyNaSkanie !== true) {
+        const existingRec = existingSnap.data() as IncomingDocumentRecord;
+        const wasSigned =
+          existingRec.obiegPodpisow?.status === 'PODPISANY_RECZNIE' ||
+          existingRec.obiegPodpisow?.status === 'PODPISANY_AUTOMATYCZNIE';
+        if (wasSigned && !hasSameDocumentContent(existingRec, body.document)) {
+          docPayload.obiegPodpisow = {
+            ...(body.document.obiegPodpisow ?? existingRec.obiegPodpisow ?? {}),
+            status: 'OCZEKUJE_NA_PODPIS',
+            wprowadzil: existingRec.obiegPodpisow?.wprowadzil ?? {
+              osoba: uploaderName,
+              rola: 'BIURO',
+              czasIso: docTs,
+            },
+            powodStatusu: 'Treść dokumentu uległa zmianie po podpisaniu — wymagany ponowny podpis.',
+          };
+          docPayload.manager_signature = { is_signed: false };
+        }
+      }
 
       if (hasPhysicalSignature && body.document.polaDodatkowe?.podpisFizycznyNaSkanie === true) {
         docPayload.manager_signature = {
@@ -525,6 +582,156 @@ export async function POST(req: Request) {
         }
       }
       return NextResponse.json({ success: true, id: safeId }, { headers: NO_STORE_HEADERS });
+    }
+
+    if (body.action === 'NOTIFY_DRAFT_TEMPLATE' && body.templateInfo?.templateId) {
+      const notifyRes = await notifyAccountantsNewDraftTemplateViaMessenger({
+        ...body.templateInfo,
+        senderUid: auth.actor.uid || 'biuro',
+        senderName: auth.actor.name || auth.actor.email || 'Biuro',
+        senderRole: auth.actor.role || 'Biuro',
+      });
+      return NextResponse.json({ success: true, ...notifyRes }, { headers: NO_STORE_HEADERS });
+    }
+
+    if (body.action === 'REASSIGN_DOCUMENT_SITE') {
+      const rawDocId = String(body.documentId || '').trim();
+      const nextSiteName = String(body.targetSiteName || '').trim();
+      const nextSiteId = String(body.targetSiteId || '').trim();
+      const cleanAlias = String(body.addAliasText || '').trim();
+
+      if (!rawDocId || !nextSiteName) {
+        return NextResponse.json(
+          { success: false, error: 'Wymagane pola documentId oraz targetSiteName.' },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      const safeId = sanitizeId(rawDocId);
+      const docRef = adminDb.collection('fintable_documents').doc(safeId);
+      const snap = await docRef.get().catch(() => null);
+      if (!snap?.exists) {
+        return NextResponse.json(
+          { success: false, error: 'Nie znaleziono dokumentu w bazie.' },
+          { status: 404, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      const existingDoc = snap.data() as IncomingDocumentRecord;
+      const previousSiteName = extractSiteLabel(existingDoc);
+      const nowIso = new Date().toISOString();
+      const actorName = auth.actor.name || auth.actor.email || 'Biuro';
+
+      // Minimal JSON change: update ONLY current assigned site fields, keep audit trail in Księga Budowy ledger!
+      const nextPolaDodatkowe: Record<string, string | number | boolean | null> = {
+        ...(existingDoc.polaDodatkowe ?? {}),
+        przypisanaBudowa: nextSiteName,
+        budowaId: nextSiteId || null,
+        budowaDopasowanie: 'MANUAL_REASSIGNED',
+        budowaDoPotwierdzenia: false,
+      };
+      await docRef.set({ polaDodatkowe: nextPolaDodatkowe }, { merge: true });
+
+      const updatedDoc: IncomingDocumentRecord = {
+        ...existingDoc,
+        polaDodatkowe: nextPolaDodatkowe,
+      };
+
+      // Cascade-update linked mirrors (fail-soft)
+      const sourceAuditId =
+        typeof existingDoc.polaDodatkowe?.sourceAuditId === 'string'
+          ? existingDoc.polaDodatkowe.sourceAuditId
+          : null;
+      if (sourceAuditId) {
+        await adminDb
+          .collection('documentAudits')
+          .doc(sourceAuditId)
+          .set({ siteId: nextSiteId || null, siteName: nextSiteName }, { merge: true })
+          .catch(() => {});
+      }
+
+      const sourceDeliveryId =
+        typeof existingDoc.polaDodatkowe?.sourceDeliveryId === 'string'
+          ? existingDoc.polaDodatkowe.sourceDeliveryId
+          : null;
+      if (sourceDeliveryId) {
+        await adminDb
+          .collection('reconciled_deliveries')
+          .doc(sourceDeliveryId)
+          .update({
+            'parties.target_site': nextSiteName,
+            'parties.target_site_id': nextSiteId || null,
+          })
+          .catch(() => {});
+      }
+
+      // Optional 1-click alias learning on target site
+      let addedAlias: string | null = null;
+      if (cleanAlias && nextSiteId) {
+        const siteRef = adminDb.collection('sites').doc(nextSiteId);
+        const siteSnap = await siteRef.get().catch(() => null);
+        if (siteSnap?.exists) {
+          const siteData = siteSnap.data() as { aliases?: string[] };
+          const curAliases = Array.isArray(siteData.aliases) ? siteData.aliases.map(String) : [];
+          if (!curAliases.some((a) => a.trim().toLowerCase() === cleanAlias.toLowerCase())) {
+            await siteRef.set({ aliases: [...curAliases, cleanAlias] }, { merge: true }).catch(() => {});
+            addedAlias = cleanAlias;
+          }
+        }
+      }
+
+      // Immutable SHA-256 audit block(s) in Księga Budowy (`site_dossiers/{id}/ledger`)
+      const docMonth = resolveDocumentMonthKey(existingDoc.dokument?.dataWystawienia);
+      const docNumber = existingDoc.dokument?.numer || safeId;
+      const prevIsRealSite =
+        previousSiteName &&
+        previousSiteName !== 'Nieprzypisana' &&
+        previousSiteName !== 'Nieprzypisana budowa';
+
+      if (prevIsRealSite && previousSiteName.toLowerCase() !== nextSiteName.toLowerCase()) {
+        await appendSiteKnowledgeBlockInFirestore(previousSiteName, {
+          timestampIso: nowIso,
+          monthKey: docMonth || UNREADABLE_DOCUMENT_DATE_LABEL,
+          eventType: 'DOC_SITE_REASSIGNED',
+          actor: actorName,
+          summaryPl: `Przepisano dokument ${docNumber} z budowy „${previousSiteName}” na „${nextSiteName}”.`,
+          refs: { documentIds: [safeId], documentNumbers: [docNumber] },
+          payload: {
+            direction: 'REMOVED',
+            previousSiteName,
+            nextSiteName,
+            ...(addedAlias ? { addedAlias } : {}),
+          },
+        }).catch(() => {});
+        await refreshSiteDossierInFirestore(previousSiteName).catch(() => {});
+      }
+
+      await appendSiteKnowledgeBlockInFirestore(nextSiteName, {
+        timestampIso: nowIso,
+        monthKey: docMonth || UNREADABLE_DOCUMENT_DATE_LABEL,
+        eventType: 'DOC_SITE_REASSIGNED',
+        actor: actorName,
+        summaryPl: `Przypisano dokument ${docNumber} do budowy „${nextSiteName}” (poprzednio: „${prevIsRealSite ? previousSiteName : 'Nieprzypisana'}”)${addedAlias ? ` + dodano alias „${addedAlias}”` : ''}.`,
+        refs: { documentIds: [safeId], documentNumbers: [docNumber] },
+        payload: {
+          direction: 'ASSIGNED',
+          previousSiteName: prevIsRealSite ? previousSiteName : null,
+          nextSiteName,
+          ...(addedAlias ? { addedAlias } : {}),
+        },
+      }).catch(() => {});
+      await refreshSiteDossierInFirestore(nextSiteName).catch(() => {});
+
+      return NextResponse.json(
+        {
+          success: true,
+          document: updatedDoc,
+          previousSiteName,
+          nextSiteName,
+          addedAlias,
+        },
+        { headers: NO_STORE_HEADERS }
+      );
     }
 
     if (body.action === 'UPSERT_SCHEMA' && body.schema?.id) {

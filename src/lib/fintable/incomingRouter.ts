@@ -16,6 +16,12 @@ const GLOBAL_DOC_TYPE_PATTERNS: Record<Exclude<DocumentType, 'INNY'>, string[]> 
     'WYDANIE MAGAZYNOWE',
     'DOWOD WYDANIA',
     'DOKUMENT WZ',
+    'DOKUMENT DOSTAWY',
+    'DOWOD DOSTAWY',
+    'LIST PRZEWOZOWY CMR',
+    'LIST PRZEWOZOWY',
+    'KWIT WAGOWY',
+    'POTWIERDZENIE WAGI',
   ],
   FAKTURA_VAT: ['FAKTURA VAT', 'FAKTURA SPRZEDAZY', 'FAKTURA'],
   FAKTURA_ZALICZKOWA: ['FAKTURA ZALICZKOWA', 'FAKTURA VAT ZALICZKOWA'],
@@ -243,12 +249,12 @@ function singleHeaderMatches(incHeader: string, tplHeader: string): boolean {
 export function checkHeaderFingerprint(
   incomingHeaders: string[],
   templateHeaders: string[]
-): { matches: boolean; reason?: string } {
+): { matches: boolean; matchTier?: 'STRICT' | 'OCR_TOLERANT'; reason?: string } {
   const inc = incomingHeaders.map(normalizeHeaderText).filter(Boolean);
   const tpl = templateHeaders.map(normalizeHeaderText).filter(Boolean);
 
   if (inc.length === 0 || tpl.length === 0) {
-    return { matches: true };
+    return { matches: false, reason: 'Brak nagłówków tabeli do porównania.' };
   }
 
   // Exact column count: check pairwise with OCR-resilient semantic matcher
@@ -261,7 +267,7 @@ export function checkHeaderFingerprint(
         };
       }
     }
-    return { matches: true };
+    return { matches: true, matchTier: 'STRICT' };
   }
 
   // Incoming has FEWER columns by 1-2: allow ONLY if OCR merged adjacent headers (e.g. "Ilość jm.")
@@ -295,7 +301,7 @@ export function checkHeaderFingerprint(
       j++;
     }
     if (i === inc.length && j === tpl.length) {
-      return { matches: true };
+      return { matches: true, matchTier: 'OCR_TOLERANT' };
     }
   }
 
@@ -320,7 +326,7 @@ export function checkHeaderFingerprint(
       };
     }
     if (i === inc.length && j === tpl.length) {
-      return { matches: true };
+      return { matches: true, matchTier: 'OCR_TOLERANT' };
     }
   }
 
@@ -665,15 +671,13 @@ export function routeIncomingDocument(input: IncomingRoutingInput): IncomingRout
     };
   }
 
-  // Find candidate templates for this (supplier, docType), preferring ACTIVE latest version, then DRAFT, then DEPRECATED
-  const compatible = supplierTemplates.filter(
-    (t) => t.documentType === resolvedDocType || t.documentType === 'INNY' || resolvedDocType === 'INNY'
-  );
+  // Find candidate templates for this (supplier, docType) WITHOUT 'INNY' wildcard in FAST_PATH
+  const compatible =
+    resolvedDocType === 'INNY'
+      ? []
+      : supplierTemplates.filter((t) => t.documentType === resolvedDocType);
   const statusRank = (s: TemplateLifecycleStatus) => (s === 'ACTIVE' ? 3 : s === 'DRAFT' ? 2 : 1);
   compatible.sort((a, b) => {
-    const exactDiff =
-      Number(b.documentType === resolvedDocType) - Number(a.documentType === resolvedDocType);
-    if (exactDiff !== 0) return exactDiff;
     const statusDiff = statusRank(getTemplateLifecycleStatus(b)) - statusRank(getTemplateLifecycleStatus(a));
     if (statusDiff !== 0) return statusDiff;
     return getTemplateSchemaVersion(b) - getTemplateSchemaVersion(a);
@@ -699,20 +703,28 @@ export function routeIncomingDocument(input: IncomingRoutingInput): IncomingRout
   }
 
   const incomingHeaders = input.rawHeaders ?? [];
-  // Prefer the highest-ranked compatible template whose column fingerprint matches
-  for (const tpl of compatible) {
-    const tplPrintedHeaders = tpl.columns
-      .filter((c) => c.columnSource !== 'VIRTUAL')
-      .map((c) => c.sourceHeader);
-    const fpCheck = checkHeaderFingerprint(incomingHeaders, tplPrintedHeaders);
-    if (fpCheck.matches) {
-      const lifecycle = getTemplateLifecycleStatus(tpl);
+  const matchingCandidates = compatible
+    .map((tpl) => {
+      const tplPrintedHeaders = tpl.columns
+        .filter((c) => c.columnSource !== 'VIRTUAL')
+        .map((c) => c.sourceHeader);
+      const fp = checkHeaderFingerprint(incomingHeaders, tplPrintedHeaders);
+      return { tpl, lifecycle: getTemplateLifecycleStatus(tpl), fp };
+    })
+    .filter((entry) => entry.fp.matches);
+
+  // Active pool: strict 2-tier matching + ambiguity tie guard
+  const activeMatches = matchingCandidates.filter((m) => m.lifecycle === 'ACTIVE');
+  if (activeMatches.length > 0) {
+    const strictActive = activeMatches.filter((m) => m.fp.matchTier === 'STRICT');
+    const winningActive = strictActive.length > 0 ? strictActive : activeMatches;
+    if (winningActive.length === 1) {
+      const winner = winningActive[0].tpl;
       return {
-        matchedTemplate: tpl,
+        matchedTemplate: winner,
         driftedFromTemplate: null,
-        // Fast path is unlocked ONLY for ACTIVE verified templates with matching column layout!
-        allowFastPath: lifecycle === 'ACTIVE',
-        resolvedDocType: tpl.documentType !== 'INNY' ? tpl.documentType : resolvedDocType,
+        allowFastPath: true,
+        resolvedDocType: winner.documentType,
         diagnostics: {
           nipMatched: true,
           matchedNip,
@@ -725,6 +737,51 @@ export function routeIncomingDocument(input: IncomingRoutingInput): IncomingRout
         },
       };
     }
+
+    // Multiple ACTIVE templates matched equally — never pick arbitrarily!
+    return {
+      matchedTemplate: null,
+      driftedFromTemplate: null,
+      allowFastPath: false,
+      resolvedDocType,
+      diagnostics: {
+        nipMatched: true,
+        matchedNip,
+        supplierSource,
+        docTypeStatus: docTypeDecision.status,
+        docTypeMatchedVia: docTypeDecision.matchedVia,
+        matchedPattern: docTypeDecision.matchedPattern,
+        titleEditDistance: docTypeDecision.editDistance,
+        headerFingerprintMatched: false,
+        ambiguousTemplateIds: winningActive.map((m) => m.tpl.id),
+        driftReason: `Pasują równorzędnie ${winningActive.length} aktywne wzorce: ${winningActive
+          .map((m) => `${m.tpl.templateName} (v${getTemplateSchemaVersion(m.tpl)})`)
+          .join(', ')} — wymagane rozstrzygnięcie.`,
+      },
+    };
+  }
+
+  // Non-active pool (only when no ACTIVE template matched): prefer STRICT, then sort order (DRAFT > DEPRECATED, highest version)
+  const nonActiveMatches = matchingCandidates.filter((m) => m.lifecycle !== 'ACTIVE');
+  if (nonActiveMatches.length > 0) {
+    const strictNonActive = nonActiveMatches.filter((m) => m.fp.matchTier === 'STRICT');
+    const bestNonActive = (strictNonActive.length > 0 ? strictNonActive : nonActiveMatches)[0].tpl;
+    return {
+      matchedTemplate: bestNonActive,
+      driftedFromTemplate: null,
+      allowFastPath: false,
+      resolvedDocType: bestNonActive.documentType,
+      diagnostics: {
+        nipMatched: true,
+        matchedNip,
+        supplierSource,
+        docTypeStatus: docTypeDecision.status,
+        docTypeMatchedVia: docTypeDecision.matchedVia,
+        matchedPattern: docTypeDecision.matchedPattern,
+        titleEditDistance: docTypeDecision.editDistance,
+        headerFingerprintMatched: true,
+      },
+    };
   }
 
   // Supplier + docType matched, but column layout drifted from ALL existing versions!

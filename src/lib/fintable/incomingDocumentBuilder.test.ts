@@ -139,7 +139,7 @@ test('Module 1 versioning lifecycle: new template starts DRAFT, auto-promotes af
   assert.equal(v1Active.extractionRules.versioning?.lifecycleStatus, 'ACTIVE');
   assert.equal(v1Active.extractionRules.versioning?.verifiedDocumentCount, 2);
 
-  // Drift (added Rabat %) -> creates v2 DRAFT with separate ID, preserving v1
+  // Drift (added Rabat %) -> creates v2 DRAFT with separate ID and FRESH layoutBlueprint, preserving v1
   const driftedDoc: ExtractedFinancialDocument = {
     ...doc,
     rawHeaders: [...doc.rawHeaders, 'Rabat %'],
@@ -150,13 +150,149 @@ test('Module 1 versioning lifecycle: new template starts DRAFT, auto-promotes af
   assert.equal(v2Draft.extractionRules.versioning?.schemaVersion, 2);
   assert.equal(v2Draft.extractionRules.versioning?.lifecycleStatus, 'DRAFT');
   assert.notEqual(v2Draft.id, v1Active.id);
+  assert.ok(v2Draft.extractionRules.layoutBlueprint?.tableStartAnchor.includes('Rabat %'));
+  assert.ok(!v1Active.extractionRules.layoutBlueprint?.tableStartAnchor.includes('Rabat %'));
 
-  // Human approves v2 -> v2 becomes ACTIVE, v1 becomes DEPRECATED (replacedByVersion: 2)
-  const { approved, deprecatedOthers } = approveTemplateVersion(v2Draft, [v1Active, v2Draft]);
-  assert.equal(approved.extractionRules.versioning?.lifecycleStatus, 'ACTIVE');
-  assert.equal(approved.extractionRules.versioning?.approvedByHuman, true);
-  assert.equal(deprecatedOthers.length, 1);
-  assert.equal(deprecatedOthers[0].id, v1Active.id);
-  assert.equal(deprecatedOthers[0].extractionRules.versioning?.lifecycleStatus, 'DEPRECATED');
-  assert.equal(deprecatedOthers[0].extractionRules.versioning?.replacedByVersion, 2);
+  // Default KEEP_PARALLEL_ACTIVE: approving v2 (different headerFingerprint) keeps v1 ACTIVE
+  const parallel = approveTemplateVersion(v2Draft, [v1Active, v2Draft]);
+  assert.equal(parallel.approved.extractionRules.versioning?.lifecycleStatus, 'ACTIVE');
+  assert.equal(parallel.approved.extractionRules.versioning?.approvedByHuman, true);
+  assert.equal(parallel.deprecatedOthers.length, 0);
+
+  // Explicit REPLACE_PREVIOUS: approving v2 deprecates v1 (replacedByVersion: 2)
+  const replaced = approveTemplateVersion(v2Draft, [v1Active, v2Draft], 'REPLACE_PREVIOUS');
+  assert.equal(replaced.approved.extractionRules.versioning?.lifecycleStatus, 'ACTIVE');
+  assert.equal(replaced.deprecatedOthers.length, 1);
+  assert.equal(replaced.deprecatedOthers[0].id, v1Active.id);
+  assert.equal(replaced.deprecatedOthers[0].extractionRules.versioning?.lifecycleStatus, 'DEPRECATED');
+  assert.equal(replaced.deprecatedOthers[0].extractionRules.versioning?.replacedByVersion, 2);
+
+  // Same headerFingerprint in KEEP_PARALLEL_ACTIVE: still deprecates old version of the same layout
+  const v1SameLayoutNew: typeof v1Active = {
+    ...v1Active,
+    id: `${v1Active.id}_rev2`,
+    extractionRules: {
+      ...v1Active.extractionRules,
+      versioning: {
+        ...v1Active.extractionRules.versioning!,
+        schemaVersion: 2,
+        lifecycleStatus: 'DRAFT',
+        approvedByHuman: false,
+      },
+    },
+  };
+  const sameFpRes = approveTemplateVersion(v1SameLayoutNew, [v1Active, v1SameLayoutNew]);
+  assert.equal(sameFpRes.deprecatedOthers.length, 1);
+  assert.equal(sameFpRes.deprecatedOthers[0].id, v1Active.id);
+  assert.equal(sameFpRes.deprecatedOthers[0].extractionRules.versioning?.lifecycleStatus, 'DEPRECATED');
+});
+
+test('Module 2 buildIncomingDocumentRecord does not assign przypisanaBudowa on NEEDS_CONFIRMATION and marks budowaDoPotwierdzenia', () => {
+  const baseTemplate = PRESET_CONTRACTOR_TEMPLATES.find((t) => t.id === 'tpl_8722386467_INNY')!;
+  const baseDoc: ExtractedFinancialDocument = {
+    documentType: 'WZ',
+    documentNumber: 'WZP/1653/2026/D',
+    issueDate: '2026-11-25',
+    currency: 'PLN',
+    seller: { name: 'OGRODNIK Ruciak i Wspólnicy Sp. J.', nip: '8722386467', address: 'Dębica' },
+    buyer: { name: 'PESAM SP. Z O.O. SP. K.', nip: '8720004013', address: 'Dębica' },
+    mathMode: 'NETTO_DRIVEN',
+    vatAggregationMode: 'PER_LINE',
+    rawHeaders: baseTemplate.columns.filter((c) => c.columnSource !== 'VIRTUAL').map((c) => c.sourceHeader),
+    lineItems: [
+      {
+        lineNo: 1,
+        productName: 'PACA PCV',
+        quantity: 2,
+        unit: 'szt.',
+        vatRateLabel: '23%',
+        vatRateDecimal: 0.23,
+        unitNetPrice: 9.97,
+        netValue: 19.94,
+        unitGrossPrice: 12.26,
+        grossValue: 24.52,
+        vatValue: 4.58,
+      },
+    ],
+    summary: { totalNet: 19.94, totalVat: 4.58, totalGross: 24.52, vatBuckets: [] },
+  };
+  const routerDiagnostics = {
+    nipMatched: true,
+    matchedNip: '8722386467',
+    supplierSource: 'NIP_EXACT' as const,
+    docTypeStatus: 'MATCHED' as const,
+    docTypeMatchedVia: 'PREFIX_OCR' as const,
+    matchedPattern: 'WZP',
+    titleEditDistance: 0,
+    headerFingerprintMatched: true,
+  };
+
+  const buildForSiteMatch = (siteMatch: ExtractedFinancialDocument['siteMatch']) => {
+    const docWithMatch: ExtractedFinancialDocument = { ...baseDoc, siteMatch };
+    const report = verifyDocumentMath(docWithMatch, baseTemplate);
+    return buildIncomingDocumentRecord({
+      document: docWithMatch,
+      mathReport: report,
+      template: baseTemplate,
+      routingPath: 'FAST_PATH',
+      modelStrategy: 'gemini-3.5-flash-lite',
+      routerDiagnostics,
+    });
+  };
+
+  // Weak/unmatched NEEDS_CONFIRMATION without matchedSiteId
+  const recWeak = buildForSiteMatch({
+    rawText: 'TC',
+    sourceLabel: 'Komentarz',
+    matchedVia: 'UNMATCHED',
+    status: 'NEEDS_CONFIRMATION',
+    similarityScore: 0,
+  });
+  assert.equal(recWeak.polaDodatkowe.przypisanaBudowa, undefined);
+  assert.equal(recWeak.polaDodatkowe.budowaId, undefined);
+  assert.equal(recWeak.polaDodatkowe.budowaDoPotwierdzenia, true);
+  assert.equal(recWeak.polaDodatkowe.wykrytaLokalizacja, 'TC');
+
+  // Single-candidate suggestion with NEEDS_CONFIRMATION must still NOT assign site until confirmed
+  const recSuggested = buildForSiteMatch({
+    rawText: 'TC',
+    sourceLabel: 'Komentarz',
+    matchedSiteId: 'site_tc_debica',
+    matchedSiteName: 'TC DĘBICA H400 ŚCIANA',
+    matchedVia: 'SEMANTIC_AMBIGUOUS',
+    status: 'NEEDS_CONFIRMATION',
+    similarityScore: 0.735,
+  });
+  assert.equal(recSuggested.polaDodatkowe.przypisanaBudowa, undefined);
+  assert.equal(recSuggested.polaDodatkowe.budowaId, undefined);
+  assert.equal(recSuggested.polaDodatkowe.budowaDoPotwierdzenia, true);
+  assert.equal(recSuggested.polaDodatkowe.wykrytaLokalizacja, 'TC');
+
+  // AUTO_MATCHED assigns site normally
+  const recAuto = buildForSiteMatch({
+    rawText: 'TC',
+    sourceLabel: 'Komentarz',
+    matchedSiteId: 'site_tc_debica',
+    matchedSiteName: 'TC DĘBICA H400 ŚCIANA',
+    matchedVia: 'ALIAS',
+    status: 'AUTO_MATCHED',
+    similarityScore: 1,
+  });
+  assert.equal(recAuto.polaDodatkowe.przypisanaBudowa, 'TC DĘBICA H400 ŚCIANA');
+  assert.equal(recAuto.polaDodatkowe.budowaId, 'site_tc_debica');
+  assert.equal(recAuto.polaDodatkowe.budowaDoPotwierdzenia, undefined);
+
+  // CONFIRMED assigns site normally
+  const recConfirmed = buildForSiteMatch({
+    rawText: 'TC',
+    sourceLabel: 'Komentarz',
+    matchedSiteId: 'site_tc_debica',
+    matchedSiteName: 'TC DĘBICA H400 ŚCIANA',
+    matchedVia: 'ALIAS',
+    status: 'CONFIRMED',
+    similarityScore: 1,
+  });
+  assert.equal(recConfirmed.polaDodatkowe.przypisanaBudowa, 'TC DĘBICA H400 ŚCIANA');
+  assert.equal(recConfirmed.polaDodatkowe.budowaId, 'site_tc_debica');
+  assert.equal(recConfirmed.polaDodatkowe.budowaDoPotwierdzenia, undefined);
 });

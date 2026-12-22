@@ -22,8 +22,10 @@ import {
   PanelLeftOpen,
   Search,
   Send,
+  Sparkles,
   Trash2,
   Users,
+  X,
 } from 'lucide-react';
 import {
   buildDeterministicDocumentSummary,
@@ -36,6 +38,7 @@ import {
 import { getDocumentOriginalFile } from '@/lib/fintable/documentImageStore';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import { fmtMoney } from '@/lib/fintable/mathEngine';
+import type { SemanticSearchHit } from '@/lib/fintable/semanticSearchEngine';
 import {
   UNREADABLE_DOCUMENT_DATE_LABEL,
   resolveDocumentDateKey,
@@ -83,6 +86,12 @@ interface DocumentExplorerWorkspaceProps {
   onSendToAccountingReview: (documentId: string, reason: string) => void;
   onApproveCorrection: (documentId: string, note?: string) => void;
   onDeleteDocument?: (documentId: string) => void;
+  onReassignDocumentSite?: (params: {
+    documentId: string;
+    targetSiteId: string;
+    targetSiteName: string;
+    addAliasText?: string;
+  }) => Promise<void> | void;
 }
 
 const CONTRACTOR_ROLE_STORAGE_KEY = 'pesam_contractor_roles_v1';
@@ -126,6 +135,7 @@ export function DocumentExplorerWorkspace({
   onSendToAccountingReview,
   onApproveCorrection,
   onDeleteDocument,
+  onReassignDocumentSite,
 }: DocumentExplorerWorkspaceProps) {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [activeFolder, setActiveFolder] = useState<ExplorerFolderFilter>(initialFolder);
@@ -135,6 +145,10 @@ export function DocumentExplorerWorkspace({
   const [selectedContractorKey, setSelectedContractorKey] = useState<string>('ALL');
   const [contractorTypeFilter, setContractorTypeFilter] = useState<'ALL' | 'DOSTAWCA' | 'PODWYKONAWCA'>('ALL');
   const [searchQuery, setSearchQuery] = useState('');
+  const [semanticHits, setSemanticHits] = useState<SemanticSearchHit[] | null>(null);
+  const [semanticLoading, setSemanticLoading] = useState(false);
+  const [semanticMode, setSemanticMode] = useState<'HYBRID' | 'LEXICAL' | null>(null);
+  const [semanticError, setSemanticError] = useState<string | null>(null);
   const [monthFilter, setMonthFilter] = useState('ALL');
   const [docTypeFilter, setDocTypeFilter] = useState('ALL');
   const [sourceFilter, setSourceFilter] = useState<'ALL' | 'ANDROID' | 'WEB'>(initialSourceFilter);
@@ -151,6 +165,10 @@ export function DocumentExplorerWorkspace({
 
   const [correctionNote, setCorrectionNote] = useState('');
   const [showCorrectionInput, setShowCorrectionInput] = useState(false);
+  const [showReassignSite, setShowReassignSite] = useState(false);
+  const [reassignTargetSiteId, setReassignTargetSiteId] = useState('');
+  const [reassignAddAlias, setReassignAddAlias] = useState(false);
+  const [isReassigningSite, setIsReassigningSite] = useState(false);
   const [copiedJson, setCopiedJson] = useState(false);
   const [disputeDocNumbers, setDisputeDocNumbers] = useState<Set<string>>(new Set());
 
@@ -743,16 +761,157 @@ export function DocumentExplorerWorkspace({
       {/* ================================================================= */}
       <section className="w-full lg:w-[360px] xl:w-[400px] shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200 flex flex-col min-h-0 bg-white">
         <div className="p-3 border-b border-slate-200 space-y-2 shrink-0">
-          <div className="relative">
-            <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="Szukaj nr, firmy, kodu towaru, materiału..."
-              className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
-            />
+          <div className="flex items-center gap-1.5">
+            <div className="relative flex-1 min-w-0">
+              <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                value={searchQuery}
+                onChange={(e) => {
+                  setSearchQuery(e.target.value);
+                  if (!e.target.value.trim()) {
+                    setSemanticHits(null);
+                    setSemanticError(null);
+                    setSemanticMode(null);
+                  }
+                }}
+                placeholder="Szukaj nr, firmy, kodu towaru, materiału..."
+                className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+              />
+            </div>
+            {getAuthToken && (
+              <button
+                type="button"
+                disabled={semanticLoading || searchQuery.trim().length < 3}
+                onClick={() => {
+                  void (async () => {
+                    setSemanticLoading(true);
+                    setSemanticError(null);
+                    try {
+                      const token = await getAuthToken();
+                      if (!token) throw new Error('Zaloguj się, aby wyszukiwać po znaczeniu.');
+                      const res = await fetch('/api/fintable/os/semantic-search', {
+                        method: 'POST',
+                        headers: {
+                          'Content-Type': 'application/json',
+                          Authorization: `Bearer ${token}`,
+                        },
+                        body: JSON.stringify({
+                          query: searchQuery.trim(),
+                          includeFinancial: true,
+                          includeContext: true,
+                          ...(selectedSite !== 'ALL' ? { siteName: selectedSite } : {}),
+                        }),
+                      });
+                      const json = (await res.json()) as {
+                        success?: boolean;
+                        mode?: 'HYBRID' | 'LEXICAL';
+                        hits?: SemanticSearchHit[];
+                        error?: string;
+                      };
+                      if (!res.ok || !json.success) {
+                        throw new Error(json.error || 'Nie udało się wyszukać po znaczeniu.');
+                      }
+                      setSemanticMode(json.mode ?? 'LEXICAL');
+                      setSemanticHits(json.hits ?? []);
+                    } catch (err) {
+                      setSemanticError(
+                        err instanceof Error ? err.message : 'Błąd wyszukiwania po znaczeniu.'
+                      );
+                    } finally {
+                      setSemanticLoading(false);
+                    }
+                  })();
+                }}
+                title="Wyszukaj po znaczeniu w dokumentach WZ/FV oraz umowach i protokołach"
+                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-800 text-[11px] font-semibold shrink-0 cursor-pointer"
+              >
+                {semanticLoading ? (
+                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-3.5 h-3.5" />
+                )}
+                Po znaczeniu
+              </button>
+            )}
           </div>
+
+          {semanticError && (
+            <div className="rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800 flex items-center justify-between gap-2">
+              <span>{semanticError}</span>
+              <button
+                type="button"
+                onClick={() => setSemanticError(null)}
+                className="text-rose-600 hover:text-rose-900 cursor-pointer"
+              >
+                <X className="w-3 h-3" />
+              </button>
+            </div>
+          )}
+
+          {semanticHits !== null && (
+            <div className="rounded-lg border border-indigo-200 bg-indigo-50/50 p-2 space-y-1.5 max-h-56 overflow-y-auto">
+              <div className="flex items-center justify-between gap-2 text-[11px]">
+                <span className="font-semibold text-indigo-950">
+                  Wyniki po znaczeniu ({semanticHits.length} ·{' '}
+                  {semanticMode === 'HYBRID' ? 'hybrydowe AI' : 'tekstowe PL'})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSemanticHits(null);
+                    setSemanticMode(null);
+                  }}
+                  className="text-indigo-700 hover:text-indigo-950 cursor-pointer"
+                  title="Zamknij wyniki po znaczeniu"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              {semanticHits.length === 0 ? (
+                <div className="text-[11px] text-slate-500 py-1">
+                  Brak pasujących dokumentów lub umów.
+                </div>
+              ) : (
+                semanticHits.map((hit) => (
+                  <button
+                    key={`${hit.kind}-${hit.documentId}`}
+                    type="button"
+                    onClick={() => {
+                      if (hit.kind === 'FINANCIAL_DOC') {
+                        setSelectedDocId(hit.documentId);
+                      }
+                    }}
+                    className="w-full text-left rounded-md border border-indigo-100 bg-white hover:bg-indigo-50 px-2.5 py-1.5 text-[11px] transition cursor-pointer"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-bold text-slate-900 truncate">
+                        {hit.docNumber}{' '}
+                        <span className="font-normal text-slate-500">· {hit.docType}</span>
+                      </span>
+                      <span
+                        className={`px-1.5 py-0.5 rounded text-[10px] font-semibold shrink-0 ${
+                          hit.kind === 'CONTEXT_DOC'
+                            ? 'bg-purple-50 text-purple-800 border border-purple-200'
+                            : 'bg-slate-100 text-slate-700'
+                        }`}
+                      >
+                        {hit.kind === 'CONTEXT_DOC'
+                          ? 'Umowa / Kontekst (0 zł kosztu)'
+                          : `${Math.round(hit.combinedScore * 100)}%`}
+                      </span>
+                    </div>
+                    <div className="text-slate-600 truncate">
+                      {hit.supplierName} · {hit.siteName}
+                    </div>
+                    <div className="text-[10px] text-slate-500 truncate mt-0.5">
+                      {hit.matchedSnippet}
+                    </div>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
           <div className="flex items-center gap-1.5">
             <select
               aria-label="Filtr miesiąca"
@@ -1180,6 +1339,21 @@ export function DocumentExplorerWorkspace({
                         </div>
                       )}
 
+                    {activeDoc.polaDodatkowe?.budowaDoPotwierdzenia === true && (
+                      <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-amber-950 flex items-start gap-2">
+                        <Building2 className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                        <div>
+                          <div className="font-semibold">Budowa do potwierdzenia</div>
+                          <div>
+                            {typeof activeDoc.polaDodatkowe?.wykrytaLokalizacja === 'string' &&
+                            activeDoc.polaDodatkowe.wykrytaLokalizacja.trim()
+                              ? `Wykryto na skanie: „${activeDoc.polaDodatkowe.wykrytaLokalizacja}” — wybierz właściwą budowę przyciskiem „Zmień budowę”.`
+                              : 'Nie dopasowano jednoznacznie budowy — wybierz właściwą budowę przyciskiem „Zmień budowę”.'}
+                          </div>
+                        </div>
+                      </div>
+                    )}
+
                     {activeDoc.obiegKorekty?.status === 'DO_WERYFIKACJI_KSIEGOWEJ' && (
                       <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-950 flex items-start gap-2">
                         <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
@@ -1259,6 +1433,34 @@ export function DocumentExplorerWorkspace({
                           Przekaż do księgowej
                         </button>
                       )}
+
+                      {onReassignDocumentSite && constructionSites.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const nextOpen = !showReassignSite;
+                            setShowReassignSite(nextOpen);
+                            if (nextOpen) {
+                              const currentId =
+                                typeof activeDoc.polaDodatkowe?.budowaId === 'string'
+                                  ? activeDoc.polaDodatkowe.budowaId
+                                  : constructionSites[0]?.id ?? '';
+                              setReassignTargetSiteId(currentId);
+                              const rawHint =
+                                (typeof activeDoc.polaDodatkowe?.wykrytaLokalizacja === 'string'
+                                  ? activeDoc.polaDodatkowe.wykrytaLokalizacja
+                                  : typeof activeDoc.polaDodatkowe?.budowaZDokumentu === 'string'
+                                    ? activeDoc.polaDodatkowe.budowaZDokumentu
+                                    : '') || '';
+                              setReassignAddAlias(Boolean(rawHint.trim()));
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 font-semibold cursor-pointer"
+                        >
+                          <Building2 className="w-3.5 h-3.5 text-slate-600" />
+                          Zmień budowę
+                        </button>
+                      )}
                     </div>
 
                     {permissions.canDeleteDocuments && onDeleteDocument && (
@@ -1305,6 +1507,79 @@ export function DocumentExplorerWorkspace({
                       </button>
                     </form>
                   )}
+
+                  {showReassignSite && onReassignDocumentSite && constructionSites.length > 0 && (() => {
+                    const detectedHint =
+                      (typeof activeDoc.polaDodatkowe?.wykrytaLokalizacja === 'string'
+                        ? activeDoc.polaDodatkowe.wykrytaLokalizacja
+                        : typeof activeDoc.polaDodatkowe?.budowaZDokumentu === 'string'
+                          ? activeDoc.polaDodatkowe.budowaZDokumentu
+                          : '')?.trim() || '';
+                    return (
+                      <form
+                        onSubmit={(e) => {
+                          e.preventDefault();
+                          const targetSite = constructionSites.find((s) => s.id === reassignTargetSiteId);
+                          if (!targetSite) return;
+                          setIsReassigningSite(true);
+                          void Promise.resolve(
+                            onReassignDocumentSite({
+                              documentId: activeDoc.meta.documentId,
+                              targetSiteId: targetSite.id,
+                              targetSiteName: targetSite.name,
+                              ...(reassignAddAlias && detectedHint ? { addAliasText: detectedHint } : {}),
+                            })
+                          ).finally(() => {
+                            setIsReassigningSite(false);
+                            setShowReassignSite(false);
+                          });
+                        }}
+                        className="rounded-lg border border-slate-300 bg-slate-50 p-2.5 space-y-2 text-xs"
+                      >
+                        <div className="flex flex-wrap items-center gap-2">
+                          <label className="font-semibold text-slate-700 shrink-0">
+                            Nowa budowa:
+                          </label>
+                          <select
+                            value={reassignTargetSiteId}
+                            onChange={(e) => setReassignTargetSiteId(e.target.value)}
+                            className="flex-1 min-w-[180px] rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs focus:outline-none"
+                          >
+                            {constructionSites.map((s) => (
+                              <option key={s.id} value={s.id}>
+                                {s.name}
+                              </option>
+                            ))}
+                          </select>
+                          <button
+                            type="submit"
+                            disabled={isReassigningSite || !reassignTargetSiteId}
+                            className="px-3 py-1.5 rounded-md bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white text-xs font-semibold cursor-pointer"
+                          >
+                            {isReassigningSite ? 'Zapisuję…' : 'Zapisz budowę'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setShowReassignSite(false)}
+                            className="px-2.5 py-1.5 rounded-md border border-slate-300 bg-white text-slate-600 text-xs cursor-pointer"
+                          >
+                            Anuluj
+                          </button>
+                        </div>
+                        {detectedHint && (
+                          <label className="inline-flex items-center gap-1.5 text-[11px] text-slate-700 cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={reassignAddAlias}
+                              onChange={(e) => setReassignAddAlias(e.target.checked)}
+                              className="accent-emerald-700"
+                            />
+                            Dopisz „{detectedHint}” jako alias wybranej budowy (historia trafi do Księgi Budowy)
+                          </label>
+                        )}
+                      </form>
+                    );
+                  })()}
                 </div>
               </div>
             ) : (

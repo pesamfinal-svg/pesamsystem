@@ -621,6 +621,41 @@ export function MobileTaskMonitorWidget({
     }
   };
 
+  const handleCancelWebTask = async (taskId: string) => {
+    if (!getAuthToken) return;
+    setBusyTaskId(taskId);
+    setNotice(null);
+    try {
+      const token = await getAuthToken();
+      if (!token) return;
+      const res = await fetch('/api/plac/ingest-tasks', {
+        method: 'PATCH',
+        headers: {
+          Authorization: `Bearer ${token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          taskId,
+          status: 'CANCELLED',
+          reason: 'Anulowano zawieszone zadanie WWW',
+        }),
+      });
+      const json = (await res.json()) as { success?: boolean; error?: string };
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się zamknąć zadania.');
+      }
+      setNotice({ kind: 'ok', text: 'Zamknięto zadanie WWW.' });
+      await loadTasks();
+    } catch (err) {
+      setNotice({
+        kind: 'err',
+        text: err instanceof Error ? err.message : 'Błąd zamykania zadania.',
+      });
+    } finally {
+      setBusyTaskId(null);
+    }
+  };
+
   const filteredTasks = useMemo(() => {
     return tasks.filter((t) => {
       if (settings?.sourceFilter === 'ANDROID' && t.source === 'BIURO_WEB') return false;
@@ -731,6 +766,7 @@ export function MobileTaskMonitorWidget({
             const badge = statusBadge(task);
             const isExpanded = expandedId === task.taskId;
             const hasCloud = Boolean(task.hasCloudFiles || (task.stagedFiles?.length ?? 0) > 0);
+            const isWebTask = task.source === 'BIURO_WEB';
             const isFinal =
               task.status === 'COMPLETED' ||
               task.status === 'NEEDS_BIURO_REVIEW' ||
@@ -789,6 +825,11 @@ export function MobileTaskMonitorWidget({
                             <Cloud className="w-3 h-3 text-emerald-600" />
                             Plik w chmurze
                           </>
+                        ) : isWebTask ? (
+                          <>
+                            <Globe className="w-3 h-3 text-slate-600" />
+                            Komputer (WWW)
+                          </>
                         ) : (
                           <>
                             <Smartphone className="w-3 h-3 text-amber-600" />
@@ -811,21 +852,32 @@ export function MobileTaskMonitorWidget({
                   </div>
 
                   <div className="flex items-center gap-1.5 shrink-0">
-                    {!isFinal && (
-                      <button
-                        type="button"
-                        disabled={busyTaskId === task.taskId}
-                        onClick={() => void handleRequestRetry(task.taskId)}
-                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-[11px] font-bold cursor-pointer"
-                      >
-                        <Send className="w-3 h-3" />
-                        {busyTaskId === task.taskId
-                          ? 'Wysyłanie…'
-                          : hasCloud
-                            ? 'Ponów z chmury'
-                            : 'Pobierz dane'}
-                      </button>
-                    )}
+                    {!isFinal &&
+                      (isWebTask && !hasCloud ? (
+                        <button
+                          type="button"
+                          disabled={busyTaskId === task.taskId}
+                          onClick={() => void handleCancelWebTask(task.taskId)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 border border-slate-300 disabled:opacity-60 text-slate-700 text-[11px] font-semibold cursor-pointer"
+                        >
+                          <X className="w-3 h-3" />
+                          {busyTaskId === task.taskId ? 'Zamykanie…' : 'Zamknij'}
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          disabled={busyTaskId === task.taskId}
+                          onClick={() => void handleRequestRetry(task.taskId)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-blue-700 hover:bg-blue-800 disabled:opacity-60 text-white text-[11px] font-bold cursor-pointer"
+                        >
+                          <Send className="w-3 h-3" />
+                          {busyTaskId === task.taskId
+                            ? 'Wysyłanie…'
+                            : hasCloud
+                              ? 'Ponów z chmury'
+                              : 'Pobierz dane'}
+                        </button>
+                      ))}
                     {task.resultDocumentId && onOpenDocumentInWorkspace && (
                       <button
                         type="button"

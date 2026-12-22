@@ -11,6 +11,7 @@ import {
   cancelIngestTask,
   listIngestTasksWithStats,
   markIngestTaskAttemptError,
+  markIngestTaskCompleted,
   registerIngestTask,
   sanitizeTaskId,
 } from '@/lib/shared/ingest-tasks-server';
@@ -124,7 +125,7 @@ export async function PATCH(req: Request) {
   try {
     const body = (await req.json()) as {
       taskId?: string;
-      status?: 'RETRYING' | 'FAILED' | 'CANCELLED';
+      status?: 'COMPLETED' | 'NEEDS_BIURO_REVIEW' | 'RETRYING' | 'FAILED' | 'CANCELLED';
       trigger?: string;
       stage?: string;
       errorMessage?: string;
@@ -132,6 +133,10 @@ export async function PATCH(req: Request) {
       durationMs?: number;
       attempts?: number;
       reason?: string;
+      resultDocumentId?: string | null;
+      extractedDocNumber?: string | null;
+      contractorName?: string | null;
+      totalGross?: number | null;
     };
 
     const taskId = sanitizeTaskId(body.taskId || '');
@@ -140,6 +145,19 @@ export async function PATCH(req: Request) {
         { success: false, error: 'Wymagane pole taskId.' },
         { status: 400, headers: NO_STORE }
       );
+    }
+
+    if (body.status === 'COMPLETED' || body.status === 'NEEDS_BIURO_REVIEW') {
+      const task = await markIngestTaskCompleted(taskId, {
+        status: body.status,
+        trigger: body.trigger || 'INITIAL_CAPTURE',
+        resultDocumentId: body.resultDocumentId ?? null,
+        extractedDocNumber: body.extractedDocNumber ?? null,
+        contractorName: body.contractorName ?? null,
+        totalGross: body.totalGross ?? null,
+        durationMs: body.durationMs,
+      });
+      return NextResponse.json({ success: true, task }, { headers: NO_STORE });
     }
 
     if (body.status === 'CANCELLED') {

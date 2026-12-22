@@ -172,7 +172,9 @@ export function buildIncomingDocumentRecord(input: {
   const polaDodatkowe: Record<string, string | number | boolean | null> = {
     ...(document.customMetadata ?? {}),
   };
-  if (document.siteMatch?.matchedSiteName && document.siteMatch.status !== 'REJECTED') {
+  const isSiteConfirmed =
+    document.siteMatch?.status === 'AUTO_MATCHED' || document.siteMatch?.status === 'CONFIRMED';
+  if (document.siteMatch?.matchedSiteName && isSiteConfirmed) {
     polaDodatkowe.przypisanaBudowa = document.siteMatch.matchedSiteName;
     if (document.siteMatch.matchedSiteId) {
       polaDodatkowe.budowaId = document.siteMatch.matchedSiteId;
@@ -182,6 +184,11 @@ export function buildIncomingDocumentRecord(input: {
     }
     if (document.siteMatch.rawText) {
       polaDodatkowe.budowaZDokumentu = document.siteMatch.rawText;
+    }
+  } else if (document.siteMatch?.status === 'NEEDS_CONFIRMATION') {
+    polaDodatkowe.budowaDoPotwierdzenia = true;
+    if (document.siteMatch.rawText) {
+      polaDodatkowe.wykrytaLokalizacja = document.siteMatch.rawText;
     }
   } else if (document.siteMatch?.rawText && !('lokalizacjaBudowy' in polaDodatkowe)) {
     polaDodatkowe.wykrytaLokalizacja = document.siteMatch.rawText;

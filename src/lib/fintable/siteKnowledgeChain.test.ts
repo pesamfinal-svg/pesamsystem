@@ -180,3 +180,32 @@ test('bootstrapHistoricalKnowledgeChain builds valid chronological chain from WZ
   assert.equal(chain[5].eventType, 'AI_REPORT_GENERATED');
   assert.equal(verifySiteKnowledgeChain(chain).valid, true);
 });
+
+test('DOC_SITE_REASSIGNED blocks chain cleanly and pass verifySiteKnowledgeChain', () => {
+  const b1 = createNextSiteKnowledgeBlock(null, {
+    timestampIso: '2026-12-01T08:00:00.000Z',
+    monthKey: '2026-12',
+    eventType: 'SITE_GENESIS',
+    actor: 'SYSTEM',
+    summaryPl: 'Utworzenie księgi budowy TC DĘBICA H400 ŚCIANA',
+  });
+  const b2 = createNextSiteKnowledgeBlock(b1, {
+    timestampIso: '2026-12-02T10:30:00.000Z',
+    monthKey: '2026-12',
+    eventType: 'DOC_SITE_REASSIGNED',
+    actor: 'Monika',
+    summaryPl: 'Przepisano dokument WZP/1653/2026/D z „Kielce przychodnia” na „TC DĘBICA H400 ŚCIANA”',
+    refs: { documentIds: ['doc_1653'], documentNumbers: ['WZP/1653/2026/D'] },
+    payload: {
+      direction: 'ASSIGNED',
+      previousSiteName: 'Kielce przychodnia',
+      nextSiteName: 'TC DĘBICA H400 ŚCIANA',
+      addedAlias: 'TC',
+    },
+  });
+
+  assert.equal(b2.eventType, 'DOC_SITE_REASSIGNED');
+  assert.equal(b2.prevHash, b1.blockHash);
+  const verification = verifySiteKnowledgeChain([b1, b2]);
+  assert.equal(verification.valid, true);
+});

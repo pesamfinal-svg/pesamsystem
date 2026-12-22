@@ -13,6 +13,11 @@ import { GoogleGenAI, Type, type Content, type FunctionDeclaration } from '@goog
 import { adminDb } from '@/lib/firebase/admin';
 import { getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
+import {
+  CONTEXT_DOCUMENTS_COLLECTION,
+  summarizeContextDocsForSettlement,
+  type ContextDocumentRecord,
+} from '@/lib/fintable/contextDocumentTypes';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import {
   DEFAULT_TRANSPORT_KEYWORDS,
@@ -745,12 +750,27 @@ export async function POST(req: Request) {
       const totalInvItems = invoices.reduce((acc, d) => acc + extractLineDescriptors(d, false).length, 0);
       const totalWzItems = wzDocs.reduce((acc, d) => acc + extractLineDescriptors(d, false).length, 0);
 
+      const normSupplierNip = normalizeNip(supplierNip || '');
+      let contextDocs: ContextDocumentRecord[] = [];
+      if (normSupplierNip.length === 10) {
+        const ctxSnap = await adminDb
+          .collection(CONTEXT_DOCUMENTS_COLLECTION)
+          .where('dostawca.nip', '==', normSupplierNip)
+          .limit(10)
+          .get()
+          .catch(() => null);
+        if (ctxSnap) {
+          contextDocs = ctxSnap.docs.map((d) => d.data() as ContextDocumentRecord);
+        }
+      }
+      const contextSummary = summarizeContextDocsForSettlement(contextDocs, 5);
+
       emitStep({
         id: 'load_context',
         tool: 'load_settlement_context',
         category: 'DATA',
         title: `Pobrano kontekst dostawcy: ${supplierName}`,
-        detail: `Budowa: ${siteName} · NIP: ${supplierNip || 'brak'} · Faktury: ${invoices.length} (${totalInvItems} poz.) · WZ: ${wzDocs.length} (${totalWzItems} poz.)${body.existingSchema ? ` · Aktywny schemat v${body.existingSchema.version}` : ' · Brak zapisanego schematu'}`,
+        detail: `Budowa: ${siteName} · NIP: ${supplierNip || 'brak'} · Faktury: ${invoices.length} (${totalInvItems} poz.) · WZ: ${wzDocs.length} (${totalWzItems} poz.)${contextDocs.length > 0 ? ` · Umowy/Protokoły: ${contextDocs.length}` : ''}${body.existingSchema ? ` · Aktywny schemat v${body.existingSchema.version}` : ' · Brak zapisanego schematu'}`,
         status: 'done',
         durationMs: Math.max(1, Date.now() - tContext),
         payload: {
@@ -810,6 +830,14 @@ ${JSON.stringify(invSummary)}
 
 PRÓBKA WZ (JSON):
 ${JSON.stringify(wzSummary)}
+${
+  contextSummary.length > 0
+    ? `
+UMOWY, ANEKSY I PROTOKOŁY DOSTAWCY (ksiegujJakoKoszt: false — wykorzystaj uzgodnione stawki, limity, kaucje i wymagane protokoły przy kompilacji SettlementSchema):
+${JSON.stringify(contextSummary)}
+`
+    : ''
+}
 
 ${
   body.lastRunResult

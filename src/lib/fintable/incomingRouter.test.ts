@@ -234,3 +234,266 @@ test('Corpus 11: swapped NETTO vs BRUTTO column polarity is still rejected as la
   const fp = checkHeaderFingerprint(swapped, baseHeaders);
   assert.equal(fp.matches, false);
 });
+
+test('Corpus 12: empty incomingHeaders never match any template blindly', () => {
+  const baseHeaders = OGRODNIK_TEMPLATE.columns
+    .filter((c) => c.columnSource !== 'VIRTUAL')
+    .map((c) => c.sourceHeader);
+  const fp = checkHeaderFingerprint([], baseHeaders);
+  assert.equal(fp.matches, false);
+
+  const decision = routeIncomingDocument({
+    sellerNip: '8722386467',
+    buyerNip: '8720004013',
+    rawHeaderLine: 'WYDANIE - PRZELEW nr: WZP/1671/2026/D',
+    documentNumber: 'WZP/1671/2026/D',
+    detectedDocType: 'WZ',
+    rawHeaders: [],
+    knownTemplates: [OGRODNIK_TEMPLATE],
+  });
+
+  assert.equal(decision.allowFastPath, false);
+  assert.equal(decision.matchedTemplate, null);
+});
+
+test('Corpus 13: INNY wildcard is disabled in FAST_PATH both for docType and templateType', () => {
+  const baseHeaders = OGRODNIK_TEMPLATE.columns
+    .filter((c) => c.columnSource !== 'VIRTUAL')
+    .map((c) => c.sourceHeader);
+
+  const incomingInny = routeIncomingDocument({
+    sellerNip: '8722386467',
+    buyerNip: '8720004013',
+    rawHeaderLine: 'UMOWA DOSTAWY 1/2026',
+    documentNumber: '1/2026',
+    detectedDocType: 'INNY',
+    rawHeaders: baseHeaders,
+    knownTemplates: [OGRODNIK_TEMPLATE],
+  });
+  assert.equal(incomingInny.allowFastPath, false);
+  assert.equal(incomingInny.matchedTemplate, null);
+
+  const innyTemplate: ContractorTemplate = {
+    ...OGRODNIK_TEMPLATE,
+    id: 'tpl_8722386467_LEGACY_INNY',
+    documentType: 'INNY',
+  };
+  const wzAgainstInny = routeIncomingDocument({
+    sellerNip: '8722386467',
+    buyerNip: '8720004013',
+    rawHeaderLine: 'WYDANIE - PRZELEW nr: WZP/1671/2026/D',
+    documentNumber: 'WZP/1671/2026/D',
+    detectedDocType: 'WZ',
+    rawHeaders: baseHeaders,
+    knownTemplates: [innyTemplate],
+  });
+  assert.equal(wzAgainstInny.allowFastPath, false);
+  assert.equal(wzAgainstInny.matchedTemplate, null);
+
+  const fvAgainstInny = routeIncomingDocument({
+    sellerNip: '8722386467',
+    buyerNip: '8720004013',
+    rawHeaderLine: 'FAKTURA VAT nr FV/1/2026',
+    documentNumber: 'FV/1/2026',
+    detectedDocType: 'FAKTURA_VAT',
+    rawHeaders: baseHeaders,
+    knownTemplates: [innyTemplate],
+  });
+  assert.equal(fvAgainstInny.allowFastPath, false);
+  assert.equal(fvAgainstInny.matchedTemplate, null);
+});
+
+test('Corpus 14: parallel ACTIVE layouts for same (NIP, WZ) route added, removed, and renamed columns accurately', () => {
+  const makeWzVariant = (id: string, name: string, headers: string[], version: number): ContractorTemplate => ({
+    ...OGRODNIK_TEMPLATE,
+    id,
+    templateName: name,
+    columns: headers.map((h) => ({
+      sourceHeader: h,
+      canonicalField: 'custom' as const,
+      dataType: 'string' as const,
+      required: false,
+      verbalRule: h,
+      columnSource: 'PRINTED' as const,
+    })),
+    extractionRules: {
+      ...OGRODNIK_TEMPLATE.extractionRules,
+      versioning: {
+        ...OGRODNIK_TEMPLATE.extractionRules.versioning!,
+        schemaVersion: version,
+        lifecycleStatus: 'ACTIVE',
+        headerFingerprint: computeHeaderFingerprint(headers),
+      },
+    },
+  });
+
+  const headers10 = [
+    'Lp', 'Kod', 'Nazwa towaru', 'Ilość', 'jm.',
+    'Cena sprzed. netto', 'Wartość w cenach sprzed. netto',
+    'Cena sprzed. brutto', 'Wartość w cenach sprzed. brutto', 'Odchyl. na VAT',
+  ];
+  const headers11 = [...headers10, 'Brak'];
+  const headers5 = ['Lp', 'Kod', 'Nazwa towaru', 'Ilość', 'jm.'];
+  const headersRenamed = [
+    'Lp', 'Indeks', 'Asortyment', 'Ilość', 'jm.',
+    'Cena sprzed. netto', 'Wartość w cenach sprzed. netto',
+    'Cena sprzed. brutto', 'Wartość w cenach sprzed. brutto', 'Odchyl. na VAT',
+  ];
+
+  const vOrig = makeWzVariant('tpl_wz_10', 'Ogrodnik WZ Oryginał 10 kol.', headers10, 1);
+  const vKopia = makeWzVariant('tpl_wz_11', 'Ogrodnik WZ Kopia 11 kol.', headers11, 2);
+  const vQty = makeWzVariant('tpl_wz_5', 'Ogrodnik WZ Ilościowa 5 kol.', headers5, 3);
+  const vRen = makeWzVariant('tpl_wz_ren', 'Ogrodnik WZ Inny oddział', headersRenamed, 4);
+  const library = [vOrig, vKopia, vQty, vRen];
+
+  for (const [headers, expectedId] of [
+    [headers10, 'tpl_wz_10'],
+    [headers11, 'tpl_wz_11'],
+    [headers5, 'tpl_wz_5'],
+    [headersRenamed, 'tpl_wz_ren'],
+  ] as const) {
+    const decision = routeIncomingDocument({
+      sellerNip: '8722386467',
+      buyerNip: '8720004013',
+      rawHeaderLine: 'WYDANIE - PRZELEW nr: WZP/1671/2026/D',
+      documentNumber: 'WZP/1671/2026/D',
+      detectedDocType: 'WZ',
+      rawHeaders: headers,
+      knownTemplates: library,
+    });
+    assert.equal(decision.allowFastPath, true);
+    assert.equal(decision.matchedTemplate?.id, expectedId);
+  }
+});
+
+test('Corpus 15: parallel ACTIVE layouts for same (NIP, FAKTURA_VAT) route ERP vs KSeF layouts cleanly', () => {
+  const erpHeaders = ['Lp.', 'Nazwa', 'Ilość', 'J.m.', 'Cena netto', 'Wartość netto', 'Stawka VAT', 'Wartość brutto'];
+  const ksefHeaders = ['Lp.', 'Nazwa', 'PKWiU', 'Ilość', 'J.m.', 'Cena netto', 'Wartość netto', 'Stawka VAT'];
+
+  const makeFvVariant = (id: string, name: string, headers: string[], ver: number): ContractorTemplate => ({
+    ...OGRODNIK_TEMPLATE,
+    id,
+    contractorNip: '5250001009',
+    contractorName: 'CMB SA',
+    documentType: 'FAKTURA_VAT',
+    templateName: name,
+    columns: headers.map((h) => ({
+      sourceHeader: h,
+      canonicalField: 'custom' as const,
+      dataType: 'string' as const,
+      required: false,
+      verbalRule: h,
+      columnSource: 'PRINTED' as const,
+    })),
+    extractionRules: {
+      ...OGRODNIK_TEMPLATE.extractionRules,
+      versioning: {
+        schemaVersion: ver,
+        lifecycleStatus: 'ACTIVE',
+        approvedByHuman: true,
+        verifiedDocumentCount: 3,
+        headerFingerprint: computeHeaderFingerprint(headers),
+        documentSignature: {
+          documentType: 'FAKTURA_VAT',
+          titlePatterns: ['FAKTURA VAT'],
+          numberPrefixes: ['FV'],
+          booleanFeatures: {
+            hasVatRateColumn: true,
+            hasGrossColumns: headers.includes('Wartość brutto'),
+            hasVatSummaryTable: true,
+          },
+        },
+      },
+    },
+  });
+
+  const vErp = makeFvVariant('tpl_cmb_fv_erp', 'CMB FV ERP', erpHeaders, 1);
+  const vKsef = makeFvVariant('tpl_cmb_fv_ksef', 'CMB FV KSeF', ksefHeaders, 2);
+
+  const resErp = routeIncomingDocument({
+    sellerNip: '5250001009',
+    rawHeaderLine: 'FAKTURA VAT nr FV/1/2026',
+    documentNumber: 'FV/1/2026',
+    detectedDocType: 'FAKTURA_VAT',
+    rawHeaders: erpHeaders,
+    knownTemplates: [vErp, vKsef],
+  });
+  assert.equal(resErp.allowFastPath, true);
+  assert.equal(resErp.matchedTemplate?.id, 'tpl_cmb_fv_erp');
+
+  const resKsef = routeIncomingDocument({
+    sellerNip: '5250001009',
+    rawHeaderLine: 'FAKTURA VAT nr FV/2/2026',
+    documentNumber: 'FV/2/2026',
+    detectedDocType: 'FAKTURA_VAT',
+    rawHeaders: ksefHeaders,
+    knownTemplates: [vErp, vKsef],
+  });
+  assert.equal(resKsef.allowFastPath, true);
+  assert.equal(resKsef.matchedTemplate?.id, 'tpl_cmb_fv_ksef');
+});
+
+test('Corpus 16: two equally matching ACTIVE templates trigger AMBIGUOUS_TEMPLATES collision guard', () => {
+  const baseHeaders = OGRODNIK_TEMPLATE.columns
+    .filter((c) => c.columnSource !== 'VIRTUAL')
+    .map((c) => c.sourceHeader);
+
+  const vA: ContractorTemplate = {
+    ...OGRODNIK_TEMPLATE,
+    id: 'tpl_wz_dup_a',
+    templateName: 'Ogrodnik WZ A',
+    extractionRules: {
+      ...OGRODNIK_TEMPLATE.extractionRules,
+      versioning: {
+        ...OGRODNIK_TEMPLATE.extractionRules.versioning!,
+        schemaVersion: 1,
+        lifecycleStatus: 'ACTIVE',
+      },
+    },
+  };
+  const vB: ContractorTemplate = {
+    ...OGRODNIK_TEMPLATE,
+    id: 'tpl_wz_dup_b',
+    templateName: 'Ogrodnik WZ B',
+    extractionRules: {
+      ...OGRODNIK_TEMPLATE.extractionRules,
+      versioning: {
+        ...OGRODNIK_TEMPLATE.extractionRules.versioning!,
+        schemaVersion: 2,
+        lifecycleStatus: 'ACTIVE',
+      },
+    },
+  };
+
+  const decision = routeIncomingDocument({
+    sellerNip: '8722386467',
+    buyerNip: '8720004013',
+    rawHeaderLine: 'WYDANIE - PRZELEW nr: WZP/1671/2026/D',
+    documentNumber: 'WZP/1671/2026/D',
+    detectedDocType: 'WZ',
+    rawHeaders: baseHeaders,
+    knownTemplates: [vA, vB],
+  });
+
+  assert.equal(decision.allowFastPath, false);
+  assert.equal(decision.matchedTemplate, null);
+  assert.equal(decision.diagnostics.headerFingerprintMatched, false);
+  assert.deepEqual(
+    [...(decision.diagnostics.ambiguousTemplateIds ?? [])].sort(),
+    ['tpl_wz_dup_a', 'tpl_wz_dup_b']
+  );
+  assert.ok(decision.diagnostics.driftReason?.includes('Pasują równorzędnie 2 aktywne wzorce'));
+});
+
+test('Corpus 17: CMR, Dokument dostawy, and Kwit wagowy classify into WZ without changing DocumentType enum', () => {
+  for (const title of [
+    'LIST PRZEWOZOWY CMR nr 123',
+    'DOKUMENT DOSTAWY nr 45/2026',
+    'KWIT WAGOWY nr 99/2026',
+    'POTWIERDZENIE WAGI nr 77/2026',
+  ]) {
+    const res = matchDocTypeCalibrated(title, '123/2026', []);
+    assert.equal(res.status, 'MATCHED', `Expected MATCHED for ${title}`);
+    assert.equal(res.documentType, 'WZ', `Expected WZ for ${title}`);
+  }
+});

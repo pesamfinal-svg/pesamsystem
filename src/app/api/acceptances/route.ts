@@ -21,6 +21,10 @@ import type {
 import type { SiteExpenseRecord } from '@/types/shared/siteExpense.types';
 import type { RecoveryQueueItem } from '@/types/shared/recoveryQueue.types';
 import type { IncomingDocumentRecord, SettlementReportRecord } from '@/lib/fintable/types';
+import {
+  buildDocumentBusinessKey,
+  deduplicateIncomingDocuments,
+} from '@/lib/fintable/documentDeduplication';
 import { normalizeNip } from '@/lib/fintable/mathEngine';
 import { listIngestTasksWithStats } from '@/lib/shared/ingest-tasks-server';
 import type { IngestTaskRecord } from '@/types/shared/ingestTask.types';
@@ -614,17 +618,32 @@ export async function GET(req: Request) {
     const seenFtKeys = new Set<string>();
 
     if (ftSnap) {
-      for (const d of ftSnap.docs) {
-        const mapped = mapFintableDocToItem(
-          d.id,
-          d.data() as IncomingDocumentRecord & {
-            manager_signature?: AcceptanceDocItem['managerSignature'];
-            manager_dispute?: ManagerDisputeInfo | null;
+      type FtAcceptDoc = IncomingDocumentRecord & {
+        _firestoreDocId: string;
+        manager_signature?: AcceptanceDocItem['managerSignature'];
+        manager_dispute?: ManagerDisputeInfo | null;
+      };
+      const rawFt: FtAcceptDoc[] = ftSnap.docs.map((d) => {
+        const raw = d.data() as IncomingDocumentRecord & {
+          manager_signature?: AcceptanceDocItem['managerSignature'];
+          manager_dispute?: ManagerDisputeInfo | null;
+        };
+        return {
+          ...raw,
+          _firestoreDocId: d.id,
+          meta: {
+            ...raw.meta,
+            documentId: raw.meta?.documentId || d.id,
           },
-          siteNameMap
-        );
+        };
+      });
+      const dedupedFt = deduplicateIncomingDocuments(rawFt);
+      for (const ftDoc of dedupedFt) {
+        const mapped = mapFintableDocToItem(ftDoc._firestoreDocId, ftDoc, siteNameMap);
         if (mapped) {
           allDocs.push(mapped);
+          const bizKey = buildDocumentBusinessKey(ftDoc);
+          if (bizKey) seenFtKeys.add(bizKey);
           seenFtKeys.add(
             `${mapped.docType}::${mapped.vendorNip || ''}::${mapped.docNumber.trim().toUpperCase()}`
           );
