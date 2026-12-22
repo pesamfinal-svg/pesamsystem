@@ -4,6 +4,11 @@
 // Czyste funkcje bez zależności od Firebase — w 100% testowalne jednostkowo.
 
 import { createHash } from 'node:crypto';
+import {
+  UNREADABLE_DOCUMENT_DATE_LABEL,
+  resolveDocumentDateKey,
+  resolveDocumentMonthKey,
+} from '../shared/date-utils';
 import type {
   GeneratedExecutiveReport,
   IncomingDocumentRecord,
@@ -167,19 +172,19 @@ export function bootstrapHistoricalKnowledgeChain(params: {
   const events: SiteKnowledgeBlockInput[] = [];
 
   for (const doc of params.documents) {
-    const issueDate = String(doc.dokument?.dataWystawienia || '').slice(0, 10);
-    const ts =
-      issueDate && /^\d{4}-\d{2}-\d{2}$/.test(issueDate)
-        ? `${issueDate}T08:00:00.000Z`
-        : doc.meta?.processedAtIso || new Date().toISOString();
+    const issueDate = resolveDocumentDateKey(doc.dokument?.dataWystawienia);
+    const monthKey = resolveDocumentMonthKey(doc.dokument?.dataWystawienia) || UNREADABLE_DOCUMENT_DATE_LABEL;
+    const ts = issueDate
+      ? `${issueDate}T08:00:00.000Z`
+      : doc.meta?.processedAtIso || new Date().toISOString();
     const num = doc.dokument?.numer || doc.meta?.documentId || 'Dokument';
     const net = Number(doc.podsumowanie?.razemNetto ?? 0);
     events.push({
       timestampIso: ts,
-      monthKey: ts.slice(0, 7),
+      monthKey,
       eventType: 'DOC_ASSIGNED',
       actor: doc.obiegPodpisow?.wprowadzil?.osoba || 'System OCR / Kierowca',
-      summaryPl: `Przypisano ${doc.dokument?.typ || 'DOK'} ${num} od ${doc.dostawca?.nazwa || 'Dostawca'} (${net.toFixed(2)} zł netto).`,
+      summaryPl: `Przypisano ${doc.dokument?.typ || 'DOK'} ${num} od ${doc.dostawca?.nazwa || 'Dostawca'} (${net.toFixed(2)} zł netto)${issueDate ? '' : ` (${UNREADABLE_DOCUMENT_DATE_LABEL})`}.`,
       refs: {
         documentIds: [doc.meta.documentId],
         documentNumbers: [num],

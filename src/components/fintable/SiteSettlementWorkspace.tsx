@@ -42,6 +42,7 @@ import { PesamUserPicker } from './PesamUserPicker';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import { getDocumentOriginalFile } from '@/lib/fintable/documentImageStore';
 import { normalizeNip } from '@/lib/fintable/mathEngine';
+import { resolveDocumentMonthKey } from '@/lib/shared/date-utils';
 import {
   applyApprovedSettlementToRecords,
   buildDefaultPresetSchema,
@@ -705,7 +706,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   useEffect(() => {
     if (!activeSupplier) return;
     const detectedMonth = activeSupplier.openInvoices
-      .map((i) => String(i.dokument?.dataWystawienia || '').slice(0, 7))
+      .map((i) => resolveDocumentMonthKey(i.dokument?.dataWystawienia))
       .find((m) => /^\d{4}-\d{2}$/.test(m));
     if (detectedMonth) {
       setSettlementMonthKey(detectedMonth);

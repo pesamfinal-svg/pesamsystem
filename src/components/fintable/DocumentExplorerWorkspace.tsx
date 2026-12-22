@@ -36,6 +36,11 @@ import {
 import { getDocumentOriginalFile } from '@/lib/fintable/documentImageStore';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import { fmtMoney } from '@/lib/fintable/mathEngine';
+import {
+  UNREADABLE_DOCUMENT_DATE_LABEL,
+  resolveDocumentDateKey,
+  resolveDocumentMonthKey,
+} from '@/lib/shared/date-utils';
 import type {
   ConstructionSite,
   ContractorBusinessRole,
@@ -231,7 +236,9 @@ export function DocumentExplorerWorkspace({
       const siteLabel = extractSiteLabel(rec);
       const contractorKey = getContractorRoleKey(rec);
       const hasOpenDispute = disputeDocNumbers.has(rec.dokument.numer.trim().toUpperCase());
-      const monthKey = String(rec.dokument.dataWystawienia || rec.meta.processedAtIso || '').slice(0, 7);
+      const dateKey = resolveDocumentDateKey(rec.dokument.dataWystawienia);
+      const monthKey = resolveDocumentMonthKey(rec.dokument.dataWystawienia);
+      const hasDateIssue = !dateKey;
       return {
         rec,
         origin,
@@ -241,7 +248,9 @@ export function DocumentExplorerWorkspace({
         siteLabel,
         contractorKey,
         hasOpenDispute,
+        dateKey,
         monthKey,
+        hasDateIssue,
       };
     });
   }, [records, disputeDocNumbers]);
@@ -293,10 +302,17 @@ export function DocumentExplorerWorkspace({
 
   const availableMonths = useMemo(() => {
     const set = new Set<string>();
+    let hasUnreadable = false;
     for (const item of enrichedRecords) {
-      if (/^\d{4}-\d{2}$/.test(item.monthKey)) set.add(item.monthKey);
+      if (item.hasDateIssue) {
+        hasUnreadable = true;
+      } else if (/^\d{4}-\d{2}$/.test(item.monthKey)) {
+        set.add(item.monthKey);
+      }
     }
-    return Array.from(set).sort((a, b) => b.localeCompare(a));
+    const sorted = Array.from(set).sort((a, b) => b.localeCompare(a));
+    if (hasUnreadable) sorted.push(UNREADABLE_DOCUMENT_DATE_LABEL);
+    return sorted;
   }, [enrichedRecords]);
 
   const folderCounts = useMemo(() => {
@@ -334,7 +350,14 @@ export function DocumentExplorerWorkspace({
         }
       }
       if (selectedContractorKey !== 'ALL' && item.contractorKey !== selectedContractorKey) return false;
-      if (monthFilter !== 'ALL' && item.monthKey !== monthFilter) return false;
+      if (
+        monthFilter !== 'ALL' &&
+        (monthFilter === UNREADABLE_DOCUMENT_DATE_LABEL
+          ? !item.hasDateIssue
+          : item.monthKey !== monthFilter)
+      ) {
+        return false;
+      }
       if (docTypeFilter !== 'ALL' && item.rec.dokument.typ !== docTypeFilter) return false;
       if (sourceFilter === 'ANDROID' && item.rec.polaDodatkowe?.zrodloTerenowe !== 'DRIVER_APP') return false;
       if (sourceFilter === 'WEB' && item.rec.polaDodatkowe?.zrodloTerenowe === 'DRIVER_APP') return false;
@@ -394,7 +417,7 @@ export function DocumentExplorerWorkspace({
         key = item.contractorKey;
         label = item.rec.dostawca.nazwa || 'Kontrahent';
       } else if (groupBy === 'MONTH') {
-        key = item.monthKey || 'Brak daty';
+        key = item.monthKey || UNREADABLE_DOCUMENT_DATE_LABEL;
         label = key;
       } else if (groupBy === 'WORKFLOW_STATUS') {
         key = item.origin.kind;
@@ -892,7 +915,13 @@ export function DocumentExplorerWorkspace({
                         {fmtMoney(item.rec.podsumowanie.razemBrutto ?? 0)} zł
                       </div>
                       <div className="text-[10px] text-slate-500 font-mono">
-                        {item.rec.dokument.dataWystawienia || item.monthKey}
+                        {item.hasDateIssue ? (
+                          <span className="inline-flex items-center px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800 font-sans font-semibold">
+                            {UNREADABLE_DOCUMENT_DATE_LABEL}
+                          </span>
+                        ) : (
+                          item.rec.dokument.dataWystawienia
+                        )}
                       </div>
                     </div>
                   </div>

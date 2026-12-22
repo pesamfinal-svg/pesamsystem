@@ -260,3 +260,57 @@ test('V2 DSL filters: date bounds, settlementStatus, customPredicates, groupBy M
   assert.equal(isFunctionVisibleToOperator(baseFn, 'uid_monika', 'BIURO'), true);
   assert.equal(isFunctionVisibleToOperator(baseFn, 'uid_other', 'KIEROWNIK'), false);
 });
+
+test('workspaceFunctions normalizes 27.11.2026 and 2026-11-25 for range filter, sorting and MONTH grouping and flags unreadable dates', () => {
+  const base = SAMPLE_RECORDS[0];
+  const makeRec = (id: string, numer: string, dataWystawienia: string, processedAtIso: string): IncomingDocumentRecord => ({
+    ...base,
+    meta: { ...base.meta, documentId: id, processedAtIso },
+    dokument: { ...base.dokument, numer, dataWystawienia },
+  });
+
+  const recs = [
+    makeRec('r_iso', 'WZP/1653/2026/D', '2026-11-25', '2026-12-01T10:00:00.000Z'),
+    makeRec('r_pl', 'WZP/1669/2026/D', '27.11.2026', '2026-12-01T10:00:00.000Z'),
+    makeRec('r_bad', 'WZP/BAD/2026/D', 'brak-daty', '2026-11-28T10:00:00.000Z'),
+  ];
+
+  const rangeFn: WorkspaceFunction = {
+    id: 'fn_dates_range',
+    name: 'Listopad 2026',
+    summary: '',
+    sourcePrompt: '',
+    commandTriggers: [],
+    spec: {
+      kind: 'SEARCH_DOCUMENTS',
+      dateFrom: '2026-11-01',
+      dateTo: '2026-11-30',
+      sortBy: 'date',
+      sortDir: 'desc',
+    },
+    scope: 'PERSONAL',
+    ownerOperatorId: 'op_boss',
+    pinnedByOperatorIds: [],
+    createdAtIso: '2026-12-01T00:00:00.000Z',
+  };
+
+  const rangeRes = executeWorkspaceFunction(rangeFn, recs);
+  assert.deepEqual(
+    rangeRes.documents?.map((d) => d.dokument.numer),
+    ['WZP/1669/2026/D', 'WZP/1653/2026/D']
+  );
+
+  const groupFn: WorkspaceFunction = {
+    ...rangeFn,
+    id: 'fn_dates_group',
+    spec: {
+      kind: 'SEARCH_DOCUMENTS',
+      groupBy: 'MONTH',
+      sortBy: 'date',
+      sortDir: 'asc',
+    },
+  };
+  const groupRes = executeWorkspaceFunction(groupFn, recs);
+  const labels = (groupRes.summaryRows ?? []).map((r) => `${r.label}:${r.docCount}`).sort();
+  assert.deepEqual(labels, ['2026-11:2', 'Data do sprawdzenia:1']);
+});

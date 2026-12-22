@@ -85,8 +85,8 @@ export function toWarsawDateKey(input: string | Date | null | undefined): string
     return isValidYmd(y, m, d) ? trimmed : null;
   }
 
-  // Format DD.MM.YYYY lub DD-MM-YYYY lub DD/MM/YYYY
-  const plMatch = trimmed.match(/^(\d{2})[.\-/](\d{2})[.\-/](\d{4})$/);
+  // Format DD.MM.YYYY lub D.MM.YYYY lub DD-MM-YYYY lub DD/MM/YYYY
+  const plMatch = trimmed.match(/^(\d{1,2})[.\-/](\d{1,2})[.\-/](\d{4})$/);
   if (plMatch) {
     const d = Number(plMatch[1]);
     const m = Number(plMatch[2]);
@@ -354,4 +354,56 @@ export function resolveInvoiceBillingMonth(input: ResolveBillingMonthInput): str
   }
 
   return getYearMonth(getTodayWarsaw());
+}
+
+/**
+ * Etykieta dokumentu, którego daty wystawienia nie da się poprawnie odczytać.
+ * Taki dokument NIE jest po cichu przypisywany do miesiąca wgrania.
+ */
+export const UNREADABLE_DOCUMENT_DATE_LABEL = 'Data do sprawdzenia';
+
+/**
+ * Odczytuje datę dokumentu (DD.MM.YYYY, D.MM.YYYY, YYYY-MM-DD, ISO) jako YYYY-MM-DD
+ * bez cichego podstawiania daty wgrania. Zwraca '' gdy daty nie da się odczytać.
+ */
+export function resolveDocumentDateKey(
+  rawDate: string | Date | null | undefined
+): string {
+  return toWarsawDateKey(rawDate) ?? '';
+}
+
+/**
+ * Odczytuje miesiąc dokumentu (YYYY-MM) bez cichego podstawiania miesiąca wgrania.
+ * Zwraca '' gdy daty nie da się odczytać.
+ */
+export function resolveDocumentMonthKey(
+  rawDate: string | Date | null | undefined
+): string {
+  const key = resolveDocumentDateKey(rawDate);
+  return key ? key.slice(0, 7) : '';
+}
+
+/**
+ * Czy surowa data dokumentu parsuje się do poprawnej daty kalendarzowej YYYY-MM-DD.
+ */
+export function hasValidDocumentDate(
+  rawDate: string | Date | null | undefined
+): boolean {
+  return resolveDocumentDateKey(rawDate).length === 10;
+}
+
+/**
+ * Chronologiczne porównanie dwóch dat dokumentów (rozumie DD.MM.YYYY i YYYY-MM-DD).
+ * Daty puste/nieczytelne traktowane są spójnie jako '' (przed poprawnymi przy rosnącym).
+ */
+export function compareDocumentDates(
+  aDate: string | Date | null | undefined,
+  bDate: string | Date | null | undefined
+): number {
+  const ka = resolveDocumentDateKey(aDate);
+  const kb = resolveDocumentDateKey(bDate);
+  if (ka === kb) return 0;
+  if (!ka) return -1;
+  if (!kb) return 1;
+  return ka.localeCompare(kb);
 }

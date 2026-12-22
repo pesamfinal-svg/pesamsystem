@@ -39,6 +39,11 @@ import {
   isDocumentSigned,
 } from '@/lib/fintable/documentsDatabaseAnalytics';
 import { fmtMoney } from '@/lib/fintable/mathEngine';
+import {
+  UNREADABLE_DOCUMENT_DATE_LABEL,
+  compareDocumentDates,
+  hasValidDocumentDate,
+} from '@/lib/shared/date-utils';
 import type { ConstructionSite, DocumentApprovalStatus, IncomingDocumentRecord } from '@/lib/fintable/types';
 import { IncomingDocumentsView } from './IncomingDocumentsView';
 import type { OriginalPreviewRequest } from './OriginalDocumentModal';
@@ -263,7 +268,7 @@ export function DocumentsDatabaseWorkspace({
       switch (sortKey) {
         case 'date':
           return (
-            (a.dokument.dataWystawienia || '').localeCompare(b.dokument.dataWystawienia || '') *
+            compareDocumentDates(a.dokument.dataWystawienia, b.dokument.dataWystawienia) *
             mult
           );
         case 'gross':
@@ -697,7 +702,13 @@ export function DocumentsDatabaseWorkspace({
                         className="transition-colors hover:bg-slate-50/80"
                       >
                         <td className="whitespace-nowrap px-3 py-2.5 font-mono text-slate-600 tabular-nums">
-                          {rec.dokument.dataWystawienia || '—'}
+                          {hasValidDocumentDate(rec.dokument.dataWystawienia) ? (
+                            rec.dokument.dataWystawienia
+                          ) : (
+                            <span className="font-sans text-[11px] font-semibold text-amber-700">
+                              {UNREADABLE_DOCUMENT_DATE_LABEL}
+                            </span>
+                          )}
                         </td>
                         <td className="whitespace-nowrap px-3 py-2.5">
                           <div className="font-semibold text-slate-900">{rec.dokument.numer}</div>
@@ -1415,8 +1426,11 @@ export function DocumentsDatabaseWorkspace({
                                     {doc.dokument.numer}
                                   </span>
                                   <span className="text-[11px] text-slate-500">
-                                    {doc.dokument.typ} · {doc.dokument.dataWystawienia || '—'} ·{' '}
-                                    {doc.tabelaPozycji.length} poz.
+                                    {doc.dokument.typ} ·{' '}
+                                    {hasValidDocumentDate(doc.dokument.dataWystawienia)
+                                      ? doc.dokument.dataWystawienia
+                                      : UNREADABLE_DOCUMENT_DATE_LABEL}{' '}
+                                    · {doc.tabelaPozycji.length} poz.
                                   </span>
                                   <span className={`font-medium ${stInfo.className}`}>
                                     · {stInfo.label}
@@ -1590,7 +1604,10 @@ export function DocumentsDatabaseWorkspace({
                             {doc.dokument.numer}
                           </div>
                           <div className="font-mono text-[11px] text-slate-500 tabular-nums">
-                            {doc.dokument.dataWystawienia || '—'} · {doc.dokument.typ}
+                            {hasValidDocumentDate(doc.dokument.dataWystawienia)
+                              ? doc.dokument.dataWystawienia
+                              : UNREADABLE_DOCUMENT_DATE_LABEL}{' '}
+                            · {doc.dokument.typ}
                           </div>
                         </div>
                         <div className="shrink-0 text-right">

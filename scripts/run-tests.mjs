@@ -11,6 +11,7 @@ const outDir = path.join(root, '.tmp-tests');
 fs.rmSync(outDir, { recursive: true, force: true });
 
 const testEntries = [
+  'src/lib/shared/date-utils.test.ts',
   'src/lib/plac/ksef-no-paper.test.ts',
   'src/lib/fintable/incomingRouter.test.ts',
   'src/lib/fintable/settlementEngine.test.ts',

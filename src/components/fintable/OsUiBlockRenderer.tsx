@@ -69,6 +69,11 @@ import type {
   WorkspaceSystemActionType,
 } from '@/lib/fintable/types';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
+import {
+  UNREADABLE_DOCUMENT_DATE_LABEL,
+  compareDocumentDates,
+  resolveDocumentDateKey,
+} from '@/lib/shared/date-utils';
 
 interface BatchInspectFinding {
   documentId: string;
@@ -179,7 +184,8 @@ function buildChartDataFromResult(result: WorkspaceFunctionExecutionResult): Cha
   if (result.documents && result.documents.length > 0) {
     const byDate = new Map<string, ChartDatum>();
     for (const doc of result.documents) {
-      const dateKey = doc.dokument.dataWystawienia || doc.meta.processedAtIso.slice(0, 10);
+      const dateKey =
+        resolveDocumentDateKey(doc.dokument.dataWystawienia) || UNREADABLE_DOCUMENT_DATE_LABEL;
       const cur = byDate.get(dateKey) ?? {
         name: dateKey,
         fullName: dateKey,
@@ -192,7 +198,7 @@ function buildChartDataFromResult(result: WorkspaceFunctionExecutionResult): Cha
       cur.count += 1;
       byDate.set(dateKey, cur);
     }
-    return Array.from(byDate.values()).sort((a, b) => a.name.localeCompare(b.name));
+    return Array.from(byDate.values()).sort((a, b) => compareDocumentDates(a.name, b.name));
   }
 
   return [];

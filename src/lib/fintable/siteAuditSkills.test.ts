@@ -301,3 +301,59 @@ test('formatCategoryFullLabel supports whole department IDs and evaluateSitePurc
   assert.equal(evaluated.auditSummary.maNaruszenia, true);
   assert.equal(evaluated.auditSummary.liczbaBlokad, 1);
 });
+
+test('executeSiteDataRetriever matches DD.MM.YYYY and YYYY-MM-DD in monthKey and excludes unreadable dates', () => {
+  const docPl = makeDoc({
+    id: 'wzp_1669',
+    site: 'MAGAZYN',
+    date: '27.11.2026',
+    net: 19.94,
+    gross: 24.52,
+    productName: 'PACA PCV 270MM',
+    unitNetPrice: 9.97,
+  });
+  const docIso = makeDoc({
+    id: 'wzp_1653',
+    site: 'MAGAZYN',
+    date: '2026-11-25',
+    net: 31.68,
+    gross: 38.96,
+    productName: 'PACA PCV 270MM',
+    unitNetPrice: 15.84,
+  });
+  const docBad = makeDoc({
+    id: 'wzp_bad',
+    site: 'MAGAZYN',
+    date: 'nieczytelna',
+    net: 100,
+    gross: 123,
+    productName: 'TEST',
+    unitNetPrice: 100,
+  });
+  docBad.meta.processedAtIso = '2026-11-28T10:00:00.000Z';
+
+  const out = executeSiteDataRetriever([docPl, docIso, docBad], {
+    siteName: 'MAGAZYN',
+    datePreset: 'ALL',
+    monthKey: '2026-11',
+    projection: 'HEADERS_ONLY',
+    maxRows: 10,
+  });
+
+  assert.equal(out.matchedDocCount, 2);
+  assert.deepEqual(
+    out.headers?.map((h) => h.documentId).sort(),
+    ['wzp_1653', 'wzp_1669']
+  );
+  assert.equal(out.headers?.find((h) => h.documentId === 'wzp_1669')?.issueDate, '2026-11-27');
+  assert.equal(out.headers?.find((h) => h.documentId === 'wzp_1653')?.issueDate, '2026-11-25');
+
+  const allOut = executeSiteDataRetriever([docBad], {
+    siteName: 'MAGAZYN',
+    datePreset: 'ALL',
+    projection: 'HEADERS_ONLY',
+    maxRows: 10,
+  });
+  assert.equal(allOut.matchedDocCount, 1);
+  assert.equal(allOut.headers?.[0].issueDate, 'Data do sprawdzenia');
+});

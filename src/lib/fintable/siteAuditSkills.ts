@@ -7,6 +7,11 @@
 import { getDepartmentIdFromCategory } from './categoryCatalog';
 import { extractSiteLabel } from './documentsDatabaseAnalytics';
 import { parsePolishNumber } from './mathEngine';
+import {
+  UNREADABLE_DOCUMENT_DATE_LABEL,
+  resolveDocumentDateKey,
+  resolveDocumentMonthKey,
+} from '../shared/date-utils';
 import type { DocumentType, IncomingDocumentRecord } from './types';
 
 export type SiteRetrieverDatePreset =
@@ -347,8 +352,8 @@ function matchesDatePreset(
   nowMs: number
 ): boolean {
   if (preset === 'ALL') return true;
-  if (!issueDate) return false;
-  const day = issueDate.slice(0, 10);
+  const day = resolveDocumentDateKey(issueDate);
+  if (!day) return false;
   const now = new Date(nowMs);
   const todayStr = now.toISOString().slice(0, 10);
   const thisMonth = todayStr.slice(0, 7);
@@ -397,12 +402,13 @@ export function executeSiteDataRetriever(
       continue;
     }
 
-    const issueDate = rec.dokument.dataWystawienia || rec.meta.processedAtIso || '';
+    const issueDateKey = resolveDocumentDateKey(rec.dokument.dataWystawienia);
+    const issueMonthKey = resolveDocumentMonthKey(rec.dokument.dataWystawienia);
     if (querySpec.monthKey && /^\d{4}-\d{2}$/.test(querySpec.monthKey)) {
-      if (!issueDate.slice(0, 7).startsWith(querySpec.monthKey)) {
+      if (issueMonthKey !== querySpec.monthKey) {
         continue;
       }
-    } else if (!matchesDatePreset(issueDate, querySpec.datePreset, nowMs)) {
+    } else if (!matchesDatePreset(issueDateKey, querySpec.datePreset, nowMs)) {
       continue;
     }
 
@@ -452,7 +458,7 @@ export function executeSiteDataRetriever(
       recLines.push({
         documentId: rec.meta.documentId,
         documentNumber: rec.dokument.numer,
-        issueDate: issueDate.slice(0, 10),
+        issueDate: issueDateKey || UNREADABLE_DOCUMENT_DATE_LABEL,
         supplierName: rec.dostawca.nazwa,
         lineLp: row.lp,
         productName,
@@ -499,7 +505,7 @@ export function executeSiteDataRetriever(
       documentId: rec.meta.documentId,
       documentNumber: rec.dokument.numer,
       docType: rec.dokument.typ,
-      issueDate: issueDate.slice(0, 10),
+      issueDate: issueDateKey || UNREADABLE_DOCUMENT_DATE_LABEL,
       supplierName: rec.dostawca.nazwa,
       siteLabel,
       totalNet: headerNet,

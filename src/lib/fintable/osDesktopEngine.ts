@@ -8,6 +8,7 @@ import {
   parseVatRate,
   verifyDocumentMath,
 } from './mathEngine';
+import { compareDocumentDates } from '../shared/date-utils';
 import type {
   CanonicalColumnField,
   ConstructionSite,
@@ -1281,9 +1282,7 @@ export function sortIncomingRecords(
         return a.dokument.numer.localeCompare(b.dokument.numer, 'pl') * factor;
       case 'date':
       default: {
-        const da = a.dokument.dataWystawienia || a.meta.processedAtIso || '';
-        const db = b.dokument.dataWystawienia || b.meta.processedAtIso || '';
-        const cmp = da.localeCompare(db);
+        const cmp = compareDocumentDates(a.dokument.dataWystawienia, b.dokument.dataWystawienia);
         if (cmp !== 0) return cmp * factor;
         return a.meta.processedAtIso.localeCompare(b.meta.processedAtIso) * factor;
       }

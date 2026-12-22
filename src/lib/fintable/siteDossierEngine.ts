@@ -10,6 +10,12 @@
 
 import { extractSiteLabel } from './documentsDatabaseAnalytics';
 import {
+  UNREADABLE_DOCUMENT_DATE_LABEL,
+  compareDocumentDates,
+  resolveDocumentDateKey,
+  resolveDocumentMonthKey,
+} from '../shared/date-utils';
+import {
   extractDocSignatureStatus,
   type SiteExpenseLike,
 } from './reportToolsEngine';
@@ -390,8 +396,8 @@ export function rebuildSiteDossier(params: {
   // Daty aktywności
   const allDates: string[] = [];
   for (const d of siteDocs) {
-    const dt = String(d.dokument?.dataWystawienia || '').slice(0, 10);
-    if (/^\d{4}-\d{2}-\d{2}$/.test(dt)) allDates.push(dt);
+    const dt = resolveDocumentDateKey(d.dokument?.dataWystawienia);
+    if (dt) allDates.push(dt);
   }
   for (const s of siteSettlements) {
     const dt = String(s.createdAtIso || '').slice(0, 10);
@@ -594,14 +600,15 @@ export function rebuildSiteDossier(params: {
   // Pełny rejestr dokumentów przypisanych do budowy (WZ, FV, paragony, korekty)
   const rejestrDokumentow: SiteDossierDocumentRef[] = siteDocs
     .map((d) => {
-      const issueDate = String(d.dokument?.dataWystawienia || d.meta?.processedAtIso || '').slice(0, 10);
+      const dateKey = resolveDocumentDateKey(d.dokument?.dataWystawienia);
+      const monthKey = resolveDocumentMonthKey(d.dokument?.dataWystawienia);
       const sig = extractDocSignatureStatus(d);
       return {
         documentId: d.meta.documentId,
         docType: d.dokument.typ,
         documentNumber: d.dokument.numer || d.meta.documentId,
-        issueDate,
-        monthKey: issueDate.slice(0, 7),
+        issueDate: dateKey || UNREADABLE_DOCUMENT_DATE_LABEL,
+        monthKey: monthKey || UNREADABLE_DOCUMENT_DATE_LABEL,
         supplierName: d.dostawca?.nazwa || 'Nieznany dostawca',
         supplierNip: d.dostawca?.nip || '',
         totalNet: d.podsumowanie?.razemNetto ?? null,
@@ -614,7 +621,7 @@ export function rebuildSiteDossier(params: {
           : [],
       };
     })
-    .sort((a, b) => b.issueDate.localeCompare(a.issueDate));
+    .sort((a, b) => compareDocumentDates(b.issueDate, a.issueDate));
 
   // Graf parowań WZ ↔ FV z wszystkich rozliczeń tej budowy
   const grafParowan: SiteDossierPairingLink[] = siteSettlements

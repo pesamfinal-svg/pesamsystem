@@ -7,6 +7,7 @@ import {
   tryDeterministicConstructionCategory,
 } from './categoryCatalog';
 import { mapRawHeaderToCanonical } from './templateSynthesizer';
+import { compareDocumentDates } from '../shared/date-utils';
 import type {
   BoundingBox,
   CanonicalColumnField,
@@ -640,7 +641,7 @@ export function aggregateProductCatalog(rows: FlattenedLineRecord[]): Aggregated
       existing.totalNet = existing.totalNet.plus(toBig(row.netValue));
       existing.totalGross = existing.totalGross.plus(toBig(row.grossValue));
       existing.alertCount += row.alertyZasad.length;
-      if (row.issueDate >= existing.lastDate) {
+      if (compareDocumentDates(row.issueDate, existing.lastDate) >= 0) {
         existing.lastDate = row.issueDate;
         existing.sampleDocumentId = row.documentId;
         existing.sampleDocumentNumber = row.documentNumber;

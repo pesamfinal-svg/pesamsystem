@@ -11,6 +11,12 @@
 
 import { extractSiteLabel } from './documentsDatabaseAnalytics';
 import { normalizeNip } from './mathEngine';
+import {
+  UNREADABLE_DOCUMENT_DATE_LABEL,
+  compareDocumentDates,
+  resolveDocumentDateKey,
+  resolveDocumentMonthKey,
+} from '../shared/date-utils';
 import type {
   BoundingBox,
   IncomingDocumentLineRow,
@@ -161,7 +167,10 @@ export function extractLineDescriptors(
     return {
       documentId: rec.meta.documentId,
       documentNumber: rec.dokument.numer,
-      issueDate: rec.dokument.dataWystawienia || rec.meta.processedAtIso.slice(0, 10),
+      issueDate:
+        resolveDocumentDateKey(rec.dokument.dataWystawienia) ||
+        rec.dokument.dataWystawienia ||
+        UNREADABLE_DOCUMENT_DATE_LABEL,
       lp: row.lp,
       productName,
       normalizedName,
@@ -492,7 +501,7 @@ export function runDeterministicSettlement(params: {
   }
 
   const selectedWzDocs = Array.from(selectedWzMap.values()).sort((a, b) =>
-    (a.dokument.dataWystawienia || '').localeCompare(b.dokument.dataWystawienia || '')
+    compareDocumentDates(a.dokument.dataWystawienia, b.dokument.dataWystawienia)
   );
 
   // Build mutable WZ line inventory pool
@@ -1077,7 +1086,7 @@ export function buildSettlementReportRecord(params: {
   const derivedMonthKey =
     (monthKey && /^\d{4}-\d{2}$/.test(monthKey) ? monthKey : '') ||
     (invoices
-      .map((i) => String(i.dokument?.dataWystawienia || '').slice(0, 7))
+      .map((i) => resolveDocumentMonthKey(i.dokument?.dataWystawienia))
       .find((m) => /^\d{4}-\d{2}$/.test(m)) ??
       nowIso.slice(0, 7));
 

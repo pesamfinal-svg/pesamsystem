@@ -23,6 +23,12 @@ import {
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import { fmtMoney } from '@/lib/fintable/mathEngine';
 import { evaluatePostCloseImpact } from '@/lib/shared/month-closing';
+import {
+  UNREADABLE_DOCUMENT_DATE_LABEL,
+  hasValidDocumentDate,
+  resolveDocumentDateKey,
+  resolveDocumentMonthKey,
+} from '@/lib/shared/date-utils';
 import type {
   ConstructionSite,
   ContractorBusinessRole,
@@ -66,7 +72,7 @@ export function MonthlyExecutiveReportWorkspace({
 }: MonthlyExecutiveReportWorkspaceProps) {
   const defaultMonth = useMemo(() => {
     const months = records
-      .map((r) => String(r.dokument.dataWystawienia || r.meta.processedAtIso || '').slice(0, 7))
+      .map((r) => resolveDocumentMonthKey(r.dokument.dataWystawienia))
       .filter((m) => /^\d{4}-\d{2}$/.test(m))
       .sort((a, b) => b.localeCompare(a));
     return months[0] || new Date().toISOString().slice(0, 7);
@@ -129,7 +135,7 @@ export function MonthlyExecutiveReportWorkspace({
   const availableMonths = useMemo(() => {
     const set = new Set<string>([defaultMonth]);
     for (const r of records) {
-      const m = String(r.dokument.dataWystawienia || r.meta.processedAtIso || '').slice(0, 7);
+      const m = resolveDocumentMonthKey(r.dokument.dataWystawienia);
       if (/^\d{4}-\d{2}$/.test(m)) set.add(m);
     }
     return Array.from(set).sort((a, b) => b.localeCompare(a));
@@ -186,7 +192,7 @@ export function MonthlyExecutiveReportWorkspace({
   // Przefiltrowane dokumenty dla raportu
   const periodDocs = useMemo(() => {
     return records.filter((rec) => {
-      const docMonth = String(rec.dokument.dataWystawienia || rec.meta.processedAtIso || '').slice(0, 7);
+      const docMonth = resolveDocumentMonthKey(rec.dokument.dataWystawienia);
       if (docMonth !== monthKey) return false;
       if (siteName !== 'ALL' && extractSiteLabel(rec) !== siteName) return false;
       const cKey = getContractorRoleKey(rec);
@@ -196,6 +202,18 @@ export function MonthlyExecutiveReportWorkspace({
       return true;
     });
   }, [records, monthKey, siteName, contractorRoleFilter, contractorFilter, contractorInfo.byKey]);
+
+  const unreadableDateDocs = useMemo(() => {
+    return records.filter((rec) => {
+      if (hasValidDocumentDate(rec.dokument.dataWystawienia)) return false;
+      if (siteName !== 'ALL' && extractSiteLabel(rec) !== siteName) return false;
+      const cKey = getContractorRoleKey(rec);
+      const cRole = contractorInfo.byKey.get(cKey)?.role ?? 'DOSTAWCA_MATERIALOW';
+      if (contractorRoleFilter !== 'ALL' && cRole !== contractorRoleFilter) return false;
+      if (contractorFilter !== 'ALL' && cKey !== contractorFilter) return false;
+      return true;
+    });
+  }, [records, siteName, contractorRoleFilter, contractorFilter, contractorInfo.byKey]);
 
   const includedDocs = useMemo(
     () => periodDocs.filter((d) => !(d.meta.documentId in excludedDocs)),
@@ -207,7 +225,8 @@ export function MonthlyExecutiveReportWorkspace({
     if (!closedMonths.includes(monthKey) || !matchingSnapshot?.signedAtIso) return [];
     return periodDocs.filter((d) => {
       const impact = evaluatePostCloseImpact({
-        documentDate: d.dokument.dataWystawienia,
+        documentDate:
+          resolveDocumentDateKey(d.dokument.dataWystawienia) || d.dokument.dataWystawienia,
         closedMonths,
       });
       return impact.is_closed_month && d.meta.processedAtIso > matchingSnapshot.signedAtIso!;
@@ -517,6 +536,22 @@ export function MonthlyExecutiveReportWorkspace({
         <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-900 flex items-center gap-2 print:hidden">
           <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
           {statusBanner}
+        </div>
+      )}
+
+      {unreadableDateDocs.length > 0 && (
+        <div className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-xs text-amber-950 flex items-start gap-2.5">
+          <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+          <div>
+            <strong>{UNREADABLE_DOCUMENT_DATE_LABEL}:</strong> {unreadableDateDocs.length}{' '}
+            dokument(ów) ma nieczytelną lub pustą datę wystawienia (
+            {unreadableDateDocs
+              .slice(0, 5)
+              .map((d) => d.dokument.numer)
+              .join(', ')}
+            {unreadableDateDocs.length > 5 ? ', …' : ''}) i nie zostało po cichu przypisane do
+            żadnego miesiąca.
+          </div>
         </div>
       )}
 

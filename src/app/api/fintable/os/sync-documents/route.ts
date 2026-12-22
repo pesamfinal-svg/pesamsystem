@@ -18,6 +18,10 @@ import {
   refreshSiteDossierInFirestore,
 } from '@/lib/fintable/server/siteDossierServer';
 import { notifySiteManagersViaMessenger } from '@/lib/fintable/server/messengerNotify';
+import {
+  UNREADABLE_DOCUMENT_DATE_LABEL,
+  resolveDocumentMonthKey,
+} from '@/lib/shared/date-utils';
 import type {
   IncomingDocumentRecord,
   SettlementSchema,
@@ -486,13 +490,13 @@ export async function POST(req: Request) {
           : null;
 
       if (docSite && docSite !== 'Nieprzypisana') {
-        const docDate = String(body.document.dokument?.dataWystawienia || docTs).slice(0, 7);
+        const docMonth = resolveDocumentMonthKey(body.document.dokument?.dataWystawienia);
         await appendSiteKnowledgeBlockInFirestore(docSite, {
           timestampIso: docTs,
-          monthKey: /^\d{4}-\d{2}$/.test(docDate) ? docDate : docTs.slice(0, 7),
+          monthKey: docMonth || UNREADABLE_DOCUMENT_DATE_LABEL,
           eventType: 'DOC_ASSIGNED',
           actor: uploaderName,
-          summaryPl: `Zapisano dokument ${body.document.dokument?.typ || 'DOK'} ${body.document.dokument?.numer || safeId} od ${body.document.dostawca?.nazwa || 'Dostawca'} (${Number(body.document.podsumowanie?.razemNetto ?? 0).toFixed(2)} zł netto).`,
+          summaryPl: `Zapisano dokument ${body.document.dokument?.typ || 'DOK'} ${body.document.dokument?.numer || safeId} od ${body.document.dostawca?.nazwa || 'Dostawca'} (${Number(body.document.podsumowanie?.razemNetto ?? 0).toFixed(2)} zł netto)${docMonth ? '' : ` (${UNREADABLE_DOCUMENT_DATE_LABEL})`}.`,
           refs: {
             documentIds: [safeId],
             documentNumbers: [body.document.dokument?.numer || safeId],

@@ -1,5 +1,11 @@
 import { formatCategoryFullLabel } from './categoryCatalog';
 import { extractSiteLabel } from './documentsDatabaseAnalytics';
+import {
+  UNREADABLE_DOCUMENT_DATE_LABEL,
+  compareDocumentDates,
+  resolveDocumentDateKey,
+  resolveDocumentMonthKey,
+} from '../shared/date-utils';
 import type {
   ConstructionSite,
   DocumentType,
@@ -304,14 +310,12 @@ function evaluateSafePredicate(
 }
 
 function getRecordIssueDate(rec: IncomingDocumentRecord): string {
-  const raw = (rec.dokument.dataWystawienia || rec.meta.processedAtIso || '').trim();
-  const m = raw.match(/^(\d{4}-\d{2}-\d{2})/);
-  return m ? m[1] : raw.slice(0, 10);
+  return resolveDocumentDateKey(rec.dokument.dataWystawienia);
 }
 
 function getIsoWeekKey(ymd: string): string {
   const m = ymd.match(/^(\d{4})-(\d{2})-(\d{2})$/);
-  if (!m) return ymd || 'Brak daty';
+  if (!m) return UNREADABLE_DOCUMENT_DATE_LABEL;
   const d = new Date(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])));
   const dayNum = d.getUTCDay() || 7;
   d.setUTCDate(d.getUTCDate() + 4 - dayNum);
@@ -334,11 +338,11 @@ function resolveGroupKey(
         sublabel: rec.dostawca.nip ? `NIP ${rec.dostawca.nip}` : undefined,
       };
     case 'MONTH':
-      return { key: dateStr.length >= 7 ? dateStr.slice(0, 7) : 'Brak daty' };
+      return { key: resolveDocumentMonthKey(rec.dokument.dataWystawienia) || UNREADABLE_DOCUMENT_DATE_LABEL };
     case 'WEEK':
       return { key: getIsoWeekKey(dateStr) };
     case 'DAY':
-      return { key: dateStr || 'Brak daty' };
+      return { key: dateStr || UNREADABLE_DOCUMENT_DATE_LABEL };
     case 'DOC_TYPE':
       return { key: rec.dokument.typ };
     case 'SETTLEMENT_STATUS':
@@ -420,7 +424,7 @@ function buildPivotMatrixFromDocs(records: IncomingDocumentRecord[]): WorkspaceP
 
   for (const rec of records) {
     const rowKey = extractSiteLabel(rec);
-    const monthKey = getRecordIssueDate(rec).slice(0, 7) || 'Brak daty';
+    const monthKey = resolveDocumentMonthKey(rec.dokument.dataWystawienia) || UNREADABLE_DOCUMENT_DATE_LABEL;
     colSet.add(monthKey);
     const gross = rec.podsumowanie.razemBrutto ?? 0;
     if (!cells[rowKey]) cells[rowKey] = {};
@@ -886,7 +890,7 @@ export function executeWorkspaceFunction(
         return a.dokument.numer.localeCompare(b.dokument.numer, 'pl') * sortFactor;
       case 'date':
       default:
-        return getRecordIssueDate(a).localeCompare(getRecordIssueDate(b)) * sortFactor;
+        return compareDocumentDates(a.dokument.dataWystawienia, b.dokument.dataWystawienia) * sortFactor;
     }
   });
   const matchedDocs = sortedDocs.slice(0, limit);

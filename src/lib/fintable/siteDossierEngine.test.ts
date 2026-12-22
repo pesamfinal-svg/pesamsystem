@@ -190,3 +190,46 @@ test('rebuildSiteDossier aggregates months, suppliers, material index, AI insigh
   assert.equal(dossier.wiedzaZRaportowAi.length, 1);
   assert.equal(dossier.wiedzaZRaportowAi[0].reportId, 'exec_1');
 });
+
+test('rebuildSiteDossier normalizes 27.11.2026 and 2026-11-25 and labels unreadable dates without upload month fallback', () => {
+  const docPl = {
+    meta: { documentId: 'wz_1669', processedAtIso: '2026-12-01T10:00:00.000Z' },
+    dokument: { typ: 'WZ', numer: 'WZP/1669/2026/D', dataWystawienia: '27.11.2026', waluta: 'PLN' },
+    dostawca: { nazwa: 'Ogrodnik Ruciak', nip: '8722386467' },
+    podsumowanie: { razemNetto: 19.94, razemVat: 4.58, razemBrutto: 24.52, koszykiVat: [] },
+    polaDodatkowe: { przypisanaBudowa: 'MAGAZYN' },
+  } as unknown as IncomingDocumentRecord;
+
+  const docIso = {
+    meta: { documentId: 'wz_1653', processedAtIso: '2026-12-02T10:00:00.000Z' },
+    dokument: { typ: 'WZ', numer: 'WZP/1653/2026/D', dataWystawienia: '2026-11-25', waluta: 'PLN' },
+    dostawca: { nazwa: 'Ogrodnik Ruciak', nip: '8722386467' },
+    podsumowanie: { razemNetto: 31.68, razemVat: 7.28, razemBrutto: 38.96, koszykiVat: [] },
+    polaDodatkowe: { przypisanaBudowa: 'MAGAZYN' },
+  } as unknown as IncomingDocumentRecord;
+
+  const docUnreadable = {
+    meta: { documentId: 'wz_bad', processedAtIso: '2026-12-03T10:00:00.000Z' },
+    dokument: { typ: 'WZ', numer: 'WZP/BAD/2026/D', dataWystawienia: 'nieczytelna', waluta: 'PLN' },
+    dostawca: { nazwa: 'Ogrodnik Ruciak', nip: '8722386467' },
+    podsumowanie: { razemNetto: 10, razemVat: 2.3, razemBrutto: 12.3, koszykiVat: [] },
+    polaDodatkowe: { przypisanaBudowa: 'MAGAZYN' },
+  } as unknown as IncomingDocumentRecord;
+
+  const dossier = rebuildSiteDossier({
+    siteName: 'MAGAZYN',
+    settlements: [],
+    documents: [docUnreadable, docIso, docPl],
+  });
+
+  assert.equal(dossier.meta.firstActivityDate, '2026-11-25');
+  assert.equal(dossier.meta.lastActivityDate, '2026-11-27');
+  assert.deepEqual(
+    (dossier.rejestrDokumentow ?? []).map((d) => ({ id: d.documentId, date: d.issueDate, month: d.monthKey })),
+    [
+      { id: 'wz_1669', date: '2026-11-27', month: '2026-11' },
+      { id: 'wz_1653', date: '2026-11-25', month: '2026-11' },
+      { id: 'wz_bad', date: 'Data do sprawdzenia', month: 'Data do sprawdzenia' },
+    ]
+  );
+});
