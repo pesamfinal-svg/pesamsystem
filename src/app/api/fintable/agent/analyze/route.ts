@@ -8,7 +8,7 @@ import type {
   ProductCategoryMemoryEntry,
 } from '@/lib/fintable/types';
 
-export const maxDuration = 120;
+export const maxDuration = 600;
 
 export async function POST(req: Request) {
   try {

@@ -104,7 +104,7 @@ function mergeClientAndCloudTemplates(
   return Array.from(byId.values());
 }
 
-export const maxDuration = 120;
+export const maxDuration = 600;
 
 export async function POST(req: Request) {
   const body = (await req.json()) as {
@@ -129,6 +129,10 @@ export async function POST(req: Request) {
           // stream closed
         }
       };
+
+      const heartbeat = setInterval(() => {
+        writeEvent({ type: 'ping', ts: Date.now() });
+      }, 15_000);
 
       try {
         const clientTemplates = Array.isArray(body.knownTemplates) ? body.knownTemplates : [];
@@ -159,6 +163,7 @@ export async function POST(req: Request) {
           error: formatGeminiErrorMessage(error, 'Błąd wykonania agenta AI.'),
         });
       } finally {
+        clearInterval(heartbeat);
         try {
           controller.close();
         } catch {
