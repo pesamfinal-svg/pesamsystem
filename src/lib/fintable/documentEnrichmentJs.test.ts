@@ -4,6 +4,7 @@ import {
   buildDeterministicDocumentSummary,
   detectDocumentShortage,
   detectMatchingMode,
+  detectUnresolvedAmbiguousColumns,
   detectWzLogisticsSubtype,
   extractDocumentSeries,
   getDocumentOriginStatus,
@@ -105,6 +106,47 @@ test('extractDocumentSeries, detectDocumentShortage, detectMatchingMode and dete
   const summary = buildDeterministicDocumentSummary(wz);
   assert.ok(summary.includes('2 poz.'));
   assert.ok(summary.includes('PACA PCV'));
+
+  // Ambiguous column "Brak" triggers a question when no rule exists, while standard columns do NOT
+  const unresolved = detectUnresolvedAmbiguousColumns(wz, null);
+  assert.equal(unresolved.length, 1);
+  assert.equal(unresolved[0].columnKey, 'brak');
+  assert.equal(unresolved[0].isShortageLike, true);
+
+  // When template marks "Brak" as IGNORE_INTERNAL, both the question and the false shortage alarm disappear
+  const tplWithIgnore = {
+    id: 'tpl_ogrodnik_wz',
+    contractorNip: '8722386467',
+    contractorName: 'Ogrodnik',
+    documentType: 'WZ' as const,
+    templateName: 'Ogrodnik WZ',
+    verbalDescription: '',
+    mathMode: 'NETTO_DRIVEN' as const,
+    vatAggregationMode: 'PER_LINE' as const,
+    columns: [],
+    sampleCount: 1,
+    extractionRules: {
+      headerKeywords: [],
+      unitMultipliers: {},
+      priceBasisPerUnit: 'PER_STATED_UNIT' as const,
+      discountHandling: 'NONE' as const,
+      currencyDefault: 'PLN',
+      summaryKeywords: [],
+      columnInterpretations: [
+        {
+          columnKey: 'brak',
+          sourceHeader: 'Brak',
+          interpretation: 'IGNORE_INTERNAL' as const,
+          optional: true,
+          decidedAtIso: '2026-12-22T23:00:00.000Z',
+        },
+      ],
+    },
+  };
+  assert.equal(detectUnresolvedAmbiguousColumns(wz, tplWithIgnore).length, 0);
+  const silenced = detectDocumentShortage(wz, tplWithIgnore);
+  assert.equal(silenced.hasShortage, false);
+  assert.equal(silenced.ignoredByRule?.interpretation, 'IGNORE_INTERNAL');
 });
 
 test('detectWzLogisticsSubtype distinguishes WZ_Z_CENAMI, WZ_ILOSCIOWA, CMR_LIST_PRZEWOZOWY, and KWIT_WAGOWY', () => {

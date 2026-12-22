@@ -20,15 +20,21 @@ import {
   Search,
   Send,
   ShieldCheck,
+  Sparkles,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
 import { getDocumentOriginalFile } from '@/lib/fintable/documentImageStore';
+import type { UnresolvedAmbiguousColumn } from '@/lib/fintable/documentEnrichmentJs';
 import { fmtMoney } from '@/lib/fintable/mathEngine';
 import type {
+  ColumnInterpretationKind,
+  ColumnInterpretationRule,
   ConstructionSite,
   ContractorBusinessRole,
+  ContractorTemplate,
+  DocumentType,
   IncomingDocumentRecord,
   OperatorPermissions,
   OperatorProfile,
@@ -52,7 +58,17 @@ interface DocumentDeskDrawerProps {
     hasShortage: boolean;
     shortageQty: number;
     shortageValue: number;
+    ignoredByRule?: ColumnInterpretationRule;
   };
+  matchedTemplate?: ContractorTemplate | null;
+  unresolvedColumns?: UnresolvedAmbiguousColumn[];
+  onSaveColumnInterpretation?: (params: {
+    templateId?: string | null;
+    supplierNip: string;
+    supplierName: string;
+    documentType: DocumentType;
+    rule: ColumnInterpretationRule;
+  }) => Promise<void> | void;
   constructionSites: ConstructionSite[];
   activeOperator: OperatorProfile;
   permissions: OperatorPermissions;
@@ -107,6 +123,9 @@ export function DocumentDeskDrawer({
   contractorRole,
   origin,
   shortage,
+  matchedTemplate = null,
+  unresolvedColumns = [],
+  onSaveColumnInterpretation,
   constructionSites,
   activeOperator,
   permissions,
@@ -128,6 +147,39 @@ export function DocumentDeskDrawer({
 }: DocumentDeskDrawerProps) {
   const [activeTab, setActiveTab] = useState<DeskDrawerTab>(initialTab);
   const [zoom, setZoom] = useState(1);
+  const [customNoteForCol, setCustomNoteForCol] = useState<string | null>(null);
+  const [customNoteDraft, setCustomNoteDraft] = useState('');
+  const [savingColKey, setSavingColKey] = useState<string | null>(null);
+
+  const handleChooseColumnInterpretation = async (
+    col: UnresolvedAmbiguousColumn,
+    interpretation: ColumnInterpretationKind,
+    userNote?: string
+  ) => {
+    if (!onSaveColumnInterpretation) return;
+    setSavingColKey(col.columnKey);
+    try {
+      await onSaveColumnInterpretation({
+        templateId: matchedTemplate?.id ?? record.meta.templateId ?? null,
+        supplierNip: record.dostawca.nip ?? '',
+        supplierName: record.dostawca.nazwa ?? '',
+        documentType: record.dokument.typ,
+        rule: {
+          columnKey: col.columnKey,
+          sourceHeader: col.sourceHeader,
+          interpretation,
+          ...(userNote?.trim() ? { userNote: userNote.trim() } : {}),
+          optional: true,
+          decidedBy: activeOperator.name,
+          decidedAtIso: new Date().toISOString(),
+        },
+      });
+      setCustomNoteForCol(null);
+      setCustomNoteDraft('');
+    } finally {
+      setSavingColKey(null);
+    }
+  };
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewMime, setPreviewMime] = useState('');
   const [loadingPreview, setLoadingPreview] = useState(true);
@@ -566,18 +618,127 @@ export function DocumentDeskDrawer({
                     </div>
                   )}
 
-                  {shortage.hasShortage && (
-                    <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-950 flex items-start gap-2">
-                      <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                      <div>
-                        <div className="font-semibold">Wykryto kolumnę „Brak” (częściowe wydanie)</div>
+                  {unresolvedColumns.length > 0 && onSaveColumnInterpretation && (
+                    <div className="space-y-2">
+                      {unresolvedColumns.map((col) => {
+                        const isSavingThis = savingColKey === col.columnKey;
+                        const isCustomOpen = customNoteForCol === col.columnKey;
+                        return (
+                          <div
+                            key={col.columnKey}
+                            className="p-3 rounded-lg bg-indigo-50/90 border border-indigo-200 text-indigo-950 space-y-2"
+                          >
+                            <div className="flex items-start gap-2">
+                              <Sparkles className="w-4 h-4 text-indigo-600 shrink-0 mt-0.5" />
+                              <div className="min-w-0">
+                                <div className="font-semibold text-xs text-indigo-950">
+                                  Pytanie AI: jak interpretować kolumnę „{col.sourceHeader}”?
+                                </div>
+                                <div className="text-[11px] text-indigo-800 mt-0.5">
+                                  Wartości na skanie:{' '}
+                                  <span className="font-mono font-semibold">
+                                    {col.sampleValues.join(', ')}
+                                  </span>
+                                  . Decyzja zapisze się jako kolumna opcjonalna dla wzorca{' '}
+                                  <span className="font-semibold">
+                                    {matchedTemplate?.templateName || record.dostawca.nazwa}
+                                  </span>
+                                  .
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap gap-1.5">
+                              <button
+                                type="button"
+                                disabled={isSavingThis}
+                                onClick={() =>
+                                  void handleChooseColumnInterpretation(col, 'IGNORE_INTERNAL')
+                                }
+                                className="px-2.5 py-1.5 rounded-md bg-white hover:bg-indigo-100 border border-indigo-300 text-indigo-900 text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                              >
+                                Wewnętrzny zapis dostawcy — ignoruj
+                              </button>
+                              {col.isShortageLike && (
+                                <button
+                                  type="button"
+                                  disabled={isSavingThis}
+                                  onClick={() =>
+                                    void handleChooseColumnInterpretation(col, 'ACTUAL_SHORTAGE')
+                                  }
+                                  className="px-2.5 py-1.5 rounded-md bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                                >
+                                  Rzeczywisty brak towaru (częściowe wydanie)
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={isSavingThis}
+                                onClick={() => {
+                                  setCustomNoteForCol(isCustomOpen ? null : col.columnKey);
+                                  setCustomNoteDraft('');
+                                }}
+                                className="px-2.5 py-1.5 rounded-md bg-indigo-100/70 hover:bg-indigo-200/70 text-indigo-900 text-[11px] font-medium cursor-pointer disabled:opacity-50"
+                              >
+                                Inne znaczenie…
+                              </button>
+                            </div>
+                            {isCustomOpen && (
+                              <div className="flex items-center gap-1.5 pt-1">
+                                <input
+                                  type="text"
+                                  value={customNoteDraft}
+                                  onChange={(e) => setCustomNoteDraft(e.target.value)}
+                                  placeholder="Np. kaucja zwrotna, ilość zarezerwowana…"
+                                  className="flex-1 px-2.5 py-1.5 rounded-md border border-indigo-300 bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-indigo-400"
+                                />
+                                <button
+                                  type="button"
+                                  disabled={isSavingThis || !customNoteDraft.trim()}
+                                  onClick={() =>
+                                    void handleChooseColumnInterpretation(
+                                      col,
+                                      'CUSTOM_NOTE',
+                                      customNoteDraft
+                                    )
+                                  }
+                                  className="px-3 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-white text-[11px] font-semibold cursor-pointer disabled:opacity-50"
+                                >
+                                  Zapisz w schemacie
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+
+                  {shortage.hasShortage &&
+                    !unresolvedColumns.some((c) => c.isShortageLike) && (
+                      <div className="p-2.5 rounded-lg bg-rose-50 border border-rose-200 text-rose-950 flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
                         <div>
-                          Brakująca ilość: {shortage.shortageQty}
-                          {shortage.shortageValue > 0
-                            ? ` · wartość: ${fmtMoney(shortage.shortageValue)} zł`
-                            : ''}
+                          <div className="font-semibold">Wykryto kolumnę „Brak” (częściowe wydanie)</div>
+                          <div>
+                            Brakująca ilość: {shortage.shortageQty}
+                            {shortage.shortageValue > 0
+                              ? ` · wartość: ${fmtMoney(shortage.shortageValue)} zł`
+                              : ''}
+                          </div>
                         </div>
                       </div>
+                    )}
+
+                  {shortage.ignoredByRule && (
+                    <div className="p-2 rounded-lg bg-slate-50 border border-slate-200 text-slate-600 text-[11px] flex items-center gap-2">
+                      <CheckCircle2 className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span>
+                        Kolumna „{shortage.ignoredByRule.sourceHeader}” zapisana we wzorcu jako{' '}
+                        {shortage.ignoredByRule.interpretation === 'IGNORE_INTERNAL'
+                          ? 'wewnętrzny zapis dostawcy (ignorowana)'
+                          : shortage.ignoredByRule.userNote || 'kolumna informacyjna'}
+                        .
+                      </span>
                     </div>
                   )}
 

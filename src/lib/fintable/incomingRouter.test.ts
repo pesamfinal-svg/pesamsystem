@@ -553,3 +553,39 @@ test('Corpus 17: CMR, Dokument dostawy, and Kwit wagowy classify into WZ without
     assert.equal(res.documentType, 'WZ', `Expected WZ for ${title}`);
   }
 });
+
+test('Corpus 19: optional column in columnInterpretations (e.g. Brak) matches both 10-col and 11-col WZ without drift', () => {
+  const baseHeaders = OGRODNIK_TEMPLATE.columns
+    .filter((c) => c.columnSource !== 'VIRTUAL')
+    .map((c) => c.sourceHeader);
+
+  const tplWithOptionalBrak: ContractorTemplate = {
+    ...OGRODNIK_TEMPLATE,
+    extractionRules: {
+      ...OGRODNIK_TEMPLATE.extractionRules,
+      columnInterpretations: [
+        {
+          columnKey: 'brak',
+          sourceHeader: 'Brak',
+          interpretation: 'IGNORE_INTERNAL',
+          optional: true,
+          decidedAtIso: '2026-12-22T23:00:00.000Z',
+        },
+      ],
+    },
+  };
+
+  const decisionWithBrak = routeIncomingDocument({
+    sellerNip: '8722386467',
+    buyerNip: '8720004013',
+    rawHeaderLine: 'WYDANIE - PRZELEW nr: WZP/1583/2026/D',
+    documentNumber: 'WZP/1583/2026/D',
+    detectedDocType: 'WZ',
+    rawHeaders: [...baseHeaders, 'Brak'],
+    knownTemplates: [tplWithOptionalBrak],
+  });
+
+  assert.equal(decisionWithBrak.allowFastPath, true);
+  assert.equal(decisionWithBrak.matchedTemplate?.id, tplWithOptionalBrak.id);
+  assert.equal(decisionWithBrak.driftedFromTemplate, null);
+});

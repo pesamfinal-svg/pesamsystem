@@ -5,7 +5,12 @@
 
 import { getDepartmentById, getDepartmentIdFromCategory, tryDeterministicConstructionCategory } from './categoryCatalog';
 import { parsePolishNumber } from './mathEngine';
-import type { ContractorBusinessRole, IncomingDocumentRecord } from './types';
+import type {
+  ColumnInterpretationRule,
+  ContractorBusinessRole,
+  ContractorTemplate,
+  IncomingDocumentRecord,
+} from './types';
 
 function readRowField(
   row: IncomingDocumentRecord['tabelaPozycji'][number],
@@ -41,26 +46,142 @@ export function extractDocumentSeries(docNumber: string | null | undefined): str
 }
 
 /**
- * Wykrywa opcjonalną kolumnę "Brak" na dokumentach hurtowni (np. KC-Firma / Ogrodnik),
- * chroniąc rozliczenie przed fałszywym blokowaniem przy częściowym wydaniu.
+ * Normalizuje nazwę kolumny (bez polskich znaków, małe litery, pojedyncze spacje),
+ * żeby dopasowywać reguły interpretacji niezależnie od wielkości liter i ogonków.
  */
-export function detectDocumentShortage(record: IncomingDocumentRecord): {
+export function normalizeColumnKey(header: string): string {
+  return String(header ?? '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/ł/g, 'l')
+    .replace(/Ł/g, 'l')
+    .toLowerCase()
+    .replace(/[^a-z0-9%]+/g, ' ')
+    .trim();
+}
+
+const STANDARD_COLUMN_KEY_RE =
+  /^(lp|l p|poz|pozycja|nr|kod|indeks|symbol|pkwiu|cn|gtin|ean|nazwa|towar|usluga|asortyment|opis|ilosc|il|jm|j m|jednostka|cena|wartosc|wart|netto|brutto|vat|stawka|kwota|podatek|odchyl|rabat|upust|znizka|waluta|uwagi|komentarz|data|nr partii|seria|waga)\b|\b(netto|brutto|vat|rabat|upust|sprzed|cenach|towaru|uslugi|jednostk|kreskow)/i;
+
+const AMBIGUOUS_COLUMN_KEY_RE =
+  /\b(brak|niedobor|doslani|zwrot|kaucj|reklamacj|roznic|korekta|zaleg|niedost|rezerw|stan\s*mag)\b/i;
+
+export interface UnresolvedAmbiguousColumn {
+  columnKey: string;
+  sourceHeader: string;
+  sampleValues: string[];
+  isShortageLike: boolean;
+}
+
+/**
+ * Wykrywa wyłącznie nietypowe / niejednoznaczne kolumny (np. "Brak", "Niedobór", "Kaucja",
+ * albo nieznane kolumny liczbowe spoza standardu), które NIE mają jeszcze zapisanej
+ * interpretacji we wzorcu tego dostawcy.
+ * Standardowe kolumny (Lp, Kod, Nazwa, Ilość, Jm, Cena/Wartość Netto/Brutto, VAT, Rabat)
+ * NIGDY nie wywołują pytania do człowieka.
+ */
+export function detectUnresolvedAmbiguousColumns(
+  record: IncomingDocumentRecord,
+  template?: ContractorTemplate | null
+): UnresolvedAmbiguousColumn[] {
+  const savedRules = template?.extractionRules?.columnInterpretations ?? [];
+  const resolvedKeys = new Set(savedRules.map((r) => normalizeColumnKey(r.columnKey || r.sourceHeader)));
+
+  const byKey = new Map<
+    string,
+    { sourceHeader: string; sampleValues: string[]; hasNumeric: boolean; isShortageLike: boolean }
+  >();
+
+  for (const row of record.tabelaPozycji ?? []) {
+    for (const [rawHeader, val] of Object.entries(row.zWydruku ?? {})) {
+      const key = normalizeColumnKey(rawHeader);
+      if (!key || resolvedKeys.has(key)) continue;
+
+      const isShortageLike = /^brak$|^niedobor$|^ilosc\s*brak/.test(key);
+      const isExplicitlyAmbiguous = AMBIGUOUS_COLUMN_KEY_RE.test(key);
+      if (!isExplicitlyAmbiguous && STANDARD_COLUMN_KEY_RE.test(key)) continue;
+
+      const strVal = val === null || val === undefined ? '' : String(val).trim();
+      const numVal = strVal ? parsePolishNumber(strVal) : null;
+      const isNum = numVal !== null && Number.isFinite(numVal);
+
+      if (!isExplicitlyAmbiguous && !isNum) continue;
+
+      const existing = byKey.get(key);
+      if (existing) {
+        if (strVal && existing.sampleValues.length < 4 && !existing.sampleValues.includes(strVal)) {
+          existing.sampleValues.push(strVal);
+        }
+        if (isNum) existing.hasNumeric = true;
+      } else {
+        byKey.set(key, {
+          sourceHeader: rawHeader.trim(),
+          sampleValues: strVal ? [strVal] : [],
+          hasNumeric: isNum,
+          isShortageLike,
+        });
+      }
+    }
+  }
+
+  const out: UnresolvedAmbiguousColumn[] = [];
+  for (const [columnKey, entry] of byKey.entries()) {
+    if (entry.sampleValues.length === 0) continue;
+    out.push({
+      columnKey,
+      sourceHeader: entry.sourceHeader,
+      sampleValues: entry.sampleValues,
+      isShortageLike: entry.isShortageLike,
+    });
+  }
+  return out;
+}
+
+/**
+ * Wykrywa opcjonalną kolumnę "Brak" na dokumentach hurtowni (np. KC-Firma / Ogrodnik),
+ * z poszanowaniem zapisanej interpretacji w schemacie dostawcy (`columnInterpretations`).
+ * Jeśli użytkownik oznaczył kolumnę jako wewnętrzny zapis dostawcy (`IGNORE_INTERNAL`),
+ * alarm o braku jest wyciszany.
+ */
+export function detectDocumentShortage(
+  record: IncomingDocumentRecord,
+  template?: ContractorTemplate | null
+): {
   hasShortage: boolean;
   shortageQty: number;
   shortageValue: number;
+  ignoredByRule?: ColumnInterpretationRule;
 } {
+  const savedRules = template?.extractionRules?.columnInterpretations ?? [];
+  const ruleByKey = new Map<string, ColumnInterpretationRule>();
+  for (const r of savedRules) {
+    ruleByKey.set(normalizeColumnKey(r.columnKey || r.sourceHeader), r);
+  }
+
   let shortageQty = 0;
   let shortageValue = 0;
   let foundColumn = false;
+  let ignoredByRule: ColumnInterpretationRule | undefined;
 
   for (const row of record.tabelaPozycji ?? []) {
     for (const [k, v] of Object.entries(row.zWydruku ?? {})) {
       const normalizedKey = k.trim().toLowerCase();
+      const canonicalKey = normalizeColumnKey(k);
       if (/^brak$|^niedob[oó]r$|^ilo[sś][cć]\s*brak/.test(normalizedKey)) {
+        const rule = ruleByKey.get(canonicalKey);
+        if (rule && rule.interpretation !== 'ACTUAL_SHORTAGE') {
+          ignoredByRule = rule;
+          continue;
+        }
         foundColumn = true;
         const num = toFiniteNum(v);
         if (num > 0) shortageQty += num;
       } else if (/warto[sś][cć]\s*brak|brak\s*wart/.test(normalizedKey)) {
+        const rule = ruleByKey.get(canonicalKey);
+        if (rule && rule.interpretation !== 'ACTUAL_SHORTAGE') {
+          ignoredByRule = rule;
+          continue;
+        }
         foundColumn = true;
         const num = toFiniteNum(v);
         if (num > 0) shortageValue += num;
@@ -68,9 +189,11 @@ export function detectDocumentShortage(record: IncomingDocumentRecord): {
     }
   }
 
-  // Fallback: jeśli wcześniejszy proces zapisał już flagę w polaDodatkowe
+  // Fallback: jeśli wcześniejszy proces zapisał już flagę w polaDodatkowe (i brak reguły ignorowania)
   const extra = record.polaDodatkowe ?? {};
-  const extraFlag = extra.czyWystapilBrak === true || extra.hasBackorderOrShortage === true;
+  const extraFlag =
+    !ignoredByRule &&
+    (extra.czyWystapilBrak === true || extra.hasBackorderOrShortage === true);
   if (extraFlag && shortageQty === 0 && typeof extra.brakIlosc === 'number') {
     shortageQty = extra.brakIlosc;
   }
@@ -81,6 +204,7 @@ export function detectDocumentShortage(record: IncomingDocumentRecord): {
     hasShortage: (foundColumn && (roundedQty > 0 || roundedVal > 0)) || extraFlag,
     shortageQty: roundedQty,
     shortageValue: roundedVal,
+    ...(ignoredByRule ? { ignoredByRule } : {}),
   };
 }
 

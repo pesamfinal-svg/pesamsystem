@@ -250,7 +250,8 @@ export const THERMAL_NO_HEADERS_FINGERPRINT = '__THERMAL_NO_HEADERS__';
 
 export function checkHeaderFingerprint(
   incomingHeaders: string[],
-  templateHeaders: string[]
+  templateHeaders: string[],
+  optionalHeaders: string[] = []
 ): { matches: boolean; matchTier?: 'STRICT' | 'OCR_TOLERANT'; reason?: string } {
   const inc = incomingHeaders.map(normalizeHeaderText).filter(Boolean);
   if (
@@ -264,6 +265,26 @@ export function checkHeaderFingerprint(
 
   if (inc.length === 0 || tpl.length === 0) {
     return { matches: false, reason: 'Brak nagłówków tabeli do porównania.' };
+  }
+
+  // If the template defines optional columns (e.g. "Brak" marked as optional via columnInterpretations),
+  // strip them from both lists when comparing so documents with OR without that column match seamlessly.
+  if (optionalHeaders.length > 0) {
+    const optSet = new Set(optionalHeaders.map(normalizeHeaderText).filter(Boolean));
+    if (optSet.size > 0) {
+      const incFiltered = inc.filter((h) => !optSet.has(h));
+      const tplFiltered = tpl.filter((h) => !optSet.has(h));
+      if (
+        (incFiltered.length !== inc.length || tplFiltered.length !== tpl.length) &&
+        incFiltered.length > 0 &&
+        tplFiltered.length > 0
+      ) {
+        const filteredResult = checkHeaderFingerprint(incFiltered, tplFiltered);
+        if (filteredResult.matches) {
+          return filteredResult;
+        }
+      }
+    }
   }
 
   // Exact column count: check pairwise with OCR-resilient semantic matcher
@@ -717,7 +738,10 @@ export function routeIncomingDocument(input: IncomingRoutingInput): IncomingRout
       const tplPrintedHeaders = tpl.columns
         .filter((c) => c.columnSource !== 'VIRTUAL')
         .map((c) => c.sourceHeader);
-      const fp = checkHeaderFingerprint(incomingHeaders, tplPrintedHeaders);
+      const tplOptionalHeaders = (tpl.extractionRules?.columnInterpretations ?? [])
+        .filter((r) => r.optional !== false)
+        .map((r) => r.sourceHeader || r.columnKey);
+      const fp = checkHeaderFingerprint(incomingHeaders, tplPrintedHeaders, tplOptionalHeaders);
       return { tpl, lifecycle: getTemplateLifecycleStatus(tpl), fp };
     })
     .filter((entry) => entry.fp.matches);

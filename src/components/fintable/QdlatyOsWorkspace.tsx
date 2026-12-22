@@ -51,7 +51,9 @@ import {
   toggleWidgetTileMode,
 } from '@/lib/fintable/osDesktopEngine';
 import type {
+  ColumnInterpretationRule,
   ConstructionSite,
+  ContractorTemplate,
   DocumentType,
   EmployeeProfile,
   EmployeeSignatureReference,
@@ -219,6 +221,14 @@ interface QdlatyOsWorkspaceProps {
   renderEmployeesApp?: () => React.ReactNode;
   renderMathSkillsApp?: () => React.ReactNode;
   onOpenAndroidApk?: () => void;
+  templates?: ContractorTemplate[];
+  onSaveColumnInterpretation?: (params: {
+    templateId?: string | null;
+    supplierNip: string;
+    supplierName: string;
+    documentType: DocumentType;
+    rule: ColumnInterpretationRule;
+  }) => Promise<void> | void;
   templatesCount?: number;
   sitesCount?: number;
   employeesCount?: number;
@@ -385,6 +395,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   renderEmployeesApp,
   renderMathSkillsApp,
   onOpenAndroidApk,
+  templates = [],
+  onSaveColumnInterpretation,
   templatesCount = 0,
   sitesCount,
   employeesCount,
@@ -1618,6 +1630,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       return (
         <DocumentExplorerWorkspace
           records={records}
+          templates={templates}
           constructionSites={constructionSites}
           activeOperator={activeOperator}
           permissions={perms}
@@ -1650,6 +1663,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           onApproveCorrection={onApproveCorrection}
           onDeleteDocument={onDeleteDocument}
           onReassignDocumentSite={onReassignDocumentSite}
+          onSaveColumnInterpretation={onSaveColumnInterpretation}
         />
       );
     }
@@ -2509,6 +2523,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
               {openAppKind === 'APP_DOCUMENT_EXPLORER' && (
                 <DocumentExplorerWorkspace
                   records={records}
+                  templates={templates}
                   constructionSites={constructionSites}
                   activeOperator={activeOperator}
                   permissions={perms}
@@ -2537,6 +2552,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                   onApproveCorrection={onApproveCorrection}
                   onDeleteDocument={onDeleteDocument}
                   onReassignDocumentSite={onReassignDocumentSite}
+                  onSaveColumnInterpretation={onSaveColumnInterpretation}
                 />
               )}
               {openAppKind === 'APP_MONTHLY_REPORT' && (

@@ -31,6 +31,7 @@ import { formatCategoryFullLabel } from '@/lib/fintable/categoryCatalog';
 import {
   buildDeterministicDocumentSummary,
   detectDocumentShortage,
+  detectUnresolvedAmbiguousColumns,
   extractDocumentSeries,
   getContractorRoleKey,
   getDocumentOriginStatus,
@@ -45,8 +46,11 @@ import {
   resolveDocumentMonthKey,
 } from '@/lib/shared/date-utils';
 import type {
+  ColumnInterpretationRule,
   ConstructionSite,
   ContractorBusinessRole,
+  ContractorTemplate,
+  DocumentType,
   IncomingDocumentRecord,
   OperatorPermissions,
   OperatorProfile,
@@ -73,6 +77,7 @@ export type ExplorerGroupBy =
 
 interface DocumentExplorerWorkspaceProps {
   records: IncomingDocumentRecord[];
+  templates?: ContractorTemplate[];
   constructionSites: ConstructionSite[];
   activeOperator: OperatorProfile;
   permissions: OperatorPermissions;
@@ -96,6 +101,13 @@ interface DocumentExplorerWorkspaceProps {
     targetSiteId: string;
     targetSiteName: string;
     addAliasText?: string;
+  }) => Promise<void> | void;
+  onSaveColumnInterpretation?: (params: {
+    templateId?: string | null;
+    supplierNip: string;
+    supplierName: string;
+    documentType: DocumentType;
+    rule: ColumnInterpretationRule;
   }) => Promise<void> | void;
 }
 
@@ -126,6 +138,7 @@ type QuickChipFilter = 'ALL' | 'UNSIGNED' | 'OCR_CHECK' | 'OPEN_WZ';
 
 export function DocumentExplorerWorkspace({
   records,
+  templates = [],
   constructionSites,
   activeOperator,
   permissions,
@@ -145,6 +158,7 @@ export function DocumentExplorerWorkspace({
   onApproveCorrection,
   onDeleteDocument,
   onReassignDocumentSite,
+  onSaveColumnInterpretation,
 }: DocumentExplorerWorkspaceProps) {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<'folders' | 'sites' | 'contractors'>('folders');
@@ -265,13 +279,27 @@ export function DocumentExplorerWorkspace({
   }, [getAuthToken, records.length]);
 
   const enrichedRecords = useMemo(() => {
+    const normNip = (n?: string | null) => String(n ?? '').replace(/\D/g, '');
     return records.map((rec) => {
       const origin = getDocumentOriginStatus(rec);
       const series =
         (typeof rec.polaDodatkowe?.seriaDokumentu === 'string'
           ? rec.polaDodatkowe.seriaDokumentu
           : null) || extractDocumentSeries(rec.dokument.numer);
-      const shortage = detectDocumentShortage(rec);
+      const recNip = normNip(rec.dostawca.nip);
+      const matchedTemplate =
+        (rec.meta.templateId
+          ? templates.find((t) => t.id === rec.meta.templateId)
+          : undefined) ??
+        templates.find(
+          (t) =>
+            recNip.length >= 6 &&
+            normNip(t.contractorNip) === recNip &&
+            t.documentType === rec.dokument.typ
+        ) ??
+        null;
+      const shortage = detectDocumentShortage(rec, matchedTemplate);
+      const unresolvedColumns = detectUnresolvedAmbiguousColumns(rec, matchedTemplate);
       const summary =
         (typeof rec.polaDodatkowe?.opisSkrótowyJs === 'string'
           ? rec.polaDodatkowe.opisSkrótowyJs
@@ -285,6 +313,8 @@ export function DocumentExplorerWorkspace({
       const mathVerified = rec.audytMatematyczny.status === 'SPÓJNY_MATEMATYCZNIE';
       return {
         rec,
+        matchedTemplate,
+        unresolvedColumns,
         origin,
         series,
         shortage,
@@ -298,7 +328,7 @@ export function DocumentExplorerWorkspace({
         mathVerified,
       };
     });
-  }, [records, disputeDocNumbers]);
+  }, [records, templates, disputeDocNumbers]);
 
   const contractorGroups = useMemo(() => {
     const map = new Map<string, { key: string; name: string; recs: IncomingDocumentRecord[]; totalGross: number }>();
@@ -2041,6 +2071,9 @@ export function DocumentExplorerWorkspace({
           }
           origin={drawerEntry.origin}
           shortage={drawerEntry.shortage}
+          matchedTemplate={drawerEntry.matchedTemplate}
+          unresolvedColumns={drawerEntry.unresolvedColumns}
+          onSaveColumnInterpretation={onSaveColumnInterpretation}
           constructionSites={constructionSites}
           activeOperator={activeOperator}
           permissions={permissions}

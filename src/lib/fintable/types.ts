@@ -171,6 +171,21 @@ export interface TemplateVersioningMetadata {
   replacedByVersion?: number;
 }
 
+export type ColumnInterpretationKind =
+  | 'IGNORE_INTERNAL'
+  | 'ACTUAL_SHORTAGE'
+  | 'CUSTOM_NOTE';
+
+export interface ColumnInterpretationRule {
+  columnKey: string;
+  sourceHeader: string;
+  interpretation: ColumnInterpretationKind;
+  userNote?: string;
+  optional?: boolean;
+  decidedBy?: string;
+  decidedAtIso: string;
+}
+
 export interface ExtractionRules {
   headerKeywords: string[];
   unitMultipliers: Record<string, number>;
@@ -182,6 +197,7 @@ export interface ExtractionRules {
   customMetadataRules?: CustomMetadataRule[];
   classificationProfile?: DocumentClassificationProfile;
   versioning?: TemplateVersioningMetadata;
+  columnInterpretations?: ColumnInterpretationRule[];
 }
 
 export interface ContractorTemplate {

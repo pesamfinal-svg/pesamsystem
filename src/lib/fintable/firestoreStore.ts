@@ -116,6 +116,9 @@ export async function fetchUserTemplates(uid: string): Promise<ContractorTemplat
           ...(data.extractionRules?.versioning
             ? { versioning: data.extractionRules.versioning }
             : {}),
+          ...(Array.isArray(data.extractionRules?.columnInterpretations)
+            ? { columnInterpretations: data.extractionRules.columnInterpretations }
+            : {}),
         },
         sampleCount: Number(data.sampleCount ?? 1),
         source: 'firestore',
@@ -175,6 +178,10 @@ export async function saveTemplateToFirestore(
         : {}),
       ...(template.extractionRules.versioning
         ? { versioning: template.extractionRules.versioning }
+        : {}),
+      ...(template.extractionRules.columnInterpretations &&
+      template.extractionRules.columnInterpretations.length > 0
+        ? { columnInterpretations: template.extractionRules.columnInterpretations.slice(0, 24) }
         : {}),
       ...(template.mathProfile ? { mathProfile: template.mathProfile } : {}),
     },

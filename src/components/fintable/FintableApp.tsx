@@ -119,11 +119,13 @@ import type {
   AgentStreamEvent,
   AgentTraceStep,
   BoundingBox,
+  ColumnInterpretationRule,
   ConstructionSite,
   ContractorTemplate,
   CustomMetadataRule,
   DocumentAuditRecord,
   DocumentClassificationProfile,
+  DocumentType,
   EmployeeProfile,
   EmployeeSignatureReference,
   ExtractedFinancialDocument,
@@ -2527,6 +2529,67 @@ function FinTableWorkspace() {
     setActionBanner(msg);
     setTimeout(() => setActionBanner(null), 4500);
   }, []);
+
+  const handleSaveColumnInterpretation = useCallback(
+    async (params: {
+      templateId?: string | null;
+      supplierNip: string;
+      supplierName: string;
+      documentType: DocumentType;
+      rule: ColumnInterpretationRule;
+    }) => {
+      const normSupplierNip = normalizeNip(params.supplierNip);
+      const targetTemplate =
+        (params.templateId ? templates.find((t) => t.id === params.templateId) : undefined) ??
+        templates.find(
+          (t) =>
+            normSupplierNip.length >= 6 &&
+            normalizeNip(t.contractorNip) === normSupplierNip &&
+            t.documentType === params.documentType
+        ) ??
+        null;
+
+      if (!targetTemplate) {
+        showBanner(
+          `Brak zapisanego wzorca dla ${params.supplierName || 'tego dostawcy'} — otwórz Fiszki, aby utworzyć wzorzec i zapisać regułę kolumny „${params.rule.sourceHeader}”.`
+        );
+        return;
+      }
+
+      const prevRules = targetTemplate.extractionRules.columnInterpretations ?? [];
+      const nextRules = [
+        ...prevRules.filter((r) => r.columnKey !== params.rule.columnKey),
+        params.rule,
+      ];
+      const updatedTemplate: ContractorTemplate = {
+        ...targetTemplate,
+        extractionRules: {
+          ...targetTemplate.extractionRules,
+          columnInterpretations: nextRules,
+        },
+        updatedAt: new Date().toISOString(),
+      };
+
+      setTemplates((prev) =>
+        prev.map((t) => (t.id === updatedTemplate.id ? updatedTemplate : t))
+      );
+
+      if (user?.uid) {
+        try {
+          const isExistingCloud = targetTemplate.source === 'firestore';
+          const saved = await saveTemplateToFirestore(user.uid, updatedTemplate, isExistingCloud);
+          setTemplates((prev) => prev.map((t) => (t.id === saved.id ? saved : t)));
+        } catch (err) {
+          console.error('Nie udało się zapisać interpretacji kolumny we wzorcu:', err);
+        }
+      }
+
+      showBanner(
+        `Zapisano interpretację kolumny „${params.rule.sourceHeader}” w schemacie „${updatedTemplate.templateName}”.`
+      );
+    },
+    [templates, user, showBanner]
+  );
 
   const runAgentOnFile = useCallback(
     async (
@@ -5105,6 +5168,8 @@ function FinTableWorkspace() {
               })();
             }}
             onReassignDocumentSite={handleReassignDocumentSite}
+            templates={templates}
+            onSaveColumnInterpretation={handleSaveColumnInterpretation}
             onUpdateUserPermissions={handleUpdateOperatorPermissions}
             onUpdateUserVisibleTabs={handleUpdateUserVisibleTabs}
             onUpdateUserLocked={handleUpdateUserLocked}
