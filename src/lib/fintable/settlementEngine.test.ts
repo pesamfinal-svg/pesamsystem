@@ -4,7 +4,9 @@ import {
   applyApprovedSettlementToRecords,
   buildDefaultPresetSchema,
   buildSettlementReportRecord,
+  detectSettlementSchemaDrift,
   extractWzNumbersFromDocument,
+  probeSupplierSettlementSample,
   runDeterministicSettlement,
 } from './settlementEngine';
 import type { IncomingDocumentRecord } from './types';
@@ -293,4 +295,106 @@ test('buildSettlementReportRecord generuje skategoryzowany JSON z niepołączony
   assert.equal(report.obiegAkceptacji.etap, 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA');
   assert.equal(report.obiegAkceptacji.pieczatki[0].rola, 'BIURO');
   assert.equal(report.obiegAkceptacji.pieczatki[0].osoba, 'Monika');
+});
+
+test('probeSupplierSettlementSample wykrywa numery WZ, rabat, kandydata na alias i transport', () => {
+  const wz = makeDoc({
+    id: 'wz_p1',
+    typ: 'WZ',
+    numer: 'WZP/100/2026/D',
+    data: '2026-12-01',
+    supplierName: 'Ogrodnik Sp.J.',
+    supplierNip: '8722386467',
+    siteName: 'Kielce przychodnia',
+    items: [
+      { lp: 1, name: 'PACA PCV 270MM Z GABKA HYDR', qty: 2, unit: 'szt', unitNet: 15.84, net: 31.68 },
+      { lp: 2, name: 'SILIKON SANITARNY BEZB 300ML', qty: 1, unit: 'szt', unitNet: 22.0, net: 22.0 },
+    ],
+  });
+
+  const fv = makeDoc({
+    id: 'fv_p1',
+    typ: 'FAKTURA_VAT',
+    numer: 'FA/200/2026',
+    data: '2026-12-05',
+    supplierName: 'Ogrodnik Sp.J.',
+    supplierNip: '8722386467',
+    siteName: 'Kielce przychodnia',
+    extra: { uwagi: 'Dotyczy dostawy WZP/100/2026/D' },
+    items: [
+      { lp: 1, name: 'PACA PCV 270MM Z GABKA HYDR', qty: 2, unit: 'szt', unitNet: 14.5, net: 29.0 },
+      { lp: 2, name: 'USZCZELNIACZ SANITARNY TRANSP 300', qty: 1, unit: 'op.', unitNet: 22.0, net: 22.0 },
+      { lp: 3, name: 'Transport HDS rozładunek', qty: 1, unit: 'usł.', unitNet: 150.0, net: 150.0 },
+    ],
+  });
+
+  const probe = probeSupplierSettlementSample([fv], [wz]);
+  assert.deepEqual(probe.detectedWzRefsOnInvoices, ['WZP/100/2026/D']);
+  assert.equal(probe.suggestedLinking, 'BY_EXPLICIT_WZ_NUMBERS');
+  assert.equal(probe.confidentPairsCount, 1);
+  assert.equal(probe.priceDifferenceSamples.length, 1);
+  assert.equal(probe.priceDifferenceSamples[0].cheaperOnInvoice, true);
+  assert.equal(probe.ambiguousAliasCandidates.length, 1);
+  assert.equal(probe.transportCandidates.length, 1);
+});
+
+test('detectSettlementSchemaDrift zgłasza CRITICAL gdy 0 pozycji spięło się mimo dostępnych WZ', () => {
+  const schema = buildDefaultPresetSchema({
+    supplierNip: '8722386467',
+    supplierName: 'Test',
+    preset: 'CMB_EXPLICIT_WZ',
+  });
+
+  const wz = makeDoc({
+    id: 'wz_d1',
+    typ: 'WZ',
+    numer: 'WZP/999/2026',
+    data: '2026-12-01',
+    supplierName: 'Test',
+    supplierNip: '8722386467',
+    siteName: 'Budowa X',
+    items: [{ lp: 1, name: 'Klej Atlas', qty: 5, unit: 'op.', unitNet: 30, net: 150 }],
+  });
+
+  // Faktura bez numeru WZ pod schemat CMB_EXPLICIT_WZ -> 0 sparowanych!
+  const fvNoRef = makeDoc({
+    id: 'fv_d1',
+    typ: 'FAKTURA_VAT',
+    numer: 'FA/999/2026',
+    data: '2026-12-05',
+    supplierName: 'Test',
+    supplierNip: '8722386467',
+    siteName: 'Budowa X',
+    items: [{ lp: 1, name: 'Klej Atlas', qty: 5, unit: 'op.', unitNet: 30, net: 150 }],
+  });
+
+  const runUnmatched = runDeterministicSettlement({
+    siteName: 'Budowa X',
+    supplierNip: '8722386467',
+    supplierName: 'Test',
+    invoices: [fvNoRef],
+    wzDocs: [wz],
+    schema,
+  });
+
+  const drift = detectSettlementSchemaDrift(runUnmatched, 1);
+  assert.equal(drift.hasDrift, true);
+  assert.equal(drift.severity, 'CRITICAL');
+
+  const poolSchema = buildDefaultPresetSchema({
+    supplierNip: '8722386467',
+    supplierName: 'Test',
+    preset: 'OGRODNIK_SITE_POOL',
+  });
+  const runMatched = runDeterministicSettlement({
+    siteName: 'Budowa X',
+    supplierNip: '8722386467',
+    supplierName: 'Test',
+    invoices: [fvNoRef],
+    wzDocs: [wz],
+    schema: poolSchema,
+  });
+  const noDrift = detectSettlementSchemaDrift(runMatched, 1);
+  assert.equal(noDrift.hasDrift, false);
+  assert.equal(noDrift.severity, 'NONE');
 });

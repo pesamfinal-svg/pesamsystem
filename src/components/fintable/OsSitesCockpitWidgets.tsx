@@ -570,22 +570,57 @@ export function SiteSettlementStatusWidget({
   selectedSiteId,
   onOpenSettlementForSite,
 }: SiteSettlementStatusWidgetProps) {
-  const orderedSites = useMemo(() => {
+  const [onlyWorkingSites, setOnlyWorkingSites] = useState(true);
+
+  const { workingSites, allOrderedSites } = useMemo(() => {
     const active = sites.filter((s) => !s.inactive);
     const base = active.length > 0 ? active : sites;
-    if (base.length > 0) return base;
 
-    // Fallback gdy brak zsynchronizowanego słownika budów (np. świeże środowisko lokalne):
-    // zbierz nazwy budów z wgranych dokumentów lub pokaż widok ogólny.
-    const names = Array.from(
-      new Set(records.map((r) => extractSiteLabel(r)).filter((n) => n && n !== 'Nieprzypisana'))
+    // Zlicz dokumenty i otwarte WZ per budowa
+    const countsByName = new Map<string, { total: number; openWz: number }>();
+    for (const r of records) {
+      const lbl = extractSiteLabel(r);
+      if (!lbl || lbl === 'Nieprzypisana') continue;
+      const key = lbl.toLowerCase();
+      const cur = countsByName.get(key) ?? { total: 0, openWz: 0 };
+      cur.total += 1;
+      if (r.dokument.typ === 'WZ' && r.stanRozliczenia?.status !== 'ROZLICZONA') {
+        cur.openWz += 1;
+      }
+      countsByName.set(key, cur);
+    }
+
+    let list: ConstructionSite[] = base;
+    if (list.length === 0) {
+      const names = Array.from(countsByName.keys());
+      list = names.map((key, idx) => {
+        const original =
+          records.find((r) => extractSiteLabel(r).toLowerCase() === key) ?? null;
+        return {
+          id: `local_site_${idx}`,
+          name: original ? extractSiteLabel(original) : key,
+          aliases: [],
+        } as ConstructionSite;
+      });
+    }
+
+    // Sortuj tak, aby budowy z dokumentami (szczególnie z otwartymi WZ) były zawsze na początku
+    const sorted = [...list].sort((a, b) => {
+      const ca = countsByName.get(a.name.toLowerCase()) ?? { total: 0, openWz: 0 };
+      const cb = countsByName.get(b.name.toLowerCase()) ?? { total: 0, openWz: 0 };
+      if (cb.openWz !== ca.openWz) return cb.openWz - ca.openWz;
+      if (cb.total !== ca.total) return cb.total - ca.total;
+      return a.name.localeCompare(b.name, 'pl');
+    });
+
+    const working = sorted.filter(
+      (s) => (countsByName.get(s.name.toLowerCase())?.total ?? 0) > 0
     );
-    return names.map((name, idx) => ({
-      id: `local_site_${idx}`,
-      name,
-      aliases: [],
-    })) as ConstructionSite[];
+    return { workingSites: working, allOrderedSites: sorted };
   }, [sites, records]);
+
+  const orderedSites =
+    onlyWorkingSites && workingSites.length > 0 ? workingSites : allOrderedSites;
 
   const [carouselIdx, setCarouselIdx] = useState<number>(() => {
     if (!selectedSiteId) return 0;
@@ -735,12 +770,24 @@ export function SiteSettlementStatusWidget({
                 </span>
               )}
             </div>
-            <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-2">
+            <div className="text-[11px] text-slate-500 mt-0.5 flex items-center justify-center gap-2 flex-wrap">
               <span>
                 Budowa {orderedSites.length > 0 ? `${safeIdx + 1} z ${orderedSites.length}` : '0 / 0'}
               </span>
-              <span>·</span>
-              <span>Najedź na kafelek, aby zobaczyć objaśnienie</span>
+              {allOrderedSites.length > workingSites.length && workingSites.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    setOnlyWorkingSites((v) => !v);
+                    setCarouselIdx(0);
+                  }}
+                  className="px-2 py-0.5 rounded-full border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[10px] font-semibold text-slate-700 cursor-pointer"
+                >
+                  {onlyWorkingSites
+                    ? `Tylko pracujące (${workingSites.length}) · Pokaż wszystkie (${allOrderedSites.length})`
+                    : `Wszystkie (${allOrderedSites.length}) · Tylko pracujące (${workingSites.length})`}
+                </button>
+              )}
             </div>
           </div>
 
@@ -788,8 +835,8 @@ export function SiteSettlementStatusWidget({
               <span>Otwarte dostawy WZ czekające na fakturę ({stats.openWzDocs.length})</span>
               <span className="font-mono text-slate-900">Suma brutto: {fmtPln(stats.totalGross)}</span>
             </div>
-            <div className="divide-y divide-slate-100 max-h-48 overflow-y-auto">
-              {stats.openWzDocs.slice(0, 8).map((r) => (
+            <div className="divide-y divide-slate-100 max-h-36 overflow-y-auto">
+              {stats.openWzDocs.map((r) => (
                 <div key={r.meta.documentId} className="flex items-center justify-between gap-2 px-3 py-2">
                   <div className="min-w-0">
                     <div className="font-mono font-semibold text-slate-900 truncate">

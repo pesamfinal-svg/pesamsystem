@@ -345,6 +345,7 @@ export async function POST(req: Request) {
         | 'DELETE_DOCUMENTS_BULK'
         | 'UPSERT_SCHEMA'
         | 'DELETE_SCHEMA'
+        | 'CLEAR_ALL_SCHEMAS'
         | 'APPROVE_SETTLEMENT'
         | 'REASSIGN_DOCUMENT_SITE'
         | 'NOTIFY_DRAFT_TEMPLATE';
@@ -749,6 +750,22 @@ export async function POST(req: Request) {
       const safeId = sanitizeId(body.schemaId);
       await adminDb.collection('settlement_schemas').doc(safeId).delete();
       return NextResponse.json({ success: true }, { headers: NO_STORE_HEADERS });
+    }
+
+    if (body.action === 'CLEAR_ALL_SCHEMAS') {
+      let deletedCount = 0;
+      while (true) {
+        const snap = await adminDb.collection('settlement_schemas').limit(200).get();
+        if (snap.empty) break;
+        const batch = adminDb.batch();
+        for (const doc of snap.docs) {
+          batch.delete(doc.ref);
+        }
+        await batch.commit();
+        deletedCount += snap.docs.length;
+        if (snap.docs.length < 200) break;
+      }
+      return NextResponse.json({ success: true, deletedCount }, { headers: NO_STORE_HEADERS });
     }
 
     if (body.action === 'APPROVE_SETTLEMENT' && Array.isArray(body.settledDocuments)) {

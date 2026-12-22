@@ -28,8 +28,10 @@ import {
   RotateCcw,
   Scale,
   Send,
+  Settings2,
   Sparkles,
   Tag,
+  Trash2,
   Truck,
   Wrench,
   X,
@@ -38,6 +40,8 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { SettlementApprovalsWorkspace } from './SettlementApprovalsWorkspace';
+import { SettlementSchemaWizard } from './SettlementSchemaWizard';
+import { SettlementStapledDesk } from './SettlementStapledDesk';
 import { PesamUserPicker } from './PesamUserPicker';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import { getDocumentOriginalFile } from '@/lib/fintable/documentImageStore';
@@ -73,6 +77,7 @@ interface SiteSettlementWorkspaceProps {
   initialSiteName?: string | null;
   getAuthToken: () => Promise<string | null>;
   onSaveSchema: (schema: SettlementSchema) => void;
+  onDeleteSchema?: (schemaId: string) => void;
   onApproveSettlement: (
     updatedRecords: IncomingDocumentRecord[],
     run: SettlementRunResult,
@@ -520,6 +525,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   initialSiteName,
   getAuthToken,
   onSaveSchema,
+  onDeleteSchema,
   onApproveSettlement,
   onSyncFromFirestore,
   onOpenOriginalModal,
@@ -744,6 +750,11 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
     return Array.from(names).sort((a, b) => a.localeCompare(b, 'pl'));
   }, [constructionSites, records]);
   const [workspaceFullscreen, setWorkspaceFullscreen] = useState(false);
+  const [isEditingSchema, setIsEditingSchema] = useState(false);
+  const [wizardDriftReason, setWizardDriftReason] = useState<string | null>(null);
+  const [schemaMenuOpen, setSchemaMenuOpen] = useState(false);
+  const [traceModalOpen, setTraceModalOpen] = useState(false);
+  const lastAutoRunKeyRef = React.useRef<string>('');
   const [activeSubTab, setActiveSubTab] = useState<'RESULTS' | 'DESK' | 'SCHEMA_AI' | 'TRACE'>('RESULTS');
   const [pinnedLeftDocId, setPinnedLeftDocId] = useState<string | null>(null);
   const [pinnedRightDocId, setPinnedRightDocId] = useState<string | null>(null);
@@ -800,6 +811,9 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
     setDraftSchema(null);
     setChatMessages([]);
     setErrorMsg(null);
+    setIsEditingSchema(false);
+    setWizardDriftReason(null);
+    setSchemaMenuOpen(false);
     setPinnedLeftDocId(activeSupplier?.openInvoices[0]?.meta.documentId || null);
     setPinnedRightDocId(activeSupplier?.openWzDocs[0]?.meta.documentId || null);
   }, [activeSiteBucket?.siteName, activeSupplier?.supplierKey]);
@@ -812,25 +826,28 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
 
   const callExecuteWithFlash = async (
     schemaToUse: SettlementSchema,
-    manualHints: SettlementSemanticPairHint[] = []
+    manualHints: SettlementSemanticPairHint[] = [],
+    opts?: { silentModal?: boolean }
   ) => {
     if (!activeSiteBucket || !activeSupplier) return;
     setIsExecutingFlash(true);
     setErrorMsg(null);
     const wzList = activeSupplier.allDocs.filter(isWzDoc);
-    startBrainSession(
-      'Wykonawca Rozliczeń — JS + Flash-Lite',
-      `${activeSupplier.supplierName} · Budowa: ${activeSiteBucket.siteName}`,
-      {
-        id: 'client_prepare_exec',
-        tool: 'prepare_request',
-        category: 'DATA',
-        title: 'Wysyłam paczkę dokumentów i schemat do silnika rozliczeń',
-        detail: `Faktury: ${activeSupplier.openInvoices.length} · WZ: ${wzList.length} · Schemat: ${schemaToUse.schemaName}`,
-        status: 'done',
-        timestampIso: new Date().toISOString(),
-      }
-    );
+    if (!opts?.silentModal) {
+      startBrainSession(
+        'Wykonawca Rozliczeń — JS + Flash-Lite',
+        `${activeSupplier.supplierName} · Budowa: ${activeSiteBucket.siteName}`,
+        {
+          id: 'client_prepare_exec',
+          tool: 'prepare_request',
+          category: 'DATA',
+          title: 'Wysyłam paczkę dokumentów i schemat do silnika rozliczeń',
+          detail: `Faktury: ${activeSupplier.openInvoices.length} · WZ: ${wzList.length} · Schemat: ${schemaToUse.schemaName}`,
+          status: 'done',
+          timestampIso: new Date().toISOString(),
+        }
+      );
+    }
     try {
       const token = await getAuthToken();
       const res = await fetch('/api/fintable/os/execute-settlement', {
@@ -983,13 +1000,45 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   const handleSaveDraftSchemaAndRun = async (schemaToSave: SettlementSchema) => {
     onSaveSchema(schemaToSave);
     setDraftSchema(null);
+    setIsEditingSchema(false);
+    setWizardDriftReason(null);
     setActiveSubTab('RESULTS');
     setNoticeMsg(
-      `Zapisano schemat dla dostawcy ${schemaToSave.supplierName} (NIP ${schemaToSave.supplierNip}) — uruchamiam rozliczenie Flash + JS...`
+      `Zapisano schemat dla dostawcy ${schemaToSave.supplierName} (v${schemaToSave.version}) — spinam dokumenty na Stole Księgowej.`
     );
-    setTimeout(() => setNoticeMsg(null), 5000);
-    await callExecuteWithFlash(schemaToSave);
+    setTimeout(() => setNoticeMsg(null), 4500);
+    await callExecuteWithFlash(schemaToSave, [], { silentModal: true });
   };
+
+  // Auto-run settlement when a supplier with a saved schema has open invoices (zero extra clicks!)
+  useEffect(() => {
+    if (
+      workspaceView !== 'SETTLE' ||
+      !activeSiteBucket ||
+      !activeSupplier ||
+      !activeSchema ||
+      isEditingSchema ||
+      isExecutingFlash ||
+      activeSupplier.openInvoices.length === 0
+    ) {
+      return;
+    }
+    const invKey = activeSupplier.openInvoices
+      .map((i) => i.meta.documentId)
+      .sort()
+      .join(',');
+    const runKey = `${activeSiteBucket.siteName}::${activeSupplier.supplierKey}::${activeSchema.id}::v${activeSchema.version}::${invKey}`;
+    if (lastAutoRunKeyRef.current === runKey) return;
+    lastAutoRunKeyRef.current = runKey;
+    void callExecuteWithFlash(activeSchema, [], { silentModal: true });
+  }, [
+    workspaceView,
+    activeSiteBucket,
+    activeSupplier,
+    activeSchema,
+    isEditingSchema,
+    isExecutingFlash,
+  ]);
 
   const handleSaveLearnedAliases = () => {
     if (!activeSchema || suggestedAliases.length === 0) return;
@@ -1488,1264 +1537,212 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
               </div>
             )}
 
-            {/* 3. Zapisane schematy rozliczeń (zawsze widoczne w lewym panelu!) */}
-            <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
-              <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 px-1 flex items-center justify-between">
-                <span>3. Zapisane schematy ({settlementSchemas.length})</span>
-              </div>
-              {settlementSchemas.length === 0 ? (
-                <div className="text-[11px] text-slate-400 px-1 py-1">
-                  Brak zapisanych schematów dostawców.
-                </div>
-              ) : (
-                <div className="space-y-1 max-h-48 overflow-y-auto">
-                  {settlementSchemas.map((sc) => {
-                    const isCurrent = activeSchema?.id === sc.id;
-                    return (
-                      <button
-                        key={sc.id}
-                        type="button"
-                        onClick={() => {
-                          const matchGroup = supplierGroups.find(
-                            (g) =>
-                              normalizeNip(g.supplierNip) === normalizeNip(sc.supplierNip) ||
-                              g.supplierName.trim().toLowerCase() === sc.supplierName.trim().toLowerCase()
-                          );
-                          if (matchGroup) setSelectedSupplierKey(matchGroup.supplierKey);
-                          setActiveSubTab('SCHEMA_AI');
-                        }}
-                        className={`w-full text-left px-2.5 py-2 rounded-xl border text-[11px] cursor-pointer transition ${
-                          isCurrent
-                            ? 'bg-emerald-50 border-emerald-300 text-emerald-950'
-                            : 'bg-slate-50/70 border-slate-200 text-slate-700 hover:border-emerald-300'
-                        }`}
-                      >
-                        <div className="font-bold truncate flex items-center justify-between gap-1">
-                          <span className="truncate">🟢 {sc.supplierName}</span>
-                          <span className="font-mono text-[9px] px-1.5 py-0.5 rounded bg-white border border-slate-200 shrink-0">
-                            v{sc.version}
-                          </span>
-                        </div>
-                        <div className="text-[10px] text-slate-500 font-mono mt-0.5 truncate">
-                          NIP {sc.supplierNip || '—'} · Aliasy: {sc.learnedItemAliases.length}
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-              )}
             </div>
-          </div>
 
-          {/* GŁÓWNY PANEL ROBOCZY (Zakładki zamiast ściany tekstu!) */}
+          {/* GŁÓWNY PANEL ROBOCZY: Kreator (nowy / dryf) albo Stół Księgowej (Zszywacz) */}
           <div className="lg:col-span-9 space-y-3">
             {activeSiteBucket && activeSupplier && (
               <>
-                {/* Kompaktowy nagłówek dostawcy + 1 główna akcja + zakładki */}
-                <div className="rounded-2xl border border-slate-200 bg-white p-3.5 space-y-3 shadow-2xs">
-                  <div className="flex flex-wrap items-center justify-between gap-2.5">
-                    <div className="min-w-0">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span className="text-sm font-black text-slate-900">
-                          {activeSupplier.supplierName}
-                        </span>
-                        <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono text-[11px] font-bold">
-                          NIP: {activeSupplier.supplierNip}
-                        </span>
-                        <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-800 text-[11px] font-bold">
-                          📍 {activeSiteBucket.siteName}
-                        </span>
-                        <span className="text-xs text-slate-500">
-                          FV: <strong>{activeSupplier.openInvoices.length}</strong> · WZ:{' '}
-                          <strong>{activeSupplier.openWzDocs.length}</strong>
-                        </span>
-                        {activeSchema && (
-                          <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
-                            🟢 Schemat v{activeSchema.version}
-                          </span>
-                        )}
-                      </div>
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2 shrink-0">
-                      {activeSchema ? (
-                        <button
-                          type="button"
-                          disabled={isExecutingFlash || activeSupplier.openInvoices.length === 0}
-                          onClick={() => void callExecuteWithFlash(activeSchema)}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-4 py-2 text-xs font-extrabold text-white shadow-xs cursor-pointer disabled:opacity-40"
-                        >
-                          {isExecutingFlash ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Sparkles className="h-3.5 w-3.5" />
-                          )}
-                          <span>⚡ Rozlicz teraz (Flash + JS)</span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          disabled={isConsultingGemini4}
-                          onClick={() => {
-                            setActiveSubTab('SCHEMA_AI');
-                            void callGemini4Architect('DESIGN_SCHEMA', '');
-                          }}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-purple-700 hover:bg-purple-800 px-4 py-2 text-xs font-extrabold text-white shadow-xs cursor-pointer disabled:opacity-40"
-                        >
-                          {isConsultingGemini4 ? (
-                            <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                          ) : (
-                            <Bot className="h-3.5 w-3.5" />
-                          )}
-                          <span>🧠 Ustal schemat z Gemini 4</span>
-                        </button>
-                      )}
-                    </div>
+                {/* Kompaktowy nagłówek dostawcy + menu ⚙️ Schemat */}
+                <div className="rounded-2xl border border-slate-200 bg-white px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 shadow-2xs">
+                  <div className="min-w-0 flex flex-wrap items-center gap-2">
+                    <span className="text-sm font-black text-slate-900">
+                      {activeSupplier.supplierName}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono text-[11px] font-bold">
+                      NIP: {activeSupplier.supplierNip}
+                    </span>
+                    <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-800 text-[11px] font-bold">
+                      {activeSiteBucket.siteName}
+                    </span>
+                    <span className="text-xs text-slate-500">
+                      FV: <strong>{activeSupplier.openInvoices.length}</strong> · WZ:{' '}
+                      <strong>{activeSupplier.openWzDocs.length}</strong>
+                    </span>
+                    {activeSchema ? (
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
+                        Schemat v{activeSchema.version}
+                      </span>
+                    ) : (
+                      <span className="px-2 py-0.5 rounded-full bg-purple-50 border border-purple-200 text-purple-800 text-[10px] font-bold">
+                        Nowy dostawca
+                      </span>
+                    )}
                   </div>
 
-                  {/* 4 czyste zakładki robocze */}
-                  <div className="flex flex-wrap items-center gap-1.5 pt-2 border-t border-slate-100">
-                    {(
-                      [
-                        {
-                          id: 'RESULTS',
-                          label: runResult
-                            ? `📊 Wynik i Akceptacja (${runResult.lineMatches.length} poz.)`
-                            : '📊 Wynik i Akceptacja',
-                        },
-                        {
-                          id: 'DESK',
-                          label: `🗂️ Biurko 2 dokumentów (${activeSupplier.openInvoices.length} FV / ${activeSupplier.allDocs.filter(isWzDoc).length} WZ)`,
-                        },
-                        {
-                          id: 'SCHEMA_AI',
-                          label: activeSchema
-                            ? `⚙️ Schemat v${activeSchema.version} i Asystent AI`
-                            : '⚙️ Schemat i Asystent AI (Nowy)',
-                        },
-                        {
-                          id: 'TRACE',
-                          label: `🔍 Ślad techniczny${runResult ? ` (${runResult.trace.length})` : ''}`,
-                        },
-                      ] as const
-                    ).map((t) => (
+                  <div className="flex items-center gap-2 shrink-0">
+                    {activeSchema && activeSupplier.openInvoices.length > 0 && !isEditingSchema && (
                       <button
-                        key={t.id}
                         type="button"
-                        onClick={() => setActiveSubTab(t.id)}
-                        className={`px-3 py-1.5 rounded-xl text-xs font-bold border cursor-pointer transition-colors ${
-                          activeSubTab === t.id
-                            ? 'bg-slate-900 text-white border-slate-900'
-                            : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
-                        }`}
+                        disabled={isExecutingFlash}
+                        onClick={() => void callExecuteWithFlash(activeSchema, [], { silentModal: true })}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1.5 text-[11px] font-bold text-emerald-900 cursor-pointer disabled:opacity-50"
+                        title="Przelicz ponownie spięcie wg schematu"
                       >
-                        {t.label}
+                        <RefreshCw className={`h-3.5 w-3.5 ${isExecutingFlash ? 'animate-spin' : ''}`} />
+                        Przelicz
                       </button>
-                    ))}
-                  </div>
-                </div>
-
-                {/* ZAKŁADKA 3: SCHEMAT I ASYSTENT AI (schowana przed oczami podczas sprawdzania wyników!) */}
-                {activeSubTab === 'SCHEMA_AI' && (
-                  <div className="space-y-3">
-                    {!activeSchema && (
-                      <div className="rounded-2xl border border-slate-200 bg-white p-3.5 flex flex-wrap items-center gap-2">
-                        <span className="text-xs font-bold text-slate-700 mr-1">Szybkie presety:</span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void handleSaveDraftSchemaAndRun(
-                              buildDefaultPresetSchema({
-                                supplierNip: activeSupplier.supplierNip,
-                                supplierName: activeSupplier.supplierName,
-                                preset: 'OGRODNIK_SITE_POOL',
-                              })
-                            )
-                          }
-                          className="px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
-                        >
-                          Typ Ogrodnik (po budowie, WZ ≥ FV)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void handleSaveDraftSchemaAndRun(
-                              buildDefaultPresetSchema({
-                                supplierNip: activeSupplier.supplierNip,
-                                supplierName: activeSupplier.supplierName,
-                                preset: 'CMB_EXPLICIT_WZ',
-                              })
-                            )
-                          }
-                          className="px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
-                        >
-                          Typ CMB (po nr WZ)
-                        </button>
-                      </div>
                     )}
 
-                    {activeSchema && (
-                      <div className="rounded-2xl bg-white border border-slate-200 p-4 text-xs space-y-2.5">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <span className="font-extrabold text-slate-900">
-                            🟢 Aktywny schemat dostawcy v{activeSchema.version}: {activeSchema.schemaName}
-                          </span>
-                          <span className="px-2 py-0.5 rounded bg-slate-100 border border-slate-200 font-mono text-[10px] text-slate-700">
-                            Aliasy nazw: {activeSchema.learnedItemAliases.length}
-                          </span>
-                        </div>
-                        <p className="text-slate-600">{activeSchema.verbalGuidelines}</p>
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-1">
-                          {describeSchemaMathFunctions(activeSchema).map((fn) => (
-                            <div
-                              key={fn.code}
-                              className="rounded-lg bg-slate-50 border border-slate-200 px-2.5 py-2 space-y-0.5"
-                            >
-                              <div className="flex items-center gap-1.5 text-[10px] font-bold text-indigo-800">
-                                <Calculator className="h-3 w-3 shrink-0" />
-                                <span className="font-mono">{fn.code}</span>
-                                <span className="text-slate-400">·</span>
-                                <span className="text-slate-600 font-semibold truncate">{fn.label}</span>
-                              </div>
-                              <div className="font-mono text-[11px] font-bold text-slate-900">
-                                {fn.formula}
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
+                    <div className="relative">
+                      <button
+                        type="button"
+                        onClick={() => setSchemaMenuOpen((v) => !v)}
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-2.5 py-1.5 text-[11px] font-bold text-slate-700 cursor-pointer"
+                      >
+                        <Settings2 className="h-3.5 w-3.5 text-slate-500" />
+                        Schemat
+                      </button>
 
-                    {/* Czat z Gemini 4 (Architekt Schematu + Powrót Eksperta na każde pytanie) */}
-                    <div className="rounded-2xl border border-purple-200 bg-purple-50/40 p-4 space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <div className="text-xs font-extrabold text-purple-950 flex items-center gap-1.5">
-                      <Bot className="h-4 w-4 text-purple-700" />
-                      <span>
-                        Asystent Rozliczeń (Gemini 4 Hydrogen) — wskazówki do schematu i pytania do rozliczenia
-                      </span>
-                    </div>
-                    {isConsultingGemini4 && (
-                      <span className="text-[11px] font-bold text-purple-700 flex items-center gap-1">
-                        <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                        Analizuję JSON-y dokumentów...
-                      </span>
-                    )}
-                  </div>
-
-                  {chatMessages.length > 0 && (
-                    <div className="space-y-2 max-h-60 overflow-y-auto pr-1">
-                      {chatMessages.map((msg) => (
-                        <div
-                          key={msg.id}
-                          className={`rounded-xl p-3 text-xs ${
-                            msg.role === 'user'
-                              ? 'bg-slate-900 text-white ml-8'
-                              : 'bg-white border border-purple-200 text-slate-800 mr-4'
-                          }`}
-                        >
-                          {msg.role === 'ai' && (
-                            <div className="text-[10px] font-bold text-purple-700 mb-1">
-                              🧠 {msg.modelUsed || 'gemini-4-hydrogen'}
-                            </div>
-                          )}
-                          <div className="whitespace-pre-wrap leading-relaxed">{msg.text}</div>
-                          {msg.clarificationChips && msg.clarificationChips.length > 0 && (
-                            <div className="flex flex-wrap gap-1.5 mt-2">
-                              {msg.clarificationChips.map((chip) => (
-                                <button
-                                  key={chip}
-                                  type="button"
-                                  disabled={isConsultingGemini4}
-                                  onClick={() =>
-                                    void callGemini4Architect(
-                                      runResult ? 'ASK_EXPERT' : 'DESIGN_SCHEMA',
-                                      chip
-                                    )
-                                  }
-                                  className="px-2.5 py-1 rounded-full bg-purple-50 hover:bg-purple-100 border border-purple-200 text-purple-900 text-[11px] font-semibold cursor-pointer"
-                                >
-                                  {chip}
-                                </button>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  )}
-
-                  {draftSchema && (
-                    <div className="rounded-xl border-2 border-emerald-400 bg-white p-3.5 space-y-2.5 text-xs shadow-xs">
-                      <div className="font-extrabold text-emerald-900">
-                        ✨ Proponowany Schemat Dostawcy (do zapisania dla NIP {draftSchema.supplierNip}):
-                      </div>
-                      <div className="text-slate-700">
-                        <strong>{draftSchema.schemaName}</strong> — {draftSchema.verbalGuidelines}
-                      </div>
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                        {describeSchemaMathFunctions(draftSchema).map((fn) => (
-                          <div
-                            key={fn.code}
-                            className="rounded-lg bg-emerald-50/50 border border-emerald-200 px-2.5 py-1.5 space-y-0.5"
-                          >
-                            <div className="text-[10px] font-bold text-emerald-900 flex items-center gap-1">
-                              <Calculator className="h-3 w-3 shrink-0" />
-                              <span className="font-mono">{fn.code}</span>
-                              <span className="text-emerald-700 font-normal">· {fn.label}</span>
-                            </div>
-                            <div className="font-mono text-[11px] font-bold text-slate-900">
-                              {fn.formula}
-                            </div>
-                          </div>
-                        ))}
-                      </div>
-                      <div className="flex justify-end gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => setDraftSchema(null)}
-                          className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-bold cursor-pointer"
-                        >
-                          Odrzuć
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => void handleSaveDraftSchemaAndRun(draftSchema)}
-                          className="px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-extrabold cursor-pointer"
-                        >
-                          ✅ Zapisz schemat i uruchom rozliczenie (Flash + JS)
-                        </button>
-                      </div>
-                    </div>
-                  )}
-
-                  <form
-                    onSubmit={(e) => {
-                      e.preventDefault();
-                      if (!chatInput.trim() || isConsultingGemini4) return;
-                      const txt = chatInput;
-                      setChatInput('');
-                      void callGemini4Architect(runResult ? 'ASK_EXPERT' : 'DESIGN_SCHEMA', txt);
-                    }}
-                    className="flex items-center gap-2"
-                  >
-                    <input
-                      type="text"
-                      value={chatInput}
-                      onChange={(e) => setChatInput(e.target.value)}
-                      placeholder={
-                        runResult
-                          ? 'Zapytaj Gemini 4 o to rozliczenie (np. „Czemu pozycja #2 świeci na czerwono?” albo „Zmień zasadę transportu”)...'
-                          : 'Wpisz wskazówki jak rozliczać tego dostawcę (np. „Ogrodnik pisze tylko budowę, cena na WZ wyższa niż na FV”)...'
-                      }
-                      className="flex-1 rounded-xl border border-purple-200 bg-white px-3 py-2 text-xs outline-none focus:ring-2 focus:ring-purple-500"
-                    />
-                    <button
-                      type="submit"
-                      disabled={isConsultingGemini4 || !chatInput.trim()}
-                      className="inline-flex items-center gap-1.5 rounded-xl bg-purple-700 hover:bg-purple-800 px-3.5 py-2 text-xs font-bold text-white cursor-pointer disabled:opacity-40"
-                    >
-                      <Send className="h-3.5 w-3.5" />
-                      <span>Wyślij do Gemini 4</span>
-                    </button>
-                    </form>
-                  </div>
-                </div>
-                )}
-
-                {/* ZAKŁADKA 1: WYNIK ROZLICZENIA I AKCEPTACJA BIURA */}
-                {activeSubTab === 'RESULTS' && !runResult && (
-                  <div className="rounded-2xl border border-dashed border-slate-300 bg-white p-10 text-center space-y-3">
-                    <Scale className="h-9 w-9 text-slate-300 mx-auto" />
-                    <div className="text-sm font-black text-slate-800">
-                      {activeSchema
-                        ? `Gotowy do rozliczenia wg schematu „${activeSchema.schemaName}”`
-                        : 'Ten dostawca nie ma jeszcze zapisanego schematu rozliczenia'}
-                    </div>
-                    <p className="text-xs text-slate-500 max-w-md mx-auto">
-                      {activeSchema
-                        ? 'Kliknij zielony przycisk „⚡ Rozlicz teraz (Flash + JS)”, aby w kilka sekund sparować faktury z WZ i zobaczyć gotową kartę do akceptacji.'
-                        : 'Przejdź do zakładki „⚙️ Schemat i Asystent AI” lub kliknij „🧠 Ustal schemat z Gemini 4”, aby jednorazowo ustalić zasady dla tego dostawcy.'}
-                    </p>
-                    <div className="flex flex-wrap justify-center gap-2 pt-1">
-                      {activeSchema ? (
-                        <button
-                          type="button"
-                          disabled={isExecutingFlash || activeSupplier.openInvoices.length === 0}
-                          onClick={() => void callExecuteWithFlash(activeSchema)}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-5 py-2.5 text-xs font-extrabold text-white cursor-pointer disabled:opacity-40"
-                        >
-                          <Sparkles className="h-4 w-4" />
-                          <span>⚡ Rozlicz teraz (Flash + JS)</span>
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => setActiveSubTab('SCHEMA_AI')}
-                          className="inline-flex items-center gap-1.5 rounded-xl bg-purple-700 hover:bg-purple-800 px-5 py-2.5 text-xs font-extrabold text-white cursor-pointer"
-                        >
-                          <Bot className="h-4 w-4" />
-                          <span>Przejdź do ustalania schematu</span>
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                )}
-
-                {activeSubTab === 'RESULTS' && runResult && (() => {
-                  const totalIssues =
-                    runResult.summary.priceAlertCount +
-                    runResult.summary.extraInvoiceLinesCount +
-                    runResult.summary.missingWzDocsCount;
-                  const unmatchedLines = runResult.lineMatches.filter(
-                    (m) =>
-                      m.status === 'EXTRA_ON_INVOICE_NO_WZ' ||
-                      m.status === 'PRICE_ALERT_HIGHER_ON_INVOICE' ||
-                      m.status === 'QTY_MISMATCH' ||
-                      m.status === 'MISSING_TYPICAL_DISCOUNT'
-                  );
-                  const matchedOkCount = runResult.lineMatches.filter(
-                    (m) => m.status === 'MATCHED_OK' || m.status === 'MATCHED_WITH_DISCOUNT'
-                  ).length;
-                  const discountCount = runResult.lineMatches.filter(
-                    (m) => m.status === 'MATCHED_WITH_DISCOUNT'
-                  ).length;
-                  const filteredMatches = runResult.lineMatches.filter((m) => {
-                    if (matchFilter === 'PROBLEMS') {
-                      return (
-                        m.status === 'EXTRA_ON_INVOICE_NO_WZ' ||
-                        m.status === 'PRICE_ALERT_HIGHER_ON_INVOICE' ||
-                        m.status === 'QTY_MISMATCH' ||
-                        m.status === 'MISSING_TYPICAL_DISCOUNT'
-                      );
-                    }
-                    if (matchFilter === 'MATCHED') {
-                      return m.status === 'MATCHED_OK' || m.status === 'MATCHED_WITH_DISCOUNT';
-                    }
-                    if (matchFilter === 'DISCOUNT') {
-                      return m.status === 'MATCHED_WITH_DISCOUNT';
-                    }
-                    return true;
-                  });
-                  const matchedWzNumbers = Array.from(
-                    new Set(
-                      runResult.lineMatches.flatMap((m) => m.wzSources.map((s) => s.wzNumber))
-                    )
-                  );
-                  const verdictTone =
-                    totalIssues > 0
-                      ? {
-                          box: 'border-rose-300 bg-rose-50/70',
-                          badge: 'bg-rose-600 text-white',
-                          title: `🚨 DO WYJAŚNIENIA — wykryto ${totalIssues} ${totalIssues === 1 ? 'problem' : 'problemy/braki'}`,
-                        }
-                      : runResult.summary.openWzRemaindersCount > 0
-                        ? {
-                            box: 'border-amber-300 bg-amber-50/70',
-                            badge: 'bg-amber-600 text-white',
-                            title: '✅ FAKTURA SPINA SIĘ Z WZ (zostały otwarte resztki na kolejną fakturę)',
-                          }
-                        : {
-                            box: 'border-emerald-300 bg-emerald-50/70',
-                            badge: 'bg-emerald-600 text-white',
-                            title: '✅ ROZLICZENIE SPINA SIĘ W 100% — GOTOWE DO ZATWIERDZENIA',
-                          };
-
-                  return (
-                  <div className="space-y-4">
-                    {/* KARTA DECYZYJNA DLA KSIĘGOWEJ / BIURA */}
-                    <div className={`rounded-2xl border-2 p-4 space-y-3 ${verdictTone.box}`}>
-                      <div className="flex flex-wrap items-start justify-between gap-3">
-                        <div className="space-y-1">
-                          <span className={`inline-flex px-2.5 py-1 rounded-lg text-xs font-black ${verdictTone.badge}`}>
-                            {verdictTone.title}
-                          </span>
-                          <p className="text-xs text-slate-800 leading-relaxed pt-1">
-                            Sparowano <strong>{matchedOkCount} z {runResult.lineMatches.length}</strong> pozycji faktury
-                            {matchedWzNumbers.length > 0 ? (
-                              <>
-                                {' '}z dokumentami WZ:{' '}
-                                <span className="font-mono font-bold text-blue-900">
-                                  {matchedWzNumbers.join(', ')}
-                                </span>
-                              </>
-                            ) : (
-                              ' (brak dopasowanych dokumentów WZ)'
-                            )}
-                            .
-                            {runResult.summary.totalDiscountSavedNet > 0.01 && (
-                              <>
-                                {' '}Na fakturze jest <strong>taniej niż na WZ o {fmtPln(runResult.summary.totalDiscountSavedNet)}</strong>
-                                {runResult.summary.averageDiscountPct !== null
-                                  ? ` (rabat ${runResult.summary.averageDiscountPct.toFixed(1)}%)`
-                                  : ''}{' '}
-                                — zgodne ze schematem.
-                              </>
-                            )}
-                          </p>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2 shrink-0">
-                          <button
-                            type="button"
-                            onClick={exportExcelReport}
-                            className="inline-flex items-center gap-1 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 px-3 py-2 text-xs font-bold text-emerald-900 cursor-pointer"
-                          >
-                            <FileSpreadsheet className="h-3.5 w-3.5" />
-                            <span>Eksport Excel (.xlsx)</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={exportCsvCard}
-                            className="inline-flex items-center gap-1 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 px-3 py-2 text-xs font-bold text-slate-700 cursor-pointer"
-                          >
-                            <Download className="h-3.5 w-3.5" />
-                            <span>CSV</span>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setReportJsonModalOpen(true)}
-                            className="inline-flex items-center gap-1 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 px-3 py-2 text-xs font-bold text-indigo-900 cursor-pointer"
-                          >
-                            <Code2 className="h-3.5 w-3.5" />
-                            <span>JSON rozliczenia</span>
-                          </button>
-                        </div>
-                      </div>
-
-                      {/* Równanie matematyczne spięcia */}
-                      <div className="rounded-xl bg-white/90 border border-slate-200 px-3.5 py-2.5 flex flex-wrap items-center gap-2 text-xs font-mono">
-                        <span className="inline-flex items-center gap-1 text-[10px] font-sans font-extrabold uppercase text-indigo-700 bg-indigo-50 border border-indigo-200 px-2 py-0.5 rounded">
-                          <Calculator className="h-3 w-3" /> Bilans matematyczny
-                        </span>
-                        <span className="text-slate-700">
-                          ∑ WZ: <strong className="text-slate-900">{fmtPln(runResult.summary.totalWzMatchedNet)}</strong>
-                        </span>
-                        <span className="text-slate-400">−</span>
-                        <span className="text-slate-700">
-                          ∑ FV: <strong className="text-slate-900">{fmtPln(runResult.summary.totalInvoiceNet)}</strong>
-                        </span>
-                        <span className="text-slate-400">=</span>
-                        <span
-                          className={`font-black ${
-                            runResult.summary.totalDiscountSavedNet >= -0.01
-                              ? 'text-teal-700'
-                              : 'text-rose-700'
-                          }`}
-                        >
-                          {runResult.summary.totalDiscountSavedNet > 0.01
-                            ? `Rabat +${fmtPln(runResult.summary.totalDiscountSavedNet)} taniej na FV`
-                            : runResult.summary.totalDiscountSavedNet < -0.01
-                              ? `Drożej na FV o ${fmtPln(Math.abs(runResult.summary.totalDiscountSavedNet))}`
-                              : '0,00 zł (idealnie 1:1)'}
-                        </span>
-                      </div>
-
-                      {/* Czego prawdopodobnie brakuje / co zostało do wyjaśnienia */}
-                      {(unmatchedLines.length > 0 || runResult.missingWzAlerts.length > 0 || runResult.openWzRemainders.length > 0) && (
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
-                          {(unmatchedLines.length > 0 || runResult.missingWzAlerts.length > 0) && (
-                            <div className="rounded-xl bg-white border border-rose-200 p-3 space-y-1.5">
-                              <div className="text-[11px] font-black text-rose-800 flex items-center gap-1.5">
-                                <AlertTriangle className="h-3.5 w-3.5 text-rose-600" />
-                                <span>Co wymaga uwagi / czego prawdopodobnie brakuje:</span>
-                              </div>
-                              <ul className="text-[11px] text-slate-700 space-y-1 list-disc pl-4">
-                                {runResult.missingWzAlerts.map((al, i) => (
-                                  <li key={`mwa-${i}`} className="text-rose-800 font-semibold">
-                                    Brak dokumentu WZ <span className="font-mono">{al.missingWzNumber}</span> w systemie (wskazany na fakturze).
-                                  </li>
-                                ))}
-                                {unmatchedLines.map((ul) => (
-                                  <li key={`ul-${ul.id}`}>
-                                    <strong>{ul.invoiceProductName}</strong> ({ul.invoiceQuantity} {ul.invoiceUnit}, {fmtPln(ul.invoiceNetValue)}):{' '}
-                                    {ul.status === 'EXTRA_ON_INVOICE_NO_WZ'
-                                      ? 'brak pokrycia w wgranych WZ — prawdopodobnie brakuje skanu WZ z budowy lub towar ma inną nazwę na WZ.'
-                                      : ul.explanationPl}
-                                  </li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                          {runResult.openWzRemainders.length > 0 && (
-                            <div className="rounded-xl bg-white border border-amber-200 p-3 space-y-1.5">
-                              <div className="text-[11px] font-black text-amber-900 flex items-center gap-1.5">
-                                <Truck className="h-3.5 w-3.5 text-amber-600" />
-                                <span>Co pozostało otwarte na WZ ({runResult.openWzRemainders.length} poz.):</span>
-                              </div>
-                              <ul className="text-[11px] text-slate-700 space-y-1 list-disc pl-4">
-                                {runResult.openWzRemainders.slice(0, 5).map((r, i) => (
-                                  <li key={`rem-${i}`}>
-                                    <span className="font-mono font-bold">{r.wzNumber}</span> · {r.productName} — zostało{' '}
-                                    <strong>{r.remainingQuantity} {r.unit}</strong> ({fmtPln(r.remainingNetValue)}) na kolejną fakturę.
-                                  </li>
-                                ))}
-                              </ul>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </div>
-
-                    {/* WIZUALNA MAPA SPIĘCIA: FAKTURA ↔ WZ + NIEPOŁĄCZONE WZ + OCENA AI */}
-                    {liveReportRecord && (
-                      <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="text-xs font-black text-slate-900 flex items-center gap-1.5">
-                            <Scale className="h-4 w-4 text-indigo-700" />
-                            <span>Wizualne połączenia dokumentów (co z czym się spięło i co zostało)</span>
-                          </div>
-                          <span className="text-[11px] text-slate-500">
-                            Kliknij dowolny dokument, aby podejrzeć go w Biurku 2 dokumentów
-                          </span>
-                        </div>
-
-                        <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 items-start">
-                          {/* Kolumna 1: Faktury */}
-                          <div className="rounded-xl border border-indigo-200 bg-indigo-50/40 p-3 space-y-2">
-                            <div className="text-[10px] font-black uppercase tracking-wider text-indigo-800">
-                              1. Faktury do rozliczenia ({activeSupplier.openInvoices.length})
-                            </div>
-                            {activeSupplier.openInvoices.map((inv) => (
-                              <button
-                                key={inv.meta.documentId}
-                                type="button"
-                                onClick={() => {
-                                  setPinnedLeftDocId(inv.meta.documentId);
-                                  setActiveSubTab('DESK');
-                                }}
-                                className="w-full text-left rounded-lg bg-white border border-indigo-200 hover:border-indigo-400 p-2.5 shadow-2xs cursor-pointer"
-                              >
-                                <div className="flex items-center justify-between gap-2">
-                                  <span className="font-mono text-xs font-black text-indigo-950">
-                                    🧾 {inv.dokument.numer}
-                                  </span>
-                                  <span className="font-mono text-xs font-bold text-slate-900">
-                                    {fmtPln(inv.podsumowanie.razemNetto)}
-                                  </span>
-                                </div>
-                                <div className="text-[10px] text-slate-500 mt-0.5">
-                                  Data: {inv.dokument.dataWystawienia} · {extractLineDescriptors(inv, false).length} poz.
-                                </div>
-                              </button>
-                            ))}
-                          </div>
-
-                          {/* Kolumna 2: Sparowane WZ */}
-                          <div className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3 space-y-2">
-                            <div className="text-[10px] font-black uppercase tracking-wider text-emerald-800">
-                              2. Połączone WZ ({liveReportRecord.meta.wzIdsMatched.length})
-                            </div>
-                            {liveReportRecord.meta.wzIdsMatched.length === 0 ? (
-                              <div className="rounded-lg bg-white border border-dashed border-rose-300 p-3 text-[11px] text-rose-700 font-semibold">
-                                ❌ Żadna WZ nie połączyła się z fakturą.
-                              </div>
-                            ) : (
-                              liveReportRecord.meta.wzIdsMatched.map((wzId) => {
-                                const wzDoc = docById.get(wzId);
-                                if (!wzDoc) return null;
-                                const hasRem = runResult.openWzRemainders.some(
-                                  (r) => r.wzDocumentId === wzId
-                                );
-                                return (
-                                  <button
-                                    key={wzId}
-                                    type="button"
-                                    onClick={() => {
-                                      setPinnedRightDocId(wzId);
-                                      setActiveSubTab('DESK');
-                                    }}
-                                    className="w-full text-left rounded-lg bg-white border border-emerald-200 hover:border-emerald-400 p-2.5 shadow-2xs cursor-pointer"
-                                  >
-                                    <div className="flex items-center justify-between gap-2">
-                                      <span className="font-mono text-xs font-black text-emerald-950">
-                                        📦 {wzDoc.dokument.numer}
-                                      </span>
-                                      <span
-                                        className={`px-1.5 py-0.5 rounded text-[9px] font-bold ${
-                                          hasRem
-                                            ? 'bg-amber-100 text-amber-900'
-                                            : 'bg-emerald-100 text-emerald-900'
-                                        }`}
-                                      >
-                                        {hasRem ? 'Częściowo' : '100% spięta'}
-                                      </span>
-                                    </div>
-                                    <div className="text-[10px] text-slate-500 mt-0.5 flex justify-between">
-                                      <span>Data: {wzDoc.dokument.dataWystawienia}</span>
-                                      <span className="font-mono font-semibold text-slate-700">
-                                        {fmtPln(wzDoc.podsumowanie.razemNetto)}
-                                      </span>
-                                    </div>
-                                  </button>
-                                );
-                              })
-                            )}
-                          </div>
-
-                          {/* Kolumna 3: Pozostałe niepołączone WZ + Ocena AI */}
-                          <div className="rounded-xl border border-amber-200 bg-amber-50/40 p-3 space-y-2">
-                            <div className="text-[10px] font-black uppercase tracking-wider text-amber-900">
-                              3. Niepołączone WZ ({liveReportRecord.pozostaleNiepolaczone.caleNiepolaczoneWz.length}) &amp; Ocena AI
-                            </div>
-                            {liveReportRecord.pozostaleNiepolaczone.caleNiepolaczoneWz.length === 0 ? (
-                              <div className="rounded-lg bg-white border border-emerald-200 p-2.5 text-[11px] text-emerald-800 font-semibold">
-                                ✅ Wszystkie dostępne WZ zostały uwzględnione w tym rozliczeniu.
-                              </div>
-                            ) : (
-                              liveReportRecord.pozostaleNiepolaczone.caleNiepolaczoneWz.map((uw) => (
-                                <div
-                                  key={uw.wzDocumentId}
-                                  onClick={() => {
-                                    setPinnedRightDocId(uw.wzDocumentId);
-                                    setActiveSubTab('DESK');
-                                  }}
-                                  className="rounded-lg bg-white border border-amber-300 hover:border-amber-500 p-2.5 space-y-1 cursor-pointer"
-                                >
-                                  <div className="flex items-center justify-between gap-2">
-                                    <span className="font-mono text-xs font-black text-amber-950">
-                                      ⏳ {uw.wzNumber}
-                                    </span>
-                                    <span className="font-mono text-xs font-bold text-slate-800">
-                                      {fmtPln(uw.totalNet)}
-                                    </span>
-                                  </div>
-                                  <p className="text-[11px] text-slate-600 leading-snug">
-                                    🤖 {uw.ocenaAi}
-                                  </p>
-                                </div>
-                              ))
-                            )}
-                            <div className="rounded-lg bg-slate-900 text-slate-100 p-2.5 text-[11px] space-y-1">
-                              <div className="font-bold text-purple-300 flex items-center gap-1">
-                                <Bot className="h-3.5 w-3.5" />
-                                <span>Ocena modelu:</span>
-                              </div>
-                              <p className="leading-snug">{liveReportRecord.ocenaAi.podsumowaniePl}</p>
-                              <p className="text-emerald-300 font-semibold leading-snug">
-                                → {liveReportRecord.ocenaAi.rekomendacjaPl}
-                              </p>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-
-                    {/* Karty KPI rozliczenia */}
-                    <div className="grid grid-cols-2 md:grid-cols-5 gap-2.5">
-                      <div className="rounded-xl border border-slate-200 bg-white p-3">
-                        <div className="text-[10px] font-bold uppercase text-slate-500">Faktury netto</div>
-                        <div className="text-sm font-black font-mono text-slate-900 mt-0.5">
-                          {fmtPln(runResult.summary.totalInvoiceNet)}
-                        </div>
-                      </div>
-                      <div className="rounded-xl border border-slate-200 bg-white p-3">
-                        <div className="text-[10px] font-bold uppercase text-slate-500">Sparowane WZ netto</div>
-                        <div className="text-sm font-black font-mono text-slate-900 mt-0.5">
-                          {fmtPln(runResult.summary.totalWzMatchedNet)}
-                        </div>
-                      </div>
-                      <div className="rounded-xl border border-teal-200 bg-teal-50/60 p-3">
-                        <div className="text-[10px] font-bold uppercase text-teal-800 flex items-center gap-1">
-                          <Tag className="h-3 w-3" /> Zaoszczędzony rabat
-                        </div>
-                        <div className="text-sm font-black font-mono text-teal-900 mt-0.5">
-                          {fmtPln(runResult.summary.totalDiscountSavedNet)}
-                          {runResult.summary.averageDiscountPct !== null
-                            ? ` (${runResult.summary.averageDiscountPct.toFixed(1)}%)`
-                            : ''}
-                        </div>
-                      </div>
-                      <div className="rounded-xl border border-rose-200 bg-rose-50/50 p-3">
-                        <div className="text-[10px] font-bold uppercase text-rose-700">Alerty cenowe / Brak WZ</div>
-                        <div className="text-sm font-black font-mono text-rose-900 mt-0.5">
-                          {totalIssues}
-                        </div>
-                      </div>
-                      <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3">
-                        <div className="text-[10px] font-bold uppercase text-amber-800">Otwarte resztki WZ</div>
-                        <div className="text-sm font-black font-mono text-amber-900 mt-0.5">
-                          {runResult.summary.openWzRemaindersCount} poz.
-                        </div>
-                      </div>
-                    </div>
-
-                    {/* Propozycja zapisania aliasów od Flash-Lite */}
-                    {suggestedAliases.length > 0 && (
-                      <div className="rounded-xl border border-blue-200 bg-blue-50 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-xs">
-                        <div className="text-blue-950">
-                          <strong>⚡ Flash-Lite znalazł {suggestedAliases.length} nowe pary nazw towarów</strong> (np. „
-                          {suggestedAliases[0].wzSample}” ↔ „{suggestedAliases[0].invoiceSample}”). Zapisać w schemacie dostawcy, aby kolejnym razem parowały się w JS za 0 zł?
-                        </div>
-                        <button
-                          type="button"
-                          onClick={handleSaveLearnedAliases}
-                          className="px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white font-bold cursor-pointer"
-                        >
-                          💾 Zapamiętaj aliasy dla dostawcy
-                        </button>
-                      </div>
-                    )}
-
-                    {/* MATRYCA POŁĄCZEŃ POZYCJI WZ ↔ FAKTURA (z filtrami dla Biura) */}
-                    <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
-                      <div className="px-4 py-3 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-                        <span className="text-xs font-black text-slate-900 flex items-center gap-1.5">
-                          <FileSpreadsheet className="h-4 w-4 text-blue-700" />
-                          <span>Jak się sparowały pozycje: Faktura ↔ WZ ({filteredMatches.length} / {runResult.lineMatches.length})</span>
-                        </span>
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          {(
-                            [
-                              { id: 'ALL', label: `Wszystkie (${runResult.lineMatches.length})` },
-                              { id: 'PROBLEMS', label: `🚨 Problemy (${unmatchedLines.length})` },
-                              { id: 'MATCHED', label: `✅ Sparowane (${matchedOkCount})` },
-                              { id: 'DISCOUNT', label: `🏷️ Z rabatem (${discountCount})` },
-                            ] as const
-                          ).map((f) => (
-                            <button
-                              key={f.id}
-                              type="button"
-                              onClick={() => setMatchFilter(f.id)}
-                              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border cursor-pointer ${
-                                matchFilter === f.id
-                                  ? 'bg-slate-900 text-white border-slate-900'
-                                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-100'
-                              }`}
-                            >
-                              {f.label}
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                      <div className="overflow-x-auto">
-                        <table className="w-full text-left text-xs border-collapse">
-                          <thead>
-                            <tr className="bg-slate-50/70 text-[10px] font-extrabold uppercase text-slate-500 border-b border-slate-200">
-                              <th className="p-2.5">Pozycja na Fakturze</th>
-                              <th className="p-2.5">Powiązane WZ (co się spięło)</th>
-                              <th className="p-2.5 text-right">Ilość FV / WZ</th>
-                              <th className="p-2.5 text-right">Matematyka (WZ → FV)</th>
-                              <th className="p-2.5">Status</th>
-                            </tr>
-                          </thead>
-                          <tbody className="divide-y divide-slate-100">
-                            {filteredMatches.map((m) => {
-                              const pill = statusPill(m.status);
-                              const isExp = Boolean(expandedRows[m.id]);
-                              const isProblemRow =
-                                m.status === 'EXTRA_ON_INVOICE_NO_WZ' ||
-                                m.status === 'PRICE_ALERT_HIGHER_ON_INVOICE' ||
-                                m.status === 'QTY_MISMATCH';
-                              return (
-                                <React.Fragment key={m.id}>
-                                  <tr
-                                    onClick={() => {
-                                      setExpandedRows((prev) => ({ ...prev, [m.id]: !prev[m.id] }));
-                                      setPinnedLeftDocId(m.invoiceDocumentId);
-                                      setHighlightInvLp(m.invoiceLineLp);
-                                      if (m.wzSources[0]) {
-                                        setPinnedRightDocId(m.wzSources[0].wzDocumentId);
-                                        setHighlightWzLp(m.wzSources[0].wzLineLp);
-                                      }
-                                    }}
-                                    className={`cursor-pointer ${
-                                      isProblemRow
-                                        ? 'bg-rose-50/40 hover:bg-rose-50/80'
-                                        : 'hover:bg-blue-50/40'
-                                    }`}
-                                  >
-                                    <td className="p-2.5">
-                                      <div className="flex items-start gap-1.5">
-                                        {isExp ? (
-                                          <ChevronDown className="h-3.5 w-3.5 mt-0.5 text-slate-400 shrink-0" />
-                                        ) : (
-                                          <ChevronRight className="h-3.5 w-3.5 mt-0.5 text-slate-400 shrink-0" />
-                                        )}
-                                        <div>
-                                          <div className="font-bold text-slate-900">
-                                            {m.invoiceProductName}
-                                          </div>
-                                          <div className="text-[10px] font-mono text-slate-500">
-                                            {m.invoiceNumber} · Lp {m.invoiceLineLp}
-                                            {m.invoiceCode ? ` · Kod ${m.invoiceCode}` : ''}
-                                            {m.invoiceUnitNetPrice !== null
-                                              ? ` · ${m.invoiceQuantity} ${m.invoiceUnit} × ${fmtPln(m.invoiceUnitNetPrice)}`
-                                              : ''}
-                                          </div>
-                                        </div>
-                                      </div>
-                                    </td>
-                                    <td className="p-2.5">
-                                      {m.wzSources.length === 0 ? (
-                                        <span className="text-[11px] text-rose-700 font-semibold italic">
-                                          Brak powiązanej WZ
-                                        </span>
-                                      ) : (
-                                        <div className="flex flex-wrap gap-1">
-                                          {m.wzSources.map((s, idx) => (
-                                            <span
-                                              key={`${s.wzDocumentId}-${s.wzLineLp}-${idx}`}
-                                              className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-blue-50 border border-blue-200 font-mono text-[10px] font-bold text-blue-900"
-                                            >
-                                              <span>{s.wzNumber}</span>
-                                              <ArrowRight className="h-2.5 w-2.5 text-blue-400" />
-                                              <span>
-                                                {s.wzQuantityAllocated} {s.wzUnit} × {fmtPln(s.wzUnitNetPrice)}
-                                              </span>
-                                            </span>
-                                          ))}
-                                        </div>
-                                      )}
-                                    </td>
-                                    <td className="p-2.5 text-right font-mono whitespace-nowrap">
-                                      {m.invoiceQuantity} {m.invoiceUnit} / {m.matchedQuantityTotal}
-                                    </td>
-                                    <td className="p-2.5 text-right font-mono whitespace-nowrap">
-                                      <div>
-                                        <span className="text-slate-500">{fmtPln(m.wzTotalNetMatched)}</span>
-                                        {' → '}
-                                        <strong className="text-slate-900">{fmtPln(m.invoiceNetValue)}</strong>
-                                      </div>
-                                      {m.discountNetPln !== null && Math.abs(m.discountNetPln) > 0.01 ? (
-                                        <div
-                                          className={`text-[10px] font-bold ${
-                                            m.discountNetPln > 0 ? 'text-teal-700' : 'text-rose-700'
-                                          }`}
-                                        >
-                                          {m.discountNetPln > 0
-                                            ? `Rabat −${m.discountNetPln.toFixed(2)} zł (${m.discountPct?.toFixed(1)}%)`
-                                            : `Drożej +${Math.abs(m.discountNetPln).toFixed(2)} zł`}
-                                        </div>
-                                      ) : m.wzSources.length > 0 ? (
-                                        <div className="text-[10px] text-emerald-700 font-semibold">
-                                          Różnica: 0,00 zł
-                                        </div>
-                                      ) : null}
-                                    </td>
-                                    <td className="p-2.5 whitespace-nowrap">
-                                      <span
-                                        className={`inline-flex px-2 py-0.5 rounded-full border text-[10px] font-bold ${pill.cls}`}
-                                      >
-                                        {pill.label}
-                                      </span>
-                                    </td>
-                                  </tr>
-                                  {isExp && (
-                                    <tr className="bg-slate-50/80">
-                                      <td colSpan={5} className="px-6 py-2.5 text-[11px] text-slate-700 space-y-1">
-                                        <div>
-                                          <strong>Wyjaśnienie ({m.matchMethod}):</strong> {m.explanationPl}
-                                        </div>
-                                        {m.wzSources.length > 0 && (
-                                          <div className="flex flex-wrap gap-2 pt-1">
-                                            {m.wzSources.map((s, idx) => (
-                                              <button
-                                                key={`btn-${s.wzDocumentId}-${idx}`}
-                                                type="button"
-                                                onClick={() => {
-                                                  setPinnedRightDocId(s.wzDocumentId);
-                                                  setHighlightWzLp(s.wzLineLp);
-                                                  setActiveSubTab('DESK');
-                                                }}
-                                                className="px-2 py-1 rounded bg-white border border-slate-300 hover:border-blue-500 text-[10px] font-bold text-slate-800 cursor-pointer"
-                                              >
-                                                📦 Podgląd {s.wzNumber} (Lp {s.wzLineLp}: {s.wzProductName} · {fmtPln(s.wzUnitNetPrice)})
-                                              </button>
-                                            ))}
-                                          </div>
-                                        )}
-                                      </td>
-                                    </tr>
-                                  )}
-                                </React.Fragment>
-                              );
-                            })}
-                          </tbody>
-                        </table>
-                      </div>
-                    </div>
-
-                    {/* Otwarte resztki WZ (Rollover na kolejną fakturę) */}
-                    {runResult.openWzRemainders.length > 0 && (
-                      <div className="rounded-2xl border border-amber-200 bg-amber-50/40 p-4 space-y-2">
-                        <div className="text-xs font-extrabold text-amber-950 flex items-center gap-1.5">
-                          <Truck className="h-4 w-4 text-amber-700" />
-                          <span>
-                            Niezafakturowane / otwarte pozycje WZ (przejdą na kolejną fakturę: {runResult.openWzRemainders.length})
-                          </span>
-                        </div>
-                        <div className="divide-y divide-amber-200/70 bg-white rounded-xl border border-amber-200">
-                          {runResult.openWzRemainders.map((r, idx) => (
-                            <div
-                              key={`${r.wzDocumentId}-${r.wzLineLp}-${idx}`}
-                              onClick={() => {
-                                setPinnedRightDocId(r.wzDocumentId);
-                                setHighlightWzLp(r.wzLineLp);
-                                setActiveSubTab('DESK');
-                              }}
-                              className="px-3 py-2 text-xs flex items-center justify-between gap-3 hover:bg-amber-50 cursor-pointer"
-                            >
-                              <div>
-                                <span className="font-mono font-bold text-slate-900">{r.wzNumber}</span>
-                                <span className="mx-1.5 text-slate-300">·</span>
-                                <span className="font-semibold text-slate-800">{r.productName}</span>
-                              </div>
-                              <div className="font-mono text-amber-900 font-bold whitespace-nowrap">
-                                Zostało: {r.remainingQuantity} / {r.originalQuantity} {r.unit} ({fmtPln(r.remainingNetValue)})
-                              </div>
-                            </div>
-                          ))}
-                        </div>
-                      </div>
-                    )}
-
-                    {/* AKCEPTACJA BIURA (MONIKA) — WIRTUALNA PIECZĄTKA I PRZEKAZANIE DO DYREKTORA → PREZESA */}
-                    {liveReportRecord && (
-                      <div className="rounded-2xl border-2 border-emerald-300 bg-gradient-to-br from-emerald-50/80 via-white to-teal-50/60 p-4 space-y-3">
-                        <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div>
-                            <h4 className="text-sm font-black text-emerald-950 flex items-center gap-2">
-                              <CheckCircle2 className="h-4 w-4 text-emerald-600" />
-                              <span>Akceptacja Biura i przekazanie do Dyrektora → Prezesa</span>
-                            </h4>
-                            <p className="text-[11px] text-slate-600 mt-0.5">
-                              Zapisuje pełny, skategoryzowany raport JSON (<span className="font-mono">{liveReportRecord.id}</span>) w bazie z wirtualną pieczątką Biura, gotowy do podpisu w pulpicie Akceptacji Rozliczeń i do AI Raportu dla Szefa.
-                            </p>
-                          </div>
-                          {/* Podgląd wirtualnej pieczątki */}
-                          <div className="rounded-xl border-2 border-dashed border-emerald-600/70 bg-white/90 px-3.5 py-2 text-[10px] font-mono text-emerald-900">
-                            <div className="font-black uppercase tracking-wider text-emerald-700">
-                              ✓ PIECZĄTKA BIURA (PODGLĄD)
-                            </div>
-                            <div>Osoba: {activeOperator.name}</div>
-                            <div>Obieg: Biuro ✓ → Dyrektor ⏳ → Prezes ⏳</div>
-                          </div>
-                        </div>
-
-                        <div className="flex flex-wrap items-center gap-2 text-[11px]">
-                          <label className="font-bold text-emerald-900">Miesiąc rozliczenia:</label>
-                          <input
-                            type="month"
-                            value={settlementMonthKey}
-                            onChange={(e) => setSettlementMonthKey(e.target.value)}
-                            className="rounded-lg border border-emerald-300 bg-white px-2 py-1 text-xs font-mono font-bold text-slate-800"
-                          />
-                          {selectedRecipient && (
-                            <span className="inline-flex items-center gap-1 rounded-full bg-indigo-100 border border-indigo-300 px-2.5 py-0.5 font-bold text-indigo-900">
-                              Odbiorca: {selectedRecipient.displayName} ({selectedRecipient.roleName})
-                              <button
-                                type="button"
-                                onClick={() => setSelectedRecipient(null)}
-                                className="ml-1 cursor-pointer hover:text-rose-700"
-                              >
-                                ×
-                              </button>
-                            </span>
-                          )}
-                        </div>
-
-                        <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2.5">
-                          <input
-                            type="text"
-                            value={biuroNote}
-                            onChange={(e) => setBiuroNote(e.target.value)}
-                            placeholder="Opcjonalna uwaga Biura dla Dyrektora / Prezesa (np. „Rabat 6% zgodny z umową, WZ nr 1646 przechodzi na grudzień”)..."
-                            className="flex-1 rounded-xl border border-emerald-200 bg-white px-3 py-2 text-xs outline-none focus:ring-2 focus:ring-emerald-500"
-                          />
+                      {schemaMenuOpen && (
+                        <div className="absolute right-0 top-full mt-1.5 w-60 rounded-xl border border-slate-200 bg-white shadow-xl py-1 z-40 text-xs">
                           <button
                             type="button"
                             onClick={() => {
-                              setSendPickerOpen((v) => !v);
-                              void loadRecipients();
+                              setSchemaMenuOpen(false);
+                              setWizardDriftReason(null);
+                              setIsEditingSchema(true);
                             }}
-                            className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 px-4 py-2.5 text-xs font-bold text-indigo-900 cursor-pointer shrink-0"
+                            className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2 font-medium text-slate-800 cursor-pointer"
                           >
-                            <Send className="h-3.5 w-3.5" />
-                            <span>
-                              {selectedRecipient
-                                ? 'Zmień odbiorcę'
-                                : 'Wybierz odbiorcę (Wyślij do...)'}
-                            </span>
+                            <Bot className="w-3.5 h-3.5 text-purple-600" />
+                            {activeSchema ? 'Wymyśl / edytuj schemat z AI' : 'Otwórz kreator schematu'}
                           </button>
-                          <button
-                            type="button"
-                            disabled={isApproving}
-                            onClick={() => void handleApproveCurrentRun()}
-                            className="inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-5 py-2.5 text-xs font-black text-white shadow-sm cursor-pointer disabled:opacity-40 shrink-0"
-                          >
-                            <CheckCircle2 className="h-4 w-4" />
-                            <span>
-                              {isApproving
-                                ? 'Zapisywanie raportu i pieczątki...'
-                                : selectedRecipient
-                                  ? `✅ Akceptuj i wyślij do: ${selectedRecipient.displayName}`
-                                  : '✅ Akceptuj rozliczenie (Pieczątka Biura) i wyślij do Dyrektora'}
-                            </span>
-                          </button>
-                        </div>
 
-                        {sendPickerOpen && (
-                          <div className="rounded-xl border border-indigo-200 bg-white p-3 space-y-2.5">
-                            <div className="text-[11px] font-semibold text-indigo-900 bg-indigo-50 border border-indigo-100 rounded-lg px-3 py-1.5">
-                              ℹ️ Po wysłaniu rozliczenie zobaczy <b>wybrana osoba</b> w swoim Messengerze i panelu akceptacji oraz <b>Szef / Prezes</b> w swoim podglądzie zarządczym.
-                            </div>
-                            {loadingRecipients ? (
-                              <div className="text-xs text-slate-500 py-3 text-center">
-                                Ładowanie listy użytkowników PESAM...
-                              </div>
-                            ) : (
-                              <PesamUserPicker
-                                users={recipientUsers}
-                                selectedUid={selectedRecipient?.uid ?? null}
-                                onSelectUser={(u) => setSelectedRecipient(u)}
-                                title="Wybierz osobę, do której chcesz wysłać rozliczenie"
-                                actionLabel="Wybierz"
-                              />
-                            )}
-                            <label className="inline-flex items-center gap-2 text-xs font-bold text-slate-700 cursor-pointer">
-                              <input
-                                type="checkbox"
-                                checked={sendEmailToo}
-                                onChange={(e) => setSendEmailToo(e.target.checked)}
-                              />
-                              <span>Wyślij też powiadomienie e-mail do wybranego odbiorcy (opcjonalnie)</span>
-                            </label>
-                          </div>
-                        )}
-                      </div>
-                    )}
-
-                  </div>
-                  );
-                })()}
-
-                {/* ZAKŁADKA 4: ŚLAD TECHNICZNY WYKONANIA */}
-                {activeSubTab === 'TRACE' && (
-                  <div className="rounded-2xl border border-slate-200 bg-white p-4 space-y-3">
-                    {!runResult ? (
-                      <div className="text-xs text-slate-500 text-center py-6">
-                        Uruchom rozliczenie, aby zobaczyć krok po kroku ślad silnika JS i Flash-Lite.
-                      </div>
-                    ) : (
-                      <>
-                        <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
-                          <Layers className="h-4 w-4 text-blue-600" />
-                          <span>Ślad techniczny wykonania ({runResult.executorModel})</span>
-                        </div>
-                        <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-                          {runResult.trace.map((step) => (
-                            <div
-                              key={step.stepNo}
-                              className={`rounded-xl border p-2.5 text-[11px] ${
-                                step.status === 'warning'
-                                  ? 'bg-amber-50/70 border-amber-200'
-                                  : 'bg-slate-50 border-slate-200'
-                              }`}
+                          {runResult && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setSchemaMenuOpen(false);
+                                setTraceModalOpen(true);
+                              }}
+                              className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2 font-medium text-slate-800 cursor-pointer"
                             >
-                              <div className="flex items-center justify-between font-bold text-slate-800">
-                                <span>
-                                  {step.stepNo}. {step.title}
-                                </span>
-                                <span className="font-mono text-[10px] text-slate-500">
-                                  {step.durationMs}ms
-                                </span>
-                              </div>
-                              <div className="text-[10px] font-mono text-blue-700 mt-0.5">
-                                {step.engine} · {step.functionName}
-                              </div>
-                              <div className="text-slate-600 mt-1">{step.detail}</div>
-                            </div>
-                          ))}
-                        </div>
-                      </>
-                    )}
-                  </div>
-                )}
+                              <Layers className="w-3.5 h-3.5 text-blue-600" />
+                              Ślad techniczny ({runResult.trace.length})
+                            </button>
+                          )}
 
-                {/* ZAKŁADKA 2: WIELODOKUMENTOWE BIURKO PORÓWNAWCZE (Powiększalne + scroll zoom + pełny ekran) */}
-                {activeSubTab === 'DESK' && (
-                  <div
-                    className={
-                      splitDeskExpanded
-                        ? 'fixed inset-3 z-40 rounded-2xl border border-slate-300 bg-white shadow-2xl p-4 flex flex-col space-y-3 overflow-hidden'
-                        : 'rounded-2xl border border-slate-200 bg-white p-4 space-y-3'
-                    }
-                  >
-                    <div className="flex flex-wrap items-center justify-between gap-2 shrink-0">
-                      <div className="text-xs font-black text-slate-900 flex items-center gap-1.5">
-                        <Columns2 className="h-4 w-4 text-blue-700" />
-                        <span>Biurko Wielodokumentowe — szybkie przełączanie Faktur i WZ</span>
-                      </div>
-                      <div className="flex flex-wrap items-center gap-1.5">
-                        {activeSupplier.openInvoices.map((inv) => (
-                          <button
-                            key={inv.meta.documentId}
-                            type="button"
-                            onClick={() => setPinnedLeftDocId(inv.meta.documentId)}
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border cursor-pointer ${
-                              pinnedLeftDocId === inv.meta.documentId
-                                ? 'bg-indigo-600 text-white border-indigo-600'
-                                : 'bg-indigo-50 text-indigo-900 border-indigo-200'
-                            }`}
-                          >
-                            🧾 {inv.dokument.numer}
-                          </button>
-                        ))}
-                        {activeSupplier.allDocs.filter(isWzDoc).map((wz) => (
-                          <button
-                            key={wz.meta.documentId}
-                            type="button"
-                            onClick={() => setPinnedRightDocId(wz.meta.documentId)}
-                            className={`px-2.5 py-1 rounded-lg text-[11px] font-mono font-bold border cursor-pointer ${
-                              pinnedRightDocId === wz.meta.documentId
-                                ? 'bg-blue-600 text-white border-blue-600'
-                                : 'bg-slate-50 text-slate-800 border-slate-200'
-                            }`}
-                          >
-                            📦 {wz.dokument.numer}
-                          </button>
-                        ))}
-                        <button
-                          type="button"
-                          onClick={() => setSplitDeskExpanded((v) => !v)}
-                          title={splitDeskExpanded ? 'Zwiń biurko' : 'Powiększ biurko na cały ekran'}
-                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold border border-slate-300 bg-slate-900 text-white hover:bg-slate-800 cursor-pointer"
-                        >
-                          {splitDeskExpanded ? (
+                          {activeSchema && onDeleteSchema && (
                             <>
-                              <Minimize2 className="h-3.5 w-3.5" />
-                              <span>Zwiń</span>
-                            </>
-                          ) : (
-                            <>
-                              <Maximize2 className="h-3.5 w-3.5" />
-                              <span>Powiększ biurko</span>
+                              <div className="my-1 border-t border-slate-100" />
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setSchemaMenuOpen(false);
+                                  if (window.confirm(`Usunąć schemat rozliczeń dla „${activeSchema.supplierName}” (v${activeSchema.version})?`)) {
+                                    onDeleteSchema(activeSchema.id);
+                                    setRunResult(null);
+                                    setIsEditingSchema(false);
+                                    setNoticeMsg(`Usunięto schemat rozliczeń dla ${activeSchema.supplierName}.`);
+                                  }
+                                }}
+                                className="w-full px-3 py-2 text-left hover:bg-rose-50 flex items-center gap-2 font-semibold text-rose-700 cursor-pointer"
+                              >
+                                <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                                Usuń schemat dostawcy
+                              </button>
                             </>
                           )}
-                        </button>
-                      </div>
-                    </div>
-
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3 flex-1 min-h-0">
-                      <DocumentQuickPreviewPane
-                        doc={pinnedLeftDocId ? docById.get(pinnedLeftDocId) || null : null}
-                        roleLabel="FAKTURA"
-                        highlightLp={highlightInvLp}
-                        getAuthToken={getAuthToken}
-                        onOpenFullModal={onOpenOriginalModal}
-                        tall={splitDeskExpanded}
-                      />
-                      <DocumentQuickPreviewPane
-                        doc={pinnedRightDocId ? docById.get(pinnedRightDocId) || null : null}
-                        roleLabel="DOKUMENT WZ"
-                        highlightLp={highlightWzLp}
-                        getAuthToken={getAuthToken}
-                        onOpenFullModal={onOpenOriginalModal}
-                        tall={splitDeskExpanded}
-                      />
+                        </div>
+                      )}
                     </div>
                   </div>
+                </div>
+
+                {/* Główna przestrzeń: Kreator Human-in-the-Loop albo Stół Księgowej (Zszywacz) */}
+                {activeSupplier.openInvoices.length > 0 && (!activeSchema || isEditingSchema) ? (
+                  <SettlementSchemaWizard
+                    siteName={activeSiteBucket.siteName}
+                    supplierName={activeSupplier.supplierName}
+                    supplierNip={activeSupplier.supplierNip}
+                    invoices={activeSupplier.openInvoices}
+                    wzDocs={activeSupplier.allDocs.filter(isWzDoc)}
+                    existingSchema={activeSchema}
+                    driftReasonPl={wizardDriftReason}
+                    isConsultingAi={isConsultingGemini4}
+                    chatMessages={chatMessages}
+                    draftSchema={draftSchema}
+                    onAskAi={(promptText) =>
+                      void callGemini4Architect(
+                        activeSchema && runResult ? 'ASK_EXPERT' : 'DESIGN_SCHEMA',
+                        promptText
+                      )
+                    }
+                    onSaveSchemaAndRun={(schema) => void handleSaveDraftSchemaAndRun(schema)}
+                    onDismissDraft={() => setDraftSchema(null)}
+                    onCancel={
+                      activeSchema
+                        ? () => {
+                            setIsEditingSchema(false);
+                            setWizardDriftReason(null);
+                          }
+                        : undefined
+                    }
+                  />
+                ) : (
+                  <SettlementStapledDesk
+                    siteName={activeSiteBucket.siteName}
+                    supplierName={activeSupplier.supplierName}
+                    openInvoices={activeSupplier.openInvoices}
+                    allWzDocs={activeSupplier.allDocs.filter(isWzDoc)}
+                    openWzDocs={activeSupplier.openWzDocs}
+                    docById={docById}
+                    activeSchema={activeSchema}
+                    runResult={runResult}
+                    liveReportRecord={liveReportRecord}
+                    suggestedAliases={suggestedAliases}
+                    activeOperator={activeOperator}
+                    isExecuting={isExecutingFlash}
+                    isApproving={isApproving}
+                    settlementMonthKey={settlementMonthKey}
+                    biuroNote={biuroNote}
+                    selectedRecipient={selectedRecipient}
+                    recipientUsers={recipientUsers}
+                    loadingRecipients={loadingRecipients}
+                    sendEmailToo={sendEmailToo}
+                    onChangeMonthKey={setSettlementMonthKey}
+                    onChangeBiuroNote={setBiuroNote}
+                    onLoadRecipients={() => void loadRecipients()}
+                    onSelectRecipient={setSelectedRecipient}
+                    onToggleSendEmail={setSendEmailToo}
+                    onApproveComplete={() => void handleApproveCurrentRun()}
+                    onSaveLearnedAliases={handleSaveLearnedAliases}
+                    onRebuildSchemaWithAi={(reasonPl) => {
+                      setWizardDriftReason(reasonPl || null);
+                      setIsEditingSchema(true);
+                      void callGemini4Architect(
+                        'DESIGN_SCHEMA',
+                        reasonPl
+                          ? `Zapisany schemat nie spiął dokumentów (${reasonPl}). Przeanalizuj nowe dokumenty i zaproponuj zaktualizowany schemat.`
+                          : 'Przeanalizuj dokumenty dostawcy i zaproponuj schemat rozliczenia.'
+                      );
+                    }}
+                    onOpenOriginalModal={onOpenOriginalModal}
+                    onExportExcel={exportExcelReport}
+                    onExportCsv={exportCsvCard}
+                    onOpenReportJson={() => setReportJsonModalOpen(true)}
+                    renderDualScanPane={({ leftDoc, rightDoc, highlightInvLp: hInv, highlightWzLp: hWz }) => (
+                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                        <DocumentQuickPreviewPane
+                          doc={leftDoc}
+                          roleLabel="FAKTURA"
+                          highlightLp={hInv}
+                          getAuthToken={getAuthToken}
+                          onOpenFullModal={onOpenOriginalModal}
+                          tall
+                        />
+                        <DocumentQuickPreviewPane
+                          doc={rightDoc}
+                          roleLabel="DOKUMENT WZ"
+                          highlightLp={hWz}
+                          getAuthToken={getAuthToken}
+                          onOpenFullModal={onOpenOriginalModal}
+                          tall
+                        />
+                      </div>
+                    )}
+                  />
                 )}
               </>
             )}
@@ -2753,6 +1750,54 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
         </div>
       )}
       </>
+      )}
+
+      {/* Modal: Ślad techniczny wykonania */}
+      {traceModalOpen && runResult && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setTraceModalOpen(false)}
+        >
+          <div
+            className="w-full max-w-3xl max-h-[82vh] rounded-2xl border border-slate-200 bg-white shadow-2xl flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between">
+              <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                <Layers className="h-4 w-4 text-blue-600" />
+                <span>Ślad techniczny wykonania ({runResult.executorModel})</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTraceModalOpen(false)}
+                className="p-1 rounded-lg hover:bg-slate-200 text-slate-600 cursor-pointer"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="flex-1 overflow-auto p-4 grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              {runResult.trace.map((step) => (
+                <div
+                  key={step.stepNo}
+                  className={`rounded-xl border p-2.5 text-[11px] ${
+                    step.status === 'warning'
+                      ? 'bg-amber-50/70 border-amber-200'
+                      : 'bg-slate-50 border-slate-200'
+                  }`}
+                >
+                  <div className="flex items-center justify-between font-bold text-slate-800">
+                    <span>#{step.stepNo} {step.title}</span>
+                    <span className="font-mono text-[10px] text-slate-500">{step.durationMs}ms</span>
+                  </div>
+                  <div className="text-[10px] font-mono text-blue-700 mt-0.5">
+                    {step.engine} · {step.functionName}
+                  </div>
+                  <div className="text-slate-600 mt-1">{step.detail}</div>
+                </div>
+              ))}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Modal: Podgląd skategoryzowanego JSON-a rozliczenia */}

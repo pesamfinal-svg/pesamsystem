@@ -90,6 +90,13 @@ const RESET_TARGETS: ResetTargetMeta[] = [
     defaultChecked: false,
   },
   {
+    id: 'settlement_schemas',
+    label: 'Schematy rozliczeń dostawców WZ ↔ FV (settlement_schemas)',
+    description: 'Zapisane zasady parowania WZ ↔ FV i wyuczone aliasy nazw towarów (można je też usuwać pojedynczo w Kartoteki i OCR).',
+    dangerLevel: 'HIGH',
+    defaultChecked: false,
+  },
+  {
     id: 'site_dossier_taxonomy',
     label: 'Własne klucze taksonomii Teczki (site_dossier_taxonomy)',
     description: 'Resetuje słownik sekcji dodatkowych do 6 bazowych sekcji systemowych.',

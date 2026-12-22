@@ -863,14 +863,13 @@ function FinTableWorkspace() {
         });
       }
 
-      if (Array.isArray(json.settlementSchemas) && json.settlementSchemas.length > 0) {
-        setSettlementSchemas((prev) => {
-          const map = new Map(prev.map((s) => [s.id, s]));
-          for (const sc of json.settlementSchemas!) {
-            map.set(sc.id, sc);
-          }
-          return Array.from(map.values());
-        });
+      if (Array.isArray(json.settlementSchemas)) {
+        setSettlementSchemas(json.settlementSchemas);
+        try {
+          localStorage.setItem(LOCAL_SETTLEMENT_SCHEMAS_KEY, JSON.stringify(json.settlementSchemas));
+        } catch {
+          // ignore
+        }
       }
 
       if (Array.isArray(json.sites) && json.sites.length > 0) {
@@ -924,7 +923,15 @@ function FinTableWorkspace() {
         }
         void clearAllDocumentOriginalFiles().catch(() => {});
       }
-      if (touchedDocs) {
+      if (targets.includes('settlement_schemas')) {
+        setSettlementSchemas([]);
+        try {
+          localStorage.removeItem(LOCAL_SETTLEMENT_SCHEMAS_KEY);
+        } catch {
+          // ignore
+        }
+      }
+      if (touchedDocs || targets.includes('settlement_schemas')) {
         void handleSyncFromFirestore({ replaceLocal: true });
       }
     };
@@ -950,6 +957,54 @@ function FinTableWorkspace() {
     },
     [getFintableAuthToken]
   );
+
+  const handleDeleteSettlementSchema = useCallback(
+    (schemaId: string) => {
+      setSettlementSchemas((prev) => {
+        const next = prev.filter((s) => s.id !== schemaId);
+        try {
+          localStorage.setItem(LOCAL_SETTLEMENT_SCHEMAS_KEY, JSON.stringify(next));
+        } catch {
+          // ignore
+        }
+        return next;
+      });
+      void (async () => {
+        const token = await getFintableAuthToken();
+        if (!token) return;
+        await fetch('/api/fintable/os/sync-documents', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${token}`,
+          },
+          body: JSON.stringify({ action: 'DELETE_SCHEMA', schemaId }),
+        }).catch(() => {});
+      })();
+    },
+    [getFintableAuthToken]
+  );
+
+  const handleClearAllSettlementSchemas = useCallback(() => {
+    setSettlementSchemas([]);
+    try {
+      localStorage.removeItem(LOCAL_SETTLEMENT_SCHEMAS_KEY);
+    } catch {
+      // ignore
+    }
+    void (async () => {
+      const token = await getFintableAuthToken();
+      if (!token) return;
+      await fetch('/api/fintable/os/sync-documents', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${token}`,
+        },
+        body: JSON.stringify({ action: 'CLEAR_ALL_SCHEMAS' }),
+      }).catch(() => {});
+    })();
+  }, [getFintableAuthToken]);
 
   const handleApproveSettlement = useCallback(
     async (
@@ -4219,6 +4274,9 @@ function FinTableWorkspace() {
       onDeleteTemplate={handleDeleteTemplate}
       onClearAllTemplates={handleClearAllTemplates}
       onRestorePresets={handleRestorePresets}
+      settlementSchemas={settlementSchemas}
+      onDeleteSettlementSchema={handleDeleteSettlementSchema}
+      onClearAllSettlementSchemas={handleClearAllSettlementSchemas}
       onApplyTemplateToEditor={(tpl) => {
         if (activeWorkspace === 'os') {
           setOpenOsAppRequest('APP_UPLOAD');
@@ -4997,6 +5055,7 @@ function FinTableWorkspace() {
             settlementSchemas={settlementSchemas}
             getAuthToken={getFintableAuthToken}
             onSaveSettlementSchema={handleSaveSettlementSchema}
+            onDeleteSettlementSchema={handleDeleteSettlementSchema}
             onApproveSettlement={handleApproveSettlement}
             onSyncFromFirestore={handleSyncFromFirestore}
             isSyncingFirestore={isSyncingFirestoreDocs}

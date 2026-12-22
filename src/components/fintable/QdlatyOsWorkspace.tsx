@@ -191,6 +191,7 @@ interface QdlatyOsWorkspaceProps {
   settlementSchemas?: SettlementSchema[];
   getAuthToken?: () => Promise<string | null>;
   onSaveSettlementSchema?: (schema: SettlementSchema) => void;
+  onDeleteSettlementSchema?: (schemaId: string) => void;
   onApproveSettlement?: (
     updatedRecords: IncomingDocumentRecord[],
     run: SettlementRunResult,
@@ -370,6 +371,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   settlementSchemas = [],
   getAuthToken,
   onSaveSettlementSchema,
+  onDeleteSettlementSchema,
   onApproveSettlement,
   onSyncFromFirestore,
   isSyncingFirestore = false,
@@ -1594,6 +1596,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
             initialSiteName={settlementInitialSite}
             getAuthToken={getAuthToken || (async () => null)}
             onSaveSchema={(schema) => onSaveSettlementSchema?.(schema)}
+            onDeleteSchema={onDeleteSettlementSchema}
             onApproveSettlement={async (updated, run, settlementReport) => {
               if (onApproveSettlement) {
                 await onApproveSettlement(updated, run, settlementReport);
@@ -2867,6 +2870,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
               initialSiteName={settlementInitialSite}
               getAuthToken={getAuthToken || (async () => null)}
               onSaveSchema={(schema) => onSaveSettlementSchema?.(schema)}
+              onDeleteSchema={onDeleteSettlementSchema}
               onApproveSettlement={async (updated, run, settlementReport) => {
                 if (onApproveSettlement) {
                   await onApproveSettlement(updated, run, settlementReport);

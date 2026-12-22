@@ -1276,3 +1276,208 @@ export function buildSettlementReportRecord(params: {
     },
   };
 }
+
+export interface SettlementSamplePriceDiff {
+  productName: string;
+  invoiceNumber: string;
+  wzNumber: string;
+  wzPrice: number;
+  fvPrice: number;
+  diffPln: number;
+  diffPct: number | null;
+  cheaperOnInvoice: boolean;
+}
+
+export interface SettlementSampleAliasCandidate {
+  id: string;
+  invoiceProductName: string;
+  wzProductName: string;
+  invoiceUnit: string;
+  wzUnit: string;
+  invoiceNet: number | null;
+  wzNet: number | null;
+  invoiceNumber: string;
+  wzNumber: string;
+  similarityScore: number;
+}
+
+export interface SettlementSampleTransportLine {
+  productName: string;
+  netValue: number | null;
+  invoiceNumber: string;
+}
+
+export interface SupplierSettlementSampleProbe {
+  detectedWzRefsOnInvoices: string[];
+  suggestedLinking: 'BY_EXPLICIT_WZ_NUMBERS' | 'BY_SITE_POOL' | 'HYBRID';
+  confidentPairsCount: number;
+  totalInvoiceLines: number;
+  totalWzLines: number;
+  priceDifferenceSamples: SettlementSamplePriceDiff[];
+  ambiguousAliasCandidates: SettlementSampleAliasCandidate[];
+  transportCandidates: SettlementSampleTransportLine[];
+}
+
+export function probeSupplierSettlementSample(
+  invoices: IncomingDocumentRecord[],
+  wzDocs: IncomingDocumentRecord[]
+): SupplierSettlementSampleProbe {
+  const probeSchema = buildDefaultPresetSchema({
+    supplierNip: '',
+    supplierName: '',
+    preset: 'CMB_EXPLICIT_WZ',
+  });
+
+  const detectedRefsSet = new Set<string>();
+  for (const inv of invoices) {
+    for (const ref of extractWzNumbersFromDocument(inv, probeSchema)) {
+      detectedRefsSet.add(ref);
+    }
+  }
+  const detectedWzRefsOnInvoices = Array.from(detectedRefsSet);
+  const suggestedLinking: SupplierSettlementSampleProbe['suggestedLinking'] =
+    detectedWzRefsOnInvoices.length > 0 ? 'BY_EXPLICIT_WZ_NUMBERS' : 'BY_SITE_POOL';
+
+  const invLines = invoices.flatMap((inv) => extractLineDescriptors(inv, false));
+  const wzLines = wzDocs.flatMap((wz) => extractLineDescriptors(wz, false));
+
+  const transportRx = new RegExp(DEFAULT_TRANSPORT_KEYWORDS.join('|'), 'i');
+  const transportCandidates: SettlementSampleTransportLine[] = [];
+  const priceDifferenceSamples: SettlementSamplePriceDiff[] = [];
+  const ambiguousAliasCandidates: SettlementSampleAliasCandidate[] = [];
+  const usedWzKeys = new Set<string>();
+  let confidentPairsCount = 0;
+
+  for (const invL of invLines) {
+    if (transportRx.test(invL.normalizedName)) {
+      transportCandidates.push({
+        productName: invL.productName,
+        netValue: invL.netValue,
+        invoiceNumber: invL.documentNumber,
+      });
+      continue;
+    }
+
+    let bestWz: NormalizedLineDescriptor | null = null;
+    let bestScore = 0;
+    let matchedByCode = false;
+
+    for (const wzL of wzLines) {
+      const wKey = `${wzL.documentId}:${wzL.lp}`;
+      if (usedWzKeys.has(wKey)) continue;
+
+      if (invL.code && wzL.code && invL.code === wzL.code) {
+        bestWz = wzL;
+        bestScore = 1;
+        matchedByCode = true;
+        break;
+      }
+
+      const sim = tokenJaccardSimilarity(invL.tokens, wzL.tokens);
+      if (sim > bestScore) {
+        bestScore = sim;
+        bestWz = wzL;
+      }
+    }
+
+    if (bestWz && (matchedByCode || bestScore >= 0.5)) {
+      usedWzKeys.add(`${bestWz.documentId}:${bestWz.lp}`);
+      confidentPairsCount += 1;
+
+      const wzPrice = bestWz.unitNetPrice ?? bestWz.netValue;
+      const fvPrice = invL.unitNetPrice ?? invL.netValue;
+      if (wzPrice !== null && fvPrice !== null && Math.abs(wzPrice - fvPrice) > 0.01) {
+        const diffPln = round2(wzPrice - fvPrice);
+        const diffPct = wzPrice > 0 ? round2((diffPln / wzPrice) * 100) : null;
+        priceDifferenceSamples.push({
+          productName: invL.productName,
+          invoiceNumber: invL.documentNumber,
+          wzNumber: bestWz.documentNumber,
+          wzPrice: round2(wzPrice),
+          fvPrice: round2(fvPrice),
+          diffPln,
+          diffPct,
+          cheaperOnInvoice: diffPln > 0,
+        });
+      }
+    } else if (bestWz) {
+      const netClose =
+        invL.netValue !== null &&
+        bestWz.netValue !== null &&
+        Math.max(invL.netValue, bestWz.netValue) > 0 &&
+        Math.abs(invL.netValue - bestWz.netValue) / Math.max(invL.netValue, bestWz.netValue) <= 0.15;
+      if (bestScore >= 0.25 || netClose) {
+        ambiguousAliasCandidates.push({
+          id: `${invL.documentId}:${invL.lp}__${bestWz.documentId}:${bestWz.lp}`,
+          invoiceProductName: invL.productName,
+          wzProductName: bestWz.productName,
+          invoiceUnit: invL.unit,
+          wzUnit: bestWz.unit,
+          invoiceNet: invL.netValue,
+          wzNet: bestWz.netValue,
+          invoiceNumber: invL.documentNumber,
+          wzNumber: bestWz.documentNumber,
+          similarityScore: round2(bestScore),
+        });
+      }
+    }
+  }
+
+  return {
+    detectedWzRefsOnInvoices,
+    suggestedLinking,
+    confidentPairsCount,
+    totalInvoiceLines: invLines.length,
+    totalWzLines: wzLines.length,
+    priceDifferenceSamples: priceDifferenceSamples.slice(0, 6),
+    ambiguousAliasCandidates: ambiguousAliasCandidates.slice(0, 6),
+    transportCandidates: transportCandidates.slice(0, 6),
+  };
+}
+
+export interface SettlementSchemaDriftSignal {
+  hasDrift: boolean;
+  severity: 'NONE' | 'WARNING' | 'CRITICAL';
+  reasonPl: string;
+  unmatchedRatio: number;
+}
+
+export function detectSettlementSchemaDrift(
+  run: SettlementRunResult,
+  openWzCount: number
+): SettlementSchemaDriftSignal {
+  if (run.lineMatches.length === 0 || openWzCount === 0) {
+    return { hasDrift: false, severity: 'NONE', reasonPl: '', unmatchedRatio: 0 };
+  }
+
+  const nonTransportLines = run.lineMatches.filter(
+    (m) => m.status !== 'TRANSPORT_OR_PALLET'
+  );
+  if (nonTransportLines.length === 0) {
+    return { hasDrift: false, severity: 'NONE', reasonPl: '', unmatchedRatio: 0 };
+  }
+
+  const unmatchedCount = run.summary.extraInvoiceLinesCount;
+  const unmatchedRatio = round2(unmatchedCount / nonTransportLines.length);
+
+  if (run.summary.matchedLinesCount === 0 && nonTransportLines.length > 0) {
+    return {
+      hasDrift: true,
+      severity: 'CRITICAL',
+      reasonPl: `Zapisany schemat nie spiął żadnej pozycji faktury mimo ${openWzCount} dostępnych WZ — dostawca mógł zmienić układ lub zasady fakturowania.`,
+      unmatchedRatio: 1,
+    };
+  }
+
+  if (unmatchedRatio >= 0.4) {
+    const pct = Math.round(unmatchedRatio * 100);
+    return {
+      hasDrift: true,
+      severity: unmatchedRatio >= 0.7 ? 'CRITICAL' : 'WARNING',
+      reasonPl: `Aż ${pct}% pozycji (${unmatchedCount}/${nonTransportLines.length}) nie spięło się ze starego schematu — warto zaktualizować zasady z AI.`,
+      unmatchedRatio,
+    };
+  }
+
+  return { hasDrift: false, severity: 'NONE', reasonPl: '', unmatchedRatio };
+}

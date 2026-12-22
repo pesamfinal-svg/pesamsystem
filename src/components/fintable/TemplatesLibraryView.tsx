@@ -1,12 +1,12 @@
 'use client';
 import React, { useMemo, useState } from 'react';
-import { Check, CheckCircle2, CloudUpload, Copy, FilePlus2, Search, Sparkles, Trash2 } from 'lucide-react';
+import { Check, CheckCircle2, CloudUpload, Copy, FilePlus2, Scale, Search, Sparkles, Trash2 } from 'lucide-react';
 import { getTemplateLifecycleStatus, getTemplateSchemaVersion } from '@/lib/fintable/incomingRouter';
 import {
   formatTemplateAsJson,
   validateContractorTemplateJson,
 } from '@/lib/fintable/templateSynthesizer';
-import type { ContractorTemplate, DocumentAuditRecord } from '@/lib/fintable/types';
+import type { ContractorTemplate, DocumentAuditRecord, SettlementSchema } from '@/lib/fintable/types';
 import { TemplateJsonTreeView } from './TemplateJsonTreeView';
 
 interface TemplatesLibraryViewProps {
@@ -20,6 +20,9 @@ interface TemplatesLibraryViewProps {
   onClearAllTemplates: () => void;
   onRestorePresets: () => void;
   onApplyTemplateToEditor: (template: ContractorTemplate) => void;
+  settlementSchemas?: SettlementSchema[];
+  onDeleteSettlementSchema?: (schemaId: string) => void;
+  onClearAllSettlementSchemas?: () => void;
 }
 
 export function TemplatesLibraryView({
@@ -33,7 +36,13 @@ export function TemplatesLibraryView({
   onClearAllTemplates,
   onRestorePresets,
   onApplyTemplateToEditor,
+  settlementSchemas = [],
+  onDeleteSettlementSchema,
+  onClearAllSettlementSchemas,
 }: TemplatesLibraryViewProps) {
+  const [libraryTab, setLibraryTab] = useState<'ocr' | 'settlement'>('ocr');
+  const [schemaSearchQuery, setSchemaSearchQuery] = useState('');
+  const [confirmClearAllSchemas, setConfirmClearAllSchemas] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedId, setSelectedId] = useState<string>(templates[0]?.id ?? '');
   const [copiedId, setCopiedId] = useState<string | null>(null);
@@ -160,8 +169,160 @@ export function TemplatesLibraryView({
     setShowImportBox(false);
   };
 
+  const filteredSchemas = useMemo(() => {
+    const q = schemaSearchQuery.trim().toLowerCase();
+    if (!q) return settlementSchemas;
+    return settlementSchemas.filter(
+      (s) =>
+        s.supplierName.toLowerCase().includes(q) ||
+        s.supplierNip.toLowerCase().includes(q) ||
+        s.schemaName.toLowerCase().includes(q) ||
+        s.verbalGuidelines.toLowerCase().includes(q)
+    );
+  }, [settlementSchemas, schemaSearchQuery]);
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-4">
+      {/* Top registry switcher: Wzorce OCR vs Schematy rozliczeń WZ ↔ FV */}
+      <div className="bg-white border border-slate-200 rounded-xl p-2 flex flex-wrap items-center justify-between gap-2">
+        <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-100 text-xs font-bold">
+          <button
+            type="button"
+            onClick={() => setLibraryTab('ocr')}
+            className={`px-3 py-1.5 rounded-md cursor-pointer transition ${
+              libraryTab === 'ocr'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            Wzorce odczytu OCR ({templates.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setLibraryTab('settlement')}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-md cursor-pointer transition ${
+              libraryTab === 'settlement'
+                ? 'bg-white text-slate-900 shadow-xs'
+                : 'text-slate-600 hover:text-slate-900'
+            }`}
+          >
+            <Scale className="w-3.5 h-3.5 text-emerald-700" />
+            Schematy rozliczeń WZ ↔ FV ({settlementSchemas.length})
+          </button>
+        </div>
+        <span className="text-[11px] text-slate-500 px-2">
+          {libraryTab === 'ocr'
+            ? 'Wzorce odczytu skanów (kolumny tabel na WZ/FV).'
+            : 'Zasady parowania WZ ↔ FV zapisane dla dostawców (można usuwać pojedynczo lub wyczyścić wszystkie).'}
+        </span>
+      </div>
+
+      {libraryTab === 'settlement' ? (
+        <div className="space-y-4">
+          <div className="bg-white border border-slate-200 rounded-xl p-4 flex flex-wrap items-center justify-between gap-3">
+            <div className="relative flex-1 min-w-[240px] max-w-md">
+              <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+              <input
+                type="text"
+                placeholder="Szukaj schematu po nazwie dostawcy, NIP lub opisie..."
+                value={schemaSearchQuery}
+                onChange={(e) => setSchemaSearchQuery(e.target.value)}
+                className="w-full pl-9 pr-3 py-2 text-xs bg-slate-50 border border-slate-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-600 focus:bg-white"
+              />
+            </div>
+            {settlementSchemas.length > 0 && onClearAllSettlementSchemas && (
+              confirmClearAllSchemas ? (
+                <div className="flex items-center gap-2 text-xs">
+                  <span className="font-semibold text-rose-700">Usunąć wszystkie schematy ({settlementSchemas.length})?</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      onClearAllSettlementSchemas();
+                      setConfirmClearAllSchemas(false);
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer"
+                  >
+                    Tak, wyczyść
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setConfirmClearAllSchemas(false)}
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold cursor-pointer"
+                  >
+                    Anuluj
+                  </button>
+                </div>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setConfirmClearAllSchemas(true)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold cursor-pointer"
+                >
+                  <Trash2 className="w-3.5 h-3.5" />
+                  Wyczyść wszystkie schematy rozliczeń
+                </button>
+              )
+            )}
+          </div>
+
+          {filteredSchemas.length === 0 ? (
+            <div className="bg-white border border-dashed border-slate-300 rounded-xl p-10 text-center text-xs text-slate-500">
+              {settlementSchemas.length === 0
+                ? 'Brak zapisanych schematów rozliczeń WZ ↔ FV. Utworzysz je w kreatorze podczas pierwszego rozliczania dostawcy.'
+                : 'Brak schematów pasujących do wyszukiwania.'}
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+              {filteredSchemas.map((sc) => (
+                <div
+                  key={sc.id}
+                  className="bg-white border border-slate-200 rounded-xl p-4 flex flex-col justify-between gap-3"
+                >
+                  <div className="space-y-1.5">
+                    <div className="flex items-start justify-between gap-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-extrabold text-slate-900 truncate">
+                            {sc.supplierName}
+                          </span>
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 font-mono text-[10px] font-bold">
+                            v{sc.version}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-500 mt-0.5">
+                          NIP: {sc.supplierNip || '—'} · Łączenie: {sc.documentLinking} · Ceny: {sc.pricePolicy.mode}
+                        </div>
+                      </div>
+                      {onDeleteSettlementSchema && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (window.confirm(`Usunąć schemat rozliczeń dla „${sc.supplierName}” (v${sc.version})?`)) {
+                              onDeleteSettlementSchema(sc.id);
+                            }
+                          }}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold cursor-pointer shrink-0"
+                          title="Usuń schemat dostawcy"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Usuń schemat
+                        </button>
+                      )}
+                    </div>
+                    <div className="text-xs font-semibold text-slate-800">{sc.schemaName}</div>
+                    <p className="text-[11px] text-slate-600 leading-relaxed">{sc.verbalGuidelines}</p>
+                  </div>
+                  <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500 font-mono">
+                    <span>Wyuczone aliasy nazw: <strong className="text-slate-800">{sc.learnedItemAliases.length}</strong></span>
+                    <span>Aktualizacja: {sc.updatedAtIso ? sc.updatedAtIso.slice(0, 10) : '—'}</span>
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      ) : (
+      <div className="space-y-6">
       {/* Search and Semantic Embedding Matching Bar */}
       <div className="bg-white border border-slate-200 rounded-lg p-4 flex flex-col lg:flex-row lg:items-center justify-between gap-4">
         <div className="relative flex-1 max-w-md">
@@ -594,6 +755,8 @@ export function TemplatesLibraryView({
           </div>
         )}
       </section>
+      </div>
+      )}
     </div>
   );
 }
