@@ -772,27 +772,49 @@ export function DocumentDeskDrawer({
                       </thead>
                       <tbody className="divide-y divide-slate-100">
                         {record.tabelaPozycji.map((row) => {
-                          const raw = row.zWydruku;
-                          const calc = row.wirtualneWyliczone;
+                          const raw = row.zWydruku ?? {};
+                          const calc = row.wirtualneWyliczone ?? {};
+                          const findByKey = (
+                            dict: Record<string, string | number | null | undefined>,
+                            include: RegExp,
+                            exclude?: RegExp
+                          ): string | number | null => {
+                            for (const [k, v] of Object.entries(dict)) {
+                              if (v === null || v === undefined || v === '') continue;
+                              if (include.test(k) && (!exclude || !exclude.test(k))) return v;
+                            }
+                            return null;
+                          };
                           const name =
-                            (typeof raw.nazwa === 'string' && raw.nazwa) ||
-                            (typeof raw.towar === 'string' && raw.towar) ||
-                            (typeof raw.opis === 'string' && raw.opis) ||
-                            Object.values(raw).find((v) => typeof v === 'string' && v.trim().length > 2) ||
+                            findByKey(
+                              raw,
+                              /nazwa|towar|us[łl]ug|opis|asortyment|produkt/i,
+                              /^kod|indeks|pkwiu|gtin|ean/i
+                            ) ??
+                            Object.entries(raw).find(
+                              ([k, v]) =>
+                                typeof v === 'string' &&
+                                v.trim().length > 2 &&
+                                !/^(lp\.?|kod|indeks|j\.?m\.?|jednostk|vat|stawka|pkwiu|gtin|ean|ilo[sś][cć]|cena|wart|netto|brutto|odchyl)/i.test(
+                                  k.trim()
+                                )
+                            )?.[1] ??
                             `Pozycja #${row.lp}`;
-                          const qty = raw.ilosc ?? raw.ilość ?? raw.qty ?? '';
-                          const unit = raw.jm ?? raw.jednostka ?? '';
+                          const qty =
+                            findByKey(raw, /ilo[sś][cć]|^qty$/i, /brak/i) ??
+                            findByKey(calc, /ilo[sś][cć]|^qty$/i, /brak/i) ??
+                            '';
+                          const unit =
+                            findByKey(raw, /^j\.?m\.?$|jednostk|^unit$/i) ??
+                            findByKey(calc, /^j\.?m\.?$|jednostk|^unit$/i) ??
+                            '';
                           const nettoVal =
-                            raw.wartoscNetto ??
-                            raw.netto ??
-                            calc.wartoscNetto ??
-                            calc.netto ??
+                            findByKey(raw, /wart.*netto|^netto$|wartoscNetto/i, /cena/i) ??
+                            findByKey(calc, /wart.*netto|^netto$|wartoscNetto/i, /cena/i) ??
                             null;
                           const bruttoVal =
-                            raw.wartoscBrutto ??
-                            raw.brutto ??
-                            calc.wartoscBrutto ??
-                            calc.brutto ??
+                            findByKey(raw, /wart.*brutto|^brutto$|wartoscBrutto/i, /cena/i) ??
+                            findByKey(calc, /wart.*brutto|^brutto$|wartoscBrutto/i, /cena/i) ??
                             null;
                           return (
                             <tr

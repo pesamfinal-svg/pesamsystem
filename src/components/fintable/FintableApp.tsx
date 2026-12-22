@@ -877,12 +877,26 @@ function FinTableWorkspace() {
           const byName = new Map(prev.map((s) => [s.name.trim().toLowerCase(), s]));
           for (const rs of json.sites!) {
             const key = rs.name.trim().toLowerCase();
-            if (!byName.has(key)) {
+            const existing = byName.get(key);
+            if (!existing) {
               byName.set(key, {
                 id: rs.id,
                 name: rs.name,
                 aliases: rs.aliases || [],
               });
+            } else if (Array.isArray(rs.aliases) && rs.aliases.length > 0) {
+              const seen = new Set(existing.aliases.map((a) => normalizeSiteText(a)));
+              const mergedAliases = [...existing.aliases];
+              for (const ra of rs.aliases) {
+                const norm = normalizeSiteText(ra);
+                if (norm && !seen.has(norm)) {
+                  seen.add(norm);
+                  mergedAliases.push(ra);
+                }
+              }
+              if (mergedAliases.length !== existing.aliases.length) {
+                byName.set(key, { ...existing, aliases: mergedAliases });
+              }
             }
           }
           return Array.from(byName.values());
@@ -3581,8 +3595,14 @@ function FinTableWorkspace() {
     if (addAlias && rawAlias) {
       handleAddAliasToSite(site.id, rawAlias);
     }
-    if (documentState.siteMatch.suggestedRule && generatedTemplate) {
-      const rule = documentState.siteMatch.suggestedRule;
+    if (generatedTemplate) {
+      const rule: CustomMetadataRule = documentState.siteMatch.suggestedRule ?? {
+        fieldKey: documentState.siteMatch.ruleKey || 'constructionSiteLocation',
+        label: documentState.siteMatch.sourceLabel || 'Komentarz / Budowa',
+        dataType: 'string',
+        verbalInstruction: `Odczytaj tekst wskazujący budowę lub skrót z pola „${documentState.siteMatch.sourceLabel || 'Komentarz / Uwagi'}” (np. „${rawAlias || site.name}”).`,
+        ...(documentState.siteMatch.bbox ? { regionHint: documentState.siteMatch.bbox } : {}),
+      };
       const existingRules = generatedTemplate.extractionRules.customMetadataRules ?? [];
       if (!existingRules.some((r) => r.fieldKey === rule.fieldKey)) {
         await handleAddCustomRuleToTemplate(rule);
@@ -3605,10 +3625,52 @@ function FinTableWorkspace() {
       matchedVia,
       rawText: rawAlias,
     });
+
+    const targetDocId =
+      activeIncomingDocId ??
+      incomingDocuments.find(
+        (rec) =>
+          rec.dokument.numer === documentState.documentNumber &&
+          normalizeNip(rec.dostawca.nip) === normalizeNip(documentState.seller.nip)
+      )?.meta.documentId ??
+      null;
+
+    if (targetDocId) {
+      try {
+        const token = await getFintableAuthToken();
+        if (token) {
+          const res = await fetch('/api/fintable/os/sync-documents', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              action: 'REASSIGN_DOCUMENT_SITE',
+              documentId: targetDocId,
+              targetSiteId: site.id,
+              targetSiteName: site.name,
+              ...(addAlias && rawAlias ? { addAliasText: rawAlias } : {}),
+            }),
+          });
+          if (!res.ok) {
+            const errJson = (await res.json().catch(() => ({}))) as { error?: string };
+            setAgentError(
+              errJson.error || 'Przypisano lokalnie, ale nie udało się zapisać budowy/aliasu w chmurze.'
+            );
+          }
+        }
+      } catch (err) {
+        setAgentError(
+          err instanceof Error ? err.message : 'Błąd zapisu budowy i aliasu w Firestore.'
+        );
+      }
+    }
+
     showBanner(
       addAlias && rawAlias
-        ? `Przypisano budowę „${site.name}” i dodano alias „${rawAlias}” (kolejne skany rozpoznają ją automatycznie).`
-        : `Przypisano budowę „${site.name}”.`
+        ? `Przypisano budowę „${site.name}”, zapisano alias „${rawAlias}” w chmurze i dopisano regułę odczytu do wzorca.`
+        : `Przypisano budowę „${site.name}” i zapisano w chmurze.`
     );
   };
 
