@@ -520,6 +520,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           headers: { Authorization: `Bearer ${token}` },
           cache: 'no-store',
         });
+        if (!res.ok || !res.headers.get('content-type')?.includes('application/json')) return;
         const json = (await res.json()) as { success?: boolean; skills?: SiteAuditSkill[] };
         if (json.success && Array.isArray(json.skills) && !cancelled) {
           setAllSiteAuditSkills(json.skills);
@@ -559,6 +560,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           headers: { Authorization: `Bearer ${token}` },
           cache: 'no-store',
         });
+        if (!res.ok || !res.headers.get('content-type')?.includes('application/json')) return;
         const json = (await res.json()) as { success?: boolean; openCount?: number };
         if (json.success && !cancelled && typeof json.openCount === 'number') {
           setOpenFeatureRequestsCount(json.openCount);
@@ -1543,6 +1545,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
             setSiteCreatorInitialTab(tab || 'rules');
             setSiteCreatorModalSiteId(siteId);
           }}
+          onOpenDocumentInWorkspace={(docId) => onOpenDocumentInWorkspace(docId)}
           onOpenSettlementForSite={(siteName) => {
             setSettlementInitialSite(siteName);
             setStageView('settlements');
@@ -1577,6 +1580,34 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
             setStageView('settlements');
           }}
         />
+      );
+    }
+
+    if (w.kind === 'APP_SETTLEMENTS' && w.tileMode === 'EXPANDED') {
+      return (
+        <div className="p-3">
+          <SiteSettlementWorkspace
+            records={records}
+            constructionSites={constructionSites}
+            settlementSchemas={settlementSchemas}
+            activeOperator={activeOperator}
+            initialSiteName={settlementInitialSite}
+            getAuthToken={getAuthToken || (async () => null)}
+            onSaveSchema={(schema) => onSaveSettlementSchema?.(schema)}
+            onApproveSettlement={async (updated, run, settlementReport) => {
+              if (onApproveSettlement) {
+                await onApproveSettlement(updated, run, settlementReport);
+              }
+            }}
+            onSyncFromFirestore={async () => {
+              if (onSyncFromFirestore) {
+                await onSyncFromFirestore();
+              }
+            }}
+            onOpenOriginalModal={onOpenOriginalModal}
+            isSyncingFirestore={isSyncingFirestore}
+          />
+        </div>
       );
     }
 
@@ -2655,12 +2686,18 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                 <section className="grid grid-cols-1 xl:grid-cols-2 gap-3 pb-4">
                   {analyticalWidgets
                     .filter((w) => {
-                      // Ukryj przestarzały blok całego słownika budów na głównym widoku „Budowy i Zasady”
-                      // (teraz dostępny pod przyciskiem „Słownik / Dodaj budowę” i w zakładkach karty budowy)
+                      // Na pulpicie „Budowy i Zasady” z głównym oknem budów ukrywamy
+                      // zdublowane bloki pod spodem (Alerty zasad są w zakładce wewnątrz, a Rozliczenia mają własny pulpit).
+                      const hasSitesOverview = analyticalWidgets.some(
+                        (aw) => aw.kind === 'SITES_OVERVIEW_GRID'
+                      );
                       if (
                         activePage?.id === 'page_sites' &&
-                        w.kind === 'SITE_SETTINGS_AND_RULES' &&
-                        !isEditingDesktop
+                        hasSitesOverview &&
+                        !isEditingDesktop &&
+                        (w.kind === 'SITE_SETTINGS_AND_RULES' ||
+                          w.kind === 'RULE_ALERTS' ||
+                          w.kind === 'SITE_SETTLEMENT_STATUS')
                       ) {
                         return false;
                       }
@@ -2691,6 +2728,9 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                         (w.kind === 'RULE_ALERTS' || w.kind === 'SITE_SETTLEMENT_STATUS');
                       const isStandaloneFullPageWidget =
                         w.kind === 'APP_DOCUMENT_EXPLORER' ||
+                        w.kind === 'APP_SETTLEMENTS' ||
+                        w.kind === 'SITE_SETTLEMENT_STATUS' ||
+                        w.kind === 'SITES_OVERVIEW_GRID' ||
                         w.kind === 'OS_MESSENGER' ||
                         w.kind === 'OS_STAFF_AND_SETTINGS';
                       const shouldCapViewportHeight =

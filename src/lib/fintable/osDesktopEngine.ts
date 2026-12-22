@@ -385,7 +385,7 @@ export const BUILTIN_WIDGET_CATALOG: BuiltinWidgetCatalogEntry[] = [
     description: 'Podsumowanie otwartych dostaw WZ i wypracowanych rabatów dla wybranej budowy.',
     purposeLabel: 'Sprawdzenie ile WZ czeka jeszcze na fakturę i uruchomienie parowania.',
     dataControlledLabel: 'Budowa, otwarte WZ, rabaty netto',
-    defaultColSpan: 1,
+    defaultColSpan: 2,
     defaultSortBy: 'date',
   },
   {
@@ -812,14 +812,19 @@ export const DESKTOP_PAGE_TEMPLATES: {
   {
     id: 'tpl_sites',
     name: 'Budowy i Zasady',
-    description: 'Przegląd inwestycji, ustawienia i rules budowy, alerty naruszeń i stan WZ ↔ FV.',
+    description: 'Zunifikowany pulpit inwestycji: karty budów, kierownicy, zasady zakupowe i alerty naruszeń.',
     domain: 'SITES',
-    buildWidgets: (role) => [
+    buildWidgets: () => [
       makeExpandedWidget('w_site_overview', 'SITES_OVERVIEW_GRID', 2),
-      makeExpandedWidget('w_site_alerts', 'RULE_ALERTS', role === 'SZEF' || role === 'BIURO' ? 1 : 2),
-      ...(role === 'SZEF' || role === 'BIURO'
-        ? [makeExpandedWidget('w_site_settlement', 'SITE_SETTLEMENT_STATUS', 1)]
-        : []),
+    ],
+  },
+  {
+    id: 'tpl_settlements',
+    name: 'Rozliczenia',
+    description: 'Tablica informacyjna budów (strzałki ←/→, dokumenty, statusy) i przejście do rozliczania WZ ↔ FV.',
+    domain: 'SITES',
+    buildWidgets: () => [
+      makeExpandedWidget('w_settlement_status', 'SITE_SETTLEMENT_STATUS', 2),
     ],
   },
   {
@@ -910,10 +915,14 @@ export function buildDefaultPagesForOsRoles(roles: OsFunctionalRole[]): OsDeskto
       enabled: sitesEnabled,
       widgets: [
         makeExpandedWidget('w_site_overview', 'SITES_OVERVIEW_GRID', 2),
-        makeExpandedWidget('w_site_alerts', 'RULE_ALERTS', isOffice ? 1 : 2),
-        ...(isOffice
-          ? [makeExpandedWidget('w_site_settlement', 'SITE_SETTLEMENT_STATUS', 1)]
-          : []),
+      ],
+    },
+    {
+      id: 'page_settlements',
+      name: 'Rozliczenia',
+      enabled: isOffice,
+      widgets: [
+        makeExpandedWidget('w_settlement_status', 'SITE_SETTLEMENT_STATUS', 2),
       ],
     },
     {
@@ -1036,6 +1045,24 @@ export function resolveOsDesktopPages(
       enabled: p.enabled !== false,
       widgets: Array.isArray(p.widgets) ? p.widgets : [],
     }));
+    const canOpenSettlements =
+      role === 'SZEF' ||
+      role === 'BIURO' ||
+      Boolean(settings.visibleTabs?.settlements);
+    if (canOpenSettlements && !resolved.some((p) => p.id === 'page_settlements')) {
+      const sitesIdx = resolved.findIndex((p) => p.id === 'page_sites');
+      const settlementPage: OsDesktopPage = {
+        id: 'page_settlements',
+        name: 'Rozliczenia',
+        enabled: true,
+        widgets: [makeExpandedWidget('w_settlement_status', 'SITE_SETTLEMENT_STATUS', 2)],
+      };
+      if (sitesIdx >= 0) {
+        resolved.splice(sitesIdx + 1, 0, settlementPage);
+      } else {
+        resolved.push(settlementPage);
+      }
+    }
     if (!resolved.some((p) => p.id === 'page_messenger')) {
       resolved.push({
         id: 'page_messenger',
@@ -1070,6 +1097,21 @@ export function resolveOsDesktopPages(
         return {
           ...p,
           widgets: p.widgets.filter((w) => !ANALYTICS_FORBIDDEN_DUPLICATE_KINDS.has(w.kind)),
+        };
+      }
+      if (p.id === 'page_settlements') {
+        const hasStatus = p.widgets.some((w) => w.kind === 'SITE_SETTLEMENT_STATUS');
+        if (!hasStatus && p.widgets.some((w) => w.kind === 'APP_SETTLEMENTS')) {
+          return {
+            ...p,
+            widgets: [makeExpandedWidget('w_settlement_status', 'SITE_SETTLEMENT_STATUS', 2)],
+          };
+        }
+        return {
+          ...p,
+          widgets: p.widgets.map((w) =>
+            w.kind === 'SITE_SETTLEMENT_STATUS' ? { ...w, colSpan: 2, tileMode: 'EXPANDED' } : w
+          ),
         };
       }
       return p;

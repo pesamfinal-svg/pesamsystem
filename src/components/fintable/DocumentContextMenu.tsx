@@ -65,18 +65,22 @@ export function DocumentContextMenu({
   const menuRef = useRef<HTMLDivElement>(null);
   const [siteSubmenuOpen, setSiteSubmenuOpen] = useState(false);
   const [pos, setPos] = useState({ left: menu.x, top: menu.y });
+  const [submenuOnLeft, setSubmenuOnLeft] = useState(false);
 
   useEffect(() => {
     const el = menuRef.current;
     if (!el) return;
     const rect = el.getBoundingClientRect();
     const pad = 12;
+    const submenuWidth = 228;
     const maxLeft = Math.max(pad, window.innerWidth - rect.width - pad);
     const maxTop = Math.max(pad, window.innerHeight - rect.height - pad);
+    const clampedLeft = Math.min(menu.x, maxLeft);
     setPos({
-      left: Math.min(menu.x, maxLeft),
+      left: clampedLeft,
       top: Math.min(menu.y, maxTop),
     });
+    setSubmenuOnLeft(clampedLeft + rect.width + submenuWidth > window.innerWidth - pad);
   }, [menu.x, menu.y]);
 
   useEffect(() => {
@@ -202,7 +206,11 @@ export function DocumentContextMenu({
           </button>
 
           {siteSubmenuOpen && (
-            <div className="absolute left-full top-0 ml-1 w-56 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl py-1 z-50">
+            <div
+              className={`absolute top-0 w-56 max-h-64 overflow-y-auto rounded-xl border border-slate-200 bg-white shadow-xl py-1 z-50 ${
+                submenuOnLeft ? 'right-full mr-1' : 'left-full ml-1'
+              }`}
+            >
               {constructionSites.map((site) => (
                 <button
                   key={site.id}

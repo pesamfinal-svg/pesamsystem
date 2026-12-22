@@ -827,6 +827,7 @@ function FinTableWorkspace() {
         headers: { Authorization: `Bearer ${token}` },
         cache: 'no-store',
       });
+      if (!res.ok || !res.headers.get('content-type')?.includes('application/json')) return;
       const json = (await res.json()) as {
         success?: boolean;
         documents?: IncomingDocumentRecord[];
