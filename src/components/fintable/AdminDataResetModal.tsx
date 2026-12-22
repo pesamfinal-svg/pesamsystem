@@ -102,6 +102,20 @@ const RESET_TARGETS: ResetTargetMeta[] = [
     dangerLevel: 'HIGH',
     defaultChecked: false,
   },
+  {
+    id: 'documentAudits',
+    label: 'Dokumenty / WZ z aplikacji kierowców (documentAudits)',
+    description: 'UWAGA: usuwa dokumenty i WZ wgrane przez kierowców z aplikacji PESAM PLAC, widoczne w Dokumenty i Obieg oraz Koszty i Raporty!',
+    dangerLevel: 'HIGH',
+    defaultChecked: false,
+  },
+  {
+    id: 'reconciled_deliveries',
+    label: 'Starsza kolejka dostaw WZ (reconciled_deliveries)',
+    description: 'UWAGA: usuwa historyczne rekordy dostaw WZ łączone z fakturami i wyświetlane w Dokumenty i Obieg oraz Koszty i Raporty!',
+    dangerLevel: 'HIGH',
+    defaultChecked: false,
+  },
 ];
 
 export const AdminDataResetModal: React.FC<AdminDataResetModalProps> = ({

@@ -886,11 +886,18 @@ export function DocumentExplorerWorkspace({
                     group.items.map((item) => {
               const isSelected = activeDoc?.meta.documentId === item.rec.meta.documentId;
               return (
-                <button
+                <div
                   key={item.rec.meta.documentId}
-                  type="button"
+                  role="button"
+                  tabIndex={0}
                   onClick={() => setSelectedDocId(item.rec.meta.documentId)}
-                  className={`w-full p-3 text-left transition cursor-pointer space-y-1.5 ${
+                  onKeyDown={(e) => {
+                    if (e.key === 'Enter' || e.key === ' ') {
+                      e.preventDefault();
+                      setSelectedDocId(item.rec.meta.documentId);
+                    }
+                  }}
+                  className={`group w-full p-3 text-left transition cursor-pointer space-y-1.5 ${
                     isSelected ? 'bg-blue-50/80 border-l-4 border-l-blue-600' : 'hover:bg-slate-50'
                   }`}
                 >
@@ -910,19 +917,37 @@ export function DocumentExplorerWorkspace({
                         {item.rec.dostawca.nazwa}
                       </div>
                     </div>
-                    <div className="text-right shrink-0">
-                      <div className="text-xs font-mono font-bold tabular-nums text-slate-900">
-                        {fmtMoney(item.rec.podsumowanie.razemBrutto ?? 0)} zł
+                    <div className="flex items-start gap-1.5 shrink-0">
+                      <div className="text-right">
+                        <div className="text-xs font-mono font-bold tabular-nums text-slate-900">
+                          {fmtMoney(item.rec.podsumowanie.razemBrutto ?? 0)} zł
+                        </div>
+                        <div className="text-[10px] text-slate-500 font-mono">
+                          {item.hasDateIssue ? (
+                            <span className="inline-flex items-center px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800 font-sans font-semibold">
+                              {UNREADABLE_DOCUMENT_DATE_LABEL}
+                            </span>
+                          ) : (
+                            item.rec.dokument.dataWystawienia
+                          )}
+                        </div>
                       </div>
-                      <div className="text-[10px] text-slate-500 font-mono">
-                        {item.hasDateIssue ? (
-                          <span className="inline-flex items-center px-1.5 py-0.5 rounded border border-amber-300 bg-amber-50 text-amber-800 font-sans font-semibold">
-                            {UNREADABLE_DOCUMENT_DATE_LABEL}
-                          </span>
-                        ) : (
-                          item.rec.dokument.dataWystawienia
-                        )}
-                      </div>
+                      {permissions.canDeleteDocuments && onDeleteDocument && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            if (window.confirm(`Usunąć dokument ${item.rec.dokument.numer}?`)) {
+                              onDeleteDocument(item.rec.meta.documentId);
+                            }
+                          }}
+                          className="p-1 rounded-md border border-transparent text-slate-400 hover:text-red-600 hover:bg-red-50 hover:border-red-200 transition cursor-pointer"
+                          title="Usuń dokument"
+                          aria-label={`Usuń dokument ${item.rec.dokument.numer}`}
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
                     </div>
                   </div>
 
@@ -949,7 +974,7 @@ export function DocumentExplorerWorkspace({
                       </span>
                     )}
                   </div>
-                </button>
+                </div>
               );
             })
                 }
@@ -1034,6 +1059,22 @@ export function DocumentExplorerWorkspace({
                 >
                   Lupa AI
                 </button>
+                {permissions.canDeleteDocuments && onDeleteDocument && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (window.confirm(`Usunąć dokument ${activeDoc.dokument.numer}?`)) {
+                        onDeleteDocument(activeDoc.meta.documentId);
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2 py-1.5 rounded-lg border border-red-200 bg-red-50/70 hover:bg-red-100 text-red-700 text-[11px] font-semibold cursor-pointer"
+                    title="Usuń dokument"
+                    aria-label={`Usuń dokument ${activeDoc.dokument.numer}`}
+                  >
+                    <Trash2 className="w-3.5 h-3.5" />
+                    <span className="hidden xl:inline">Usuń</span>
+                  </button>
+                )}
               </div>
             </div>
 

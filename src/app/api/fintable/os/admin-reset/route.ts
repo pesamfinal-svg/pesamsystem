@@ -37,6 +37,8 @@ const ALLOWED_TARGETS = [
   'site_dossiers',
   'executive_ai_reports',
   'fintable_documents',
+  'documentAudits',
+  'reconciled_deliveries',
   'executive_report_schemas',
   'site_dossier_taxonomy',
 ] as const;
@@ -210,7 +212,7 @@ export async function GET(req: Request) {
   }
 
   try {
-    const [msg, tasks, sr, sd, ai, docs, schemas, tax] = await Promise.all([
+    const [msg, tasks, sr, sd, ai, docs, audits, deliveries, schemas, tax] = await Promise.all([
       adminDb.collection('os_messenger_messages').select().limit(1000).get().catch(() => null),
       adminDb.collection('ingest_tasks').select().limit(1000).get().catch(() => null),
       adminDb.collection('settlement_reports').select().limit(1000).get().catch(() => null),
@@ -230,6 +232,8 @@ export async function GET(req: Request) {
         .limit(1000)
         .get()
         .catch(() => null),
+      adminDb.collection('documentAudits').select().limit(1000).get().catch(() => null),
+      adminDb.collection('reconciled_deliveries').select().limit(1000).get().catch(() => null),
       adminDb.collection('executive_report_schemas').select().limit(500).get().catch(() => null),
       adminDb.collection(SITE_TAXONOMY_COLLECTION).select().limit(50).get().catch(() => null),
     ]);
@@ -273,6 +277,8 @@ export async function GET(req: Request) {
       site_dossiers: sd?.size ?? 0,
       executive_ai_reports: ai?.size ?? 0,
       fintable_documents: docs?.size ?? 0,
+      documentAudits: audits?.size ?? 0,
+      reconciled_deliveries: deliveries?.size ?? 0,
       executive_report_schemas: schemas?.size ?? 0,
       site_dossier_taxonomy: tax?.size ?? 0,
     };
