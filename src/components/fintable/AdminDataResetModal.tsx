@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useState } from 'react';
 import { AlertTriangle, Loader2, ShieldAlert, Trash2, X } from 'lucide-react';
+import { clearAllDocumentOriginalFiles } from '@/lib/fintable/documentImageStore';
 
 interface AdminDataResetModalProps {
   getAuthToken: () => Promise<string | null>;
@@ -199,6 +200,17 @@ export const AdminDataResetModal: React.FC<AdminDataResetModalProps> = ({
       setResultMsg(`Wyczyszczono wybrane dane testowe (${summary}).`);
       setConfirmPhrase('');
       if (typeof window !== 'undefined') {
+        if (activeTargets.includes('fintable_documents')) {
+          try {
+            localStorage.removeItem('fintable_incoming_documents_v1');
+          } catch {
+            // ignore storage quota/privacy errors
+          }
+          void clearAllDocumentOriginalFiles().catch(() => {});
+        }
+        window.dispatchEvent(
+          new CustomEvent('pesam-admin-data-reset', { detail: { targets: activeTargets } })
+        );
         window.dispatchEvent(new Event('pesam-acceptances-updated'));
       }
       await loadCounts();

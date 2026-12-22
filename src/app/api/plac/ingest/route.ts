@@ -6,7 +6,6 @@ import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { runFinancialDocumentAgent } from '@/lib/fintable/server/agentEngine';
 import { verifyDocumentMath, normalizeNip } from '@/lib/fintable/mathEngine';
 import { synthesizeContractorTemplate } from '@/lib/fintable/templateSynthesizer';
-import { mergeWithPresetTemplates } from '@/lib/fintable/presetTemplates';
 import { buildIncomingDocumentRecord } from '@/lib/fintable/incomingDocumentBuilder';
 import { notifySiteManagersViaMessenger } from '@/lib/fintable/server/messengerNotify';
 import { getTodayWarsaw, getYearMonth } from '@/lib/shared/date-utils';
@@ -216,10 +215,10 @@ async function loadKnownTemplates(): Promise<ContractorTemplate[]> {
         source: 'firestore',
       };
     });
-    return mergeWithPresetTemplates(firestoreTemplates);
+    return firestoreTemplates;
   } catch (err) {
     console.warn('[plac/ingest] Failed to load contractorTemplates:', err);
-    return mergeWithPresetTemplates([]);
+    return [];
   }
 }
 

@@ -798,7 +798,7 @@ function FinTableWorkspace() {
     };
   }, [isAdmin, editingTargetUid, loggedInOperator.id, getFintableAuthToken]);
 
-  const handleSyncFromFirestore = useCallback(async () => {
+  const handleSyncFromFirestore = useCallback(async (opts?: { replaceLocal?: boolean }) => {
     const token = await getFintableAuthToken();
     if (!token) return;
     setIsSyncingFirestoreDocs(true);
@@ -819,11 +819,14 @@ function FinTableWorkspace() {
         setIncomingDocuments((prev) => {
           const remoteIds = new Set(json.documents!.map((d) => d.meta.documentId));
           const map = new Map<string, IncomingDocumentRecord>();
-          // Zachowaj lokalne niezesynchronizowane jeszcze dokumenty (nie zaczynające się od del_/audit_)
-          for (const localDoc of prev) {
-            const lid = localDoc.meta.documentId;
-            if (!lid.startsWith('del_') && !lid.startsWith('audit_') && !remoteIds.has(lid)) {
-              map.set(lid, localDoc);
+          // Zachowaj lokalne niezesynchronizowane jeszcze dokumenty (nie zaczynające się od del_/audit_),
+          // chyba że wymuszono pełne zastąpienie (np. po czyszczeniu danych w Strefie Admina)
+          if (!opts?.replaceLocal) {
+            for (const localDoc of prev) {
+              const lid = localDoc.meta.documentId;
+              if (!lid.startsWith('del_') && !lid.startsWith('audit_') && !remoteIds.has(lid)) {
+                map.set(lid, localDoc);
+              }
             }
           }
           for (const remoteDoc of json.documents!) {
@@ -877,6 +880,36 @@ function FinTableWorkspace() {
       void handleSyncFromFirestore();
     }
   }, [user, handleSyncFromFirestore]);
+
+  useEffect(() => {
+    const onAdminReset = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ targets?: string[] }>).detail;
+      const targets = Array.isArray(detail?.targets) ? detail.targets : [];
+      const clearedAllDocs = targets.includes('fintable_documents');
+      const touchedDocs =
+        clearedAllDocs ||
+        targets.includes('fintable_exception_documents') ||
+        targets.includes('documentAudits') ||
+        targets.includes('reconciled_deliveries') ||
+        targets.includes('doc_messenger_notes') ||
+        targets.includes('doc_signatures');
+      if (clearedAllDocs) {
+        setIncomingDocuments([]);
+        setActiveIncomingDocId(null);
+        try {
+          localStorage.removeItem(LOCAL_INCOMING_DOCS_KEY);
+        } catch {
+          // ignore
+        }
+        void clearAllDocumentOriginalFiles().catch(() => {});
+      }
+      if (touchedDocs) {
+        void handleSyncFromFirestore({ replaceLocal: true });
+      }
+    };
+    window.addEventListener('pesam-admin-data-reset', onAdminReset);
+    return () => window.removeEventListener('pesam-admin-data-reset', onAdminReset);
+  }, [handleSyncFromFirestore]);
 
   const handleSaveSettlementSchema = useCallback(
     (schema: SettlementSchema) => {

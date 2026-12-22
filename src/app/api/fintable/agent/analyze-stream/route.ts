@@ -1,6 +1,5 @@
 import { adminDb } from '@/lib/firebase/admin';
 import { runFinancialDocumentAgent } from '@/lib/fintable/server/agentEngine';
-import { mergeWithPresetTemplates } from '@/lib/fintable/presetTemplates';
 import { formatGeminiErrorMessage } from '@/lib/fintable/server/apiHelpers';
 import type {
   ConstructionSite,
@@ -102,7 +101,7 @@ function mergeClientAndCloudTemplates(
   for (const cloudTpl of cloudTemplates) {
     if (cloudTpl?.id) byId.set(cloudTpl.id, cloudTpl);
   }
-  return mergeWithPresetTemplates(Array.from(byId.values()));
+  return Array.from(byId.values());
 }
 
 export const maxDuration = 120;
