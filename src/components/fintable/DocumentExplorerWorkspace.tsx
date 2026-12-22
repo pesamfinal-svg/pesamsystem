@@ -14,8 +14,10 @@ import {
   HardHat,
   Loader2,
   MoreHorizontal,
+  PackageSearch,
   PanelLeftClose,
   PanelLeftOpen,
+  PenTool,
   Search,
   Send,
   ShieldAlert,
@@ -25,6 +27,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import { formatCategoryFullLabel } from '@/lib/fintable/categoryCatalog';
 import {
   buildDeterministicDocumentSummary,
   detectDocumentShortage,
@@ -79,6 +82,8 @@ interface DocumentExplorerWorkspaceProps {
   initialSourceFilter?: 'ALL' | 'ANDROID' | 'WEB';
   initialGroupBy?: ExplorerGroupBy;
   embedded?: boolean;
+  pendingSignaturesCount?: number;
+  renderSignaturesPanel?: () => React.ReactNode;
   getAuthToken?: () => Promise<string | null>;
   onOpenOriginalModal: (record: IncomingDocumentRecord) => void;
   onOpenDocumentInWorkspace: (documentId: string, lineNo?: number | null) => void;
@@ -130,6 +135,8 @@ export function DocumentExplorerWorkspace({
   initialSourceFilter = 'ALL',
   initialGroupBy = 'NONE',
   embedded = false,
+  pendingSignaturesCount = 0,
+  renderSignaturesPanel,
   getAuthToken,
   onOpenOriginalModal,
   onOpenDocumentInWorkspace,
@@ -140,6 +147,10 @@ export function DocumentExplorerWorkspace({
   onReassignDocumentSite,
 }: DocumentExplorerWorkspaceProps) {
   const [sidebarOpen, setSidebarOpen] = useState(true);
+  const [sidebarTab, setSidebarTab] = useState<'folders' | 'sites' | 'contractors'>('folders');
+  const [sidebarSearch, setSidebarSearch] = useState('');
+  const [workspaceMode, setWorkspaceMode] = useState<'documents' | 'materials' | 'signatures'>('documents');
+  const [materialSearch, setMaterialSearch] = useState('');
   const [activeFolder, setActiveFolder] = useState<ExplorerFolderFilter>(initialFolder);
   const [quickChip, setQuickChip] = useState<QuickChipFilter>('ALL');
   const [selectedSite, setSelectedSite] = useState<string>(
@@ -495,6 +506,51 @@ export function DocumentExplorerWorkspace({
     [enrichedRecords]
   );
 
+  const materialCatalogRows = useMemo(() => {
+    const q = materialSearch.trim().toLowerCase();
+    const rows = filteredList.flatMap((item) =>
+      item.rec.tabelaPozycji.map((row) => {
+        const name = String(
+          Object.entries(row.zWydruku).find(([k, v]) => /nazwa|towar|opis/i.test(k) && v)?.[1] ??
+            `Pozycja #${row.lp}`
+        );
+        const gtin = String(
+          Object.entries(row.zWydruku).find(([k, v]) => /gtin|ean|kod/i.test(k) && v)?.[1] ?? ''
+        );
+        const grossRaw =
+          Object.entries(row.zWydruku).find(([k, v]) => /brutto/i.test(k) && v !== null)?.[1] ??
+          Object.entries(row.wirtualneWyliczone).find(([k, v]) => /brutto/i.test(k) && v !== null)?.[1] ??
+          null;
+        const gross =
+          typeof grossRaw === 'number'
+            ? grossRaw
+            : Number(String(grossRaw ?? '').replace(',', '.')) || 0;
+        const cat = row.klasyfikacja?.categoryId
+          ? formatCategoryFullLabel(row.klasyfikacja.categoryId)
+          : '';
+        return {
+          key: `${item.rec.meta.documentId}_${row.lp}`,
+          documentId: item.rec.meta.documentId,
+          docNo: item.rec.dokument.numer,
+          supplierName: item.rec.dostawca.nazwa,
+          siteLabel: item.siteLabel,
+          lp: row.lp,
+          name,
+          gtin,
+          cat,
+          gross,
+        };
+      })
+    );
+    return q
+      ? rows.filter((r) =>
+          `${r.name} ${r.gtin} ${r.cat} ${r.docNo} ${r.supplierName} ${r.siteLabel}`
+            .toLowerCase()
+            .includes(q)
+        )
+      : rows;
+  }, [filteredList, materialSearch]);
+
   // Keyboard navigation on the list (↑/↓, Space = Quick Look, Enter = Drawer, Esc = clear)
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -793,137 +849,95 @@ export function DocumentExplorerWorkspace({
       }`}
     >
       {/* ================================================================= */}
-      {/* LEWY PANEL FOLDERÓW + STREFY UPUSZCZANIA (DRAG & DROP)            */}
+      {/* LEWY PANEL Z ZAKŁADKAMI: OBIEG | BUDOWY | FIRMY (ZERO SCROLLA)    */}
       {/* ================================================================= */}
       {sidebarOpen ? (
-        <aside className="w-full lg:w-60 shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200 bg-slate-50/70 flex flex-col overflow-y-auto">
-          <div className="px-3 py-2.5 border-b border-slate-200 flex items-center justify-between">
-            <span className="text-[11px] font-bold uppercase tracking-wider text-slate-600 flex items-center gap-1.5">
-              <FolderKanban className="w-3.5 h-3.5 text-blue-600" />
-              Foldery i Budowy
-            </span>
-            <button
-              type="button"
-              onClick={() => setSidebarOpen(false)}
-              className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 cursor-pointer"
-              title="Zwiń lewy panel"
-            >
-              <PanelLeftClose className="w-3.5 h-3.5" />
-            </button>
-          </div>
-
-          <div className="p-2 space-y-4 text-xs">
-            {/* Kolejki obiegu */}
-            <div className="space-y-0.5">
-              {queueFolders.map((f) => {
-                const isActive =
-                  activeFolder === f.id && selectedSite === 'ALL' && selectedContractorKey === 'ALL';
-                const isDropOver = f.droppable && dragOverTarget === `folder:${f.id}`;
-                return (
-                  <button
-                    key={f.id}
-                    type="button"
-                    onClick={() => {
-                      setActiveFolder(f.id);
-                      setQuickChip('ALL');
-                      setSelectedSite('ALL');
-                      setSelectedContractorKey('ALL');
-                    }}
-                    onDragOver={
-                      f.droppable
-                        ? (e) => {
-                            e.preventDefault();
-                            setDragOverTarget(`folder:${f.id}`);
-                          }
-                        : undefined
-                    }
-                    onDragLeave={
-                      f.droppable ? () => setDragOverTarget(null) : undefined
-                    }
-                    onDrop={f.droppable ? handleDropOnAccounting : undefined}
-                    className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 transition cursor-pointer ${
-                      isDropOver
-                        ? 'bg-amber-100 ring-2 ring-amber-500 text-amber-950 font-bold'
-                        : isActive
-                          ? 'bg-blue-600 text-white font-semibold'
-                          : 'text-slate-700 hover:bg-slate-200/60'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2 min-w-0 truncate">
-                      <span
-                        className={`w-2 h-2 rounded-full shrink-0 ${
-                          isActive && !isDropOver ? 'bg-white' : f.dot
-                        }`}
-                      />
-                      <span className="truncate">{f.label}</span>
-                    </span>
-                    <span className="font-mono text-[11px] tabular-nums opacity-85 shrink-0">
-                      {f.count}
-                    </span>
-                  </button>
-                );
-              })}
+        <aside className="w-full lg:w-64 shrink-0 border-b lg:border-b-0 lg:border-r border-slate-200 bg-slate-50/70 flex flex-col min-h-0">
+          {/* Header + 3 instant tabs */}
+          <div className="shrink-0 px-2.5 pt-2.5 pb-2 border-b border-slate-200 space-y-2 bg-slate-50">
+            <div className="flex items-center justify-between gap-1">
+              <div className="grid grid-cols-3 gap-0.5 bg-slate-200/80 p-0.5 rounded-lg text-[11px] font-bold flex-1">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSidebarTab('folders');
+                    setSidebarSearch('');
+                  }}
+                  onDragEnter={() => setSidebarTab('folders')}
+                  className={`py-1 px-1.5 rounded-md transition cursor-pointer inline-flex items-center justify-center gap-1 ${
+                    sidebarTab === 'folders'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <FolderKanban className="w-3 h-3 shrink-0" />
+                  <span>Obieg</span>
+                  {activeFolder !== 'ALL' && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-blue-600 shrink-0" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSidebarTab('sites');
+                    setSidebarSearch('');
+                  }}
+                  onDragEnter={() => setSidebarTab('sites')}
+                  className={`py-1 px-1.5 rounded-md transition cursor-pointer inline-flex items-center justify-center gap-1 ${
+                    sidebarTab === 'sites'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <HardHat className="w-3 h-3 shrink-0" />
+                  <span>Budowy</span>
+                  {selectedSite !== 'ALL' && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-blue-600 shrink-0" />
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSidebarTab('contractors');
+                    setSidebarSearch('');
+                  }}
+                  className={`py-1 px-1.5 rounded-md transition cursor-pointer inline-flex items-center justify-center gap-1 ${
+                    sidebarTab === 'contractors'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  <Building2 className="w-3 h-3 shrink-0" />
+                  <span>Firmy</span>
+                  {selectedContractorKey !== 'ALL' && (
+                    <span className="w-1.5 h-1.5 rounded-full bg-blue-600 shrink-0" />
+                  )}
+                </button>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSidebarOpen(false)}
+                className="p-1 rounded text-slate-400 hover:text-slate-700 hover:bg-slate-200/70 cursor-pointer shrink-0"
+                title="Zwiń lewy panel"
+              >
+                <PanelLeftClose className="w-3.5 h-3.5" />
+              </button>
             </div>
 
-            {/* Budowy (strefy upuszczania!) */}
-            <div className="space-y-1">
-              <div className="px-2 text-[10px] font-bold uppercase tracking-wider text-slate-500 flex items-center justify-between">
-                <span className="inline-flex items-center gap-1">
-                  <HardHat className="w-3 h-3" />
-                  Budowy ({siteGroups.length})
-                </span>
-                {draggingDocIds.length > 0 && onReassignDocumentSite && (
-                  <span className="text-[9px] text-blue-600 font-bold animate-pulse">Upuść tutaj</span>
-                )}
+            {(sidebarTab === 'sites' || sidebarTab === 'contractors') && (
+              <div className="relative">
+                <Search className="w-3 h-3 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={sidebarSearch}
+                  onChange={(e) => setSidebarSearch(e.target.value)}
+                  placeholder={sidebarTab === 'sites' ? 'Filtruj budowy...' : 'Szukaj kontrahenta...'}
+                  className="w-full pl-7 pr-2 py-1 rounded-lg border border-slate-200 bg-white text-[11px] text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                />
               </div>
-              <div className="space-y-0.5 max-h-48 overflow-y-auto">
-                {siteGroups.map((s) => {
-                  const isDropTarget = Boolean(s.id && onReassignDocumentSite);
-                  const isDropOver = isDropTarget && dragOverTarget === `site:${s.name}`;
-                  return (
-                    <button
-                      key={s.name}
-                      type="button"
-                      onClick={() => {
-                        setSelectedSite(selectedSite === s.name ? 'ALL' : s.name);
-                        setActiveFolder('ALL');
-                      }}
-                      onDragOver={
-                        isDropTarget
-                          ? (e) => {
-                              e.preventDefault();
-                              setDragOverTarget(`site:${s.name}`);
-                            }
-                          : undefined
-                      }
-                      onDragLeave={isDropTarget ? () => setDragOverTarget(null) : undefined}
-                      onDrop={isDropTarget ? (e) => handleDropOnSite(e, s.name) : undefined}
-                      className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition cursor-pointer ${
-                        isDropOver
-                          ? 'bg-emerald-100 ring-2 ring-emerald-600 text-emerald-950 font-bold'
-                          : selectedSite === s.name
-                            ? 'bg-slate-900 text-white font-semibold'
-                            : 'text-slate-700 hover:bg-slate-200/60'
-                      }`}
-                    >
-                      <span className="truncate">{s.name}</span>
-                      <span className="font-mono text-[10px] tabular-nums opacity-80 shrink-0">
-                        {s.count}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-            </div>
+            )}
 
-            {/* Kontrahenci */}
-            <div className="space-y-1.5">
-              <div className="px-2 flex items-center justify-between">
-                <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500 flex items-center gap-1">
-                  <Building2 className="w-3 h-3" />
-                  Kontrahenci
-                </span>
-              </div>
+            {sidebarTab === 'contractors' && (
               <div className="grid grid-cols-3 gap-0.5 bg-slate-200/70 p-0.5 rounded-lg text-[10px] font-semibold">
                 {(['ALL', 'DOSTAWCA', 'PODWYKONAWCA'] as const).map((t) => (
                   <button
@@ -938,14 +952,151 @@ export function DocumentExplorerWorkspace({
                   </button>
                 ))}
               </div>
-              <div className="space-y-0.5 max-h-48 overflow-y-auto">
+            )}
+          </div>
+
+          {/* Active sidebar tab body — fills remaining sidebar height cleanly */}
+          <div className="flex-1 min-h-0 overflow-y-auto p-2 text-xs">
+            {sidebarTab === 'folders' && (
+              <div className="space-y-0.5">
+                {queueFolders.map((f) => {
+                  const isActive =
+                    activeFolder === f.id && selectedSite === 'ALL' && selectedContractorKey === 'ALL';
+                  const isDropOver = f.droppable && dragOverTarget === `folder:${f.id}`;
+                  return (
+                    <button
+                      key={f.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveFolder(f.id);
+                        setQuickChip('ALL');
+                        setSelectedSite('ALL');
+                        setSelectedContractorKey('ALL');
+                      }}
+                      onDragOver={
+                        f.droppable
+                          ? (e) => {
+                              e.preventDefault();
+                              setDragOverTarget(`folder:${f.id}`);
+                            }
+                          : undefined
+                      }
+                      onDragLeave={f.droppable ? () => setDragOverTarget(null) : undefined}
+                      onDrop={f.droppable ? handleDropOnAccounting : undefined}
+                      className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 transition cursor-pointer ${
+                        isDropOver
+                          ? 'bg-amber-100 ring-2 ring-amber-500 text-amber-950 font-bold'
+                          : isActive
+                            ? 'bg-blue-600 text-white font-semibold'
+                            : 'text-slate-700 hover:bg-slate-200/60'
+                      }`}
+                    >
+                      <span className="flex items-center gap-2 min-w-0 truncate">
+                        <span
+                          className={`w-2 h-2 rounded-full shrink-0 ${
+                            isActive && !isDropOver ? 'bg-white' : f.dot
+                          }`}
+                        />
+                        <span className="truncate">{f.label}</span>
+                      </span>
+                      <span className="font-mono text-[11px] tabular-nums opacity-85 shrink-0">
+                        {f.count}
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            )}
+
+            {sidebarTab === 'sites' && (
+              <div className="space-y-0.5">
+                {draggingDocIds.length > 0 && onReassignDocumentSite && (
+                  <div className="px-2 py-1 text-[10px] font-bold text-blue-700 bg-blue-50 rounded-md mb-1">
+                    Upuść dokument na wybraną budowę
+                  </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setSelectedSite('ALL')}
+                  className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition cursor-pointer ${
+                    selectedSite === 'ALL'
+                      ? 'bg-blue-600 text-white font-semibold'
+                      : 'text-slate-700 hover:bg-slate-200/60'
+                  }`}
+                >
+                  <span>Wszystkie budowy</span>
+                  <span className="font-mono text-[10px] opacity-80">{enrichedRecords.length}</span>
+                </button>
+                {siteGroups
+                  .filter((s) =>
+                    !sidebarSearch.trim()
+                      ? true
+                      : s.name.toLowerCase().includes(sidebarSearch.trim().toLowerCase())
+                  )
+                  .map((s) => {
+                    const isDropTarget = Boolean(s.id && onReassignDocumentSite);
+                    const isDropOver = isDropTarget && dragOverTarget === `site:${s.name}`;
+                    return (
+                      <button
+                        key={s.name}
+                        type="button"
+                        onClick={() => {
+                          setSelectedSite(selectedSite === s.name ? 'ALL' : s.name);
+                          setActiveFolder('ALL');
+                        }}
+                        onDragOver={
+                          isDropTarget
+                            ? (e) => {
+                                e.preventDefault();
+                                setDragOverTarget(`site:${s.name}`);
+                              }
+                            : undefined
+                        }
+                        onDragLeave={isDropTarget ? () => setDragOverTarget(null) : undefined}
+                        onDrop={isDropTarget ? (e) => handleDropOnSite(e, s.name) : undefined}
+                        className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition cursor-pointer ${
+                          isDropOver
+                            ? 'bg-emerald-100 ring-2 ring-emerald-600 text-emerald-950 font-bold'
+                            : selectedSite === s.name
+                              ? 'bg-slate-900 text-white font-semibold'
+                              : 'text-slate-700 hover:bg-slate-200/60'
+                        }`}
+                      >
+                        <span className="truncate">{s.name}</span>
+                        <span className="font-mono text-[10px] tabular-nums opacity-80 shrink-0">
+                          {s.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+              </div>
+            )}
+
+            {sidebarTab === 'contractors' && (
+              <div className="space-y-0.5">
+                <button
+                  type="button"
+                  onClick={() => setSelectedContractorKey('ALL')}
+                  className={`w-full px-2.5 py-1.5 rounded-lg flex items-center justify-between gap-2 text-left transition cursor-pointer ${
+                    selectedContractorKey === 'ALL'
+                      ? 'bg-blue-600 text-white font-semibold'
+                      : 'text-slate-700 hover:bg-slate-200/60'
+                  }`}
+                >
+                  <span>Wszyscy kontrahenci</span>
+                  <span className="font-mono text-[10px] opacity-80">{contractorGroups.length}</span>
+                </button>
                 {contractorGroups
                   .filter((g) => {
                     if (contractorTypeFilter === 'PODWYKONAWCA') return g.role !== 'DOSTAWCA_MATERIALOW';
                     if (contractorTypeFilter === 'DOSTAWCA') return g.role !== 'PODWYKONAWCA_USLUG';
                     return true;
                   })
-                  .slice(0, 20)
+                  .filter((g) =>
+                    !sidebarSearch.trim()
+                      ? true
+                      : g.name.toLowerCase().includes(sidebarSearch.trim().toLowerCase())
+                  )
                   .map((g) => (
                     <button
                       key={g.key}
@@ -972,7 +1123,7 @@ export function DocumentExplorerWorkspace({
                     </button>
                   ))}
               </div>
-            </div>
+            )}
           </div>
         </aside>
       ) : (
@@ -989,9 +1140,139 @@ export function DocumentExplorerWorkspace({
       )}
 
       {/* ================================================================= */}
-      {/* GŁÓWNY OBSZAR: SZEROKA LISTA PLIKÓW + PASEK FILTRÓW + BATCH BAR   */}
+      {/* GŁÓWNY OBSZAR: JEDNO ZUNIFIKOWANE CENTRUM (DOK / MATERIAŁY / PODP)*/}
       {/* ================================================================= */}
       <section className="flex-1 min-w-0 flex flex-col min-h-0 bg-white relative">
+        {/* Pasek trybów głównych: Dokumenty | Materiały i ceny | Podpisy ze skanów */}
+        <div className="shrink-0 px-3 pt-2 border-b border-slate-200 bg-slate-50/70 flex items-center justify-between gap-2 flex-wrap">
+          <div className="flex items-center gap-1 text-xs font-semibold">
+            <button
+              type="button"
+              onClick={() => setWorkspaceMode('documents')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 border-b-2 transition cursor-pointer ${
+                workspaceMode === 'documents'
+                  ? 'border-blue-600 text-blue-700 bg-white rounded-t-lg'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5" />
+              Dokumenty
+              <span className="px-1.5 py-0.2 rounded-full bg-slate-100 text-slate-700 font-mono text-[10px]">
+                {filteredList.length}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setWorkspaceMode('materials')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 border-b-2 transition cursor-pointer ${
+                workspaceMode === 'materials'
+                  ? 'border-blue-600 text-blue-700 bg-white rounded-t-lg'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <PackageSearch className="w-3.5 h-3.5" />
+              Materiały i ceny
+              <span className="px-1.5 py-0.2 rounded-full bg-slate-100 text-slate-700 font-mono text-[10px]">
+                {materialCatalogRows.length}
+              </span>
+            </button>
+
+            {renderSignaturesPanel && (
+              <button
+                type="button"
+                onClick={() => setWorkspaceMode('signatures')}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 border-b-2 transition cursor-pointer ${
+                  workspaceMode === 'signatures'
+                    ? 'border-blue-600 text-blue-700 bg-white rounded-t-lg'
+                    : 'border-transparent text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                <PenTool className="w-3.5 h-3.5" />
+                Podpisy ze skanów
+                {pendingSignaturesCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-amber-100 text-amber-800 font-mono text-[10px] font-bold">
+                    {pendingSignaturesCount}
+                  </span>
+                )}
+              </button>
+            )}
+          </div>
+
+          <span className="hidden lg:inline text-[10px] text-slate-400 pb-1">
+            Prawy klik = menu pliku · Spacja = podgląd skanu · Przeciągnij na budowę = przypisz
+          </span>
+        </div>
+
+        {workspaceMode === 'materials' && (
+          <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+            <div className="shrink-0 px-3 py-2.5 border-b border-slate-200 flex items-center gap-2">
+              <div className="relative flex-1">
+                <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={materialSearch}
+                  onChange={(e) => setMaterialSearch(e.target.value)}
+                  placeholder="Szukaj materiału, worków, GTIN, kategorii, dostawcy..."
+                  className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                />
+              </div>
+              <span className="text-[11px] text-slate-500 shrink-0">
+                Pozycji: <strong className="text-slate-900">{materialCatalogRows.length}</strong>
+              </span>
+            </div>
+            <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100">
+              {materialCatalogRows.length === 0 ? (
+                <div className="p-10 text-center text-xs text-slate-500">
+                  Brak materiałów spełniających wybrane filtry.
+                </div>
+              ) : (
+                materialCatalogRows.slice(0, 200).map((row) => (
+                  <div
+                    key={row.key}
+                    onClick={() => {
+                      setFocusedDocId(row.documentId);
+                      setDrawerTab('items');
+                      setDrawerDocId(row.documentId);
+                    }}
+                    className="px-3.5 py-2.5 flex items-center justify-between gap-3 hover:bg-slate-50 cursor-pointer transition"
+                  >
+                    <div className="min-w-0">
+                      <div className="text-xs font-bold text-slate-900 truncate">{row.name}</div>
+                      <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                        {row.docNo} · {row.siteLabel}
+                        {row.gtin ? ` · GTIN ${row.gtin}` : ''}
+                        {row.cat ? ` · ${row.cat}` : ''}
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <span className="text-xs font-mono font-bold tabular-nums text-slate-900">
+                        {fmtMoney(row.gross)} zł
+                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          onOpenDocumentInWorkspace(row.documentId, row.lp);
+                        }}
+                        className="px-2 py-1 rounded-lg bg-blue-50 hover:bg-blue-100 text-blue-700 text-[11px] font-semibold cursor-pointer"
+                      >
+                        Fiszki
+                      </button>
+                    </div>
+                  </div>
+                ))
+              )}
+            </div>
+          </div>
+        )}
+
+        {workspaceMode === 'signatures' && renderSignaturesPanel && (
+          <div className="flex-1 min-h-0 overflow-y-auto p-3">{renderSignaturesPanel()}</div>
+        )}
+
+        {workspaceMode === 'documents' && (
+        <>
         {/* Jednoliniowy, lekki pasek wyszukiwania i szybkich filtrów */}
         <div className="shrink-0 px-3 py-2.5 border-b border-slate-200 space-y-2 bg-white">
           <div className="flex flex-wrap items-center gap-2">
@@ -1664,6 +1945,8 @@ export function DocumentExplorerWorkspace({
               <X className="w-3.5 h-3.5" />
             </button>
           </div>
+        )}
+        </>
         )}
 
         {/* Toast feedback */}

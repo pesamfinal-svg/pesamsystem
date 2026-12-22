@@ -1593,6 +1593,21 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           initialSourceFilter={w.settings?.sourceFilter}
           initialGroupBy={w.settings?.groupBy}
           embedded
+          pendingSignaturesCount={totalPendingSignatures}
+          renderSignaturesPanel={() => (
+            <OsUiBlockRenderer
+              result={pendingSignatureResult}
+              employees={employees}
+              permissions={perms}
+              signaturePolicy={signaturePolicy}
+              compact
+              allRecords={records}
+              onOpenOriginalModal={onOpenOriginalModal}
+              onOpenDocumentInWorkspace={onOpenDocumentInWorkspace}
+              onApproveSignatureDecision={onApproveSignatureDecision}
+              onRejectSignatureDecision={onRejectSignatureDecision}
+            />
+          )}
           getAuthToken={getAuthToken}
           onOpenOriginalModal={onOpenOriginalModal}
           onOpenDocumentInWorkspace={onOpenDocumentInWorkspace}
@@ -2465,6 +2480,21 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                   permissions={perms}
                   initialFolder={explorerInitialFolder}
                   initialDocumentId={explorerInitialDocId}
+                  pendingSignaturesCount={totalPendingSignatures}
+                  renderSignaturesPanel={() => (
+                    <OsUiBlockRenderer
+                      result={pendingSignatureResult}
+                      employees={employees}
+                      permissions={perms}
+                      signaturePolicy={signaturePolicy}
+                      compact
+                      allRecords={records}
+                      onOpenOriginalModal={onOpenOriginalModal}
+                      onOpenDocumentInWorkspace={onOpenDocumentInWorkspace}
+                      onApproveSignatureDecision={onApproveSignatureDecision}
+                      onRejectSignatureDecision={onRejectSignatureDecision}
+                    />
+                  )}
                   getAuthToken={getAuthToken}
                   onOpenOriginalModal={onOpenOriginalModal}
                   onOpenDocumentInWorkspace={onOpenDocumentInWorkspace}
@@ -2574,9 +2604,15 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                   (w) => w.kind === 'APP_DOCUMENT_EXPLORER'
                 );
                 const visibleSecondary = secondaryAppWidgets.filter((w) => {
-                  // Na pulpicie z wbudowanym Centrum Dokumentów ukrywamy zbędny skrót „Widok tabelaryczny (Archiwum)”
-                  // (diagnostyka OCR i JSON są teraz bezpośrednio w Biurku dokumentu).
-                  if (hasEmbeddedDocExplorer && w.kind === 'APP_DATABASE' && !isEditingDesktop) {
+                  // Na pulpicie z wbudowanym Centrum Dokumentów ukrywamy zdublowane skróty
+                  // (Archiwum, Materiały i Podpisy są teraz bezpośrednio wewnątrz Centrum Dokumentów).
+                  if (
+                    hasEmbeddedDocExplorer &&
+                    (w.kind === 'APP_DATABASE' ||
+                      w.kind === 'ITEM_CATALOG' ||
+                      w.kind === 'SIGNATURE_APPROVALS') &&
+                    !isEditingDesktop
+                  ) {
                     return false;
                   }
                   return true;
@@ -2625,6 +2661,22 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                         activePage?.id === 'page_sites' &&
                         w.kind === 'SITE_SETTINGS_AND_RULES' &&
                         !isEditingDesktop
+                      ) {
+                        return false;
+                      }
+                      // Na pulpicie „Dokumenty i Obieg” z wbudowanym Centrum Dokumentów ukrywamy
+                      // zdublowane bloki pod spodem — wszystko jest jedną aplikacją (Dokumenty / Materiały / Podpisy).
+                      const hasEmbeddedDocExplorer = analyticalWidgets.some(
+                        (aw) => aw.kind === 'APP_DOCUMENT_EXPLORER'
+                      );
+                      if (
+                        hasEmbeddedDocExplorer &&
+                        !isEditingDesktop &&
+                        (w.kind === 'INCOMING_FEED' ||
+                          w.kind === 'APPROVAL_CORRECTIONS' ||
+                          w.kind === 'ITEM_CATALOG' ||
+                          w.kind === 'SIGNATURE_APPROVALS' ||
+                          w.kind === 'LIVE_QUEUES_BAR')
                       ) {
                         return false;
                       }
