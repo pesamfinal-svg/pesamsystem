@@ -9,6 +9,7 @@ import {
   FileText,
   LayoutPanelLeft,
   Loader2,
+  MapPin,
   Maximize,
   Maximize2,
   Minimize,
@@ -41,6 +42,7 @@ import {
 } from '@/lib/fintable/imageCropper';
 import type {
   BoundingBox,
+  ConstructionSite,
   ContractorTemplate,
   CustomMetadataRule,
   EmployeeProfile,
@@ -103,9 +105,68 @@ interface OriginalDocumentModalProps {
     verification: PhysicalSignatureVerification
   ) => void;
   onOpenInWorkspace?: (documentId: string) => void;
+  onAddCustomRuleToTemplate?: (rule: CustomMetadataRule) => Promise<void> | void;
+  constructionSites?: ConstructionSite[];
+  onAssignSiteFromLoupe?: (params: {
+    siteId: string;
+    siteName: string;
+    rawText: string;
+    addAlias: boolean;
+    rule?: CustomMetadataRule;
+  }) => Promise<void> | void;
   signaturePolicy?: SignaturePolicyConfig;
   canApproveSignatures?: boolean;
   activeOperatorName?: string;
+}
+
+const SITE_HINT_REGEX = /budow|komentarz|uwag|dostaw|przeznacz|projekt|obiekt|adres|lokalizacj|miejsce/i;
+
+function slugifyFieldKey(raw: string): string {
+  const ascii = raw
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/ł/g, 'l')
+    .replace(/Ł/g, 'L')
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  const words = ascii.split(/\s+/).filter(Boolean).slice(0, 4);
+  if (words.length === 0) return 'customField';
+  return words
+    .map((w, idx) => (idx === 0 ? w : w.charAt(0).toUpperCase() + w.slice(1)))
+    .join('');
+}
+
+function buildLoupeRuleFromRegion(params: {
+  label: string;
+  bbox: BoundingBox;
+  query?: string;
+}): CustomMetadataRule {
+  const cleanLabel = params.label.trim() || 'Wskazane pole';
+  const combined = `${cleanLabel} ${params.query ?? ''}`;
+  const isSite = SITE_HINT_REGEX.test(combined);
+  const fieldKey = isSite ? 'constructionSiteLocation' : slugifyFieldKey(cleanLabel);
+  return {
+    fieldKey,
+    label: cleanLabel.slice(0, 120),
+    dataType: 'string',
+    verbalInstruction: params.query?.trim()
+      ? `Odczytaj wartość z obszaru „${cleanLabel}” (pytanie: ${params.query.trim()}).`
+      : `Odczytaj wartość z obszaru „${cleanLabel}”.`,
+    regionHint: params.bbox,
+  };
+}
+
+function extractAliasCandidateFromLoupe(label: string, answer?: string): string {
+  const fromColon = label.includes(':') ? label.split(':').slice(1).join(':').trim() : '';
+  if (fromColon && fromColon.length >= 2 && fromColon.length <= 48) return fromColon;
+  const src = answer ?? '';
+  const quoted = [...src.matchAll(/[„"']([^„"']{2,40})[”"']/g)].map((m) => m[1].trim());
+  const nonLabelQuotes = quoted.filter(
+    (q) => !/^(komentarz|uwagi|budowa|miejsce dostawy|odbiorca|nabywca|wz|fv)$/i.test(q)
+  );
+  if (nonLabelQuotes.length > 0) return nonLabelQuotes[nonLabelQuotes.length - 1];
+  return label.trim().slice(0, 48);
 }
 
 interface LoupeHistoryEntry {
@@ -174,6 +235,9 @@ export const OriginalDocumentModal: React.FC<OriginalDocumentModalProps> = ({
   onAddSignatureToEmployee,
   onVerifyPhysicalSignature,
   onOpenInWorkspace,
+  onAddCustomRuleToTemplate,
+  constructionSites = [],
+  onAssignSiteFromLoupe,
   signaturePolicy,
   canApproveSignatures = true,
   activeOperatorName,
@@ -204,6 +268,19 @@ export const OriginalDocumentModal: React.FC<OriginalDocumentModalProps> = ({
   const [lastQuery, setLastQuery] = useState<string | undefined>(undefined);
   const [lastBookmarkId, setLastBookmarkId] = useState<string | undefined>(undefined);
   const [history, setHistory] = useState<LoupeHistoryEntry[]>([]);
+  const [addedRuleLabel, setAddedRuleLabel] = useState<string | null>(null);
+  const [showSiteAssigner, setShowSiteAssigner] = useState(false);
+  const [selectedSiteId, setSelectedSiteId] = useState('');
+  const [siteAliasDraft, setSiteAliasDraft] = useState('');
+  const [isAssigningSite, setIsAssigningSite] = useState(false);
+
+  useEffect(() => {
+    setAddedRuleLabel(null);
+    setShowSiteAssigner(false);
+    setSelectedSiteId('');
+    setSiteAliasDraft('');
+    setIsAssigningSite(false);
+  }, [result, activeRegionId]);
 
   // Bookmark save/edit & natural-language creator state
   const [draftBookmarkName, setDraftBookmarkName] = useState('');
@@ -1619,6 +1696,142 @@ export const OriginalDocumentModal: React.FC<OriginalDocumentModalProps> = ({
                                     </span>
                                   )}
                                 </div>
+
+                                {(onAddCustomRuleToTemplate ||
+                                  (constructionSites.length > 0 && onAssignSiteFromLoupe)) && (
+                                  <div className="border-t border-slate-200 bg-slate-50/80 px-3 py-2.5 space-y-2">
+                                    <div className="text-[11px] font-semibold text-slate-700">
+                                      Co możesz zrobić z tym wycinkiem:
+                                    </div>
+                                    <div className="flex flex-wrap gap-1.5">
+                                      {onAddCustomRuleToTemplate && (
+                                        <button
+                                          type="button"
+                                          onClick={async () => {
+                                            const rule = buildLoupeRuleFromRegion({
+                                              label: activeReg.label,
+                                              bbox: activeReg.bbox,
+                                              query: lastQuery || commandInput,
+                                            });
+                                            await onAddCustomRuleToTemplate(rule);
+                                            setAddedRuleLabel(rule.fieldKey);
+                                            setSavedNotice(
+                                              `Dopisano pole „${rule.fieldKey}” do wzorca (kolejne skany odczyta flash-lite).`
+                                            );
+                                          }}
+                                          className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                                            addedRuleLabel
+                                              ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                                              : 'bg-emerald-700 text-white hover:bg-emerald-800'
+                                          }`}
+                                        >
+                                          <Plus className="h-3.5 w-3.5" />
+                                          {addedRuleLabel
+                                            ? '✓ Dopisano do wzorca'
+                                            : '+ Dopisz do wzorca (auto)'}
+                                        </button>
+                                      )}
+                                      {constructionSites.length > 0 && onAssignSiteFromLoupe && (
+                                        <button
+                                          type="button"
+                                          onClick={() => {
+                                            setShowSiteAssigner((prev) => {
+                                              const next = !prev;
+                                              if (next && !siteAliasDraft) {
+                                                setSiteAliasDraft(
+                                                  extractAliasCandidateFromLoupe(
+                                                    activeReg.label,
+                                                    result.answer
+                                                  )
+                                                );
+                                              }
+                                              return next;
+                                            });
+                                          }}
+                                          className={`inline-flex items-center gap-1 rounded-md border px-2.5 py-1.5 text-[11px] font-semibold transition-colors ${
+                                            showSiteAssigner
+                                              ? 'border-amber-500 bg-amber-100 text-amber-950'
+                                              : 'border-amber-300 bg-amber-50 text-amber-900 hover:bg-amber-100'
+                                          }`}
+                                        >
+                                          <MapPin className="h-3.5 w-3.5" />
+                                          Przypisz budowę / alias
+                                        </button>
+                                      )}
+                                    </div>
+
+                                    {showSiteAssigner &&
+                                      constructionSites.length > 0 &&
+                                      onAssignSiteFromLoupe && (
+                                        <div className="rounded-md border border-amber-200 bg-white p-2.5 space-y-2 text-xs">
+                                          <select
+                                            value={selectedSiteId}
+                                            onChange={(e) => setSelectedSiteId(e.target.value)}
+                                            aria-label="Wybierz budowę"
+                                            className="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900"
+                                          >
+                                            <option value="">Wybierz budowę...</option>
+                                            {constructionSites.map((s) => (
+                                              <option key={s.id} value={s.id}>
+                                                {s.name}
+                                              </option>
+                                            ))}
+                                          </select>
+                                          <input
+                                            type="text"
+                                            value={siteAliasDraft}
+                                            onChange={(e) => setSiteAliasDraft(e.target.value)}
+                                            placeholder="Alias ze skanu (np. TC)"
+                                            className="w-full rounded border border-slate-300 bg-white px-2 py-1.5 text-xs text-slate-900"
+                                          />
+                                          <button
+                                            type="button"
+                                            disabled={!selectedSiteId || isAssigningSite}
+                                            onClick={async () => {
+                                              const site = constructionSites.find(
+                                                (s) => s.id === selectedSiteId
+                                              );
+                                              if (!site) return;
+                                              setIsAssigningSite(true);
+                                              try {
+                                                const aliasText = siteAliasDraft.trim();
+                                                const rule = buildLoupeRuleFromRegion({
+                                                  label: activeReg.label,
+                                                  bbox: activeReg.bbox,
+                                                  query: lastQuery || commandInput,
+                                                });
+                                                await onAssignSiteFromLoupe({
+                                                  siteId: site.id,
+                                                  siteName: site.name,
+                                                  rawText: aliasText || activeReg.label,
+                                                  addAlias: Boolean(aliasText),
+                                                  rule: {
+                                                    ...rule,
+                                                    fieldKey: 'constructionSiteLocation',
+                                                  },
+                                                });
+                                                setAddedRuleLabel('constructionSiteLocation');
+                                                setShowSiteAssigner(false);
+                                                setSavedNotice(
+                                                  `Przypisano budowę „${site.name}”${aliasText ? ` z aliasem „${aliasText}”` : ''} i dopisano regułę do wzorca.`
+                                                );
+                                              } finally {
+                                                setIsAssigningSite(false);
+                                              }
+                                            }}
+                                            className="inline-flex w-full items-center justify-center gap-1.5 rounded-md bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-amber-700 disabled:opacity-50"
+                                          >
+                                            {isAssigningSite ? (
+                                              <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                                            ) : (
+                                              <MapPin className="h-3.5 w-3.5" />
+                                            )}
+                                            Przypisz budowę + alias + regułę
+                                          </button>
+                                        </div>
+                                      )}
+                                  </div>
+                                )}
                               </div>
                             )}
 

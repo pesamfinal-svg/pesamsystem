@@ -1,6 +1,7 @@
 import type { Metadata, Viewport } from "next";
 import "./globals.css";
 import { AuthProvider } from "@/lib/auth/AuthContext";
+import { PesamHelpAssistant } from "@/components/help/PesamHelpAssistant";
 
 // Poprawny sposób definiowania meta tagów dla PWA w Next.js
 export const metadata: Metadata = {
@@ -27,6 +28,7 @@ export default function RootLayout({
       <body>
         <AuthProvider>
           {children}
+          <PesamHelpAssistant />
         </AuthProvider>
 
         {/* Skrypt rejestrujący Service Worker dla całego systemu */}

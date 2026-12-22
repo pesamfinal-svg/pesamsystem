@@ -139,6 +139,35 @@ export function AiMagnifierPanel({
       : result.answer.split(/(?<=[.!?])\s+/)[0] || result.answer
     : '';
 
+  const effectiveSuggestedRule: CustomMetadataRule | null = (() => {
+    if (!result || !result.found) return null;
+    if (result.suggestedJsonRule) return result.suggestedJsonRule;
+    const rawLabel = (query.trim() || shortVerdict || 'Wskazane pole').slice(0, 120);
+    const isSite = /budow|komentarz|uwag|dostaw|przeznacz|projekt|obiekt|lokalizacj|miejsce/i.test(
+      `${rawLabel} ${shortVerdict}`
+    );
+    const slug = rawLabel
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/ł/g, 'l')
+      .replace(/Ł/g, 'L')
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, ' ')
+      .trim()
+      .split(/\s+/)
+      .filter(Boolean)
+      .slice(0, 4)
+      .map((w, idx) => (idx === 0 ? w : w.charAt(0).toUpperCase() + w.slice(1)))
+      .join('');
+    return {
+      fieldKey: isSite ? 'constructionSiteLocation' : slug || 'customField',
+      label: rawLabel,
+      dataType: 'string',
+      verbalInstruction: `Odczytaj wartość odpowiadającą na pytanie „${rawLabel}” (przykład z dokumentu: „${shortVerdict.slice(0, 80)}”).`,
+      ...(result.bbox ? { regionHint: result.bbox } : {}),
+    };
+  })();
+
   return (
     <section
       aria-label="Lupa AI"
@@ -333,49 +362,54 @@ export function AiMagnifierPanel({
             </div>
 
             {/* Primary quick actions directly accessible without scrolling */}
-            <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-              <div className="flex flex-wrap items-center gap-2">
-                {result.bbox && (
+            <div className="pt-1 space-y-1.5">
+              <div className="text-[11px] font-semibold text-slate-700">
+                Co możesz zrobić z tym wynikiem:
+              </div>
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-2">
+                  {result.bbox && (
+                    <button
+                      type="button"
+                      onClick={() =>
+                        onHighlightRegion({
+                          bbox: result.bbox!,
+                          label:
+                            effectiveSuggestedRule?.label ||
+                            formatMetaValue(result.extractedValue),
+                          found: result.found,
+                        })
+                      }
+                      className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-violet-800 bg-white border border-violet-300 rounded hover:bg-violet-50 transition-colors whitespace-nowrap"
+                    >
+                      <Crosshair className="w-3.5 h-3.5" />
+                      Zaznacz na skanie
+                    </button>
+                  )}
+                  {result.bbox && (
+                    <button
+                      type="button"
+                      onClick={() => onHighlightRegion(null)}
+                      className="text-[11px] text-slate-500 hover:text-slate-800 underline"
+                    >
+                      Ukryj ramkę
+                    </button>
+                  )}
+                </div>
+
+                {effectiveSuggestedRule && (
                   <button
                     type="button"
-                    onClick={() =>
-                      onHighlightRegion({
-                        bbox: result.bbox!,
-                        label:
-                          result.suggestedJsonRule?.label ||
-                          formatMetaValue(result.extractedValue),
-                        found: result.found,
-                      })
-                    }
-                    className="inline-flex items-center gap-1.5 px-2.5 py-1 text-[11px] font-medium text-violet-800 bg-white border border-violet-300 rounded hover:bg-violet-50 transition-colors whitespace-nowrap"
+                    onClick={() => handleAddRule(effectiveSuggestedRule)}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 rounded hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0"
                   >
-                    <Crosshair className="w-3.5 h-3.5" />
-                    Zaznacz na skanie
-                  </button>
-                )}
-                {result.bbox && (
-                  <button
-                    type="button"
-                    onClick={() => onHighlightRegion(null)}
-                    className="text-[11px] text-slate-500 hover:text-slate-800 underline"
-                  >
-                    Ukryj ramkę
+                    <Plus className="w-3.5 h-3.5" />
+                    {addedFieldKey === effectiveSuggestedRule.fieldKey
+                      ? `Dopisano "${effectiveSuggestedRule.fieldKey}"`
+                      : `Dopisz "${effectiveSuggestedRule.fieldKey}" do wzorca`}
                   </button>
                 )}
               </div>
-
-              {result.suggestedJsonRule && (
-                <button
-                  type="button"
-                  onClick={() => handleAddRule(result.suggestedJsonRule!)}
-                  className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-semibold text-white bg-emerald-700 rounded hover:bg-emerald-800 transition-colors whitespace-nowrap shrink-0"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  {addedFieldKey === result.suggestedJsonRule.fieldKey
-                    ? `Dopisano "${result.suggestedJsonRule.fieldKey}"`
-                    : `Dopisz "${result.suggestedJsonRule.fieldKey}" do wzorca`}
-                </button>
-              )}
             </div>
 
             {/* Collapsible Extended Details */}

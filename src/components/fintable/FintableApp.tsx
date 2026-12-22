@@ -22,6 +22,7 @@ import { DocumentViewer } from '@/components/fintable/DocumentViewer';
 import { EmployeesSignaturesView } from '@/components/fintable/EmployeesSignaturesView';
 import { ErrorBoundary } from '@/components/fintable/ErrorBoundary';
 import { QdlatyOsWorkspace } from '@/components/fintable/QdlatyOsWorkspace';
+import type { HelpBiuroAction } from '@/lib/help/pesamHelpManual';
 import {
   type FiszkaId,
   FiszkaWorkspace,
@@ -2477,6 +2478,50 @@ function FinTableWorkspace() {
       setSelectedLineNo(null);
     }
   }, []);
+
+  // Global Help Assistant live navigation hook (works across routes and inside modals)
+  useEffect(() => {
+    const applyHelpNav = (action: HelpBiuroAction | null | undefined) => {
+      if (!action) return;
+      if (action.closeModals) {
+        setOriginalPreviewRequest(null);
+      }
+      if (action.workspace === 'sites') {
+        setOpenOsAppRequest('APP_SITES');
+        setActiveWorkspace('os');
+      } else if (action.workspace === 'upload') {
+        setOpenOsAppRequest('APP_UPLOAD');
+        setActiveWorkspace('os');
+      } else if (action.workspace === 'os') {
+        setActiveWorkspace('os');
+      }
+      if (action.fiszka) {
+        handleSelectFiszka(action.fiszka);
+      }
+    };
+
+    try {
+      const pendingRaw = sessionStorage.getItem('pesam_pending_help_nav');
+      if (pendingRaw) {
+        sessionStorage.removeItem('pesam_pending_help_nav');
+        applyHelpNav(JSON.parse(pendingRaw) as HelpBiuroAction);
+      }
+    } catch {
+      // ignore storage errors
+    }
+
+    const onHelpNavigate = (ev: Event) => {
+      const customEv = ev as CustomEvent<HelpBiuroAction>;
+      applyHelpNav(customEv.detail);
+      try {
+        sessionStorage.removeItem('pesam_pending_help_nav');
+      } catch {
+        // ignore
+      }
+    };
+    window.addEventListener('pesam:help-navigate', onHelpNavigate);
+    return () => window.removeEventListener('pesam:help-navigate', onHelpNavigate);
+  }, [handleSelectFiszka]);
 
   const showBanner = useCallback((msg: string) => {
     setActionBanner(msg);
@@ -5181,6 +5226,28 @@ function FinTableWorkspace() {
               : null)
           : null;
 
+        const previewDocId = originalPreviewRequest?.documentId ?? '';
+        const addRuleToModalTemplate = async (rule: CustomMetadataRule) => {
+          const baseTpl = previewTemplate ?? generatedTemplate;
+          if (!baseTpl) return;
+          const prevRules = baseTpl.extractionRules.customMetadataRules ?? [];
+          const nextRules = [
+            ...prevRules.filter((r) => r.fieldKey !== rule.fieldKey),
+            rule,
+          ];
+          const updatedTemplate: ContractorTemplate = {
+            ...baseTpl,
+            extractionRules: {
+              ...baseTpl.extractionRules,
+              customMetadataRules: nextRules,
+            },
+          };
+          await handleSaveTemplate(updatedTemplate);
+          showBanner(
+            `Dopisano pole "${rule.fieldKey}" (${rule.label}) do wzorca ${updatedTemplate.contractorName} — kolejne skany odczyta już szybki flash-lite!`
+          );
+        };
+
         return (
           <OriginalDocumentModal
             request={originalPreviewRequest}
@@ -5197,6 +5264,73 @@ function FinTableWorkspace() {
             onVerifyPhysicalSignature={handleVerifyPhysicalSignature}
             onOpenInWorkspace={(docId) => {
               void handleOpenDocumentInWorkspace(docId);
+            }}
+            onAddCustomRuleToTemplate={addRuleToModalTemplate}
+            constructionSites={constructionSites}
+            onAssignSiteFromLoupe={async ({ siteId, siteName, rawText, addAlias, rule }) => {
+              if (addAlias && rawText.trim()) {
+                handleAddAliasToSite(siteId, rawText.trim());
+              }
+              if (rule) {
+                await addRuleToModalTemplate(rule);
+              }
+              const targetDocId = previewRecord?.meta.documentId ?? previewDocId;
+              setIncomingDocuments((prev) =>
+                prev.map((rec) =>
+                  rec.meta.documentId === targetDocId
+                    ? {
+                        ...rec,
+                        polaDodatkowe: {
+                          ...(rec.polaDodatkowe ?? {}),
+                          przypisanaBudowa: siteName,
+                          budowaId: siteId,
+                          budowaDopasowanie: addAlias ? 'ALIAS' : 'EXACT_NAME',
+                          budowaDoPotwierdzenia: false,
+                          ...(rawText.trim() ? { budowaZDokumentu: rawText.trim() } : {}),
+                        },
+                      }
+                    : rec
+                )
+              );
+              if (activeIncomingDocId === targetDocId && documentState) {
+                setDocumentState({
+                  ...documentState,
+                  siteMatch: {
+                    rawText: rawText.trim() || siteName,
+                    sourceLabel: rule?.label || 'Lupa AI',
+                    matchedSiteId: siteId,
+                    matchedSiteName: siteName,
+                    matchedVia: addAlias ? 'ALIAS' : 'EXACT_NAME',
+                    status: 'CONFIRMED',
+                  },
+                });
+              }
+              try {
+                const token = await getFintableAuthToken();
+                if (token && targetDocId && !targetDocId.startsWith('live_')) {
+                  await fetch('/api/fintable/os/sync-documents', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({
+                      action: 'REASSIGN_DOCUMENT_SITE',
+                      documentId: targetDocId,
+                      targetSiteId: siteId,
+                      targetSiteName: siteName,
+                      ...(addAlias && rawText.trim() ? { addAliasText: rawText.trim() } : {}),
+                    }),
+                  });
+                }
+              } catch (err) {
+                setAgentError(
+                  err instanceof Error ? err.message : 'Błąd zapisu budowy i aliasu w Firestore.'
+                );
+              }
+              showBanner(
+                `Przypisano budowę „${siteName}”${addAlias && rawText.trim() ? ` z aliasem „${rawText.trim()}”` : ''} i dopisano regułę do wzorca.`
+              );
             }}
             signaturePolicy={signaturePolicy}
             canApproveSignatures={activePermissions.canApproveSignatures}

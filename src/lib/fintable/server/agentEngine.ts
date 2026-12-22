@@ -1214,6 +1214,7 @@ export function buildLineAndSummaryResponseSchema(
     }
 
     const customRules = matchedTemplate.extractionRules.customMetadataRules ?? [];
+    const hasSiteCustomRule = customRules.some((r) => isSiteRuleKey(r.fieldKey, r.label));
     const customMetadataProps: Record<string, unknown> = {};
     const customMetadataRequired: string[] = [];
     for (const rule of customRules) {
@@ -1227,6 +1228,10 @@ export function buildLineAndSummaryResponseSchema(
               : Type.STRING,
       };
       customMetadataRequired.push(rule.fieldKey);
+    }
+    if (!hasSiteCustomRule) {
+      customMetadataProps.siteClueText = { type: Type.STRING };
+      customMetadataProps.siteClueLabel = { type: Type.STRING };
     }
 
     const topProps: Record<string, unknown> = {
@@ -1248,13 +1253,15 @@ export function buildLineAndSummaryResponseSchema(
     };
     const topRequired: string[] = ['lineItems', 'summary'];
 
-    if (customMetadataRequired.length > 0) {
+    if (Object.keys(customMetadataProps).length > 0) {
       topProps.customMetadata = {
         type: Type.OBJECT,
         properties: customMetadataProps,
-        required: customMetadataRequired,
+        ...(customMetadataRequired.length > 0 ? { required: customMetadataRequired } : {}),
       };
-      topRequired.push('customMetadata');
+      if (customMetadataRequired.length > 0) {
+        topRequired.push('customMetadata');
+      }
     }
 
     return {
@@ -1729,6 +1736,9 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
       : { model: 'gemini-4-hydrogen' as const, isLiteTemplateFastPath: false };
 
   const customRuleCount = matchedTemplate?.extractionRules.customMetadataRules?.length ?? 0;
+  const hasSiteCustomRule = (matchedTemplate?.extractionRules.customMetadataRules ?? []).some((r) =>
+    isSiteRuleKey(r.fieldKey, r.label)
+  );
 
   const isAmbiguousTemplates = Boolean(
     routing.diagnostics.ambiguousTemplateIds &&
@@ -1905,6 +1915,10 @@ ZASADY:
 3. OBOWIĄZKOWO wypełnij wszystkie wymagane pola podsumowania (\`summary\`: \`totalNet\`, \`totalVat\`, \`totalGross\`${matchedTemplate.vatAggregationMode === 'PER_BUCKET' ? ', `vatBuckets`' : ''}) zgodnie ze wskazówką lokalizacji sum — NIGDY nie pomijaj \`totalGross\`! W \`vatBuckets\` odczytaj z tabeli stawek VAT wyłącznie faktyczne wiersze stawek (\`vatRateLabel\` — na fakturach KSeF „23% lub 22%” zapisz jako „23%”, a „8% lub 7%” jako „8%” — oraz \`netTotal\`, \`vatTotal\`, \`grossTotal\`); NIE dodawaj wiersza „Kwota należności ogółem” ani „Razem” jako osobnego koszyka VAT. Podaj też opcjonalne współrzędne \`bbox\`, \`tableBbox\`, \`summaryBbox\` (0..1000).${
         customRuleCount > 0
           ? `\n4. OBOWIĄZKOWO wypełnij obiekt \`customMetadata\` dla wszystkich ${customRuleCount} dodatkowych reguł Lupy AI / budów wymienionych wyżej (sprawdź dokładnie wskazane miejsca na wydruku; jeśli pole na tym dokumencie jest puste, wpisz pusty napis "").`
+          : ''
+      }${
+        !hasSiteCustomRule
+          ? `\n${customRuleCount > 0 ? '5' : '4'}. Jeśli na skanie widać dopisek wskazujący budowę, obiekt, komentarz lub miejsce dostawy (np. „Komentarz : TC”, „Uwagi: ...”, „Miejsce dostawy: ...”), wpisz krótki tekst do \`customMetadata.siteClueText\` oraz nazwę etykiety do \`customMetadata.siteClueLabel\`. Jeśli brak takiego dopisku, pomiń te pola lub wpisz pusty napis "".`
           : ''
       }`
     : `ETAP 2 — PIERWSZY ODCZYT TABELI NOWEGO KONTRAHENTA (dowolna liczba kolumn — odkryj strukturę samodzielnie).
@@ -2855,6 +2869,7 @@ Dane dokumentu:
     }
     if (siteMatchCandidates.length === 0) {
       for (const [k, val] of Object.entries(meta)) {
+        if (k === 'siteClueText' || k === 'siteClueLabel') continue;
         if (typeof val === 'string' && val.trim().length >= 2 && isSiteRuleKey(k)) {
           siteMatchCandidates.push({
             rawText: val.trim(),
@@ -2862,6 +2877,26 @@ Dane dokumentu:
             looksLikeConstructionSite: true,
           });
         }
+      }
+    }
+    if (siteMatchCandidates.length === 0) {
+      const fallbackClue = typeof meta.siteClueText === 'string' ? meta.siteClueText.trim() : '';
+      if (fallbackClue.length >= 2) {
+        const fallbackLabel =
+          typeof meta.siteClueLabel === 'string' && meta.siteClueLabel.trim()
+            ? meta.siteClueLabel.trim()
+            : 'Komentarz / Budowa';
+        siteMatchCandidates.push({
+          rawText: fallbackClue,
+          fieldLabel: fallbackLabel,
+          looksLikeConstructionSite: true,
+          suggestedRule: {
+            fieldKey: 'constructionSiteLocation',
+            label: fallbackLabel,
+            dataType: 'string',
+            verbalInstruction: `Odczytaj tekst wskazujący budowę z pola "${fallbackLabel}" (np. "${fallbackClue}").`,
+          },
+        });
       }
     }
   }
