@@ -474,7 +474,7 @@ export function selectStage2Model(
   matchedTemplate: ContractorTemplate | null
 ): { model: string; isLiteTemplateFastPath: boolean } {
   if (strategy === 'economical' && matchedTemplate && matchedTemplate.columns.length > 0) {
-    return { model: 'gemini-3.5-flash-lite', isLiteTemplateFastPath: true };
+    return { model: 'gemini-3.5-flash', isLiteTemplateFastPath: true };
   }
   return { model: 'gemini-4-hydrogen', isLiteTemplateFastPath: false };
 }
@@ -1421,7 +1421,7 @@ export async function runFinancialDocumentAgent(
   // =========================================================================
   const stage1Start = Date.now();
   const isMiniTriage = shouldUseMiniTriage(strategy, input.knownTemplates.length);
-  const skeletonPrimaryModel = strategy === 'precise' ? 'gemini-4-hydrogen' : 'gemini-3.5-flash-lite';
+  const skeletonPrimaryModel = strategy === 'precise' ? 'gemini-4-hydrogen' : 'gemini-3.5-flash';
 
   emitProgress({
     nodeId: 'module0_router',
@@ -1442,18 +1442,21 @@ export async function runFinancialDocumentAgent(
   const sellerExtractionWarning =
     `KRYTYCZNE — SPRZEDAWCA / WYSTAWCA (\`seller\`): szukaj pełnej nazwy firmy i 10-cyfrowego NIP-u wystawcy ZARÓWNO w nagłówku w górnej części strony, JAK I na pieczątce firmowej u dołu dokumentu (np. w lewym dolnym rogu pod „Wystawił:”)! Jeśli góra skanu jest przycięta, odczytaj nazwę firmy z pieczątki u dołu, a NIP z górnego bloku lub pieczątki. NIGDY nie wpisuj jako sprzedawcy treści z pola „Komentarz”, „Uwagi”, „Odbiorca”, „Nabywca” ani nazwy magazynu/budowy (np. „MAGAZYN ...”)!`;
 
+  const headerWrappingRule =
+    `KRYTYCZNE — \`rawHeaders\`: 1 fizyczna kolumna tabeli = DOKŁADNIE 1 element w tablicy \`rawHeaders\`! Jeśli nagłówek jednej kolumny jest zawinięty w 2–4 liniach (np. „Cena” / „sprzed.” / „netto” albo „Wartość” / „w cenach” / „sprzed.” / „brutto” albo „Odchyl.” / „na VAT”), SKLEJ go pojedynczą spacją w JEDEN string (np. „Cena sprzed. netto”, „Wartość w cenach sprzed. brutto”, „Odchyl. na VAT”). NIGDY nie rozbijaj wielowierszowego nagłówka jednej kolumny na osobne elementy tablicy!`;
+
   const stage1Prompt = isMiniTriage
     ? `ETAP 1 — SZYBKA IDENTYFIKACJA KONTRAHENTA, TYPU DOKUMENTU, NAGŁÓWKÓW I LICZBY WIERSZY (NIE czytaj jeszcze szczegółów pozycji).
 Odczytaj WYŁĄCZNIE:
 1. Metadane dokumentu: documentType (FAKTURA_VAT | FAKTURA_ZALICZKOWA | WZ | PARAGON | KOREKTA | RACHUNEK | PROFORMA | INNY), rawTitleHeader (dokładna linia tytułu wydrukowana na górze, np. "WYDANIE - PRZELEW nr: WZP/1671/2026/D" lub "FAKTURA VAT nr ..."), documentNumber, issueDate, deliveryDate, currency. ${docTypeClassificationGuide}
 2. Sprzedawcę (seller: name, nip, address, phone) oraz nabywcę (buyer: name, nip, address). ${sellerExtractionWarning}
-3. Krótką listę dokładnych nagłówków kolumn tabeli wydrukowanych na dokumencie od lewej do prawej w \`rawHeaders\` (NIE wymyślaj standardowych nazw, przepisz dokładnie to, co jest wydrukowane!).
+3. Krótką listę dokładnych nagłówków kolumn tabeli wydrukowanych na dokumencie od lewej do prawej w \`rawHeaders\` (NIE wymyślaj standardowych nazw, przepisz dokładnie to, co jest wydrukowane!). ${headerWrappingRule}
 4. Dokładną liczbę wierszy pozycji towarowych/usługowych w tabeli w \`expectedItemCount\` (policz wszystkie ponumerowane pozycje od Lp. 1 aż do linii „Razem:”/„Suma:”, NIE wliczając samego wiersza „Razem”).
 NIE zwracaj treści pozycji ani sum — odczyt tabeli nastąpi w kolejnym kroku na podstawie dopasowanego wzorca.`
     : `ETAP 1 — SZKIELET TABELI (bez liczenia VAT i bez współrzędnych bbox).
 Odczytaj wyłącznie strukturę tego dokumentu finansowego:
 1. Metadane dokumentu (documentType, rawTitleHeader — dokładna linia tytułu na wydruku, documentNumber, issueDate, deliveryDate, currency), sprzedawcę (seller: name, nip, address, phone) oraz nabywcę (buyer: name, nip, address). ${docTypeClassificationGuide} ${sellerExtractionWarning}
-2. Dokładną listę nagłówków kolumn głównej tabeli pozycji w \`rawHeaders\` w kolejności od lewej do prawej (dokładnie jak wydrukowane na skanie).
+2. Dokładną listę nagłówków kolumn głównej tabeli pozycji w \`rawHeaders\` w kolejności od lewej do prawej (dokładnie jak wydrukowane na skanie). ${headerWrappingRule}
 3. Dokładną liczbę wierszy produktów/usług (\`expectedItemCount\`) oraz szkielet każdego wiersza (\`lineSkeletons\`: lineNo, productName, unit).
 4. Flagi struktury tabeli: \`hasVatRateColumn\` (czy istnieje osobna kolumna stawki VAT %), \`hasNetColumns\` (czy są kolumny netto), \`hasGrossColumns\` (czy są kolumny brutto), \`hasSummaryGross\` (czy w podsumowaniu Razem widnieje łączna kwota Brutto), \`mathMode\` (NETTO_DRIVEN | BRUTTO_DRIVEN | QUANTITY_ONLY) oraz \`vatAggregationMode\` (PER_BUCKET | PER_LINE | EXEMPT).`;
 
@@ -1552,12 +1555,13 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
         ...(skeletonPrimaryModel === 'gemini-4-hydrogen'
           ? { thinkingConfig: { thinkingLevel: ThinkingLevel.LOW } }
           : {}),
+        temperature: 0,
         maxOutputTokens: 4096,
         responseMimeType: 'application/json',
         responseSchema: stage1Schema,
       },
     },
-    skeletonPrimaryModel === 'gemini-4-hydrogen' ? 'gemini-3.5-flash-lite' : 'gemini-4-hydrogen'
+    skeletonPrimaryModel === 'gemini-4-hydrogen' ? 'gemini-3.5-flash' : 'gemini-4-hydrogen'
   );
 
   let rawSkeleton = skeletonRes.parsed;
@@ -1565,17 +1569,21 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
   const initialSellerNipOk = hasValidExtractedNip(String(initialSellerRaw.nip ?? ''));
   const initialSellerNameSuspect = looksLikeSuspiciousSellerName(String(initialSellerRaw.name ?? ''));
   const initialHeadersMissing = !Array.isArray(rawSkeleton.rawHeaders) || rawSkeleton.rawHeaders.length === 0;
+  const initialHeadersSuspiciouslyFragmented =
+    Array.isArray(rawSkeleton.rawHeaders) && rawSkeleton.rawHeaders.length > 15;
 
-  // If fast flash-lite missed the seller's NIP (e.g. cropped header + bottom-left stamp) or misread a comment as seller,
-  // immediately re-identify with gemini-4-hydrogen BEFORE template lookup so known contractors always match!
+  // If fast flash missed the seller's NIP (e.g. cropped header + bottom-left stamp), misread a comment as seller,
+  // or split wrapped headers into >15 fragments, immediately re-identify with gemini-4-hydrogen BEFORE template lookup!
   if (
     skeletonRes.modelUsed !== 'gemini-4-hydrogen' &&
-    (!initialSellerNipOk || initialSellerNameSuspect || initialHeadersMissing)
+    (!initialSellerNipOk || initialSellerNameSuspect || initialHeadersMissing || initialHeadersSuspiciouslyFragmented)
   ) {
     emitProgress({
       nodeId: 'module0_router',
       status: 'active',
-      detail: 'Doprecyzowanie NIP i nazwy wystawcy (pieczątka / nagłówek)...',
+      detail: initialHeadersSuspiciouslyFragmented
+        ? 'Weryfikacja rozbitych nagłówków kolumn (gemini-4-hydrogen)...'
+        : 'Doprecyzowanie NIP i nazwy wystawcy (pieczątka / nagłówek)...',
       engine: 'gemini-4-hydrogen',
     });
     try {
@@ -1588,12 +1596,13 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
           },
           config: {
             thinkingConfig: { thinkingLevel: ThinkingLevel.LOW },
+            temperature: 0,
             maxOutputTokens: 4096,
             responseMimeType: 'application/json',
             responseSchema: stage1Schema,
           },
         },
-        'gemini-3.5-flash-lite'
+        'gemini-3.5-flash'
       );
       skeletonRes = strongStage1;
       rawSkeleton = strongStage1.parsed;
@@ -1754,7 +1763,7 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
           : '';
         return `Dopasowano "${matchedTemplate.templateName}" (v${ver} ${st}${matchDetail}, odcisk kolumn OK${customRuleCount > 0 ? `, +${customRuleCount} pól Lupy AI` : ''}) → ${
           isLiteTemplateFastPath
-            ? 'SZYBKA ŚCIEŻKA gemini-3.5-flash-lite (z bezpiecznikiem 100% PASS)'
+            ? 'SZYBKA ŚCIEŻKA gemini-3.5-flash (z bezpiecznikiem 100% PASS)'
             : st === 'DRAFT'
               ? 'wzorzec ROBOCZY (DRAFT) — weryfikacja przez gemini-4-hydrogen do promocji ACTIVE'
               : 'tryb precyzyjny gemini-4-hydrogen'
@@ -1864,7 +1873,7 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
       nodeId: 'fast_path_flash',
       status: 'active',
       detail: `Flash przepisuje ${skeleton.rawHeaders.length} kolumn wg mapy wzorca...`,
-      engine: 'gemini-3.5-flash-lite',
+      engine: 'gemini-3.5-flash',
       branchTaken: 'fast_path',
     });
   } else {
@@ -1950,12 +1959,13 @@ ZASADY WYPEŁNIANIA:
         ...(stage2Model === 'gemini-4-hydrogen'
           ? { thinkingConfig: { thinkingLevel } }
           : {}),
+        temperature: 0,
         maxOutputTokens: 16384,
         responseMimeType: 'application/json',
         responseSchema: stage2Schema,
       },
     },
-    stage2Model === 'gemini-3.5-flash-lite' ? escalationModel : 'gemini-3.5-flash-lite'
+    stage2Model === 'gemini-3.5-flash' ? escalationModel : 'gemini-3.5-flash'
   );
 
   let lastModelUsed = fillRes.modelUsed;
@@ -3061,9 +3071,9 @@ Dane dokumentu:
 
   const modelStrategyLabel =
     routingPath === 'FAST_PATH'
-      ? `gemini-3.5-flash-lite (Moduł 0 router + szybka ścieżka v${verNo} · 0 wywołań hydrogen)`
+      ? `gemini-3.5-flash (Moduł 0 router + szybka ścieżka v${verNo} · 0 wywołań hydrogen)`
       : routingPath === 'ESCALATED_AFTER_CIRCUIT_BREAKER'
-        ? `Circuit Breaker (100% PASS) → auto-eskalacja z flash-lite do gemini-4-hydrogen`
+        ? `Circuit Breaker (100% PASS) → auto-eskalacja z 3.5-flash do gemini-4-hydrogen`
         : `${skeletonRes.modelUsed} (etap 1 ${isMiniTriage ? 'mini-triage' : 'szkielet'}) + ${lastModelUsed} (Moduł 1 pierwszy skan / weryfikacja, ${strategy})`;
 
   // =========================================================================

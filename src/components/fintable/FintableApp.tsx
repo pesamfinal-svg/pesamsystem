@@ -518,7 +518,7 @@ function FinTableWorkspace() {
   const [pipelineState, setPipelineState] = useState<LivePipelineState | null>(null);
   const [activeIncomingDocId, setActiveIncomingDocId] = useState<string | null>(null);
   const [modelStrategyUsed, setModelStrategyUsed] = useState<string>(
-    'gemini-3.5-flash-lite + gemini-4-hydrogen'
+    'gemini-3.5-flash + gemini-4-hydrogen'
   );
   const [totalDurationMs, setTotalDurationMs] = useState<number>(0);
 
@@ -3887,7 +3887,7 @@ function FinTableWorkspace() {
                     : 'text-slate-600 hover:text-slate-900'
                 }`}
               >
-                Ekonomiczna (3.5-flash-lite + 4-hydrogen)
+                Ekonomiczna (3.5-flash + 4-hydrogen)
               </button>
               <button
                 type="button"
@@ -4859,7 +4859,7 @@ function FinTableWorkspace() {
                       : 'text-slate-600 hover:text-slate-900'
                   }`}
                 >
-                  Ekonomiczna (3.5-flash-lite + 4-hydrogen)
+                  Ekonomiczna (3.5-flash + 4-hydrogen)
                 </button>
                 <button
                   type="button"

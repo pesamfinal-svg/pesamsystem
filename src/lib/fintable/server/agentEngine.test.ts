@@ -189,10 +189,10 @@ test('buildNormalizedDocumentFromRaw reconstructs grossValue from netValue+vatVa
   assert.equal(report.hasRoundingAnnotation, true);
 });
 
-test('selectStage2Model downscales to gemini-3.5-flash-lite when a contractor template is matched in economical mode', () => {
+test('selectStage2Model downscales to gemini-3.5-flash when a contractor template is matched in economical mode', () => {
   const tpl = PRESET_CONTRACTOR_TEMPLATES[0];
   const knownEcon = selectStage2Model('economical', tpl);
-  assert.equal(knownEcon.model, 'gemini-3.5-flash-lite');
+  assert.equal(knownEcon.model, 'gemini-3.5-flash');
   assert.equal(knownEcon.isLiteTemplateFastPath, true);
 
   const unknownEcon = selectStage2Model('economical', null);
