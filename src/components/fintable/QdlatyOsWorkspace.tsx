@@ -2569,36 +2569,50 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
               )}
 
               {/* STREFA 2B: Kartoteki i konfiguracja (Poziom 2 — kompaktowe pigułki) */}
-              {secondaryAppWidgets.length > 0 && (
-                <section className="space-y-2">
-                  <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 px-0.5">
-                    Kartoteki i narzędzia
-                  </h3>
-                  <div className="flex flex-wrap gap-2.5">
-                    {secondaryAppWidgets.map((w) => {
-                      const meta = getAppTileMeta(w.kind);
-                      return (
-                        <div
-                          key={w.id}
-                          className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white hover:border-blue-300 hover:shadow-xs px-3 py-2 transition"
-                        >
-                          <button
-                            type="button"
-                            onClick={() => handleOpenAppTile(w.kind)}
-                            className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 hover:text-blue-700 cursor-pointer"
+              {(() => {
+                const hasEmbeddedDocExplorer = analyticalWidgets.some(
+                  (w) => w.kind === 'APP_DOCUMENT_EXPLORER'
+                );
+                const visibleSecondary = secondaryAppWidgets.filter((w) => {
+                  // Na pulpicie z wbudowanym Centrum Dokumentów ukrywamy zbędny skrót „Widok tabelaryczny (Archiwum)”
+                  // (diagnostyka OCR i JSON są teraz bezpośrednio w Biurku dokumentu).
+                  if (hasEmbeddedDocExplorer && w.kind === 'APP_DATABASE' && !isEditingDesktop) {
+                    return false;
+                  }
+                  return true;
+                });
+                if (visibleSecondary.length === 0) return null;
+                return (
+                  <section className="space-y-2">
+                    <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 px-0.5">
+                      Kartoteki i narzędzia
+                    </h3>
+                    <div className="flex flex-wrap gap-2.5">
+                      {visibleSecondary.map((w) => {
+                        const meta = getAppTileMeta(w.kind);
+                        return (
+                          <div
+                            key={w.id}
+                            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white hover:border-blue-300 hover:shadow-xs px-3 py-2 transition"
                           >
-                            <span className="text-slate-600">{w.title}</span>
-                            <span className="px-1.5 py-0.5 rounded bg-slate-100 font-mono text-[10px] text-slate-600">
-                              {meta.badgeText}
-                            </span>
-                          </button>
-                          {renderEditToolbar(w, false)}
-                        </div>
-                      );
-                    })}
-                  </div>
-                </section>
-              )}
+                            <button
+                              type="button"
+                              onClick={() => handleOpenAppTile(w.kind)}
+                              className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 hover:text-blue-700 cursor-pointer"
+                            >
+                              <span className="text-slate-600">{w.title}</span>
+                              <span className="px-1.5 py-0.5 rounded bg-slate-100 font-mono text-[10px] text-slate-600">
+                                {meta.badgeText}
+                              </span>
+                            </button>
+                            {renderEditToolbar(w, false)}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  </section>
+                );
+              })()}
 
               {/* STREFA 3: Widżety analityczne — kompaktowy układ bez scrollowania + 1-klik Pełny ekran + rozciąganie wysokości */}
               {analyticalWidgets.length > 0 && (
