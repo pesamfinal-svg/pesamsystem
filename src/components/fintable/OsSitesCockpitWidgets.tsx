@@ -666,7 +666,7 @@ export function SiteSettlementStatusWidget({
     const biuroReviewDocs = scopeDocs.filter((r) => getDocumentOriginStatus(r).needsBiuro);
 
     const openNet = openWzDocs.reduce((s, r) => s + (r.podsumowanie.razemNetto ?? 0), 0);
-    const totalGross = scopeDocs.reduce((s, r) => s + (r.podsumowanie.razemBrutto ?? 0), 0);
+    const openGross = openWzDocs.reduce((s, r) => s + (r.podsumowanie.razemBrutto ?? 0), 0);
     const discountSaved = scopeDocs.reduce(
       (s, r) => s + (r.stanRozliczenia?.sumaRabatuNetto ?? 0),
       0
@@ -683,7 +683,7 @@ export function SiteSettlementStatusWidget({
       unsignedCount: unsignedDocs.length,
       biuroReviewCount: biuroReviewDocs.length,
       openNet,
-      totalGross,
+      openGross,
       discountSaved,
     };
   }, [activeSite, records]);
@@ -831,9 +831,11 @@ export function SiteSettlementStatusWidget({
         {/* Lista otwartych WZ dla wybranej budowy */}
         {stats.openWzDocs.length > 0 ? (
           <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
-            <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex items-center justify-between text-[11px] font-bold text-slate-700">
+            <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-slate-700">
               <span>Otwarte dostawy WZ czekające na fakturę ({stats.openWzDocs.length})</span>
-              <span className="font-mono text-slate-900">Suma brutto: {fmtPln(stats.totalGross)}</span>
+              <span className="font-mono text-slate-900">
+                Netto: {fmtPln(stats.openNet)} · Brutto: {fmtPln(stats.openGross)}
+              </span>
             </div>
             <div className="divide-y divide-slate-100 max-h-36 overflow-y-auto">
               {stats.openWzDocs.map((r) => (
@@ -844,9 +846,17 @@ export function SiteSettlementStatusWidget({
                     </div>
                     <div className="text-[11px] text-slate-500 truncate">{r.dostawca.nazwa}</div>
                   </div>
-                  <span className="font-mono font-bold text-slate-800 shrink-0">
-                    {fmtPln(r.podsumowanie.razemNetto ?? 0)}
-                  </span>
+                  <div className="text-right font-mono shrink-0">
+                    <div className="font-bold text-slate-900">
+                      {fmtPln(r.podsumowanie.razemNetto ?? 0)}{' '}
+                      <span className="text-[10px] font-normal text-slate-500">netto</span>
+                    </div>
+                    {r.podsumowanie.razemBrutto !== null && r.podsumowanie.razemBrutto !== undefined && (
+                      <div className="text-[10px] text-slate-500">
+                        {fmtPln(r.podsumowanie.razemBrutto)} brutto
+                      </div>
+                    )}
+                  </div>
                 </div>
               ))}
             </div>

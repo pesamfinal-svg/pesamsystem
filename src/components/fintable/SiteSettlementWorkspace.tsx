@@ -1081,7 +1081,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
     });
   }, [runResult, activeSupplier, activeSchema, draftSchema, auditExplanations]);
 
-  const handleApproveCurrentRun = async () => {
+  const handleApproveCurrentRun = async (reportFocusPrompt?: string) => {
     if (!runResult || !activeSupplier) return;
     setIsApproving(true);
     try {
@@ -1144,8 +1144,8 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
               monthKey: settlementMonthKey,
               saveToHistory: true,
               adHocPrompt: selectedRecipient
-                ? `Raport po rozliczeniu Biura dla odbiorcy: ${selectedRecipient.displayName} (${selectedRecipient.roleName || selectedRecipient.operatorRole || 'DYREKTOR'}). Podsumuj spięcie FV↔WZ oraz kluczowe wnioski operacyjne dla tego zbioru dokumentów.`
-                : 'Raport po rozliczeniu Biura. Podsumuj spięcie FV↔WZ oraz kluczowe wnioski operacyjne dla tego zbioru dokumentów.',
+                ? `Raport po rozliczeniu Biura dla odbiorcy: ${selectedRecipient.displayName} (${selectedRecipient.roleName || selectedRecipient.operatorRole || 'DYREKTOR'}). ${reportFocusPrompt || 'Podsumuj spięcie FV↔WZ, status podpisów oraz kluczowe wnioski operacyjne (jeśli brakuje danych, nie zmyślaj).'}`
+                : `Raport po rozliczeniu Biura. ${reportFocusPrompt || 'Podsumuj spięcie FV↔WZ, status podpisów oraz kluczowe wnioski operacyjne (jeśli brakuje danych, nie zmyślaj).'}`,
             }),
           });
         } catch {
@@ -1735,7 +1735,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     onLoadRecipients={() => void loadRecipients()}
                     onSelectRecipient={setSelectedRecipient}
                     onToggleSendEmail={setSendEmailToo}
-                    onApproveComplete={() => void handleApproveCurrentRun()}
+                    onApproveComplete={(focusPrompt) => void handleApproveCurrentRun(focusPrompt)}
                     onSaveLearnedAliases={handleSaveLearnedAliases}
                     onRebuildSchemaWithAi={(reasonPl) => {
                       setWizardDriftReason(reasonPl || null);

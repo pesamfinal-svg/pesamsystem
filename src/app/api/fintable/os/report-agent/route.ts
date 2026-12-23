@@ -21,6 +21,7 @@ import {
   toolAggregateCosts,
   toolAnalyzeWorkflowTelemetry,
   toolAuditSignatures,
+  toolAuditSiteRules,
   toolBenchmarkAgainstHistory,
   toolQueryPobieracz,
   toolSummarizeSiteExpenses,
@@ -382,11 +383,7 @@ Zwróć wyłącznie poprawny JSON:
       });
     }
 
-    const needsDocs =
-      plan.runSignaturesAudit ||
-      plan.runWorkflowTelemetry ||
-      plan.runHistoricalBenchmark ||
-      plan.pobieraczQueries.length > 0;
+    const needsDocs = true;
     const [docsSnap, expensesSnap] = await Promise.all([
       needsDocs ? adminDb.collection('fintable_documents').limit(450).get().catch(() => null) : Promise.resolve(null),
       plan.includeSiteExpenses
@@ -464,6 +461,26 @@ Zwróć wyłącznie poprawny JSON:
           : 'OK',
       });
     }
+
+    // 4b4. Kontrola reguł zakupowych budowy (kontrolaZasadBudowy na FV/WZ w zbiorze)
+    const tRules = Date.now();
+    const siteRulesAudit = toolAuditSiteRules(reports, allDocs);
+    agentTrace.push({
+      tool: 'AUDIT_SITE_RULES',
+      title: 'Kontrola reguł zakupowych budowy',
+      detail:
+        siteRulesAudit.violations.length > 0
+          ? `Wykryto ${siteRulesAudit.violations.length} naruszeń (${siteRulesAudit.blocksCount} blokad, ${siteRulesAudit.warningsCount} ostrzeżeń) na ${siteRulesAudit.docsWithViolationsCount} dok.`
+          : `Sprawdzono ${siteRulesAudit.checkedDocsCount} dok. — brak naruszeń reguł budowy.`,
+      matchedCount: siteRulesAudit.violations.length,
+      durationMs: Math.max(1, Date.now() - tRules),
+      status:
+        siteRulesAudit.blocksCount > 0
+          ? 'ERROR'
+          : siteRulesAudit.warningsCount > 0
+            ? 'WARN'
+            : 'OK',
+    });
 
     // 4c. Pobieracz Danych (`executeSiteDataRetriever`)
     const pobieraczFindings: Array<{
@@ -571,6 +588,7 @@ Zwróć wyłącznie poprawny JSON:
       drobneWydatkiZPlacu: expensesFindings,
       telemetriaObiegu: workflowTelemetry,
       porownanieHistoryczne: historicalBenchmark,
+      kontrolaRegulBudowy: siteRulesAudit,
       wyjasnieniaAudytuBiura: auditExplanations,
       wytyczneMozgu: plan.editorialFocus,
       teczkiBudow: existingDossiers.map((d) => ({
@@ -594,7 +612,8 @@ Twoje zadanie: złożyć profesjonalny, wizualny raport zarządczy po polsku dla
 2. Stosuj się do wymagań ze schematu użytkownika (\`schemat.wymagania\`), ewentualnego \`polecenieAdHoc\` oraz wytycznych redakcyjnych Mózgu (\`wytyczneMozgu\`).
 3. Zawsze uwzględnij standardowy rdzeń KPI i kontroli podpisów ORAZ wpleć ciekawe wnioski operacyjne z \`telemetriaObiegu\` (np. udział wgrań z telefonu vs web, czasy SLA, najwolniej podpisywane dokumenty) i \`porownanieHistoryczne\` (zmiany cen względem wcześniejszych dostaw), jeśli są dostępne w danych.
 4. Jeśli w danych występuje \`wyjasnieniaAudytuBiura\` (niepuste), MUSISZ je wyraźnie przywołać w raporcie (np. w \`CHECKLIST_AUDIT\`, \`CALLOUT_ALERT\` lub \`NARRATIVE\`), aby Dyrektor i Szef dokładnie widzieli, dlaczego dana rozbieżność została zweryfikowana i zaakceptowana przez Biuro.
-5. Dobieraj najlepsze bloki wizualne:
+5. Jeśli \`kontrolaRegulBudowy.violations\` zawiera naruszenia, MUSISZ je wyraźnie pokazać w \`CALLOUT_ALERT\` (CRITICAL dla BLOCK, WARNING dla WARNING) oraz w \`CHECKLIST_AUDIT\` z numerami dokumentów i nazwami pozycji.
+6. Dobieraj najlepsze bloki wizualne:
    - \`KPI_GRID\` na górze (4–5 kluczowych liczb: Suma FV netto, WZ netto, Rabaty, Podpisane FV, Alerty).
    - \`NARRATIVE\` (krótkie podsumowanie zarządcze, kluczowe wnioski, 1 konkretna rekomendacja decyzyjna).
    - \`CHECKLIST_AUDIT\` dla kontroli podpisów i spełnienia wymagań schematu (status: "PASS" | "WARN" | "FAIL" | "INFO", z numerami dokumentów w \`evidenceDocs\`).

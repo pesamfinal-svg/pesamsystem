@@ -882,7 +882,8 @@ export const REPORT_DATA_CAPABILITY_MANIFEST = `Dostępne wymiary danych i narz�
 3. WORKFLOW_TELEMETRY: kanały wgrania dokumentów (mobile/ANDROID/tablet vs web/DESKTOP), kto ile dokumentów wprowadził, czasy SLA (wystawienie → wgranie, wgranie → podpis, wgranie → rozliczenie Biura), 3 najwolniej podpisywane dokumenty, statystyki OCR (szybka ścieżka vs pełny skan vs Circuit Breaker), liczba dokumentów z notatką kierowcy.
 4. HISTORICAL_BENCHMARK: porównanie średnich cen jednostkowych netto w tym zbiorze z wcześniejszymi dokumentami tego samego dostawcy / budowy spoza tego zbioru (wykrywa wzrosty i spadki cen >= 1%).
 5. RETRIEVE_SITE_DOCS (Pobieracz): wyszukiwanie konkretnych pozycji/materiałów lub dostawców w zakresie CURRENT_SETTLEMENT, MONTH_ALL_DOCS lub SITE_FULL_HISTORY.
-6. CHECK_SITE_EXPENSES: drobne wydatki z placu (paragony / gotówka z kolekcji site_expenses).`;
+6. CHECK_SITE_EXPENSES: drobne wydatki z placu (paragony / gotówka z kolekcji site_expenses).
+7. AUDIT_SITE_RULES (zawsze włączone): sprawdza zapisane na dokumentach naruszenia reguł zakupowych budowy (kontrolaZasadBudowy: ostrzeżenia i blokady, np. zakazane materiały lub kategorie).`;
 
 export interface WorkflowTelemetryResult {
   totalDocsInBundle: number;
@@ -1234,5 +1235,77 @@ export function toolBenchmarkAgainstHistory(
     historicalDocsAnalyzed: historicalDocs.length,
     comparedLinesCount,
     priceChanges: changes.slice(0, 8),
+  };
+}
+
+export interface SiteRulesAuditResult {
+  checkedDocsCount: number;
+  docsWithViolationsCount: number;
+  warningsCount: number;
+  blocksCount: number;
+  violations: Array<{
+    documentNumber: string;
+    docType: DocumentType;
+    supplierName: string;
+    siteName: string;
+    lineLp: number;
+    productName: string;
+    severity: 'WARNING' | 'BLOCK';
+    reason: string;
+    naturalRuleText: string;
+  }>;
+}
+
+export function toolAuditSiteRules(
+  reports: SettlementReportRecord[],
+  allDocs: IncomingDocumentRecord[]
+): SiteRulesAuditResult {
+  const bundleDocIds = new Set<string>();
+  for (const r of reports) {
+    for (const id of [
+      ...(r.meta.invoiceIds ?? []),
+      ...(r.meta.wzIdsMatched ?? []),
+      ...(r.meta.wzIdsUnmatched ?? []),
+    ]) {
+      bundleDocIds.add(id);
+    }
+  }
+
+  const bundleDocs = allDocs.filter((d) => bundleDocIds.has(d.meta.documentId));
+  let docsWithViolationsCount = 0;
+  let warningsCount = 0;
+  let blocksCount = 0;
+  const violations: SiteRulesAuditResult['violations'] = [];
+
+  for (const doc of bundleDocs) {
+    const audit = doc.kontrolaZasadBudowy;
+    if (!audit?.maNaruszenia || !Array.isArray(audit.naruszenia) || audit.naruszenia.length === 0) {
+      continue;
+    }
+    docsWithViolationsCount += 1;
+    warningsCount += audit.liczbaOstrzezen ?? 0;
+    blocksCount += audit.liczbaBlokad ?? 0;
+    const siteName = String(doc.polaDodatkowe?.przypisanaBudowa ?? '');
+    for (const v of audit.naruszenia) {
+      violations.push({
+        documentNumber: doc.dokument.numer,
+        docType: doc.dokument.typ,
+        supplierName: doc.dostawca.nazwa,
+        siteName,
+        lineLp: v.lineLp,
+        productName: v.productName,
+        severity: v.severity,
+        reason: v.reason,
+        naturalRuleText: v.naturalRuleText,
+      });
+    }
+  }
+
+  return {
+    checkedDocsCount: bundleDocs.length,
+    docsWithViolationsCount,
+    warningsCount,
+    blocksCount,
+    violations: violations.slice(0, 30),
   };
 }

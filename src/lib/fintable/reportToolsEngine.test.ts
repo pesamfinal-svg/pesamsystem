@@ -6,6 +6,7 @@ import {
   toolAggregateCosts,
   toolAnalyzeWorkflowTelemetry,
   toolAuditSignatures,
+  toolAuditSiteRules,
   toolBenchmarkAgainstHistory,
   toolQueryPobieracz,
   toolSummarizeSiteExpenses,
@@ -576,4 +577,59 @@ test('toolBenchmarkAgainstHistory detects unit price increases vs earlier suppli
   assert.equal(bench.priceChanges[0].currentUnitNet, 115);
   assert.equal(bench.priceChanges[0].changePercent, 15);
   assert.equal(bench.priceChanges[0].direction, 'UP');
+});
+
+test('toolAuditSiteRules collects warnings and blocks from bundle documents', () => {
+  const violatedDoc = makeDoc({
+    id: 'wz_rule_1',
+    num: 'WZ/99/12',
+    type: 'WZ',
+    date: '2026-12-10',
+    site: 'TUCHÓW',
+    supplier: 'Ogrodnik',
+    net: 300,
+    productName: 'Pianka montażowa',
+    qty: 5,
+  });
+  violatedDoc.kontrolaZasadBudowy = {
+    maNaruszenia: true,
+    liczbaOstrzezen: 1,
+    liczbaBlokad: 1,
+    naruszenia: [
+      {
+        ruleId: 'rule_1',
+        lineLp: 1,
+        productName: 'Pianka montażowa',
+        categoryId: 'CAT_CHEM',
+        severity: 'BLOCK',
+        reason: 'Zakaz kupowania pianki na tej budowie',
+        naturalRuleText: 'Nie kupować pianki',
+        matchedBy: 'KEYWORD',
+      },
+    ],
+  };
+
+  const rep = makeReport({
+    id: 'sr_rules',
+    site: 'TUCHÓW',
+    supplier: 'Ogrodnik',
+    invoiceIds: [],
+    invoiceNumbers: [],
+    wzIdsMatched: ['wz_rule_1'],
+    wzNumbersMatched: ['WZ/99/12'],
+    invoiceNet: 0,
+    wzNet: 300,
+    discountNet: 0,
+    alerts: 0,
+    productName: 'Pianka montażowa',
+  });
+
+  const audit = toolAuditSiteRules([rep], [violatedDoc]);
+  assert.equal(audit.checkedDocsCount, 1);
+  assert.equal(audit.docsWithViolationsCount, 1);
+  assert.equal(audit.blocksCount, 1);
+  assert.equal(audit.warningsCount, 1);
+  assert.equal(audit.violations.length, 1);
+  assert.equal(audit.violations[0].documentNumber, 'WZ/99/12');
+  assert.equal(audit.violations[0].severity, 'BLOCK');
 });

@@ -1820,6 +1820,7 @@ export interface ReportAgentToolTrace {
     | 'BRAIN_PLANNER'
     | 'READ_SITE_DOSSIER'
     | 'AUDIT_SIGNATURES'
+    | 'AUDIT_SITE_RULES'
     | 'AGGREGATE_COSTS'
     | 'WORKFLOW_TELEMETRY'
     | 'HISTORICAL_BENCHMARK'

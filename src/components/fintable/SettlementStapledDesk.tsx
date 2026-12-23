@@ -60,7 +60,7 @@ interface SettlementStapledDeskProps {
   onLoadRecipients: () => void;
   onSelectRecipient: (user: PesamOsUserSummary | null) => void;
   onToggleSendEmail: (val: boolean) => void;
-  onApproveComplete: () => void;
+  onApproveComplete: (reportFocusPrompt?: string) => void;
   onSaveLearnedAliases: () => void;
   onRebuildSchemaWithAi: (reasonPl?: string) => void;
   onOpenOriginalModal: (record: IncomingDocumentRecord) => void;
@@ -147,8 +147,20 @@ export function SettlementStapledDesk({
   const [expandedInvoiceIds, setExpandedInvoiceIds] = useState<Record<string, boolean>>({});
   const [reportWizardOpen, setReportWizardOpen] = useState(false);
   const [showAllRecipients, setShowAllRecipients] = useState(false);
+  const [isEditingRecipient, setIsEditingRecipient] = useState(false);
+
+  // Step 3: Report content checklist (what AI should include — never invents missing data)
+  const [repIncludeSignatures, setRepIncludeSignatures] = useState(true);
+  const [repIncludeTelemetry, setRepIncludeTelemetry] = useState(false);
+  const [repIncludeHistory, setRepIncludeHistory] = useState(false);
+  const [repIncludeExpenses, setRepIncludeExpenses] = useState(false);
+  const [repCustomFocus, setRepCustomFocus] = useState('');
 
   const directorCandidates = useMemo(() => {
+    const strictDirectors = recipientUsers.filter((u) =>
+      /DYREKTOR|DIRECTOR/i.test(String(u.roleName ?? ''))
+    );
+    if (strictDirectors.length > 0) return strictDirectors;
     return recipientUsers.filter((u) => {
       const roleStr = `${u.roleName ?? ''} ${u.operatorRole ?? ''}`.toUpperCase();
       return /DYREKTOR|DIRECTOR|PREZES|SZEF/.test(roleStr);
@@ -158,7 +170,22 @@ export function SettlementStapledDesk({
   const openReportWizard = () => {
     setReportWizardOpen(true);
     setShowAllRecipients(false);
+    setIsEditingRecipient(!selectedRecipient);
     onLoadRecipients();
+  };
+
+  const buildReportFocusPrompt = (): string => {
+    const parts: string[] = [];
+    parts.push('Bilans FV ↔ WZ i rabaty');
+    if (repIncludeSignatures) parts.push('status podpisów FV i WZ (czy podpisane / czego brakuje)');
+    if (repIncludeTelemetry) parts.push('kanały wgrania (telefon vs komputer) i czasy obiegu (SLA)');
+    if (repIncludeHistory) parts.push('porównanie cen z wcześniejszymi dostawami (jeśli są dane historyczne)');
+    if (repIncludeExpenses) parts.push('drobne wydatki z placu (site_expenses, jeśli istnieją)');
+    const base = `Uwzględnij w raporcie: ${parts.join(', ')}.`;
+    const custom = repCustomFocus.trim();
+    const guard =
+      ' Jeśli do któregoś punktu brakuje danych w systemie, napisz to wprost i niczego nie zmyślaj.';
+    return custom ? `${base} Dodatkowo sprawdź: ${custom}.${guard}` : `${base}${guard}`;
   };
 
   // Slide-over drawer for detailed matching table or 2-scan comparison
@@ -1604,7 +1631,7 @@ export function SettlementStapledDesk({
                 )}
               </section>
 
-              {/* Krok 2: Wybór odbiorcy (Dyrektorzy jako szybkie kafle + pełna lista) */}
+              {/* Krok 2: Wybór odbiorcy (zwija się po wybraniu, żeby oszczędzać miejsce) */}
               <section className="space-y-2.5">
                 <div className="flex items-center justify-between gap-2">
                   <h4 className="font-extrabold text-slate-900 flex items-center gap-1.5">
@@ -1616,15 +1643,45 @@ export function SettlementStapledDesk({
                   {selectedRecipient && (
                     <button
                       type="button"
-                      onClick={() => onSelectRecipient(null)}
-                      className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                      onClick={() => {
+                        if (isEditingRecipient) {
+                          onSelectRecipient(null);
+                        } else {
+                          setIsEditingRecipient(true);
+                          setShowAllRecipients(false);
+                        }
+                      }}
+                      className="text-[11px] font-bold text-indigo-700 hover:text-indigo-900 cursor-pointer"
                     >
-                      Wyczyść wybór
+                      {isEditingRecipient ? 'Wyczyść wybór' : 'Zmień odbiorcę'}
                     </button>
                   )}
                 </div>
 
-                {loadingRecipients ? (
+                {selectedRecipient && !isEditingRecipient ? (
+                  <div className="rounded-xl border border-emerald-300 bg-emerald-50/70 p-3 flex flex-wrap items-center justify-between gap-2">
+                    <div className="min-w-0">
+                      <div className="font-extrabold text-slate-900 flex items-center gap-1.5">
+                        <UserCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span>{selectedRecipient.displayName}</span>
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold">
+                          Wybrany
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-600 mt-0.5">
+                        {selectedRecipient.roleName || selectedRecipient.operatorRole || 'DYREKTOR'}
+                        {selectedRecipient.email ? ` · ${selectedRecipient.email}` : ''}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setIsEditingRecipient(true)}
+                      className="px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-900 text-[11px] font-bold cursor-pointer"
+                    >
+                      Zmień
+                    </button>
+                  </div>
+                ) : loadingRecipients ? (
                   <div className="rounded-xl border border-slate-200 p-4 text-center text-slate-500">
                     Ładuję listę Dyrektorów i odbiorców…
                   </div>
@@ -1633,7 +1690,7 @@ export function SettlementStapledDesk({
                     {directorCandidates.length > 0 && (
                       <div className="space-y-1.5">
                         <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
-                          Szybki wybór — Dyrektorzy / Zarząd ({directorCandidates.length})
+                          Szybki wybór — Dyrektorzy ({directorCandidates.length})
                         </div>
                         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                           {directorCandidates.map((u) => {
@@ -1642,7 +1699,10 @@ export function SettlementStapledDesk({
                               <button
                                 key={u.uid}
                                 type="button"
-                                onClick={() => onSelectRecipient(active ? null : u)}
+                                onClick={() => {
+                                  onSelectRecipient(u);
+                                  setIsEditingRecipient(false);
+                                }}
                                 className={`text-left rounded-xl border p-3 transition cursor-pointer flex items-center justify-between gap-2 ${
                                   active
                                     ? 'border-emerald-600 bg-emerald-50/80 ring-1 ring-emerald-600'
@@ -1680,38 +1740,108 @@ export function SettlementStapledDesk({
                         <PesamUserPicker
                           users={recipientUsers}
                           selectedUid={selectedRecipient?.uid ?? null}
-                          onSelectUser={(u) => onSelectRecipient(u)}
+                          onSelectUser={(u) => {
+                            onSelectRecipient(u);
+                            setIsEditingRecipient(false);
+                          }}
                           title="Wszyscy użytkownicy PESAM"
                           actionLabel="Wybierz"
                         />
                       </div>
                     ) : (
-                      <button
-                        type="button"
-                        onClick={() => setShowAllRecipients(true)}
-                        className="text-[11px] font-bold text-indigo-700 hover:text-indigo-900 cursor-pointer"
-                      >
-                        + Wybierz inną osobę z pełnej listy ({recipientUsers.length})
-                      </button>
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => setShowAllRecipients(true)}
+                          className="text-[11px] font-bold text-indigo-700 hover:text-indigo-900 cursor-pointer"
+                        >
+                          + Wybierz inną osobę z pełnej listy ({recipientUsers.length})
+                        </button>
+                      </div>
                     )}
-
-                    <label className="inline-flex items-center gap-2 text-[11px] font-semibold text-slate-700 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={sendEmailToo}
-                        onChange={(e) => onToggleSendEmail(e.target.checked)}
-                      />
-                      Wyślij także powiadomienie e-mail do wybranego odbiorcy
-                    </label>
                   </div>
                 )}
+
+                <label className="flex items-center gap-2 pt-0.5 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={sendEmailToo}
+                    onChange={(e) => onToggleSendEmail(e.target.checked)}
+                  />
+                  Wyślij także powiadomienie e-mail do wybranego odbiorcy
+                </label>
               </section>
 
-              {/* Krok 3: Notatka Biura */}
+              {/* Krok 3: Pytanie AI — co powinno znaleźć się w raporcie */}
+              <section className="space-y-2 rounded-xl border border-purple-200 bg-purple-50/40 p-3.5">
+                <div className="space-y-0.5">
+                  <h4 className="font-extrabold text-purple-950 flex items-center gap-1.5">
+                    <span className="w-5 h-5 rounded-full bg-purple-700 text-white text-[10px] inline-flex items-center justify-center font-mono">
+                      3
+                    </span>
+                    <Bot className="w-3.5 h-3.5 text-purple-700" />
+                    Co według Ciebie powinno znaleźć się w tym raporcie?
+                  </h4>
+                  <p className="text-[11px] text-purple-900/80 pl-6">
+                    Zaznacz punkty dla Agenta Raportowca. Jeśli do czegoś nie ma danych w systemie, napisze to wprost i niczego nie zmyśli.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap gap-1.5 pl-6">
+                  {[
+                    {
+                      checked: repIncludeSignatures,
+                      toggle: () => setRepIncludeSignatures((v) => !v),
+                      label: 'Status podpisów FV i WZ',
+                    },
+                    {
+                      checked: repIncludeTelemetry,
+                      toggle: () => setRepIncludeTelemetry((v) => !v),
+                      label: 'Kanały wgrania i czasy (SLA)',
+                    },
+                    {
+                      checked: repIncludeHistory,
+                      toggle: () => setRepIncludeHistory((v) => !v),
+                      label: 'Porównanie cen z historią',
+                    },
+                    {
+                      checked: repIncludeExpenses,
+                      toggle: () => setRepIncludeExpenses((v) => !v),
+                      label: 'Drobne wydatki z placu',
+                    },
+                  ].map((opt) => (
+                    <button
+                      key={opt.label}
+                      type="button"
+                      onClick={opt.toggle}
+                      className={`px-2.5 py-1.5 rounded-lg border text-[11px] font-bold transition cursor-pointer ${
+                        opt.checked
+                          ? 'border-purple-600 bg-purple-700 text-white'
+                          : 'border-purple-200 bg-white text-purple-900 hover:bg-purple-100/60'
+                      }`}
+                    >
+                      {opt.checked ? '✓ ' : '+ '}
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="pl-6">
+                  <input
+                    type="text"
+                    value={repCustomFocus}
+                    onChange={(e) => setRepCustomFocus(e.target.value)}
+                    placeholder="Opcjonalnie dopisz własne pytanie dla AI (np. czy były gwoździe lub transport)…"
+                    className="w-full rounded-lg border border-purple-200 bg-white px-3 py-1.5 text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-purple-500/30"
+                  />
+                </div>
+              </section>
+
+              {/* Krok 4: Notatka Biura */}
               <section className="space-y-1.5">
                 <h4 className="font-extrabold text-slate-900 flex items-center gap-1.5">
                   <span className="w-5 h-5 rounded-full bg-slate-900 text-white text-[10px] inline-flex items-center justify-center font-mono">
-                    3
+                    4
                   </span>
                   Krótka notatka Biura dla odbiorcy (opcjonalna)
                 </h4>
@@ -1758,7 +1888,7 @@ export function SettlementStapledDesk({
                   type="button"
                   disabled={isApproving}
                   onClick={() => {
-                    onApproveComplete();
+                    onApproveComplete(buildReportFocusPrompt());
                     setReportWizardOpen(false);
                   }}
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs cursor-pointer"
