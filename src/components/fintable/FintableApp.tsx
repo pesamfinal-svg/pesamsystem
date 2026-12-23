@@ -5557,7 +5557,7 @@ function FinTableWorkspace() {
       {/* Modal wykrytego duplikatu dokumentu (decyzja człowieka: otwórz istniejący / odrzuć / nadpisz) */}
       {duplicateConflict && (
         <div
-          className="fixed inset-0 z-[100] bg-slate-950/55 backdrop-blur-[1px] flex items-center justify-center p-4"
+          className="fixed inset-0 z-[9999] bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-4"
           onClick={() => !duplicateConflict.overwriting && setDuplicateConflict(null)}
         >
           <div
