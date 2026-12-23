@@ -7,6 +7,7 @@
 // - podsumowanie drobnych wydatków `site_expenses`,
 // - domyślny schemat raportu oraz bezpieczny fallback raportu z blokami wizualnymi.
 
+import { parsePolishNumber } from './mathEngine';
 import { executeSiteDataRetriever, type SiteRetrieverOutput } from './siteAuditSkills';
 import type {
   DocumentType,
@@ -868,5 +869,370 @@ export function buildDeterministicFallbackReport(params: {
     adHocPrompt: adHocPrompt || null,
     blocks,
     agentTrace,
+  };
+}
+
+// ============================================================================
+// MANIFEST MOŻLIWOŚCI DANYCH DLA MÓZGU + TELEMETRIA OBIEGU + BENCHMARK HISTORYCZNY
+// ============================================================================
+
+export const REPORT_DATA_CAPABILITY_MANIFEST = `Dostępne wymiary danych i narzędzia deterministyczne JS (0 halucynacji) dla tego zbioru rozliczeń:
+1. AGGREGATE_COSTS (zawsze włączone): sumy FV netto vs WZ netto, rabaty, podział na dostawców, kategorie materiałów, budowy i top pozycje.
+2. AUDIT_SIGNATURES: weryfikacja podpisów cyfrowych i fizycznych na wszystkich FV i WZ w tym zbiorze, lista niepodpisanych dokumentów.
+3. WORKFLOW_TELEMETRY: kanały wgrania dokumentów (mobile/ANDROID/tablet vs web/DESKTOP), kto ile dokumentów wprowadził, czasy SLA (wystawienie → wgranie, wgranie → podpis, wgranie → rozliczenie Biura), 3 najwolniej podpisywane dokumenty, statystyki OCR (szybka ścieżka vs pełny skan vs Circuit Breaker), liczba dokumentów z notatką kierowcy.
+4. HISTORICAL_BENCHMARK: porównanie średnich cen jednostkowych netto w tym zbiorze z wcześniejszymi dokumentami tego samego dostawcy / budowy spoza tego zbioru (wykrywa wzrosty i spadki cen >= 1%).
+5. RETRIEVE_SITE_DOCS (Pobieracz): wyszukiwanie konkretnych pozycji/materiałów lub dostawców w zakresie CURRENT_SETTLEMENT, MONTH_ALL_DOCS lub SITE_FULL_HISTORY.
+6. CHECK_SITE_EXPENSES: drobne wydatki z placu (paragony / gotówka z kolekcji site_expenses).`;
+
+export interface WorkflowTelemetryResult {
+  totalDocsInBundle: number;
+  channels: {
+    mobileCount: number;
+    webCount: number;
+    unknownCount: number;
+  };
+  uploaders: Array<{
+    name: string;
+    role: string;
+    count: number;
+  }>;
+  sla: {
+    avgHoursIssueToUpload: number | null;
+    avgHoursUploadToSign: number | null;
+    avgHoursUploadToSettlement: number | null;
+    slowestToSignDocs: Array<{
+      documentNumber: string;
+      docType: string;
+      hours: number;
+      uploadedBy: string;
+    }>;
+  };
+  routingStats: {
+    fastPathCount: number;
+    heavyScanCount: number;
+    circuitBreakerCount: number;
+    withDriverNotesCount: number;
+  };
+}
+
+function round1(n: number): number {
+  return Math.round((n + Number.EPSILON) * 10) / 10;
+}
+
+function hoursBetweenIso(startMs: number, endMs: number): number | null {
+  if (!Number.isFinite(startMs) || !Number.isFinite(endMs)) return null;
+  const diffHours = (endMs - startMs) / (1000 * 60 * 60);
+  if (diffHours < 0 || !Number.isFinite(diffHours)) return null;
+  return diffHours;
+}
+
+function avgRounded1(values: number[]): number | null {
+  if (values.length === 0) return null;
+  const sum = values.reduce((acc, v) => acc + v, 0);
+  return round1(sum / values.length);
+}
+
+export function toolAnalyzeWorkflowTelemetry(
+  reports: SettlementReportRecord[],
+  allDocs: IncomingDocumentRecord[]
+): WorkflowTelemetryResult {
+  const bundleDocIds = new Set<string>();
+  const settlementTimeByDocId = new Map<string, number>();
+
+  for (const r of reports) {
+    const rMs = Date.parse(r.createdAtIso || '');
+    for (const id of [
+      ...(r.meta.invoiceIds ?? []),
+      ...(r.meta.wzIdsMatched ?? []),
+      ...(r.meta.wzIdsUnmatched ?? []),
+    ]) {
+      bundleDocIds.add(id);
+      if (Number.isFinite(rMs)) {
+        const prev = settlementTimeByDocId.get(id);
+        if (prev === undefined || rMs < prev) {
+          settlementTimeByDocId.set(id, rMs);
+        }
+      }
+    }
+  }
+
+  const bundleDocs = allDocs.filter((d) => bundleDocIds.has(d.meta.documentId));
+
+  let mobileCount = 0;
+  let webCount = 0;
+  let unknownCount = 0;
+  const uploaderMap = new Map<string, { name: string; role: string; count: number }>();
+
+  const issueToUploadHours: number[] = [];
+  const uploadToSignHours: number[] = [];
+  const uploadToSettlementHours: number[] = [];
+  const signedTurnarounds: Array<{
+    documentNumber: string;
+    docType: string;
+    hours: number;
+    uploadedBy: string;
+  }> = [];
+
+  let fastPathCount = 0;
+  let heavyScanCount = 0;
+  let circuitBreakerCount = 0;
+  let withDriverNotesCount = 0;
+
+  for (const doc of bundleDocs) {
+    const extra = doc.polaDodatkowe ?? {};
+    const dev = doc.meta.zrodloUrzadzenia;
+    const rawChannel = String(
+      extra.zrodloWgrania ?? extra.urzadzenie ?? dev?.deviceType ?? dev?.platform ?? ''
+    ).toUpperCase();
+
+    if (
+      dev?.deviceType === 'MOBILE' ||
+      dev?.deviceType === 'TABLET' ||
+      /ANDROID|MOBILE|TABLET|PLAC|TEL|IOS|IPHONE/.test(rawChannel)
+    ) {
+      mobileCount += 1;
+    } else if (dev?.deviceType === 'DESKTOP' || /WEB|DESKTOP|BROWSER|WIN|MAC|LINUX/.test(rawChannel)) {
+      webCount += 1;
+    } else {
+      unknownCount += 1;
+    }
+
+    const uploadedByName = String(
+      doc.obiegPodpisow?.wprowadzil?.osoba ||
+        extra.wprowadzil ||
+        doc.obiegPodpisow?.podpisal ||
+        'Nieznany'
+    ).trim();
+    const uploadedByRole = String(
+      doc.obiegPodpisow?.wprowadzil?.rola || extra.wprowadzilRola || ''
+    ).trim();
+    const uploaderKey = normalizeKey(uploadedByName);
+    const existingUploader = uploaderMap.get(uploaderKey);
+    if (existingUploader) {
+      existingUploader.count += 1;
+      if (!existingUploader.role && uploadedByRole) existingUploader.role = uploadedByRole;
+    } else {
+      uploaderMap.set(uploaderKey, {
+        name: uploadedByName,
+        role: uploadedByRole || 'NIEOKREŚLONA',
+        count: 1,
+      });
+    }
+
+    const uploadIso =
+      doc.obiegPodpisow?.wprowadzil?.czasIso ||
+      doc.meta.originalSavedAtIso ||
+      doc.meta.processedAtIso ||
+      '';
+    const uploadMs = Date.parse(uploadIso);
+
+    const issueDate = String(doc.dokument.dataWystawienia || '').trim();
+    if (/^\d{4}-\d{2}-\d{2}$/.test(issueDate) && Number.isFinite(uploadMs)) {
+      const issueMs = Date.parse(`${issueDate}T08:00:00.000Z`);
+      const h = hoursBetweenIso(issueMs, uploadMs);
+      if (h !== null) issueToUploadHours.push(h);
+    }
+
+    const signedIso = doc.obiegPodpisow?.podpisanoIso || '';
+    if (signedIso && Number.isFinite(uploadMs)) {
+      const signMs = Date.parse(signedIso);
+      const h = hoursBetweenIso(uploadMs, signMs);
+      if (h !== null) {
+        uploadToSignHours.push(h);
+        signedTurnarounds.push({
+          documentNumber: doc.dokument.numer,
+          docType: doc.dokument.typ,
+          hours: round1(h),
+          uploadedBy: uploadedByName,
+        });
+      }
+    }
+
+    const settledMs = settlementTimeByDocId.get(doc.meta.documentId);
+    if (settledMs !== undefined && Number.isFinite(uploadMs)) {
+      const h = hoursBetweenIso(uploadMs, settledMs);
+      if (h !== null) uploadToSettlementHours.push(h);
+    }
+
+    if (doc.meta.routingPath === 'FAST_PATH') {
+      fastPathCount += 1;
+    } else if (doc.meta.routingPath === 'ESCALATED_AFTER_CIRCUIT_BREAKER') {
+      circuitBreakerCount += 1;
+    } else {
+      heavyScanCount += 1;
+    }
+
+    if (typeof extra.driverNoteComment === 'string' && extra.driverNoteComment.trim().length > 0) {
+      withDriverNotesCount += 1;
+    }
+  }
+
+  signedTurnarounds.sort((a, b) => b.hours - a.hours);
+  const uploaders = Array.from(uploaderMap.values()).sort((a, b) => b.count - a.count);
+
+  return {
+    totalDocsInBundle: bundleDocs.length,
+    channels: { mobileCount, webCount, unknownCount },
+    uploaders,
+    sla: {
+      avgHoursIssueToUpload: avgRounded1(issueToUploadHours),
+      avgHoursUploadToSign: avgRounded1(uploadToSignHours),
+      avgHoursUploadToSettlement: avgRounded1(uploadToSettlementHours),
+      slowestToSignDocs: signedTurnarounds.slice(0, 3),
+    },
+    routingStats: {
+      fastPathCount,
+      heavyScanCount,
+      circuitBreakerCount,
+      withDriverNotesCount,
+    },
+  };
+}
+
+export interface HistoricalBenchmarkResult {
+  historicalDocsAnalyzed: number;
+  comparedLinesCount: number;
+  priceChanges: Array<{
+    productName: string;
+    supplierName: string;
+    previousUnitNet: number;
+    currentUnitNet: number;
+    changePercent: number;
+    direction: 'UP' | 'DOWN';
+  }>;
+}
+
+function normNip(raw: string | null | undefined): string {
+  return String(raw || '').replace(/\D/g, '');
+}
+
+function extractHistoricalRowUnitNet(row: IncomingDocumentRecord['tabelaPozycji'][number]): {
+  productName: string;
+  unitNet: number | null;
+} {
+  const combined = { ...(row.wirtualneWyliczone ?? {}), ...(row.zWydruku ?? {}) };
+  let productName = '';
+  let unitPrice: number | null = null;
+  let netValue: number | null = null;
+  let qty: number | null = null;
+
+  for (const [k, v] of Object.entries(combined)) {
+    const nk = normalizeKey(k);
+    if (!productName && /(nazwa|towar|usluga|asortyment|opis)/.test(nk)) {
+      productName = String(v ?? '').trim();
+    } else if (unitPrice === null && /cena/.test(nk) && /netto/.test(nk)) {
+      unitPrice = parsePolishNumber(v as string | number);
+    } else if (netValue === null && /(wartosc|wart)/.test(nk) && /netto/.test(nk)) {
+      netValue = parsePolishNumber(v as string | number);
+    } else if (qty === null && /^ilosc\b|^il\b/.test(nk)) {
+      qty = parsePolishNumber(v as string | number);
+    }
+  }
+
+  if (unitPrice !== null && unitPrice > 0) {
+    return { productName, unitNet: unitPrice };
+  }
+  if (netValue !== null && qty !== null && qty > 0) {
+    return { productName, unitNet: netValue / qty };
+  }
+  return { productName, unitNet: null };
+}
+
+export function toolBenchmarkAgainstHistory(
+  reports: SettlementReportRecord[],
+  allDocs: IncomingDocumentRecord[]
+): HistoricalBenchmarkResult {
+  const bundleDocIds = new Set<string>();
+  const supplierNips = new Set<string>();
+  const supplierNames = new Set<string>();
+  const siteNames = new Set<string>();
+
+  for (const r of reports) {
+    for (const id of [
+      ...(r.meta.invoiceIds ?? []),
+      ...(r.meta.wzIdsMatched ?? []),
+      ...(r.meta.wzIdsUnmatched ?? []),
+    ]) {
+      bundleDocIds.add(id);
+    }
+    const nip = normNip(r.meta.supplierNip);
+    if (nip.length >= 6) supplierNips.add(nip);
+    if (r.meta.supplierName) supplierNames.add(normalizeKey(r.meta.supplierName));
+    if (r.meta.siteName) siteNames.add(normalizeKey(r.meta.siteName));
+  }
+
+  const historicalDocs = allDocs.filter((doc) => {
+    if (bundleDocIds.has(doc.meta.documentId)) return false;
+    const docNip = normNip(doc.dostawca?.nip);
+    const docSupplier = normalizeKey(doc.dostawca?.nazwa);
+    const docSite = normalizeKey(String(doc.polaDodatkowe?.przypisanaBudowa ?? ''));
+    return (
+      (docNip.length >= 6 && supplierNips.has(docNip)) ||
+      (docSupplier.length > 0 && supplierNames.has(docSupplier)) ||
+      (docSite.length > 0 && siteNames.has(docSite))
+    );
+  });
+
+  const histPrices = new Map<string, { sum: number; count: number }>();
+  for (const doc of historicalDocs) {
+    const supKey = normNip(doc.dostawca?.nip) || normalizeKey(doc.dostawca?.nazwa);
+    for (const row of doc.tabelaPozycji ?? []) {
+      const { productName, unitNet } = extractHistoricalRowUnitNet(row);
+      if (!productName || unitNet === null || !Number.isFinite(unitNet) || unitNet <= 0) continue;
+      const mapKey = `${supKey}::${normalizeKey(productName)}`;
+      const entry = histPrices.get(mapKey);
+      if (entry) {
+        entry.sum += unitNet;
+        entry.count += 1;
+      } else {
+        histPrices.set(mapKey, { sum: unitNet, count: 1 });
+      }
+    }
+  }
+
+  const changes: HistoricalBenchmarkResult['priceChanges'] = [];
+  let comparedLinesCount = 0;
+
+  for (const r of reports) {
+    const supKey = normNip(r.meta.supplierNip) || normalizeKey(r.meta.supplierName);
+    for (const line of r.powiazaniaPozycji ?? []) {
+      if (
+        !line.invoiceProductName ||
+        line.invoiceNetValue === null ||
+        !Number.isFinite(line.invoiceNetValue) ||
+        !line.invoiceQuantity ||
+        line.invoiceQuantity <= 0
+      ) {
+        continue;
+      }
+      const currentUnitNet = line.invoiceNetValue / line.invoiceQuantity;
+      const mapKey = `${supKey}::${normalizeKey(line.invoiceProductName)}`;
+      const hist = histPrices.get(mapKey);
+      if (!hist || hist.count === 0) continue;
+
+      comparedLinesCount += 1;
+      const previousUnitNet = hist.sum / hist.count;
+      if (previousUnitNet <= 0) continue;
+
+      const changePercent = ((currentUnitNet - previousUnitNet) / previousUnitNet) * 100;
+      if (Math.abs(changePercent) >= 1) {
+        changes.push({
+          productName: line.invoiceProductName,
+          supplierName: r.meta.supplierName,
+          previousUnitNet: round2(previousUnitNet),
+          currentUnitNet: round2(currentUnitNet),
+          changePercent: round1(changePercent),
+          direction: changePercent >= 0 ? 'UP' : 'DOWN',
+        });
+      }
+    }
+  }
+
+  changes.sort((a, b) => Math.abs(b.changePercent) - Math.abs(a.changePercent));
+
+  return {
+    historicalDocsAnalyzed: historicalDocs.length,
+    comparedLinesCount,
+    priceChanges: changes.slice(0, 8),
   };
 }

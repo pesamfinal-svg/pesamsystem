@@ -18,6 +18,7 @@ import {
   Send,
   Sparkles,
   Table2,
+  UserCheck,
   X,
 } from 'lucide-react';
 import { detectSettlementSchemaDrift, extractLineDescriptors } from '@/lib/fintable/settlementEngine';
@@ -101,6 +102,7 @@ function statusPill(status: SettlementLineMatch['status']): { label: string; cls
 }
 
 export function SettlementStapledDesk({
+  siteName,
   supplierName,
   openInvoices,
   allWzDocs,
@@ -134,7 +136,21 @@ export function SettlementStapledDesk({
   renderDualScanPane,
 }: SettlementStapledDeskProps) {
   const [expandedInvoiceIds, setExpandedInvoiceIds] = useState<Record<string, boolean>>({});
-  const [sendPickerOpen, setSendPickerOpen] = useState(false);
+  const [reportWizardOpen, setReportWizardOpen] = useState(false);
+  const [showAllRecipients, setShowAllRecipients] = useState(false);
+
+  const directorCandidates = useMemo(() => {
+    return recipientUsers.filter((u) => {
+      const roleStr = `${u.roleName ?? ''} ${u.operatorRole ?? ''}`.toUpperCase();
+      return /DYREKTOR|DIRECTOR|PREZES|SZEF/.test(roleStr);
+    });
+  }, [recipientUsers]);
+
+  const openReportWizard = () => {
+    setReportWizardOpen(true);
+    setShowAllRecipients(false);
+    onLoadRecipients();
+  };
 
   // Slide-over drawer for detailed matching table or 2-scan comparison
   const [drawerOpen, setDrawerOpen] = useState(false);
@@ -180,25 +196,174 @@ export function SettlementStapledDesk({
     setDrawerOpen(true);
   };
 
-  const drawerMatches = useMemo(() => {
+  const drawerBaseMatches = useMemo(() => {
     if (!runResult) return [];
-    const base = drawerInvoiceId
+    return drawerInvoiceId
       ? runResult.lineMatches.filter((m) => m.invoiceDocumentId === drawerInvoiceId)
       : runResult.lineMatches;
+  }, [runResult, drawerInvoiceId]);
+
+  const isLineProblemOrDiff = (m: SettlementRunResult['lineMatches'][number]) => {
+    const fvNet = m.invoiceNetValue ?? 0;
+    const wzNet = m.wzTotalNetMatched ?? 0;
+    const higherDiff = m.wzTotalNetMatched !== null && m.invoiceNetValue !== null && fvNet - wzNet > 0.005;
+    return (
+      m.status === 'EXTRA_ON_INVOICE_NO_WZ' ||
+      m.status === 'PRICE_ALERT_HIGHER_ON_INVOICE' ||
+      m.status === 'QTY_MISMATCH' ||
+      m.status === 'MISSING_TYPICAL_DISCOUNT' ||
+      higherDiff
+    );
+  };
+
+  const drawerCounts = useMemo(() => {
+    const problems = drawerBaseMatches.filter(isLineProblemOrDiff).length;
+    const discounts = drawerBaseMatches.filter((m) => m.status === 'MATCHED_WITH_DISCOUNT').length;
+    return { all: drawerBaseMatches.length, problems, discounts };
+  }, [drawerBaseMatches]);
+
+  const drawerMatches = useMemo(() => {
     if (drawerFilter === 'PROBLEMS') {
-      return base.filter(
-        (m) =>
-          m.status === 'EXTRA_ON_INVOICE_NO_WZ' ||
-          m.status === 'PRICE_ALERT_HIGHER_ON_INVOICE' ||
-          m.status === 'QTY_MISMATCH' ||
-          m.status === 'MISSING_TYPICAL_DISCOUNT'
-      );
+      return drawerBaseMatches.filter(isLineProblemOrDiff);
     }
     if (drawerFilter === 'DISCOUNT') {
-      return base.filter((m) => m.status === 'MATCHED_WITH_DISCOUNT');
+      return drawerBaseMatches.filter((m) => m.status === 'MATCHED_WITH_DISCOUNT');
     }
-    return base;
-  }, [runResult, drawerInvoiceId, drawerFilter]);
+    return drawerBaseMatches;
+  }, [drawerBaseMatches, drawerFilter]);
+
+  const drawerSummary = useMemo(() => {
+    const totalFvNet = drawerBaseMatches.reduce((s, m) => s + (m.invoiceNetValue ?? 0), 0);
+    const totalWzNet = drawerBaseMatches.reduce((s, m) => s + (m.wzTotalNetMatched ?? 0), 0);
+    const diffPln = Math.round((totalFvNet - totalWzNet) * 100) / 100;
+    const exactCount = drawerBaseMatches.filter((m) => {
+      const fvNet = m.invoiceNetValue ?? 0;
+      const wzNet = m.wzTotalNetMatched ?? 0;
+      return (
+        m.status === 'MATCHED_OK' &&
+        Math.abs(fvNet - wzNet) <= 0.005
+      );
+    }).length;
+    const higherLines = drawerBaseMatches.filter(
+      (m) =>
+        m.wzTotalNetMatched !== null &&
+        m.invoiceNetValue !== null &&
+        m.invoiceNetValue - m.wzTotalNetMatched > 0.005
+    );
+    const discountTotal = drawerBaseMatches.reduce(
+      (s, m) => s + (m.discountNetPln && m.discountNetPln > 0 ? m.discountNetPln : 0),
+      0
+    );
+    const noWzCount = drawerBaseMatches.filter((m) => m.status === 'EXTRA_ON_INVOICE_NO_WZ').length;
+
+    const parts: string[] = [];
+    parts.push(
+      `Zgodnych 1:1 jest ${exactCount} z ${drawerBaseMatches.length} pozycji.`
+    );
+    if (discountTotal > 0.01) {
+      parts.push(`Naliczono rabat łączny −${fmtPln(discountTotal)}.`);
+    }
+    if (higherLines.length > 0) {
+      const sampleNames = higherLines
+        .slice(0, 2)
+        .map((m) => `${m.invoiceProductName} (+${fmtPln((m.invoiceNetValue ?? 0) - (m.wzTotalNetMatched ?? 0))})`)
+        .join(', ');
+      parts.push(
+        `Drożej na FV na ${higherLines.length} poz.: ${sampleNames}${higherLines.length > 2 ? '…' : ''}.`
+      );
+    }
+    if (noWzCount > 0) {
+      parts.push(`Uwaga: ${noWzCount} poz. na FV bez podpiętej WZ.`);
+    }
+    if (higherLines.length === 0 && noWzCount === 0 && Math.abs(diffPln) <= 0.005) {
+      parts.push('Kwoty netto z WZ i FV zgadzają się co do grosza.');
+    }
+
+    return {
+      totalFvNet,
+      totalWzNet,
+      diffPln,
+      sentence: parts.join(' '),
+    };
+  }, [drawerBaseMatches]);
+
+  const unmatchedTotalCount =
+    looseWzDocs.length +
+    unmatchedInvoiceLines.length +
+    (runResult?.missingWzAlerts.length ?? 0) +
+    (runResult?.openWzRemainders.length ?? 0);
+
+  const isTableClean = Boolean(runResult && openInvoices.length > 0 && unmatchedTotalCount === 0);
+
+  const settlementOverview = useMemo(() => {
+    if (!runResult || openInvoices.length === 0) return null;
+    const lines = runResult.lineMatches;
+    const totalFvNet =
+      lines.length > 0
+        ? lines.reduce((s, m) => s + (m.invoiceNetValue ?? 0), 0)
+        : openInvoices.reduce(
+            (s, inv) => s + (inv.podsumowanie.razemNetto ?? inv.podsumowanie.razemBrutto ?? 0),
+            0
+          );
+    const totalWzNet = lines.reduce((s, m) => s + (m.wzTotalNetMatched ?? 0), 0);
+    const diffPln = Math.round((totalFvNet - totalWzNet) * 100) / 100;
+    const stapledWzCount = new Set(
+      lines.flatMap((m) => m.wzSources.map((s) => s.wzDocumentId))
+    ).size;
+    const matchedOkCount = lines.filter(
+      (m) => m.status === 'MATCHED_OK' || m.status === 'MATCHED_WITH_DISCOUNT'
+    ).length;
+    const higherLines = lines.filter(
+      (m) =>
+        m.wzTotalNetMatched !== null &&
+        m.invoiceNetValue !== null &&
+        m.invoiceNetValue - m.wzTotalNetMatched > 0.005
+    );
+    const discountTotal = lines.reduce(
+      (s, m) => s + (m.discountNetPln && m.discountNetPln > 0 ? m.discountNetPln : 0),
+      0
+    );
+
+    const sentences: string[] = [];
+    sentences.push(
+      `Spięto ${matchedOkCount}/${lines.length} pozycji z ${openInvoices.length} FV i ${stapledWzCount} WZ.`
+    );
+    if (Math.abs(diffPln) <= 0.005) {
+      sentences.push('Suma netto na fakturach i podpiętych WZ zgadza się 1:1 co do grosza.');
+    } else if (diffPln < 0) {
+      sentences.push(
+        `Faktury są łącznie tańsze od WZ o ${fmtPln(Math.abs(diffPln))}${discountTotal > 0.01 ? ' (rabat)' : ''}.`
+      );
+    } else {
+      const sample = higherLines
+        .slice(0, 2)
+        .map((m) => m.invoiceProductName)
+        .join(', ');
+      sentences.push(
+        `Kwota na FV jest wyższa od sumy WZ o +${fmtPln(diffPln)}${
+          higherLines.length > 0
+            ? ` (${higherLines.length} poz.: ${sample}${higherLines.length > 2 ? '…' : ''})`
+            : ''
+        }.`
+      );
+    }
+    if (unmatchedTotalCount === 0) {
+      sentences.push('Brak niesparowanych WZ i pozycji bez pokrycia — komplet gotowy do pieczątki.');
+    } else {
+      sentences.push(`Na stole zostało ${unmatchedTotalCount} elementów wymagających uwagi.`);
+    }
+
+    return {
+      totalFvNet,
+      totalWzNet,
+      diffPln,
+      stapledWzCount,
+      totalLines: lines.length,
+      matchedOkCount,
+      higherCount: higherLines.length,
+      sentence: sentences.join(' '),
+    };
+  }, [runResult, openInvoices, unmatchedTotalCount]);
 
   return (
     <div className="space-y-3">
@@ -248,16 +413,111 @@ export function SettlementStapledDesk({
         </div>
       )}
 
-      {/* MAIN 2-COLUMN STAPLED DESK */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start">
-        {/* LEFT COLUMN: Niesparowane na stole (luźne WZ + braki + resztki) */}
+      {/* TOP HUMAN SUMMARY CARD (3-second verdict: FV vs WZ + plain Polish summary) */}
+      {settlementOverview && (
+        <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs space-y-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
+            <div className="rounded-xl border border-blue-100 bg-blue-50/50 px-3.5 py-2.5">
+              <div className="text-[10px] font-extrabold uppercase tracking-wider text-blue-700">
+                Na fakturach (FV netto)
+              </div>
+              <div className="mt-0.5 font-mono text-lg font-black text-slate-900">
+                {fmtPln(settlementOverview.totalFvNet)}
+              </div>
+              <div className="text-[11px] text-slate-500">
+                {openInvoices.length} FV · {settlementOverview.totalLines} poz.
+              </div>
+            </div>
+
+            <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
+              <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600">
+                Na podpiętych WZ (netto)
+              </div>
+              <div className="mt-0.5 font-mono text-lg font-black text-slate-900">
+                {fmtPln(settlementOverview.totalWzNet)}
+              </div>
+              <div className="text-[11px] text-slate-500">
+                {settlementOverview.stapledWzCount} WZ · {settlementOverview.matchedOkCount}/{settlementOverview.totalLines} sparowanych
+              </div>
+            </div>
+
+            <div
+              className={`rounded-xl border px-3.5 py-2.5 ${
+                Math.abs(settlementOverview.diffPln) <= 0.005
+                  ? 'border-emerald-200 bg-emerald-50/60'
+                  : settlementOverview.diffPln < 0
+                    ? 'border-teal-200 bg-teal-50/60'
+                    : settlementOverview.diffPln <= 1
+                      ? 'border-amber-200 bg-amber-50/70'
+                      : 'border-rose-200 bg-rose-50/70'
+              }`}
+            >
+              <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600">
+                Różnica (FV − WZ)
+              </div>
+              <div
+                className={`mt-0.5 font-mono text-lg font-black ${
+                  Math.abs(settlementOverview.diffPln) <= 0.005
+                    ? 'text-emerald-800'
+                    : settlementOverview.diffPln < 0
+                      ? 'text-teal-800'
+                      : settlementOverview.diffPln <= 1
+                        ? 'text-amber-900'
+                        : 'text-rose-800'
+                }`}
+              >
+                {settlementOverview.diffPln > 0 ? '+' : ''}
+                {fmtPln(settlementOverview.diffPln)}
+              </div>
+              <div className="text-[11px] text-slate-600">
+                {Math.abs(settlementOverview.diffPln) <= 0.005
+                  ? 'Idealnie 1:1'
+                  : settlementOverview.diffPln < 0
+                    ? 'Taniej na FV (rabat)'
+                    : settlementOverview.diffPln <= 1
+                      ? 'Drobne zaokrąglenie'
+                      : 'Drożej na FV — sprawdź!'}
+              </div>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 border border-slate-200/80 px-3.5 py-2.5 text-xs text-slate-800">
+            <p className="leading-relaxed flex-1 min-w-[240px]">{settlementOverview.sentence}</p>
+            <button
+              type="button"
+              onClick={() =>
+                openDetailsDrawer({
+                  invoiceId: openInvoices.length === 1 ? openInvoices[0].meta.documentId : null,
+                  wzId: runResult?.wzIdsMatched[0] ?? null,
+                  tab: 'table',
+                })
+              }
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer shrink-0"
+            >
+              <Table2 className="w-3.5 h-3.5" />
+              Podgląd pozycji ({settlementOverview.totalLines})
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* MAIN STAPLED DESK (full-width when table is clean; 2-column when unmatched items exist) */}
+      <div
+        className={
+          isTableClean
+            ? 'space-y-3'
+            : 'grid grid-cols-1 lg:grid-cols-12 gap-3.5 items-start'
+        }
+      >
+        {/* LEFT COLUMN (only at top when there are unmatched items or no invoices yet) */}
+        {!isTableClean && (
         <section className="lg:col-span-5 rounded-2xl border border-slate-200 bg-white overflow-hidden">
           <div className="px-3.5 py-2.5 border-b border-slate-200 bg-slate-50/80 flex items-center justify-between gap-2">
             <span className="text-xs font-extrabold text-slate-900">
               Pozostałe na stole (Niesparowane)
             </span>
             <span className="px-2 py-0.5 rounded-full bg-slate-200/80 font-mono text-[10px] font-bold text-slate-700">
-              {looseWzDocs.length + unmatchedInvoiceLines.length + (runResult?.missingWzAlerts.length ?? 0)}
+              {unmatchedTotalCount}
             </span>
           </div>
 
@@ -395,9 +655,10 @@ export function SettlementStapledDesk({
               )}
           </div>
         </section>
+        )}
 
-        {/* RIGHT COLUMN: Spięte pakiety (Zszywacz: Faktura na górze + podpięte WZ) */}
-        <section className="lg:col-span-7 space-y-3">
+        {/* RIGHT / FULL-WIDTH COLUMN: Spięte pakiety (Zszywacz: Faktura na górze + podpięte WZ) */}
+        <section className={isTableClean ? 'space-y-3' : 'lg:col-span-7 space-y-3'}>
           <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
             <div className="px-3.5 py-2.5 border-b border-slate-200 bg-slate-50/80 flex items-center justify-between gap-2">
               <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
@@ -448,6 +709,12 @@ export function SettlementStapledDesk({
                     (s, m) => s + (m.discountNetPln && m.discountNetPln > 0 ? m.discountNetPln : 0),
                     0
                   );
+                  const invWzNetSum = invMatches.reduce((s, m) => s + (m.wzTotalNetMatched ?? 0), 0);
+                  const invFvNetSum =
+                    invMatches.length > 0
+                      ? invMatches.reduce((s, m) => s + (m.invoiceNetValue ?? 0), 0)
+                      : inv.podsumowanie.razemNetto ?? inv.podsumowanie.razemBrutto ?? 0;
+                  const invDiffPln = Math.round((invFvNetSum - invWzNetSum) * 100) / 100;
                   const isExpanded = Boolean(expandedInvoiceIds[invId]);
                   const matchedOkCount = invMatches.filter(
                     (m) => m.status === 'MATCHED_OK' || m.status === 'MATCHED_WITH_DISCOUNT'
@@ -520,9 +787,20 @@ export function SettlementStapledDesk({
                             </div>
                           </div>
 
-                          <span className="font-mono text-xs font-extrabold text-slate-900 min-w-[78px] text-right">
-                            {fmtPln(inv.podsumowanie.razemNetto ?? inv.podsumowanie.razemBrutto)}
-                          </span>
+                          <div className="text-right font-mono text-xs shrink-0">
+                            <span className="font-extrabold text-slate-900">
+                              FV {fmtPln(invFvNetSum)}
+                            </span>
+                            {runResult && invMatches.length > 0 && (
+                              <span className="text-[10px] text-slate-500 ml-1.5">
+                                (WZ {fmtPln(invWzNetSum)}
+                                {Math.abs(invDiffPln) > 0.005
+                                  ? ` · ${invDiffPln > 0 ? '+' : ''}${fmtPln(invDiffPln)}`
+                                  : ''}
+                                )
+                              </span>
+                            )}
+                          </div>
 
                           <button
                             type="button"
@@ -639,105 +917,342 @@ export function SettlementStapledDesk({
             )}
           </div>
 
-          {/* Compact Approval Strip (when runResult exists) */}
+          {/* Compact Report Generation Trigger Strip (opens the Next-Step Report Wizard) */}
           {runResult && liveReportRecord && (
-            <div className="rounded-2xl border border-emerald-300 bg-emerald-50/50 p-3.5 space-y-2.5 text-xs">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="font-extrabold text-emerald-950 flex items-center gap-1.5">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600" />
-                  <span>Zatwierdzenie kompletu ({activeOperator.name})</span>
-                </div>
-                <div className="flex items-center gap-1.5 flex-wrap">
-                  <input
-                    type="month"
-                    value={settlementMonthKey}
-                    onChange={(e) => onChangeMonthKey(e.target.value)}
-                    className="rounded-lg border border-emerald-300 bg-white px-2 py-1 text-[11px] font-mono font-bold text-slate-800"
-                  />
-                  <button
-                    type="button"
-                    onClick={onExportExcel}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-900 text-[11px] font-bold cursor-pointer"
-                  >
-                    <FileSpreadsheet className="w-3 h-3" />
-                    Excel
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onExportCsv}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-bold cursor-pointer"
-                  >
-                    <Download className="w-3 h-3" />
-                    CSV
-                  </button>
-                  <button
-                    type="button"
-                    onClick={onOpenReportJson}
-                    className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-800 text-[11px] font-bold cursor-pointer"
-                  >
-                    <Code2 className="w-3 h-3" />
-                    JSON
-                  </button>
+            <div className="rounded-2xl border border-emerald-300 bg-emerald-50/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                <div className="min-w-0">
+                  <div className="font-extrabold text-emerald-950">
+                    Gotowe do zamknięcia i przekazania dalej ({activeOperator.name})
+                  </div>
+                  <div className="text-[11px] text-emerald-800/90">
+                    Okres: <span className="font-mono font-bold">{settlementMonthKey}</span>
+                    {selectedRecipient
+                      ? ` · Odbiorca: ${selectedRecipient.displayName}`
+                      : ' · Wybierz Dyrektora / odbiorcę w kreatorze'}
+                  </div>
                 </div>
               </div>
 
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                <input
-                  type="text"
-                  value={biuroNote}
-                  onChange={(e) => onChangeBiuroNote(e.target.value)}
-                  placeholder="Krótka notatka Biura dla Szefa / Dyrektora (opcjonalnie)..."
-                  className="flex-1 rounded-lg border border-emerald-200 bg-white px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
-                />
+              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
                 <button
                   type="button"
-                  onClick={() => {
-                    setSendPickerOpen((v) => !v);
-                    onLoadRecipients();
-                  }}
-                  className="inline-flex items-center justify-center gap-1 px-3 py-1.5 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-900 text-xs font-bold cursor-pointer shrink-0"
+                  onClick={onExportExcel}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-900 text-[11px] font-bold cursor-pointer"
                 >
-                  <Send className="w-3.5 h-3.5" />
-                  {selectedRecipient ? selectedRecipient.displayName : 'Odbiorca'}
+                  <FileSpreadsheet className="w-3.5 h-3.5" />
+                  Excel
+                </button>
+                <button
+                  type="button"
+                  onClick={onExportCsv}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-bold cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  CSV
+                </button>
+                <button
+                  type="button"
+                  onClick={onOpenReportJson}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-800 text-[11px] font-bold cursor-pointer"
+                >
+                  <Code2 className="w-3.5 h-3.5" />
+                  JSON
                 </button>
                 <button
                   type="button"
                   disabled={isApproving}
-                  onClick={onApproveComplete}
-                  className="inline-flex items-center justify-center gap-1.5 px-4 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer shrink-0"
+                  onClick={openReportWizard}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs cursor-pointer"
                 >
-                  <CheckCircle2 className="w-3.5 h-3.5" />
-                  {isApproving ? 'Zapisuję...' : 'Zepnij komplet (Pieczątka Biura)'}
+                  <Send className="w-3.5 h-3.5" />
+                  Wygeneruj raport i prześlij dalej
+                  <ArrowRight className="w-3.5 h-3.5" />
                 </button>
               </div>
-
-              {sendPickerOpen && (
-                <div className="rounded-xl border border-indigo-200 bg-white p-3 space-y-2">
-                  {loadingRecipients ? (
-                    <div className="text-xs text-slate-500 text-center py-2">Ładuję użytkowników...</div>
-                  ) : (
-                    <PesamUserPicker
-                      users={recipientUsers}
-                      selectedUid={selectedRecipient?.uid ?? null}
-                      onSelectUser={(u) => onSelectRecipient(u)}
-                      title="Wybierz odbiorcę rozliczenia"
-                      actionLabel="Wybierz"
-                    />
-                  )}
-                  <label className="inline-flex items-center gap-2 text-[11px] font-semibold text-slate-700 cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={sendEmailToo}
-                      onChange={(e) => onToggleSendEmail(e.target.checked)}
-                    />
-                    Wyślij także powiadomienie e-mail
-                  </label>
-                </div>
-              )}
             </div>
           )}
         </section>
+
+        {/* COMPACT CLEAN-TABLE FOOTER BAR (moved to bottom when 0 unmatched) */}
+        {isTableClean && (
+          <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 px-4 py-2.5 flex items-center justify-between gap-2 text-xs text-emerald-900">
+            <div className="flex items-center gap-2">
+              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span className="font-bold">Stół jest czysty!</span>
+              <span className="text-emerald-800/90">
+                Wszystkie dokumenty WZ ({settlementOverview?.stapledWzCount ?? 0}) są przypięte do faktur — 0 niesparowanych.
+              </span>
+            </div>
+            <span className="px-2 py-0.5 rounded-full bg-emerald-100 font-mono text-[10px] font-bold text-emerald-800">
+              0 niesparowanych
+            </span>
+          </div>
+        )}
       </div>
+
+      {/* KREATOR RAPORTU I PRZEKAZANIA DALEJ (Biuro -> wybrany Dyrektor / Odbiorca) */}
+      {reportWizardOpen && runResult && liveReportRecord && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => !isApproving && setReportWizardOpen(false)}
+        >
+          <div
+            className="w-full max-w-2xl rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden flex flex-col max-h-[90vh]"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="px-5 py-3.5 border-b border-slate-200 bg-slate-50/80 flex items-center justify-between gap-3">
+              <div>
+                <div className="inline-flex items-center gap-1.5 text-[10px] font-extrabold uppercase tracking-wider text-emerald-700">
+                  <Sparkles className="w-3.5 h-3.5" />
+                  Kreator raportu i przekazania dalej
+                </div>
+                <h3 className="text-sm font-black text-slate-900 mt-0.5">
+                  {supplierName} · {siteName}
+                </h3>
+              </div>
+              <button
+                type="button"
+                disabled={isApproving}
+                onClick={() => setReportWizardOpen(false)}
+                className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer"
+                title="Zamknij"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </header>
+
+            <div className="p-5 overflow-y-auto space-y-5 text-xs">
+              {/* Krok 1: Co wchodzi do raportu */}
+              <section className="space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h4 className="font-extrabold text-slate-900 flex items-center gap-1.5">
+                    <span className="w-5 h-5 rounded-full bg-slate-900 text-white text-[10px] inline-flex items-center justify-center font-mono">
+                      1
+                    </span>
+                    Podsumowanie raportu (spięte dokumenty)
+                  </h4>
+                  <label className="inline-flex items-center gap-1.5 text-[11px] font-semibold text-slate-600">
+                    Okres:
+                    <input
+                      type="month"
+                      value={settlementMonthKey}
+                      onChange={(e) => onChangeMonthKey(e.target.value)}
+                      className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-[11px] font-mono font-bold text-slate-900"
+                    />
+                  </label>
+                </div>
+
+                {settlementOverview && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                    <div className="grid grid-cols-3 gap-2 font-mono">
+                      <div className="rounded-lg bg-white border border-slate-200 px-2.5 py-1.5">
+                        <div className="text-[10px] text-slate-500 font-sans">FV netto</div>
+                        <div className="font-black text-slate-900">
+                          {fmtPln(settlementOverview.totalFvNet)}
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-white border border-slate-200 px-2.5 py-1.5">
+                        <div className="text-[10px] text-slate-500 font-sans">WZ netto</div>
+                        <div className="font-black text-slate-900">
+                          {fmtPln(settlementOverview.totalWzNet)}
+                        </div>
+                      </div>
+                      <div className="rounded-lg bg-white border border-slate-200 px-2.5 py-1.5">
+                        <div className="text-[10px] text-slate-500 font-sans">Różnica</div>
+                        <div
+                          className={`font-black ${
+                            Math.abs(settlementOverview.diffPln) <= 0.005
+                              ? 'text-emerald-700'
+                              : settlementOverview.diffPln < 0
+                                ? 'text-teal-700'
+                                : 'text-amber-800'
+                          }`}
+                        >
+                          {settlementOverview.diffPln > 0 ? '+' : ''}
+                          {fmtPln(settlementOverview.diffPln)}
+                        </div>
+                      </div>
+                    </div>
+                    <p className="text-[11px] text-slate-700 leading-relaxed">
+                      {settlementOverview.sentence}
+                    </p>
+                  </div>
+                )}
+              </section>
+
+              {/* Krok 2: Wybór odbiorcy (Dyrektorzy jako szybkie kafle + pełna lista) */}
+              <section className="space-y-2.5">
+                <div className="flex items-center justify-between gap-2">
+                  <h4 className="font-extrabold text-slate-900 flex items-center gap-1.5">
+                    <span className="w-5 h-5 rounded-full bg-slate-900 text-white text-[10px] inline-flex items-center justify-center font-mono">
+                      2
+                    </span>
+                    Do kogo przesłać raport dalej?
+                  </h4>
+                  {selectedRecipient && (
+                    <button
+                      type="button"
+                      onClick={() => onSelectRecipient(null)}
+                      className="text-[11px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                    >
+                      Wyczyść wybór
+                    </button>
+                  )}
+                </div>
+
+                {loadingRecipients ? (
+                  <div className="rounded-xl border border-slate-200 p-4 text-center text-slate-500">
+                    Ładuję listę Dyrektorów i odbiorców…
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {directorCandidates.length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                          Szybki wybór — Dyrektorzy / Zarząd ({directorCandidates.length})
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {directorCandidates.map((u) => {
+                            const active = selectedRecipient?.uid === u.uid;
+                            return (
+                              <button
+                                key={u.uid}
+                                type="button"
+                                onClick={() => onSelectRecipient(active ? null : u)}
+                                className={`text-left rounded-xl border p-3 transition cursor-pointer flex items-center justify-between gap-2 ${
+                                  active
+                                    ? 'border-emerald-600 bg-emerald-50/80 ring-1 ring-emerald-600'
+                                    : 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50'
+                                }`}
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-extrabold text-slate-900 truncate flex items-center gap-1.5">
+                                    <UserCheck
+                                      className={`w-3.5 h-3.5 shrink-0 ${
+                                        active ? 'text-emerald-600' : 'text-slate-400'
+                                      }`}
+                                    />
+                                    {u.displayName}
+                                  </div>
+                                  <div className="text-[11px] text-slate-500 truncate mt-0.5">
+                                    {u.roleName || u.operatorRole || 'DYREKTOR'}
+                                    {u.email ? ` · ${u.email}` : ''}
+                                  </div>
+                                </div>
+                                {active && (
+                                  <span className="px-2 py-0.5 rounded-full bg-emerald-600 text-white text-[10px] font-bold shrink-0">
+                                    Wybrany
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+
+                    {(directorCandidates.length === 0 || showAllRecipients) ? (
+                      <div className="rounded-xl border border-slate-200 bg-slate-50/40 p-2.5">
+                        <PesamUserPicker
+                          users={recipientUsers}
+                          selectedUid={selectedRecipient?.uid ?? null}
+                          onSelectUser={(u) => onSelectRecipient(u)}
+                          title="Wszyscy użytkownicy PESAM"
+                          actionLabel="Wybierz"
+                        />
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setShowAllRecipients(true)}
+                        className="text-[11px] font-bold text-indigo-700 hover:text-indigo-900 cursor-pointer"
+                      >
+                        + Wybierz inną osobę z pełnej listy ({recipientUsers.length})
+                      </button>
+                    )}
+
+                    <label className="inline-flex items-center gap-2 text-[11px] font-semibold text-slate-700 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={sendEmailToo}
+                        onChange={(e) => onToggleSendEmail(e.target.checked)}
+                      />
+                      Wyślij także powiadomienie e-mail do wybranego odbiorcy
+                    </label>
+                  </div>
+                )}
+              </section>
+
+              {/* Krok 3: Notatka Biura */}
+              <section className="space-y-1.5">
+                <h4 className="font-extrabold text-slate-900 flex items-center gap-1.5">
+                  <span className="w-5 h-5 rounded-full bg-slate-900 text-white text-[10px] inline-flex items-center justify-center font-mono">
+                    3
+                  </span>
+                  Krótka notatka Biura dla odbiorcy (opcjonalna)
+                </h4>
+                <textarea
+                  rows={2}
+                  value={biuroNote}
+                  onChange={(e) => onChangeBiuroNote(e.target.value)}
+                  placeholder="Np. Wszystkie WZ zgodne 1:1, drobne zaokrąglenie +0,04 zł na gwoździach — do dalszego podziału na kategorie…"
+                  className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500/30"
+                />
+              </section>
+            </div>
+
+            <footer className="px-5 py-3 border-t border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-1.5">
+                <button
+                  type="button"
+                  onClick={onExportExcel}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-bold cursor-pointer"
+                >
+                  <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-700" />
+                  Excel
+                </button>
+                <button
+                  type="button"
+                  onClick={onExportCsv}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-bold cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  CSV
+                </button>
+              </div>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={isApproving}
+                  onClick={() => setReportWizardOpen(false)}
+                  className="px-3 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+                >
+                  Anuluj
+                </button>
+                <button
+                  type="button"
+                  disabled={isApproving}
+                  onClick={() => {
+                    onApproveComplete();
+                    setReportWizardOpen(false);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs cursor-pointer"
+                >
+                  <CheckCircle2 className="w-4 h-4" />
+                  {isApproving
+                    ? 'Zapisuję raport…'
+                    : selectedRecipient
+                      ? `Zatwierdź i wyślij do ${selectedRecipient.displayName}`
+                      : 'Zatwierdź pieczątką Biura i zapisz raport'}
+                </button>
+              </div>
+            </footer>
+          </div>
+        </div>
+      )}
 
       {/* SLIDE-OVER DETAILS DRAWER (Tabela dopasowań pozycji FV ↔ WZ + Porównanie 2 skanów) */}
       {drawerOpen && (
@@ -780,9 +1295,9 @@ export function SettlementStapledDesk({
                   <div className="flex items-center gap-1 text-[11px] font-bold">
                     {(
                       [
-                        { id: 'ALL', label: 'Wszystkie' },
-                        { id: 'PROBLEMS', label: 'Problemy' },
-                        { id: 'DISCOUNT', label: 'Z rabatem' },
+                        { id: 'ALL', label: `Wszystkie (${drawerCounts.all})` },
+                        { id: 'PROBLEMS', label: `Problemy / Różnice (${drawerCounts.problems})` },
+                        { id: 'DISCOUNT', label: `Z rabatem (${drawerCounts.discounts})` },
                       ] as const
                     ).map((f) => (
                       <button
@@ -812,7 +1327,39 @@ export function SettlementStapledDesk({
             </header>
 
             {drawerTab === 'table' ? (
-              <div className="flex-1 min-h-0 overflow-auto p-4">
+              <div className="flex-1 min-h-0 overflow-auto p-4 space-y-3">
+                {/* Compact 3-second summary strip inside modal */}
+                {drawerBaseMatches.length > 0 && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/80 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs">
+                    <div className="flex flex-wrap items-center gap-3 font-mono">
+                      <span>
+                        <span className="text-slate-500">WZ netto:</span>{' '}
+                        <strong className="text-slate-900">{fmtPln(drawerSummary.totalWzNet)}</strong>
+                      </span>
+                      <span className="text-slate-300">→</span>
+                      <span>
+                        <span className="text-slate-500">FV netto:</span>{' '}
+                        <strong className="text-slate-900">{fmtPln(drawerSummary.totalFvNet)}</strong>
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded-full font-bold text-[11px] ${
+                          Math.abs(drawerSummary.diffPln) <= 0.005
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : drawerSummary.diffPln < 0
+                              ? 'bg-teal-100 text-teal-800'
+                              : 'bg-amber-100 text-amber-900'
+                        }`}
+                      >
+                        Różnica: {drawerSummary.diffPln > 0 ? '+' : ''}
+                        {fmtPln(drawerSummary.diffPln)}
+                      </span>
+                    </div>
+                    <p className="text-[11px] text-slate-700 leading-snug">
+                      {drawerSummary.sentence}
+                    </p>
+                  </div>
+                )}
+
                 <table className="w-full text-left text-xs border-collapse rounded-xl overflow-hidden border border-slate-200">
                   <thead className="bg-slate-50 text-[10px] font-extrabold uppercase text-slate-500 border-b border-slate-200">
                     <tr>

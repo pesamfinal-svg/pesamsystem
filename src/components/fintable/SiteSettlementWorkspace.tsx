@@ -1125,6 +1125,30 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
       const updated = applyApprovedSettlementToRecords(records, runResult, activeOperator.name);
       await onApproveSettlement(updated, runResult, reportWithStamp);
 
+      // Non-blocking background run of Agent Raportowiec (Brain -> JS tools -> Flash writer)
+      void (async () => {
+        try {
+          const token = await getAuthToken();
+          await fetch('/api/fintable/os/report-agent', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify({
+              reportIds: [reportWithStamp.id],
+              monthKey: settlementMonthKey,
+              saveToHistory: true,
+              adHocPrompt: selectedRecipient
+                ? `Raport po rozliczeniu Biura dla odbiorcy: ${selectedRecipient.displayName} (${selectedRecipient.roleName || selectedRecipient.operatorRole || 'DYREKTOR'}). Podsumuj spięcie FV↔WZ oraz kluczowe wnioski operacyjne dla tego zbioru dokumentów.`
+                : 'Raport po rozliczeniu Biura. Podsumuj spięcie FV↔WZ oraz kluczowe wnioski operacyjne dla tego zbioru dokumentów.',
+            }),
+          });
+        } catch {
+          // Raportowiec działa w tle — błąd nie blokuje zatwierdzenia rozliczenia
+        }
+      })();
+
       let emailNotice = '';
       if (selectedRecipient && sendEmailToo && selectedRecipient.email) {
         try {

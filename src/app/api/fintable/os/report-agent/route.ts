@@ -15,10 +15,13 @@ import { adminDb } from '@/lib/firebase/admin';
 import { getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import {
+  REPORT_DATA_CAPABILITY_MANIFEST,
   buildDefaultReportSchema,
   buildDeterministicFallbackReport,
   toolAggregateCosts,
+  toolAnalyzeWorkflowTelemetry,
   toolAuditSignatures,
+  toolBenchmarkAgainstHistory,
   toolQueryPobieracz,
   toolSummarizeSiteExpenses,
   type SiteExpenseLike,
@@ -85,7 +88,10 @@ function parseJsonObject(raw: string): Record<string, unknown> | null {
 interface PlannerOutput {
   runSignaturesAudit: boolean;
   runCostAggregation: boolean;
+  runWorkflowTelemetry: boolean;
+  runHistoricalBenchmark: boolean;
   includeSiteExpenses: boolean;
+  editorialFocus: string[];
   pobieraczQueries: Array<{
     label: string;
     siteName: string;
@@ -205,16 +211,19 @@ export async function POST(req: Request) {
     const ai = createGeminiClient();
     const agentTrace: ReportAgentToolTrace[] = [];
 
-    // 3. FAZA 1: Planer Narzędzi (buduje zapytania dla Pobieracza z wymagań schematu + pytania ad-hoc)
+    // 3. FAZA 1: Mądry Mózg — Planer Narzędzi (zawsze ocenia manifest danych i dobiera kąty analizy)
     const plan: PlannerOutput = {
       runSignaturesAudit:
         activeSchema.requirements.some((r) => r.kind === 'CHECK_SIGNATURES') ||
         /podpis/i.test(adHocPrompt),
       runCostAggregation: true,
+      runWorkflowTelemetry: true,
+      runHistoricalBenchmark: true,
       includeSiteExpenses:
         activeSchema.requirements.some(
           (r) => r.kind === 'SITE_EXPENSES_CHECK' || r.includeSiteExpenses
         ) || /paragon|drobne|wydatek|gotowk/i.test(adHocPrompt),
+      editorialFocus: [],
       pobieraczQueries: [],
     };
 
@@ -229,25 +238,40 @@ export async function POST(req: Request) {
       }
     }
 
-    if (adHocPrompt) {
-      const plannerPrompt = `Jesteś Planerem Narzędzi dla Agenta Raportowca PESAM.
-Użytkownik dopisał do raportu jednorazowe polecenie (ad-hoc):
-"${adHocPrompt}"
+    const tBrain = Date.now();
+    const supplierNames = Array.from(new Set(reports.map((r) => r.meta.supplierName).filter(Boolean)));
+    const totalInvoicesInBundle = reports.reduce((s, r) => s + (r.meta.invoiceIds?.length ?? 0), 0);
+    const totalWzInBundle = reports.reduce(
+      (s, r) => s + (r.meta.wzIdsMatched?.length ?? 0) + (r.meta.wzIdsUnmatched?.length ?? 0),
+      0
+    );
+    const totalBundleNet = reports.reduce((s, r) => s + (r.bilans?.sumaFakturNetto ?? 0), 0);
 
-Kontekst raportu:
+    const plannerPrompt = `Jesteś Mądrym Mózgiem (Planerem Narzędzi) dla Agenta Raportowca PESAM.
+Oceniasz konkretny zbiór rozliczeń i decydujesz, jakie deterministyczne narzędzia JS uruchomić oraz na czym ma się skupić Pisarz (Flash) w raporcie.
+
+${REPORT_DATA_CAPABILITY_MANIFEST}
+
+Kontekst tego zbioru dokumentów:
 - Budowy: ${JSON.stringify(siteNames)}
+- Dostawcy: ${JSON.stringify(supplierNames)}
 - Miesiąc: ${monthKey}
+- Liczba raportów rozliczeniowych: ${reports.length} (FV: ${totalInvoicesInBundle}, WZ: ${totalWzInBundle}, łączna suma FV netto: ${totalBundleNet.toFixed(2)} zł)
+- Schemat raportu: "${activeSchema.name}"
+- Dodatkowe polecenie / intencja (adHocPrompt): ${adHocPrompt ? `"${adHocPrompt}"` : '(brak — standardowy raport po rozliczeniu)'}
 
-Dostępne zakresy Pobieracza (dataScope):
-- CURRENT_SETTLEMENT (DOMYŚLNY — jeśli użytkownik nie prosi o całą historię ani inne dokumenty z miesiąca)
-- MONTH_ALL_DOCS (jeśli pyta o cały miesiąc / nierozliczone WZ z tego miesiąca)
-- SITE_FULL_HISTORY (jeśli pyta „kiedykolwiek”, „w całej historii”, „wcześniej”, „czy budowa zamawiała...”)
+Zadanie:
+1. Zdecyduj, które narzędzia warto uruchomić: \`runSignaturesAudit\`, \`runWorkflowTelemetry\`, \`runHistoricalBenchmark\`, \`includeSiteExpenses\`.
+2. Ułóż 2–4 krótkie wytyczne redakcyjne (\`editorialFocus\`) dla Pisarza, co ciekawego ma wydobyć z danych (np. udział wgrań z telefonu vs web, czasy SLA podpisów, odchylenia cen względem historii, braki podpisów).
+3. Jeśli \`adHocPrompt\` pyta o konkretny materiał/usługę, utwórz zapytanie w \`pobieraczQueries\` z rozwiniętą listą synonimów i odpowiednim \`dataScope\` (domyślnie CURRENT_SETTLEMENT).
 
-Jeśli pytanie dotyczy konkretnego materiału lub usługi (np. „regipsy”, „styropian”, „kable”, „transport”), utwórz zapytanie Pobieracza z ROZWINIĘTĄ listą synonimów i odmian (np. dla regipsów: ["regips", "rigips", "plyta g-k", "g-k", "karton-gips", "nida", "gips"]).
-Zwróć wyłącznie JSON:
+Zwróć wyłącznie poprawny JSON:
 {
   "runSignaturesAudit": true/false,
+  "runWorkflowTelemetry": true/false,
+  "runHistoricalBenchmark": true/false,
   "includeSiteExpenses": true/false,
+  "editorialFocus": ["wytyczna 1", "wytyczna 2"],
   "pobieraczQueries": [
     {
       "label": "Krótki opis czego szukamy",
@@ -259,48 +283,83 @@ Zwróć wyłącznie JSON:
   ]
 }`;
 
-      for (const model of ['gemini-3.5-flash-lite', 'gemini-2.5-flash-lite']) {
-        try {
-          const pRes = await ai.models.generateContent({
-            model,
-            contents: plannerPrompt,
-            config: { temperature: 0.1, responseMimeType: 'application/json' },
-          });
-          const parsedPlan = parseJsonObject(pRes.text || '');
-          if (parsedPlan) {
-            if (parsedPlan.runSignaturesAudit === true) plan.runSignaturesAudit = true;
-            if (parsedPlan.includeSiteExpenses === true) plan.includeSiteExpenses = true;
-            if (Array.isArray(parsedPlan.pobieraczQueries)) {
-              for (const q of parsedPlan.pobieraczQueries.slice(0, 4)) {
-                const qObj = q as Record<string, unknown>;
-                const kws = Array.isArray(qObj.itemKeywords)
-                  ? qObj.itemKeywords.map(String).filter(Boolean).slice(0, 15)
-                  : [];
-                const sup = typeof qObj.supplierQuery === 'string' ? qObj.supplierQuery.trim() : '';
-                if (kws.length === 0 && !sup) continue;
-                const scopeRaw = String(qObj.dataScope || 'CURRENT_SETTLEMENT');
-                const validScope: ReportDataScope =
-                  scopeRaw === 'SITE_FULL_HISTORY'
-                    ? 'SITE_FULL_HISTORY'
-                    : scopeRaw === 'MONTH_ALL_DOCS'
-                      ? 'MONTH_ALL_DOCS'
-                      : 'CURRENT_SETTLEMENT';
-                plan.pobieraczQueries.push({
-                  label: String(qObj.label || adHocPrompt.slice(0, 60)),
-                  siteName: String(qObj.siteName || (siteNames.length === 1 ? siteNames[0] : 'ALL')),
-                  dataScope: validScope,
-                  itemKeywords: kws,
-                  ...(sup ? { supplierQuery: sup } : {}),
-                });
-              }
-            }
-            break;
+    let brainModelUsed = 'fallback-default';
+    let brainSucceeded = false;
+    for (const model of ['gemini-4-hydrogen', 'gemini-3.1-pro-preview', 'gemini-3.5-flash']) {
+      try {
+        const pRes = await ai.models.generateContent({
+          model,
+          contents: plannerPrompt,
+          config: { temperature: 0.1, responseMimeType: 'application/json' },
+        });
+        const parsedPlan = parseJsonObject(pRes.text || '');
+        if (parsedPlan) {
+          brainModelUsed = model;
+          brainSucceeded = true;
+          if (typeof parsedPlan.runSignaturesAudit === 'boolean') {
+            plan.runSignaturesAudit = plan.runSignaturesAudit || parsedPlan.runSignaturesAudit;
           }
-        } catch {
-          // spróbuj kolejnego modelu
+          if (typeof parsedPlan.runWorkflowTelemetry === 'boolean') {
+            plan.runWorkflowTelemetry = parsedPlan.runWorkflowTelemetry;
+          }
+          if (typeof parsedPlan.runHistoricalBenchmark === 'boolean') {
+            plan.runHistoricalBenchmark = parsedPlan.runHistoricalBenchmark;
+          }
+          if (parsedPlan.includeSiteExpenses === true) plan.includeSiteExpenses = true;
+          if (Array.isArray(parsedPlan.editorialFocus)) {
+            plan.editorialFocus = parsedPlan.editorialFocus
+              .map(String)
+              .map((s) => s.trim())
+              .filter(Boolean)
+              .slice(0, 6);
+          }
+          if (Array.isArray(parsedPlan.pobieraczQueries)) {
+            for (const q of parsedPlan.pobieraczQueries.slice(0, 4)) {
+              const qObj = q as Record<string, unknown>;
+              const kws = Array.isArray(qObj.itemKeywords)
+                ? qObj.itemKeywords.map(String).filter(Boolean).slice(0, 15)
+                : [];
+              const sup = typeof qObj.supplierQuery === 'string' ? qObj.supplierQuery.trim() : '';
+              if (kws.length === 0 && !sup) continue;
+              const scopeRaw = String(qObj.dataScope || 'CURRENT_SETTLEMENT');
+              const validScope: ReportDataScope =
+                scopeRaw === 'SITE_FULL_HISTORY'
+                  ? 'SITE_FULL_HISTORY'
+                  : scopeRaw === 'MONTH_ALL_DOCS'
+                    ? 'MONTH_ALL_DOCS'
+                    : 'CURRENT_SETTLEMENT';
+              plan.pobieraczQueries.push({
+                label: String(qObj.label || adHocPrompt.slice(0, 60)),
+                siteName: String(qObj.siteName || (siteNames.length === 1 ? siteNames[0] : 'ALL')),
+                dataScope: validScope,
+                itemKeywords: kws,
+                ...(sup ? { supplierQuery: sup } : {}),
+              });
+            }
+          }
+          break;
         }
+      } catch {
+        // spróbuj kolejnego modelu
       }
     }
+
+    const chosenAngles = [
+      'AGGREGATE_COSTS',
+      ...(plan.runSignaturesAudit ? ['AUDIT_SIGNATURES'] : []),
+      ...(plan.runWorkflowTelemetry ? ['WORKFLOW_TELEMETRY'] : []),
+      ...(plan.runHistoricalBenchmark ? ['HISTORICAL_BENCHMARK'] : []),
+      ...(plan.includeSiteExpenses ? ['CHECK_SITE_EXPENSES'] : []),
+      ...(plan.pobieraczQueries.length > 0 ? [`RETRIEVE_SITE_DOCS(${plan.pobieraczQueries.length})`] : []),
+    ];
+    agentTrace.push({
+      tool: 'BRAIN_PLANNER',
+      title: `Mózg / Planer (${brainModelUsed})`,
+      detail: `Wybrane narzędzia: ${chosenAngles.join(', ')}${plan.editorialFocus.length > 0 ? ` · Wytyczne: ${plan.editorialFocus.join(' | ')}` : ''}`,
+      matchedCount: chosenAngles.length,
+      durationMs: Math.max(1, Date.now() - tBrain),
+      status: brainSucceeded ? 'OK' : 'WARN',
+    });
 
     // 4. FAZA 2: Wykonanie Deterministyczne (0 zł AI)
     const tDossier = Date.now();
@@ -323,7 +382,11 @@ Zwróć wyłącznie JSON:
       });
     }
 
-    const needsDocs = plan.runSignaturesAudit || plan.pobieraczQueries.length > 0;
+    const needsDocs =
+      plan.runSignaturesAudit ||
+      plan.runWorkflowTelemetry ||
+      plan.runHistoricalBenchmark ||
+      plan.pobieraczQueries.length > 0;
     const [docsSnap, expensesSnap] = await Promise.all([
       needsDocs ? adminDb.collection('fintable_documents').limit(450).get().catch(() => null) : Promise.resolve(null),
       plan.includeSiteExpenses
@@ -369,6 +432,38 @@ Zwróć wyłącznie JSON:
       durationMs: Math.max(1, Date.now() - tSig),
       status: signatures.unsignedInvoices > 0 ? 'WARN' : 'OK',
     });
+
+    // 4b2. Telemetria obiegu (kanały mobile vs web, SLA podpisu/rozliczenia, OCR)
+    let workflowTelemetry = null;
+    if (plan.runWorkflowTelemetry) {
+      const tTel = Date.now();
+      workflowTelemetry = toolAnalyzeWorkflowTelemetry(reports, allDocs);
+      agentTrace.push({
+        tool: 'WORKFLOW_TELEMETRY',
+        title: 'Telemetria obiegu i SLA',
+        detail: `Dok.: ${workflowTelemetry.totalDocsInBundle} · Mobile: ${workflowTelemetry.channels.mobileCount}, Web: ${workflowTelemetry.channels.webCount} · Śr. czas do podpisu: ${workflowTelemetry.sla.avgHoursUploadToSign ?? '—'} h`,
+        matchedCount: workflowTelemetry.totalDocsInBundle,
+        durationMs: Math.max(1, Date.now() - tTel),
+        status: 'OK',
+      });
+    }
+
+    // 4b3. Benchmark historyczny cen jednostkowych
+    let historicalBenchmark = null;
+    if (plan.runHistoricalBenchmark) {
+      const tBench = Date.now();
+      historicalBenchmark = toolBenchmarkAgainstHistory(reports, allDocs);
+      agentTrace.push({
+        tool: 'HISTORICAL_BENCHMARK',
+        title: 'Benchmark historyczny cen',
+        detail: `Przeanalizowano ${historicalBenchmark.historicalDocsAnalyzed} starszych dok. · Porównano ${historicalBenchmark.comparedLinesCount} poz. · Zmiany >=1%: ${historicalBenchmark.priceChanges.length}`,
+        matchedCount: historicalBenchmark.priceChanges.length,
+        durationMs: Math.max(1, Date.now() - tBench),
+        status: historicalBenchmark.priceChanges.some((c) => c.direction === 'UP' && c.changePercent >= 5)
+          ? 'WARN'
+          : 'OK',
+      });
+    }
 
     // 4c. Pobieracz Danych (`executeSiteDataRetriever`)
     const pobieraczFindings: Array<{
@@ -462,6 +557,9 @@ Zwróć wyłącznie JSON:
         pozycje: (f.output.lineItems ?? []).slice(0, 25),
       })),
       drobneWydatkiZPlacu: expensesFindings,
+      telemetriaObiegu: workflowTelemetry,
+      porownanieHistoryczne: historicalBenchmark,
+      wytyczneMozgu: plan.editorialFocus,
       teczkiBudow: existingDossiers.map((d) => ({
         budowa: d.meta.siteName,
         bilansCalkowity: d.bilansCalkowity,
@@ -480,8 +578,9 @@ Twoje zadanie: złożyć profesjonalny, wizualny raport zarządczy po polsku dla
 
 ŻELAZNE ZASADY:
 1. NIE wymyślaj żadnej liczby, kwoty, numeru dokumentu ani dostawcy — używaj wyłącznie danych z JSON poniżej.
-2. Stosuj się do wymagań ze schematu użytkownika (\`schemat.wymagania\`) oraz ewentualnego \`polecenieAdHoc\`.
-3. Dobieraj najlepsze bloki wizualne:
+2. Stosuj się do wymagań ze schematu użytkownika (\`schemat.wymagania\`), ewentualnego \`polecenieAdHoc\` oraz wytycznych redakcyjnych Mózgu (\`wytyczneMozgu\`).
+3. Zawsze uwzględnij standardowy rdzeń KPI i kontroli podpisów ORAZ wpleć ciekawe wnioski operacyjne z \`telemetriaObiegu\` (np. udział wgrań z telefonu vs web, czasy SLA, najwolniej podpisywane dokumenty) i \`porownanieHistoryczne\` (zmiany cen względem wcześniejszych dostaw), jeśli są dostępne w danych.
+4. Dobieraj najlepsze bloki wizualne:
    - \`KPI_GRID\` na górze (4–5 kluczowych liczb: Suma FV netto, WZ netto, Rabaty, Podpisane FV, Alerty).
    - \`NARRATIVE\` (krótkie podsumowanie zarządcze, kluczowe wnioski, 1 konkretna rekomendacja decyzyjna).
    - \`CHECKLIST_AUDIT\` dla kontroli podpisów i spełnienia wymagań schematu (status: "PASS" | "WARN" | "FAIL" | "INFO", z numerami dokumentów w \`evidenceDocs\`).
@@ -542,7 +641,7 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON:
 
     let finalReport: GeneratedExecutiveReport | null = null;
 
-    for (const model of ['gemini-4-hydrogen', 'gemini-3.5-flash', 'gemini-3.1-pro-preview']) {
+    for (const model of ['gemini-3.5-flash', 'gemini-4-hydrogen', 'gemini-3.1-pro-preview']) {
       try {
         const res = await ai.models.generateContent({
           model,

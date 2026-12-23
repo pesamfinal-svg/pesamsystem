@@ -1802,9 +1802,12 @@ export type ExecutiveReportBlock =
 
 export interface ReportAgentToolTrace {
   tool:
+    | 'BRAIN_PLANNER'
     | 'READ_SITE_DOSSIER'
     | 'AUDIT_SIGNATURES'
     | 'AGGREGATE_COSTS'
+    | 'WORKFLOW_TELEMETRY'
+    | 'HISTORICAL_BENCHMARK'
     | 'RETRIEVE_SITE_DOCS'
     | 'CHECK_SITE_EXPENSES'
     | 'COMPOSE_REPORT';

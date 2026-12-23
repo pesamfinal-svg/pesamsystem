@@ -4,7 +4,9 @@ import {
   buildDefaultReportSchema,
   buildDeterministicFallbackReport,
   toolAggregateCosts,
+  toolAnalyzeWorkflowTelemetry,
   toolAuditSignatures,
+  toolBenchmarkAgainstHistory,
   toolQueryPobieracz,
   toolSummarizeSiteExpenses,
 } from './reportToolsEngine';
@@ -442,4 +444,136 @@ test('toolSummarizeSiteExpenses and buildDeterministicFallbackReport produce val
   assert.ok(fallback.blocks.some((b) => b.type === 'CHECKLIST_AUDIT'));
   assert.ok(fallback.blocks.some((b) => b.type === 'BAR_CHART'));
   assert.ok(fallback.blocks.some((b) => b.type === 'DATA_TABLE'));
+});
+
+test('toolAnalyzeWorkflowTelemetry aggregates mobile vs web channels, uploaders and SLA hours', () => {
+  const mobileDoc = makeDoc({
+    id: 'wz_mob',
+    num: 'WZ/10',
+    type: 'WZ',
+    date: '2026-12-08',
+    site: 'TUCHÓW',
+    supplier: 'Ogrodnik',
+    net: 500,
+    productName: 'Gwoździe',
+    qty: 10,
+    digitalSigned: true,
+  });
+  mobileDoc.meta.processedAtIso = '2026-12-08T10:00:00.000Z';
+  mobileDoc.meta.zrodloUrzadzenia = {
+    deviceId: 'dev_1',
+    deviceLabel: 'Samsung A54',
+    deviceType: 'MOBILE',
+    platform: 'Android',
+    browser: 'Chrome',
+    capturedAtIso: '2026-12-08T10:00:00.000Z',
+  };
+  mobileDoc.obiegPodpisow = {
+    status: 'PODPISANY_RECZNIE',
+    wprowadzil: { osoba: 'Marek Plac', rola: 'PRACOWNIK', czasIso: '2026-12-08T10:00:00.000Z' },
+    podpisal: 'Jan Kierownik',
+    podpisanoIso: '2026-12-08T16:00:00.000Z',
+    powodStatusu: 'OK',
+  };
+
+  const webDoc = makeDoc({
+    id: 'fv_web',
+    num: 'FV/10',
+    type: 'FAKTURA_VAT',
+    date: '2026-12-09',
+    site: 'TUCHÓW',
+    supplier: 'Ogrodnik',
+    net: 500,
+    productName: 'Gwoździe',
+    qty: 10,
+    digitalSigned: true,
+  });
+  webDoc.meta.processedAtIso = '2026-12-09T12:00:00.000Z';
+  webDoc.meta.zrodloUrzadzenia = {
+    deviceId: 'dev_2',
+    deviceLabel: 'Biuro PC',
+    deviceType: 'DESKTOP',
+    platform: 'Windows',
+    browser: 'Chrome',
+    capturedAtIso: '2026-12-09T12:00:00.000Z',
+  };
+  webDoc.obiegPodpisow = {
+    status: 'PODPISANY_RECZNIE',
+    wprowadzil: { osoba: 'Kasia Biuro', rola: 'BIURO', czasIso: '2026-12-09T12:00:00.000Z' },
+    podpisal: 'Kasia Biuro',
+    podpisanoIso: '2026-12-09T14:00:00.000Z',
+    powodStatusu: 'OK',
+  };
+
+  const rep = makeReport({
+    id: 'sr_tel',
+    site: 'TUCHÓW',
+    supplier: 'Ogrodnik',
+    invoiceIds: ['fv_web'],
+    invoiceNumbers: ['FV/10'],
+    wzIdsMatched: ['wz_mob'],
+    wzNumbersMatched: ['WZ/10'],
+    invoiceNet: 500,
+    wzNet: 500,
+    discountNet: 0,
+    alerts: 0,
+    productName: 'Gwoździe',
+  });
+
+  const telemetry = toolAnalyzeWorkflowTelemetry([rep], [mobileDoc, webDoc]);
+  assert.equal(telemetry.totalDocsInBundle, 2);
+  assert.equal(telemetry.channels.mobileCount, 1);
+  assert.equal(telemetry.channels.webCount, 1);
+  assert.equal(telemetry.uploaders.length, 2);
+  assert.equal(telemetry.sla.avgHoursUploadToSign, 4);
+  assert.equal(telemetry.sla.slowestToSignDocs[0].documentNumber, 'WZ/10');
+  assert.equal(telemetry.sla.slowestToSignDocs[0].hours, 6);
+});
+
+test('toolBenchmarkAgainstHistory detects unit price increases vs earlier supplier documents', () => {
+  const earlierDoc = makeDoc({
+    id: 'fv_old',
+    num: 'FV/OLD/11',
+    type: 'FAKTURA_VAT',
+    date: '2026-11-10',
+    site: 'TUCHÓW',
+    supplier: 'Ogrodnik',
+    net: 1000, // 100 zł/szt.
+    productName: 'Cement CEM I',
+    qty: 10,
+  });
+  const currentDoc = makeDoc({
+    id: 'fv_new',
+    num: 'FV/NEW/12',
+    type: 'FAKTURA_VAT',
+    date: '2026-12-10',
+    site: 'TUCHÓW',
+    supplier: 'Ogrodnik',
+    net: 1150, // 115 zł/szt. (+15%)
+    productName: 'Cement CEM I',
+    qty: 10,
+  });
+  const rep = makeReport({
+    id: 'sr_bench',
+    site: 'TUCHÓW',
+    supplier: 'Ogrodnik',
+    invoiceIds: ['fv_new'],
+    invoiceNumbers: ['FV/NEW/12'],
+    wzIdsMatched: [],
+    wzNumbersMatched: [],
+    invoiceNet: 1150,
+    wzNet: 1150,
+    discountNet: 0,
+    alerts: 0,
+    productName: 'Cement CEM I',
+  });
+
+  const bench = toolBenchmarkAgainstHistory([rep], [earlierDoc, currentDoc]);
+  assert.equal(bench.historicalDocsAnalyzed, 1);
+  assert.equal(bench.comparedLinesCount, 1);
+  assert.equal(bench.priceChanges.length, 1);
+  assert.equal(bench.priceChanges[0].previousUnitNet, 100);
+  assert.equal(bench.priceChanges[0].currentUnitNet, 115);
+  assert.equal(bench.priceChanges[0].changePercent, 15);
+  assert.equal(bench.priceChanges[0].direction, 'UP');
 });
