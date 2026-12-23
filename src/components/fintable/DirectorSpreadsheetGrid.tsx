@@ -1,17 +1,27 @@
 'use client';
 
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ArrowDown,
+  ArrowLeft,
+  ArrowRight,
+  ArrowUp,
   ArrowUpDown,
   ChevronDown,
   ChevronRight,
+  ChevronsLeft,
+  ChevronsRight,
   Columns3,
   Eye,
+  EyeOff,
   FileSpreadsheet,
   GripHorizontal,
+  GripVertical,
   MessageSquare,
   MoreHorizontal,
+  MoreVertical,
   Plus,
+  RotateCcw,
   Search,
   Split,
   X,
@@ -114,6 +124,12 @@ export function DirectorSpreadsheetGrid({
   const [quickFilter, setQuickFilter] = useState<'ALL' | 'DIFFS' | 'NO_WZ' | 'EDITED' | 'WITH_MSG'>('ALL');
   const [sorting, setSorting] = useState<Array<{ id: string; desc: boolean }>>([]);
   const [showColMenu, setShowColMenu] = useState(false);
+  const [colContextMenu, setColContextMenu] = useState<{
+    colId: string;
+    x: number;
+    y: number;
+  } | null>(null);
+  const [draggedColId, setDraggedColId] = useState<string | null>(null);
   const [openMenuRowKey, setOpenMenuRowKey] = useState<string | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [showAddColModal, setShowAddColModal] = useState(false);
@@ -129,6 +145,20 @@ export function DirectorSpreadsheetGrid({
   const currentHeightPx = liveHeight ?? prefs.sheetHeightPx ?? 520;
   const density = prefs.density ?? 'normal';
   const cellPad = density === 'compact' ? 'px-1.5 py-1' : density === 'comfortable' ? 'px-2.5 py-2.5' : 'px-2 py-1.5';
+
+  useEffect(() => {
+    if (!colContextMenu) return;
+    const close = () => setColContextMenu(null);
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setColContextMenu(null);
+    };
+    window.addEventListener('mousedown', close);
+    window.addEventListener('keydown', onEsc);
+    return () => {
+      window.removeEventListener('mousedown', close);
+      window.removeEventListener('keydown', onEsc);
+    };
+  }, [colContextMenu]);
 
   // Run macro engine first
   const macroResult = useMemo(
@@ -171,7 +201,7 @@ export function DirectorSpreadsheetGrid({
     onPrefsChange({ hiddenColumns: Array.from(next) });
   };
 
-  const columns = useMemo<LegacyColumnDef<DirectorSheetRow>[]>(() => {
+  const rawColumns = useMemo<LegacyColumnDef<DirectorSheetRow>[]>(() => {
     const base: LegacyColumnDef<DirectorSheetRow>[] = [
       {
         id: 'actions',
@@ -197,6 +227,19 @@ export function DirectorSpreadsheetGrid({
               >
                 <MoreHorizontal className="w-3.5 h-3.5" />
               </button>
+              {onPreviewDocument && (r.sourceId || r.documentId) && (
+                <button
+                  type="button"
+                  onClick={(e) => {
+                    e.stopPropagation();
+                    onPreviewDocument(r.sourceType === 'FV_WZ' ? r.sourceId : (r.documentId || r.sourceId));
+                  }}
+                  title="Podgląd skanu FV ↔ WZ"
+                  className="p-1 rounded hover:bg-indigo-100 text-indigo-600 cursor-pointer"
+                >
+                  <Eye className="w-3.5 h-3.5" />
+                </button>
+              )}
               {msgCount > 0 && (
                 <button
                   type="button"
@@ -217,12 +260,12 @@ export function DirectorSpreadsheetGrid({
                   <div className="px-2.5 py-1 border-b border-slate-100 font-bold text-slate-800 truncate">
                     {r.productName}
                   </div>
-                  {onPreviewDocument && r.documentId && (
+                  {onPreviewDocument && (r.sourceId || r.documentId) && (
                     <button
                       type="button"
                       onClick={() => {
                         setOpenMenuRowKey(null);
-                        onPreviewDocument(r.documentId!);
+                        onPreviewDocument(r.sourceType === 'FV_WZ' ? r.sourceId : (r.documentId || r.sourceId));
                       }}
                       className="w-full text-left px-2.5 py-1.5 hover:bg-slate-50 flex items-center gap-2 text-slate-700 cursor-pointer"
                     >
@@ -302,11 +345,29 @@ export function DirectorSpreadsheetGrid({
         id: 'wzSummary',
         accessorKey: 'wzSummary',
         header: 'Podpięte WZ',
-        cell: ({ row }) => (
-          <div className="max-w-[150px] text-[10px] font-mono text-blue-900 truncate" title={row.original.wzSummary}>
-            {row.original.wzSummary || '—'}
-          </div>
-        ),
+        cell: ({ row }) => {
+          const r = row.original;
+          if (!r.wzSummary) {
+            return <div className="max-w-[150px] text-[10px] font-mono text-slate-400">—</div>;
+          }
+          if (onPreviewDocument) {
+            return (
+              <button
+                type="button"
+                onClick={() => onPreviewDocument(r.sourceType === 'FV_WZ' ? r.sourceId : (r.documentId || r.sourceId))}
+                title={`${r.wzSummary} — kliknij, aby otworzyć podgląd FV ↔ WZ`}
+                className="max-w-[150px] text-left text-[10px] font-mono text-indigo-700 hover:text-indigo-900 hover:underline truncate cursor-pointer"
+              >
+                {r.wzSummary}
+              </button>
+            );
+          }
+          return (
+            <div className="max-w-[150px] text-[10px] font-mono text-blue-900 truncate" title={r.wzSummary}>
+              {r.wzSummary}
+            </div>
+          );
+        },
       },
       {
         id: 'quantity',
@@ -534,6 +595,52 @@ export function DirectorSpreadsheetGrid({
     siteOptions,
   ]);
 
+  const columns = useMemo<LegacyColumnDef<DirectorSheetRow>[]>(() => {
+    const order = prefs.columnOrder;
+    if (!order || order.length === 0) return rawColumns;
+    const orderIdx = new Map(order.map((id, i) => [id, i]));
+    const actionsCol = rawColumns.find((c) => c.id === 'actions');
+    const rest = rawColumns.filter((c) => c.id !== 'actions');
+    rest.sort((a, b) => {
+      const ia = a.id && orderIdx.has(a.id) ? orderIdx.get(a.id)! : 9999;
+      const ib = b.id && orderIdx.has(b.id) ? orderIdx.get(b.id)! : 9999;
+      if (ia !== ib) return ia - ib;
+      return rawColumns.indexOf(a) - rawColumns.indexOf(b);
+    });
+    return actionsCol ? [actionsCol, ...rest] : rest;
+  }, [rawColumns, prefs.columnOrder]);
+
+  const orderedDataColumnIds = useMemo(
+    () => columns.map((c) => c.id).filter((id): id is string => Boolean(id) && id !== 'actions'),
+    [columns]
+  );
+
+  const moveColumn = (
+    colId: string,
+    direction: 'first' | 'left' | 'right' | 'last'
+  ) => {
+    const list = [...orderedDataColumnIds];
+    const idx = list.indexOf(colId);
+    if (idx === -1) return;
+    list.splice(idx, 1);
+    if (direction === 'first') list.unshift(colId);
+    else if (direction === 'last') list.push(colId);
+    else if (direction === 'left') list.splice(Math.max(0, idx - 1), 0, colId);
+    else if (direction === 'right') list.splice(Math.min(list.length, idx + 1), 0, colId);
+    onPrefsChange({ columnOrder: list });
+  };
+
+  const reorderColumnByDrop = (sourceId: string, targetId: string) => {
+    if (!sourceId || !targetId || sourceId === targetId) return;
+    const list = [...orderedDataColumnIds];
+    const fromIdx = list.indexOf(sourceId);
+    const toIdx = list.indexOf(targetId);
+    if (fromIdx === -1 || toIdx === -1) return;
+    list.splice(fromIdx, 1);
+    list.splice(toIdx, 0, sourceId);
+    onPrefsChange({ columnOrder: list });
+  };
+
   const table = useLegacyTable({
     data: filteredRows,
     columns,
@@ -716,20 +823,77 @@ export function DirectorSpreadsheetGrid({
               Kolumny
             </button>
             {showColMenu && (
-              <div className="absolute right-0 top-full mt-1 z-40 w-52 rounded-xl border border-slate-200 bg-white shadow-xl p-2 space-y-1 text-[11px]">
-                {table.getAllLeafColumns().filter((c) => c.id !== 'actions').map((col) => (
-                  <label
-                    key={col.id}
-                    className="flex items-center gap-2 px-1.5 py-1 rounded hover:bg-slate-50 cursor-pointer"
+              <div className="absolute right-0 top-full mt-1 z-50 w-72 rounded-2xl border border-slate-200 bg-white shadow-2xl p-2 text-[11px]">
+                <div className="flex items-center justify-between px-1.5 pb-1.5 mb-1 border-b border-slate-100">
+                  <span className="font-extrabold text-slate-800 text-[11px]">
+                    Kolejność i widoczność kolumn
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => onPrefsChange({ columnOrder: [], hiddenColumns: [] })}
+                    title="Przywróć domyślny układ kolumn"
+                    className="inline-flex items-center gap-1 text-[10px] font-semibold text-indigo-700 hover:text-indigo-900 cursor-pointer"
                   >
-                    <input
-                      type="checkbox"
-                      checked={!hiddenSet.has(col.id)}
-                      onChange={() => toggleColumnVisibility(col.id)}
-                    />
-                    <span className="truncate">{String(col.columnDef.header || col.id)}</span>
-                  </label>
-                ))}
+                    <RotateCcw className="w-3 h-3" />
+                    Resetuj
+                  </button>
+                </div>
+                <div className="max-h-72 overflow-y-auto space-y-0.5 pr-0.5">
+                  {orderedDataColumnIds.map((colId, idx) => {
+                    const col = table.getAllLeafColumns().find((c) => c.id === colId);
+                    if (!col) return null;
+                    const label = String(col.columnDef.header || col.id);
+                    return (
+                      <div
+                        key={col.id}
+                        draggable
+                        onDragStart={() => setDraggedColId(col.id)}
+                        onDragOver={(e) => e.preventDefault()}
+                        onDrop={() => {
+                          if (draggedColId) reorderColumnByDrop(draggedColId, col.id);
+                          setDraggedColId(null);
+                        }}
+                        onDragEnd={() => setDraggedColId(null)}
+                        className={`flex items-center gap-1.5 px-1.5 py-1 rounded-lg hover:bg-slate-50 border border-transparent ${
+                          draggedColId === col.id ? 'opacity-50 border-indigo-300 bg-indigo-50/40' : ''
+                        }`}
+                      >
+                        <GripVertical className="w-3 h-3 text-slate-400 cursor-grab shrink-0" />
+                        <label className="flex items-center gap-1.5 flex-1 min-w-0 cursor-pointer">
+                          <input
+                            type="checkbox"
+                            checked={!hiddenSet.has(col.id)}
+                            onChange={() => toggleColumnVisibility(col.id)}
+                          />
+                          <span className="truncate font-medium text-slate-700">{label}</span>
+                        </label>
+                        <div className="flex items-center gap-0.5 shrink-0">
+                          <button
+                            type="button"
+                            disabled={idx === 0}
+                            onClick={() => moveColumn(col.id, 'left')}
+                            title="Przesuń wyżej (w lewo w tabeli)"
+                            className="p-0.5 rounded hover:bg-slate-200 disabled:opacity-25 text-slate-600 cursor-pointer"
+                          >
+                            <ArrowUp className="w-3 h-3" />
+                          </button>
+                          <button
+                            type="button"
+                            disabled={idx === orderedDataColumnIds.length - 1}
+                            onClick={() => moveColumn(col.id, 'right')}
+                            title="Przesuń niżej (w prawo w tabeli)"
+                            className="p-0.5 rounded hover:bg-slate-200 disabled:opacity-25 text-slate-600 cursor-pointer"
+                          >
+                            <ArrowDown className="w-3 h-3" />
+                          </button>
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+                <div className="pt-1.5 mt-1 border-t border-slate-100 text-[10px] text-slate-400 px-1">
+                  Przeciągaj wiersze lub kliknij ⋮ / prawy przycisk na nagłówku kolumny.
+                </div>
               </div>
             )}
           </div>
@@ -832,15 +996,57 @@ export function DirectorSpreadsheetGrid({
                 <tr key={hg.id}>
                   {hg.headers.map((header) => {
                     const canSort = header.column.getCanSort();
+                    const isDataCol = header.column.id !== 'actions';
                     return (
                       <th
                         key={header.id}
-                        onClick={canSort ? header.column.getToggleSortingHandler() : undefined}
-                        className={`${cellPad} whitespace-nowrap ${canSort ? 'cursor-pointer select-none hover:bg-slate-200/70' : ''}`}
+                        onContextMenu={
+                          isDataCol
+                            ? (e) => {
+                                e.preventDefault();
+                                setColContextMenu({
+                                  colId: header.column.id,
+                                  x: e.clientX,
+                                  y: e.clientY,
+                                });
+                              }
+                            : undefined
+                        }
+                        title={
+                          isDataCol
+                            ? 'Kliknij nazwę, aby sortować · Prawy przycisk lub ⋮, aby zmienić kolejność / ukryć'
+                            : undefined
+                        }
+                        className={`group/th ${cellPad} whitespace-nowrap ${
+                          canSort ? 'select-none hover:bg-slate-200/70' : ''
+                        }`}
                       >
                         <div className="inline-flex items-center gap-1">
-                          {flexRender(header.column.columnDef.header, header.getContext())}
-                          {canSort && <ArrowUpDown className="w-2.5 h-2.5 opacity-60" />}
+                          <span
+                            onClick={canSort ? header.column.getToggleSortingHandler() : undefined}
+                            className={`inline-flex items-center gap-1 ${canSort ? 'cursor-pointer' : ''}`}
+                          >
+                            {flexRender(header.column.columnDef.header, header.getContext())}
+                            {canSort && <ArrowUpDown className="w-2.5 h-2.5 opacity-60" />}
+                          </span>
+                          {isDataCol && (
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
+                                setColContextMenu({
+                                  colId: header.column.id,
+                                  x: rect.left,
+                                  y: rect.bottom + 4,
+                                });
+                              }}
+                              title="Opcje kolumny (kolejność, ukryj, sortuj)"
+                              className="p-0.5 rounded opacity-45 group-hover/th:opacity-100 hover:bg-slate-300/70 text-slate-600 cursor-pointer transition-opacity"
+                            >
+                              <MoreVertical className="w-3 h-3" />
+                            </button>
+                          )}
                         </div>
                       </th>
                     );
@@ -1002,6 +1208,129 @@ export function DirectorSpreadsheetGrid({
           </form>
         </div>
       )}
+
+      {/* Chrome-style context menu for column headers (right-click or ⋮) */}
+      {colContextMenu && (() => {
+        const targetCol = table.getAllLeafColumns().find((c) => c.id === colContextMenu.colId);
+        if (!targetCol) return null;
+        const colIdx = orderedDataColumnIds.indexOf(colContextMenu.colId);
+        const isFirst = colIdx <= 0;
+        const isLast = colIdx === -1 || colIdx >= orderedDataColumnIds.length - 1;
+        const headerLabel = String(targetCol.columnDef.header || targetCol.id);
+        const leftPos = typeof window !== 'undefined' ? Math.min(colContextMenu.x, window.innerWidth - 245) : colContextMenu.x;
+        const topPos = typeof window !== 'undefined' ? Math.min(colContextMenu.y, window.innerHeight - 310) : colContextMenu.y;
+
+        return (
+          <div
+            role="menu"
+            onMouseDown={(e) => e.stopPropagation()}
+            style={{ left: Math.max(8, leftPos), top: Math.max(8, topPos) }}
+            className="fixed z-[85] w-60 rounded-2xl border border-slate-200/90 bg-white py-1.5 shadow-[0_12px_32px_-4px_rgba(15,23,42,0.18),0_4px_12px_-2px_rgba(15,23,42,0.08)] text-[12px] text-slate-700"
+          >
+            <div className="px-3 py-1.5 border-b border-slate-100 text-[10px] font-extrabold uppercase tracking-wide text-slate-400 truncate">
+              Kolumna: {headerLabel}
+            </div>
+            <button
+              type="button"
+              disabled={isFirst}
+              onClick={() => {
+                moveColumn(colContextMenu.colId, 'first');
+                setColContextMenu(null);
+              }}
+              className="w-[calc(100%-12px)] mx-1.5 mt-1 px-2.5 py-1.5 rounded-lg flex items-center gap-2 hover:bg-slate-100 disabled:opacity-35 cursor-pointer text-left"
+            >
+              <ChevronsLeft className="w-3.5 h-3.5 text-slate-500" />
+              Przesuń na początek (1.)
+            </button>
+            <button
+              type="button"
+              disabled={isFirst}
+              onClick={() => {
+                moveColumn(colContextMenu.colId, 'left');
+                setColContextMenu(null);
+              }}
+              className="w-[calc(100%-12px)] mx-1.5 px-2.5 py-1.5 rounded-lg flex items-center gap-2 hover:bg-slate-100 disabled:opacity-35 cursor-pointer text-left"
+            >
+              <ArrowLeft className="w-3.5 h-3.5 text-slate-500" />
+              Przesuń w lewo
+            </button>
+            <button
+              type="button"
+              disabled={isLast}
+              onClick={() => {
+                moveColumn(colContextMenu.colId, 'right');
+                setColContextMenu(null);
+              }}
+              className="w-[calc(100%-12px)] mx-1.5 px-2.5 py-1.5 rounded-lg flex items-center gap-2 hover:bg-slate-100 disabled:opacity-35 cursor-pointer text-left"
+            >
+              <ArrowRight className="w-3.5 h-3.5 text-slate-500" />
+              Przesuń w prawo
+            </button>
+            <button
+              type="button"
+              disabled={isLast}
+              onClick={() => {
+                moveColumn(colContextMenu.colId, 'last');
+                setColContextMenu(null);
+              }}
+              className="w-[calc(100%-12px)] mx-1.5 px-2.5 py-1.5 rounded-lg flex items-center gap-2 hover:bg-slate-100 disabled:opacity-35 cursor-pointer text-left"
+            >
+              <ChevronsRight className="w-3.5 h-3.5 text-slate-500" />
+              Przesuń na koniec
+            </button>
+            <div className="my-1 border-t border-slate-100" />
+            {targetCol.getCanSort() && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSorting([{ id: colContextMenu.colId, desc: false }]);
+                    setColContextMenu(null);
+                  }}
+                  className="w-[calc(100%-12px)] mx-1.5 px-2.5 py-1.5 rounded-lg flex items-center gap-2 hover:bg-slate-100 cursor-pointer text-left"
+                >
+                  <ArrowUp className="w-3.5 h-3.5 text-slate-500" />
+                  Sortuj rosnąco
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSorting([{ id: colContextMenu.colId, desc: true }]);
+                    setColContextMenu(null);
+                  }}
+                  className="w-[calc(100%-12px)] mx-1.5 px-2.5 py-1.5 rounded-lg flex items-center gap-2 hover:bg-slate-100 cursor-pointer text-left"
+                >
+                  <ArrowDown className="w-3.5 h-3.5 text-slate-500" />
+                  Sortuj malejąco
+                </button>
+                <div className="my-1 border-t border-slate-100" />
+              </>
+            )}
+            <button
+              type="button"
+              onClick={() => {
+                toggleColumnVisibility(colContextMenu.colId);
+                setColContextMenu(null);
+              }}
+              className="w-[calc(100%-12px)] mx-1.5 px-2.5 py-1.5 rounded-lg flex items-center gap-2 hover:bg-rose-50 text-rose-700 cursor-pointer text-left"
+            >
+              <EyeOff className="w-3.5 h-3.5" />
+              Ukryj tę kolumnę
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setColContextMenu(null);
+                setShowColMenu(true);
+              }}
+              className="w-[calc(100%-12px)] mx-1.5 px-2.5 py-1.5 rounded-lg flex items-center gap-2 hover:bg-indigo-50 text-indigo-700 font-semibold cursor-pointer text-left"
+            >
+              <Columns3 className="w-3.5 h-3.5" />
+              Kolejność wszystkich kolumn…
+            </button>
+          </div>
+        );
+      })()}
     </div>
   );
 }

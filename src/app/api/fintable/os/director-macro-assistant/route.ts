@@ -73,9 +73,13 @@ NIE generujesz kodu JavaScript. Zwracasz WYŁĄCZNIE poprawny obiekt JSON zgodny
   "macroName": "krótka nazwa zakładki (np. Różnice > 500 zł)",
   "description": "krótki opis",
   "explanationPl": "wyjaśnienie po polsku, jakie kroki wykona makro",
+  "unsupportedPl": "opcjonalnie: jeśli czegoś z polecenia NIE da się zrobić tym silnikiem makr, napisz wprost co i dlaczego",
   "steps": [ ...tablica kroków DirectorMacroStep... ],
   "suggestedNewColumns": [ ...opcjonalnie nowe kolumny użytkownika, jeśli użytkownik chce coś oznaczać ręcznie... ]
 }
+
+ZASADA SZCZEROŚCI (ZERO ŚCIEMY):
+Jeśli użytkownik prosi o funkcję wykraczającą poza poniższe 6 typów kroków (np. wysyłanie maili, zapis do bazy danych, modyfikacja faktury, pobieranie danych z zewnątrz, porównywanie innych wierszy między sobą), NIE udawaj, że to zrobiłeś! Opisz szczerze w "unsupportedPl", czego dokładnie nie da się wykonać i dlaczego, a w "steps" umieść wyłącznie to, co faktycznie działa (albo pustą tablicę []).
 
 Dostępne pola wiersza:
 ${fieldsDoc}

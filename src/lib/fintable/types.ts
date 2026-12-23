@@ -1299,6 +1299,7 @@ export interface DirectorSheetUserPreferences {
   density?: 'compact' | 'normal' | 'comfortable';
   columnWidths?: Record<string, number>;
   hiddenColumns?: string[];
+  columnOrder?: string[];
   pinnedColumns?: string[];
 }
 
@@ -1726,6 +1727,8 @@ export type DirectorMacroStep =
 export interface DirectorMacroRecord {
   id: string;
   name: string;
+  tabGroup?: string; // Ogólna zakładka grupująca (np. "Segregacja")
+  subGroup?: string; // Opcjonalne podmenu w ramach zakładki (np. "WZ")
   description: string;
   pinned: boolean;
   pinOrder: number;

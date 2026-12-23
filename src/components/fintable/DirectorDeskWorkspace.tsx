@@ -8,8 +8,13 @@ import {
   Building2,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronRight,
+  Eye,
+  FileText,
   GripVertical,
   Layers,
+  Loader2,
   Maximize2,
   Minimize2,
   PanelLeftClose,
@@ -21,6 +26,7 @@ import {
   Sparkles,
   Trash2,
   Undo2,
+  X,
 } from 'lucide-react';
 import {
   buildUnifiedDirectorRows,
@@ -33,6 +39,8 @@ import { DirectorRowQuestionModal } from './DirectorRowQuestionModal';
 import { DirectorSpreadsheetGrid } from './DirectorSpreadsheetGrid';
 import { DirectorVirtualSplitModal } from './DirectorVirtualSplitModal';
 import { ExecutiveReportModal } from './ExecutiveReportModal';
+import { ReportSettlementDeskTab } from './SettlementStapledDesk';
+import { DocumentQuickPreviewPane } from './SiteSettlementWorkspace';
 import type {
   ConstructionSite,
   DirectorCustomColumnDef,
@@ -42,6 +50,7 @@ import type {
   DirectorSheetUserPreferences,
   DirectorStandaloneInvoiceRecord,
   GeneratedExecutiveReport,
+  IncomingDocumentRecord,
   OperatorProfile,
   OsMessengerMessage,
   PesamOsUserSummary,
@@ -139,6 +148,18 @@ export function DirectorDeskWorkspace({
   const [assistantOpen, setAssistantOpen] = useState(false);
   const [assistantMode, setAssistantMode] = useState<'ai' | 'form'>('ai');
   const [editingMacro, setEditingMacro] = useState<DirectorMacroRecord | null>(null);
+  const [assistantDefaultTabGroup, setAssistantDefaultTabGroup] = useState<string | undefined>(
+    undefined
+  );
+
+  const existingTabGroups = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of macros) {
+      const grp = (m.tabGroup || '').trim();
+      if (grp) set.add(grp);
+    }
+    return Array.from(set);
+  }, [macros]);
 
   // Draft edits keyed by `${sourceType}:${sourceId}` -> { [lineId]: DirectorLineOverride }
   const [draftEditsBySource, setDraftEditsBySource] = useState<
@@ -152,6 +173,67 @@ export function DirectorDeskWorkspace({
   const [generatingAi, setGeneratingAi] = useState(false);
   const [questionRow, setQuestionRow] = useState<DirectorSheetRow | null>(null);
   const [splitRow, setSplitRow] = useState<DirectorSheetRow | null>(null);
+  const [incomingRecords, setIncomingRecords] = useState<IncomingDocumentRecord[]>([]);
+  const [loadingIncomingRecords, setLoadingIncomingRecords] = useState(false);
+  const [expandedWzCardIds, setExpandedWzCardIds] = useState<Record<string, boolean>>({});
+  const [previewTarget, setPreviewTarget] = useState<
+    | { kind: 'report'; report: SettlementReportRecord }
+    | { kind: 'doc'; documentId: string; title: string }
+    | null
+  >(null);
+
+  const ensureIncomingRecords = useCallback(async () => {
+    if (incomingRecords.length > 0 || loadingIncomingRecords) return;
+    setLoadingIncomingRecords(true);
+    try {
+      const token = await getAuthToken();
+      const res = await fetch('/api/fintable/os/sync-documents', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        cache: 'no-store',
+      });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          success?: boolean;
+          records?: IncomingDocumentRecord[];
+        };
+        if (json.success && Array.isArray(json.records)) {
+          setIncomingRecords(json.records);
+        }
+      }
+    } catch {
+      // fail-soft
+    } finally {
+      setLoadingIncomingRecords(false);
+    }
+  }, [getAuthToken, incomingRecords.length, loadingIncomingRecords]);
+
+  const openReportPreview = useCallback(
+    (report: SettlementReportRecord) => {
+      void ensureIncomingRecords();
+      setPreviewTarget({ kind: 'report', report });
+    },
+    [ensureIncomingRecords]
+  );
+
+  const openDocumentPreview = useCallback(
+    (id: string) => {
+      void ensureIncomingRecords();
+      const matchedReport = reports.find(
+        (rep) => rep.id === id || rep.meta.invoiceIds.includes(id)
+      );
+      if (matchedReport) {
+        setPreviewTarget({ kind: 'report', report: matchedReport });
+        return;
+      }
+      const matchedStandalone = standaloneInvoices.find((inv) => inv.documentId === id);
+      setPreviewTarget({
+        kind: 'doc',
+        documentId: id,
+        title: matchedStandalone ? `Faktura ${matchedStandalone.invoiceNumber}` : 'Podgląd dokumentu',
+      });
+    },
+    [ensureIncomingRecords, reports, standaloneInvoices]
+  );
 
   // Stamp bar
   const [directorComment, setDirectorComment] = useState('');
@@ -500,6 +582,8 @@ export function DirectorDeskWorkspace({
   const handleSaveMacro = async (payload: {
     macroId?: string;
     name: string;
+    tabGroup?: string;
+    subGroup?: string;
     description: string;
     pinned: boolean;
     visibility: 'SHARED_MANAGEMENT' | 'PRIVATE';
@@ -538,6 +622,8 @@ export function DirectorDeskWorkspace({
     await handleSaveMacro({
       macroId: macro.id,
       name: macro.name,
+      tabGroup: macro.tabGroup,
+      subGroup: macro.subGroup,
       description: macro.description,
       pinned: !macro.pinned,
       visibility: macro.visibility,
@@ -895,51 +981,128 @@ export function DirectorDeskWorkspace({
                       const key = `FV_WZ:${r.id}`;
                       const inSheet = workspaceKeys.includes(key);
                       const badge = stageBadge(r.obiegAkceptacji?.etap);
+                      const wzExpanded = Boolean(expandedWzCardIds[r.id]);
+                      const attachedWzIds = r.meta.wzIdsMatched ?? [];
                       return (
                         <div
                           key={key}
-                          draggable
-                          onDragStart={(e) => onDragStartDoc(e, key)}
-                          className={`px-2.5 py-2.5 flex items-start gap-1.5 transition cursor-grab active:cursor-grabbing ${
+                          className={`transition ${
                             inSheet ? 'bg-indigo-50/70 border-l-4 border-l-indigo-600' : 'hover:bg-slate-50'
                           }`}
                         >
-                          <GripVertical className="w-3.5 h-3.5 text-slate-300 mt-1 shrink-0" />
-                          <div className="flex-1 min-w-0 space-y-0.5" onClick={() => setFocusedReportId(r.id)}>
-                            <div className="flex items-center justify-between gap-1">
-                              <span className="font-mono font-extrabold text-slate-900 truncate text-[11px]">
-                                {r.meta.invoiceNumbers.join(', ') || r.id}
-                              </span>
-                              <span className="font-mono font-bold text-slate-800 shrink-0 text-[10px]">
-                                {fmtPln(r.bilans?.sumaFakturNetto)}
-                              </span>
-                            </div>
-                            <div className="text-[10px] font-semibold text-slate-700 truncate flex items-center gap-1">
-                              <Building2 className="w-2.5 h-2.5 text-slate-400 shrink-0" />
-                              {r.meta.siteName}
-                            </div>
-                            <div className="text-[10px] text-slate-500 truncate">{r.meta.supplierName}</div>
-                            <div className="flex flex-wrap items-center gap-1 pt-0.5">
-                              <span className={`px-1.5 rounded-full border text-[9px] font-bold ${badge.cls}`}>
-                                {badge.label}
-                              </span>
-                              <span className="px-1 rounded bg-blue-50 text-blue-800 border border-blue-200 text-[9px] font-mono">
-                                {r.meta.wzIdsMatched.length} WZ
-                              </span>
-                            </div>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => toggleWorkspaceKey(key)}
-                            title={inSheet ? 'Usuń ze stołu roboczego' : 'Dodaj do stołu roboczego'}
-                            className={`p-1.5 rounded-lg border shrink-0 cursor-pointer transition ${
-                              inSheet
-                                ? 'bg-indigo-600 text-white border-indigo-700'
-                                : 'bg-white text-slate-600 border-slate-200 hover:bg-indigo-50 hover:text-indigo-700'
-                            }`}
+                          <div
+                            draggable
+                            onDragStart={(e) => onDragStartDoc(e, key)}
+                            className="px-2.5 py-2.5 flex items-start gap-1.5 cursor-grab active:cursor-grabbing"
                           >
-                            {inSheet ? <Check className="w-3.5 h-3.5" /> : <ArrowRight className="w-3.5 h-3.5" />}
-                          </button>
+                            <GripVertical className="w-3.5 h-3.5 text-slate-300 mt-1 shrink-0" />
+                            <div className="flex-1 min-w-0 space-y-0.5" onClick={() => setFocusedReportId(r.id)}>
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="font-mono font-extrabold text-slate-900 truncate text-[11px]">
+                                  {r.meta.invoiceNumbers.join(', ') || r.id}
+                                </span>
+                                <span className="font-mono font-bold text-slate-800 shrink-0 text-[10px]">
+                                  {fmtPln(r.bilans?.sumaFakturNetto)}
+                                </span>
+                              </div>
+                              <div className="text-[10px] font-semibold text-slate-700 truncate flex items-center gap-1">
+                                <Building2 className="w-2.5 h-2.5 text-slate-400 shrink-0" />
+                                {r.meta.siteName}
+                              </div>
+                              <div className="text-[10px] text-slate-500 truncate">{r.meta.supplierName}</div>
+                              <div className="flex flex-wrap items-center gap-1 pt-1">
+                                <span className={`px-1.5 rounded-full border text-[9px] font-bold ${badge.cls}`}>
+                                  {badge.label}
+                                </span>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    void ensureIncomingRecords();
+                                    setExpandedWzCardIds((prev) => ({
+                                      ...prev,
+                                      [r.id]: !prev[r.id],
+                                    }));
+                                  }}
+                                  title="Kliknij, aby rozwinąć listę podpiętych dokumentów WZ"
+                                  className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-blue-50 hover:bg-blue-100 text-blue-800 border border-blue-200 text-[9px] font-mono font-bold cursor-pointer"
+                                >
+                                  {wzExpanded ? (
+                                    <ChevronDown className="w-2.5 h-2.5" />
+                                  ) : (
+                                    <ChevronRight className="w-2.5 h-2.5" />
+                                  )}
+                                  {attachedWzIds.length} WZ
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    openReportPreview(r);
+                                  }}
+                                  title="Otwórz podgląd skanów i pozycji (okno dzielone FV ↔ WZ)"
+                                  className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-[9px] font-bold cursor-pointer"
+                                >
+                                  <Eye className="w-2.5 h-2.5" />
+                                  Podgląd FV↔WZ
+                                </button>
+                              </div>
+                            </div>
+                            <button
+                              type="button"
+                              onClick={() => toggleWorkspaceKey(key)}
+                              title={inSheet ? 'Usuń ze stołu roboczego' : 'Dodaj do stołu roboczego'}
+                              className={`p-1.5 rounded-lg border shrink-0 cursor-pointer transition ${
+                                inSheet
+                                  ? 'bg-indigo-600 text-white border-indigo-700'
+                                  : 'bg-white text-slate-600 border-slate-200 hover:bg-indigo-50 hover:text-indigo-700'
+                              }`}
+                            >
+                              {inSheet ? <Check className="w-3.5 h-3.5" /> : <ArrowRight className="w-3.5 h-3.5" />}
+                            </button>
+                          </div>
+
+                          {wzExpanded && (
+                            <div className="mx-2.5 mb-2 rounded-xl border border-blue-200 bg-white/95 p-1.5 space-y-1">
+                              <div className="flex items-center justify-between px-1 text-[9px] font-extrabold uppercase text-blue-900">
+                                <span>Podpięte dokumenty WZ ({attachedWzIds.length})</span>
+                                {loadingIncomingRecords && incomingRecords.length === 0 && (
+                                  <Loader2 className="w-2.5 h-2.5 animate-spin text-blue-600" />
+                                )}
+                              </div>
+                              {attachedWzIds.length === 0 ? (
+                                <div className="px-1 text-[10px] text-slate-400">Brak podpiętych WZ.</div>
+                              ) : (
+                                <div className="max-h-40 overflow-y-auto space-y-0.5">
+                                  {attachedWzIds.map((wzId) => {
+                                    const wzDoc = incomingRecords.find((d) => d.meta.documentId === wzId);
+                                    const wzNum = wzDoc?.dokument?.numer || wzId;
+                                    const wzDate = wzDoc?.dokument?.dataWystawienia || '';
+                                    const wzNet = wzDoc?.podsumowanie?.razemNetto;
+                                    return (
+                                      <button
+                                        key={wzId}
+                                        type="button"
+                                        onClick={() => openReportPreview(r)}
+                                        className="w-full flex items-center justify-between gap-1.5 px-1.5 py-1 rounded-lg hover:bg-blue-50 text-left text-[10px] cursor-pointer"
+                                      >
+                                        <span className="inline-flex items-center gap-1 font-mono font-semibold text-slate-800 truncate">
+                                          <FileText className="w-2.5 h-2.5 text-blue-600 shrink-0" />
+                                          {wzNum}
+                                          {wzDate ? <span className="text-slate-400 font-normal">({wzDate})</span> : null}
+                                        </span>
+                                        {wzNet !== undefined && wzNet !== null && (
+                                          <span className="font-mono text-slate-700 shrink-0">
+                                            {fmtPln(wzNet)}
+                                          </span>
+                                        )}
+                                      </button>
+                                    );
+                                  })}
+                                </div>
+                              )}
+                            </div>
+                          )}
                         </div>
                       );
                     })}
@@ -971,9 +1134,23 @@ export function DirectorDeskWorkspace({
                               {inv.siteName}
                             </div>
                             <div className="text-[10px] text-slate-500 truncate">{inv.supplierName}</div>
-                            <span className="inline-block px-1.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-bold">
-                              FV bez WZ · {inv.monthKey}
-                            </span>
+                            <div className="flex flex-wrap items-center gap-1 pt-0.5">
+                              <span className="inline-block px-1.5 rounded-full bg-amber-100 text-amber-900 border border-amber-300 text-[9px] font-bold">
+                                FV bez WZ · {inv.monthKey}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  openDocumentPreview(inv.documentId);
+                                }}
+                                title="Podgląd skanu i pozycji faktury"
+                                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 text-indigo-800 border border-indigo-200 text-[9px] font-bold cursor-pointer"
+                              >
+                                <Eye className="w-2.5 h-2.5" />
+                                Podgląd FV
+                              </button>
+                            </div>
                           </div>
                           <button
                             type="button"
@@ -1055,13 +1232,15 @@ export function DirectorDeskWorkspace({
                 setTempName(undefined);
                 setActiveMacroId(id);
               }}
-              onOpenNewAssistant={() => {
+              onOpenNewAssistant={(defaultTabGroup) => {
                 setEditingMacro(null);
+                setAssistantDefaultTabGroup(defaultTabGroup);
                 setAssistantMode('ai');
                 setAssistantOpen(true);
               }}
               onEditMacro={(macro, mode) => {
                 setEditingMacro(macro);
+                setAssistantDefaultTabGroup(undefined);
                 setAssistantMode(mode);
                 setAssistantOpen(true);
               }}
@@ -1080,6 +1259,7 @@ export function DirectorDeskWorkspace({
               onUpdateRow={handleUpdateRow}
               onOpenRowQuestion={(row) => setQuestionRow(row)}
               onOpenVirtualSplit={(row) => setSplitRow(row)}
+              onPreviewDocument={openDocumentPreview}
               onAddCustomColumn={handleAddCustomColumn}
               rowMessageCounts={rowMessageCounts}
               isFullscreen={isFullscreen}
@@ -1088,7 +1268,7 @@ export function DirectorDeskWorkspace({
 
           {/* Bottom decision bar for focused settlement report */}
           {focusedReport && (
-            <div className="shrink-0 rounded-2xl border border-indigo-200 bg-indigo-50/60 px-3.5 py-2.5 flex flex-wrap items-center gap-2">
+            <div className="shrink-0 rounded-2xl border border-indigo-200 bg-indigo-50/60 px-3.5 py-2.5 pr-28 sm:pr-36 flex flex-wrap items-center gap-2">
               <span className="text-[10px] font-mono font-bold text-indigo-900 px-2 py-0.5 rounded bg-white border border-indigo-200">
                 Decyzja dla: {focusedReport.meta.invoiceNumbers.join(', ')}
               </span>
@@ -1143,6 +1323,8 @@ export function DirectorDeskWorkspace({
         open={assistantOpen}
         initialMode={assistantMode}
         editingMacro={editingMacro}
+        defaultTabGroup={assistantDefaultTabGroup}
+        existingTabGroups={existingTabGroups}
         allRows={unifiedRows}
         customColumns={customColumns}
         getAuthToken={getAuthToken}
@@ -1171,6 +1353,96 @@ export function DirectorDeskWorkspace({
         onSave={handleSaveVirtualSplit}
         onClose={() => setSplitRow(null)}
       />
+
+      {/* Fullscreen-safe Split Preview Modal (Skany FV ↔ WZ + Pozycje JSON) */}
+      {previewTarget && (
+        <div
+          className="fixed inset-0 z-[90] bg-slate-950/55 backdrop-blur-[1px] flex items-center justify-center p-2 sm:p-4"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) setPreviewTarget(null);
+          }}
+        >
+          <div className="bg-white w-full max-w-6xl max-h-[92vh] rounded-2xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
+            <header className="px-4 py-2.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="p-1.5 rounded-lg bg-indigo-100 text-indigo-700 shrink-0">
+                  <Eye className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <h3 className="text-xs sm:text-sm font-black text-slate-900 truncate">
+                    {previewTarget.kind === 'report'
+                      ? `Podgląd FV ↔ WZ: ${previewTarget.report.meta.invoiceNumbers.join(', ') || previewTarget.report.id}`
+                      : previewTarget.title}
+                  </h3>
+                  {previewTarget.kind === 'report' && (
+                    <p className="text-[10px] text-slate-500 truncate">
+                      {previewTarget.report.meta.siteName} · {previewTarget.report.meta.supplierName}
+                    </p>
+                  )}
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPreviewTarget(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-200 text-slate-600 cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </header>
+
+            <div className="flex-1 overflow-y-auto p-3 sm:p-4">
+              {loadingIncomingRecords && incomingRecords.length === 0 ? (
+                <div className="py-12 flex items-center justify-center gap-2 text-slate-500 text-xs">
+                  <Loader2 className="w-4 h-4 animate-spin text-indigo-600" />
+                  Ładuję skany i pozycje dokumentów…
+                </div>
+              ) : previewTarget.kind === 'report' ? (
+                <ReportSettlementDeskTab
+                  reportRecord={previewTarget.report}
+                  records={incomingRecords}
+                  renderDualScanPane={({
+                    leftDoc,
+                    rightDoc,
+                    highlightInvLp,
+                    highlightWzLp,
+                  }) => (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <DocumentQuickPreviewPane
+                        doc={leftDoc}
+                        roleLabel="FAKTURA"
+                        highlightLp={highlightInvLp}
+                        getAuthToken={getAuthToken}
+                        onOpenFullModal={() => {}}
+                        tall
+                      />
+                      <DocumentQuickPreviewPane
+                        doc={rightDoc}
+                        roleLabel="DOKUMENT WZ"
+                        highlightLp={highlightWzLp}
+                        getAuthToken={getAuthToken}
+                        onOpenFullModal={() => {}}
+                        tall
+                      />
+                    </div>
+                  )}
+                />
+              ) : (
+                <DocumentQuickPreviewPane
+                  doc={
+                    incomingRecords.find((d) => d.meta.documentId === previewTarget.documentId) ??
+                    null
+                  }
+                  roleLabel="FAKTURA"
+                  highlightLp={null}
+                  getAuthToken={getAuthToken}
+                  onOpenFullModal={() => {}}
+                  tall
+                />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -142,6 +142,8 @@ export const DirectorMacroStepSchema = z.discriminatedUnion('type', [
 export const DirectorMacroRecordSchema = z.object({
   id: z.string().trim().min(1).max(120),
   name: z.string().trim().min(2).max(100),
+  tabGroup: z.string().trim().max(80).optional(),
+  subGroup: z.string().trim().max(80).optional(),
   description: z.string().trim().max(400).default(''),
   pinned: z.boolean().default(true),
   pinOrder: z.number().int().min(0).max(999).default(0),
@@ -169,6 +171,7 @@ export const MacroAssistantResponseSchema = z.object({
   macroName: z.string().trim().min(2).max(100),
   description: z.string().trim().max(400).default(''),
   explanationPl: z.string().trim().min(2).max(800),
+  unsupportedPl: z.string().trim().max(400).optional(),
   steps: z.array(DirectorMacroStepSchema).max(20),
   suggestedNewColumns: z.array(MacroAssistantSuggestedColumnSchema).max(5).optional(),
 });
@@ -186,5 +189,6 @@ export const DirectorSheetPrefsSchema = z.object({
   density: z.enum(['compact', 'normal', 'comfortable']).optional(),
   columnWidths: z.record(z.string(), z.number().finite().min(50).max(800)).optional(),
   hiddenColumns: z.array(z.string().trim().max(80)).max(60).optional(),
+  columnOrder: z.array(z.string().trim().max(80)).max(60).optional(),
   pinnedColumns: z.array(z.string().trim().max(80)).max(20).optional(),
 });

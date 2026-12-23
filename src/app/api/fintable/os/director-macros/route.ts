@@ -87,6 +87,8 @@ export async function POST(req: Request) {
         | 'DELETE_CUSTOM_COLUMN';
       macroId?: string;
       name?: string;
+      tabGroup?: string;
+      subGroup?: string;
       description?: string;
       pinned?: boolean;
       pinOrder?: number;
@@ -113,9 +115,13 @@ export async function POST(req: Request) {
       }
 
       const newId = sanitizeId(body.macroId || `dm_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`);
+      const cleanTabGroup = String(body.tabGroup || '').trim();
+      const cleanSubGroup = String(body.subGroup || '').trim();
       const candidate: DirectorMacroRecord = {
         id: newId,
         name: String(body.name || '').trim(),
+        ...(cleanTabGroup ? { tabGroup: cleanTabGroup } : {}),
+        ...(cleanSubGroup ? { subGroup: cleanSubGroup } : {}),
         description: String(body.description || '').trim(),
         pinned: body.pinned !== false,
         pinOrder: Number.isFinite(Number(body.pinOrder)) ? Math.max(0, Math.trunc(Number(body.pinOrder))) : 50,
@@ -170,10 +176,16 @@ export async function POST(req: Request) {
           { status: 400, headers: NO_STORE_HEADERS }
         );
       }
+      const nextTabGroup =
+        body.tabGroup !== undefined ? String(body.tabGroup).trim() : prev.tabGroup || '';
+      const nextSubGroup =
+        body.subGroup !== undefined ? String(body.subGroup).trim() : prev.subGroup || '';
       const updated: DirectorMacroRecord = {
         ...prev,
         id: safeId,
         name: body.name !== undefined ? String(body.name).trim() : prev.name,
+        ...(nextTabGroup ? { tabGroup: nextTabGroup } : { tabGroup: undefined }),
+        ...(nextSubGroup ? { subGroup: nextSubGroup } : { subGroup: undefined }),
         description: body.description !== undefined ? String(body.description).trim() : prev.description,
         pinned: body.pinned !== undefined ? Boolean(body.pinned) : prev.pinned,
         pinOrder:

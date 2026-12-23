@@ -36,12 +36,16 @@ interface DirectorMacroAssistantDrawerProps {
   open: boolean;
   initialMode?: 'ai' | 'form';
   editingMacro: DirectorMacroRecord | null;
+  defaultTabGroup?: string;
+  existingTabGroups?: string[];
   allRows: DirectorSheetRow[];
   customColumns: DirectorCustomColumnDef[];
   getAuthToken: () => Promise<string | null>;
   onSaveMacro: (payload: {
     macroId?: string;
     name: string;
+    tabGroup?: string;
+    subGroup?: string;
     description: string;
     pinned: boolean;
     visibility: 'SHARED_MANAGEMENT' | 'PRIVATE';
@@ -73,6 +77,8 @@ export function DirectorMacroAssistantDrawer({
   open,
   initialMode = 'ai',
   editingMacro,
+  defaultTabGroup,
+  existingTabGroups = [],
   allRows,
   customColumns,
   getAuthToken,
@@ -87,9 +93,12 @@ export function DirectorMacroAssistantDrawer({
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [explanationPl, setExplanationPl] = useState<string | null>(null);
+  const [unsupportedPl, setUnsupportedPl] = useState<string | null>(null);
   const [suggestedCols, setSuggestedCols] = useState<SuggestedColumn[]>([]);
 
   const [name, setName] = useState('');
+  const [tabGroup, setTabGroup] = useState('');
+  const [subGroup, setSubGroup] = useState('');
   const [description, setDescription] = useState('');
   const [pinned, setPinned] = useState(true);
   const [visibility, setVisibility] = useState<'SHARED_MANAGEMENT' | 'PRIVATE'>(
@@ -102,22 +111,27 @@ export function DirectorMacroAssistantDrawer({
     setMode(initialMode);
     setError(null);
     setExplanationPl(null);
+    setUnsupportedPl(null);
     setSuggestedCols([]);
     setPrompt('');
     if (editingMacro) {
       setName(editingMacro.name);
+      setTabGroup(editingMacro.tabGroup ?? '');
+      setSubGroup(editingMacro.subGroup ?? '');
       setDescription(editingMacro.description);
       setPinned(editingMacro.pinned);
       setVisibility(editingMacro.visibility);
       setSteps(editingMacro.steps.map((s) => ({ ...s })));
     } else {
       setName('');
+      setTabGroup(defaultTabGroup ?? '');
+      setSubGroup('');
       setDescription('');
       setPinned(true);
       setVisibility('SHARED_MANAGEMENT');
       setSteps([]);
     }
-  }, [open, editingMacro, initialMode]);
+  }, [open, editingMacro, initialMode, defaultTabGroup]);
 
   const fieldOptions = useMemo(() => {
     return [
@@ -170,6 +184,7 @@ export function DirectorMacroAssistantDrawer({
           macroName: string;
           description: string;
           explanationPl: string;
+          unsupportedPl?: string;
           steps: DirectorMacroStep[];
           suggestedNewColumns?: SuggestedColumn[];
         };
@@ -178,10 +193,11 @@ export function DirectorMacroAssistantDrawer({
       if (!res.ok || !json.success || !json.proposal) {
         setError(json.error || 'Asystent AI nie mógł zbudować makra.');
       } else {
-        setName(json.proposal.macroName);
-        setDescription(json.proposal.description || '');
+        setName((prev) => (prev.trim() ? prev : json.proposal!.macroName));
+        setDescription((prev) => (prev.trim() ? prev : json.proposal!.description || ''));
         setSteps(json.proposal.steps);
         setExplanationPl(json.proposal.explanationPl);
+        setUnsupportedPl(json.proposal.unsupportedPl?.trim() || null);
         setSuggestedCols(json.proposal.suggestedNewColumns ?? []);
         setPrompt('');
       }
@@ -194,7 +210,7 @@ export function DirectorMacroAssistantDrawer({
 
   const handleSave = async () => {
     if (!name.trim()) {
-      setError('Podaj nazwę zakładki / makra.');
+      setError('Podaj nazwę makra / pozycji w menu.');
       return;
     }
     setSaving(true);
@@ -203,6 +219,8 @@ export function DirectorMacroAssistantDrawer({
       await onSaveMacro({
         ...(editingMacro ? { macroId: editingMacro.id } : {}),
         name: name.trim(),
+        tabGroup: tabGroup.trim() || undefined,
+        subGroup: subGroup.trim() || undefined,
         description: description.trim(),
         pinned,
         visibility,
@@ -323,15 +341,66 @@ export function DirectorMacroAssistantDrawer({
 
           {/* Metadata */}
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+            <div>
+              <label className="text-[10px] font-bold uppercase text-slate-500">
+                Główna zakładka (istniejąca lub nowa)
+              </label>
+              <input
+                type="text"
+                list="director-macro-tab-groups"
+                value={tabGroup}
+                onChange={(e) => setTabGroup(e.target.value)}
+                placeholder="Wybierz istniejącą lub wpisz nową (np. Segregacja)..."
+                className="w-full mt-0.5 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-semibold"
+              />
+              {existingTabGroups.length > 0 && (
+                <datalist id="director-macro-tab-groups">
+                  {existingTabGroups.map((g) => (
+                    <option key={g} value={g} />
+                  ))}
+                </datalist>
+              )}
+            </div>
+            <div>
+              <label className="text-[10px] font-bold uppercase text-slate-500">
+                Podmenu (opcjonalnie)
+              </label>
+              <input
+                type="text"
+                value={subGroup}
+                onChange={(e) => setSubGroup(e.target.value)}
+                placeholder="np. WZ, Faktury (tworzy >)"
+                className="w-full mt-0.5 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-semibold"
+              />
+            </div>
+            {existingTabGroups.length > 0 && (
+              <div className="sm:col-span-2 flex flex-wrap items-center gap-1">
+                <span className="text-[10px] text-slate-400 mr-1">Istniejące zakładki:</span>
+                {existingTabGroups.map((g) => (
+                  <button
+                    key={g}
+                    type="button"
+                    onClick={() => setTabGroup(g)}
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border cursor-pointer transition ${
+                      tabGroup.trim() === g
+                        ? 'bg-indigo-600 text-white border-indigo-600'
+                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {g}
+                  </button>
+                ))}
+              </div>
+            )}
             <div className="sm:col-span-2">
               <label className="text-[10px] font-bold uppercase text-slate-500">
-                Nazwa zakładki
+                Nazwa makra / pozycji w menu
               </label>
               <input
                 type="text"
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder="np. Różnice FV−WZ > 500 zł"
+                placeholder="np. WZ > 100 zł (AI podpowie, jeśli puste)"
                 className="w-full mt-0.5 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-semibold"
               />
             </div>
@@ -392,6 +461,12 @@ export function DirectorMacroAssistantDrawer({
                 </button>
               </div>
 
+              {unsupportedPl && (
+                <div className="rounded-xl border border-rose-300 bg-rose-50 p-3 text-rose-950 leading-relaxed">
+                  <strong>Czego nie da się zrobić tym silnikiem:</strong> {unsupportedPl}
+                </div>
+              )}
+
               {explanationPl && (
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-emerald-950 leading-relaxed">
                   <strong>Asystent AI:</strong> {explanationPl}
@@ -444,6 +519,50 @@ export function DirectorMacroAssistantDrawer({
             </div>
           ) : (
             <div className="space-y-2.5">
+              {/* Współtworzenie formularza z AI */}
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-2.5 space-y-1.5">
+                <div className="text-[10px] font-extrabold text-indigo-950 flex items-center gap-1">
+                  <Bot className="w-3.5 h-3.5 text-indigo-600" />
+                  Współtwórz z AI (dopisz lub zmień kroki w formularzu):
+                </div>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    value={prompt}
+                    onChange={(e) => setPrompt(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' && !e.shiftKey && prompt.trim() && !thinking) {
+                        e.preventDefault();
+                        void handleAskAi();
+                      }
+                    }}
+                    placeholder="Np. dodaj filtr fvNet > 200 i podświetl różnice na czerwono"
+                    className="flex-1 rounded-lg border border-indigo-200 bg-white px-2.5 py-1.5 text-[11px]"
+                  />
+                  <button
+                    type="button"
+                    disabled={thinking || !prompt.trim()}
+                    onClick={() => void handleAskAi()}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white font-bold text-[11px] cursor-pointer shrink-0"
+                  >
+                    {thinking ? <Loader2 className="w-3 h-3 animate-spin" /> : <Sparkles className="w-3 h-3" />}
+                    Zastosuj
+                  </button>
+                </div>
+              </div>
+
+              {unsupportedPl && (
+                <div className="rounded-xl border border-rose-300 bg-rose-50 p-2.5 text-rose-950 text-[11px] leading-relaxed">
+                  <strong>Czego nie da się zrobić tym silnikiem:</strong> {unsupportedPl}
+                </div>
+              )}
+
+              {explanationPl && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-2.5 text-emerald-950 text-[11px] leading-relaxed">
+                  <strong>Asystent AI:</strong> {explanationPl}
+                </div>
+              )}
+
               <div className="flex flex-wrap gap-1.5">
                 {(
                   [
