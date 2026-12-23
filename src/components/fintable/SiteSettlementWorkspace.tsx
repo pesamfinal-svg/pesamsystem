@@ -58,6 +58,7 @@ import type {
   ConstructionSite,
   IncomingDocumentRecord,
   OperatorProfile,
+  SettlementAuditExplanation,
   PesamOsUserSummary,
   SettlementChatMessage,
   SettlementLearnedAlias,
@@ -590,6 +591,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   const [selectedSiteName, setSelectedSiteName] = useState<string>(
     initialSiteName || siteBuckets[0]?.siteName || ''
   );
+  const [auditExplanations, setAuditExplanations] = useState<SettlementAuditExplanation[]>([]);
 
   useEffect(() => {
     if (initialSiteName) {
@@ -1075,8 +1077,9 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
       invoices: activeSupplier.openInvoices,
       allSupplierWzDocs: activeSupplier.allDocs.filter(isWzDoc),
       biuroStamp: null,
+      auditExplanations,
     });
-  }, [runResult, activeSupplier, activeSchema, draftSchema]);
+  }, [runResult, activeSupplier, activeSchema, draftSchema, auditExplanations]);
 
   const handleApproveCurrentRun = async () => {
     if (!runResult || !activeSupplier) return;
@@ -1114,6 +1117,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
         allSupplierWzDocs: activeSupplier.allDocs.filter(isWzDoc),
         monthKey: settlementMonthKey,
         routing,
+        auditExplanations,
         biuroStamp: {
           rola: 'BIURO',
           osoba: activeOperator.name,
@@ -1194,6 +1198,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
       );
       setSelectedRecipient(null);
       setSendEmailToo(false);
+      setAuditExplanations([]);
       setRunResult(null);
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Nie udało się zatwierdzić rozliczenia.');
@@ -1747,6 +1752,13 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     onExportCsv={exportCsvCard}
                     onOpenReportJson={() => setReportJsonModalOpen(true)}
                     getAuthToken={getAuthToken}
+                    auditExplanations={auditExplanations}
+                    onAddAuditExplanation={(item) =>
+                      setAuditExplanations((prev) => [...prev.filter((x) => x.id !== item.id), item])
+                    }
+                    onRemoveAuditExplanation={(id) =>
+                      setAuditExplanations((prev) => prev.filter((x) => x.id !== id))
+                    }
                     renderDualScanPane={({ leftDoc, rightDoc, highlightInvLp: hInv, highlightWzLp: hWz }) => (
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                         <DocumentQuickPreviewPane

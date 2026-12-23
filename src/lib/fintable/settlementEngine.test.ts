@@ -398,3 +398,79 @@ test('detectSettlementSchemaDrift zgłasza CRITICAL gdy 0 pozycji spięło się 
   assert.equal(noDrift.hasDrift, false);
   assert.equal(noDrift.severity, 'NONE');
 });
+
+test('Ogrodnik 3-decimal split quantities preserve exact 0.001 precision and printed WZ net values', () => {
+  const schema = buildDefaultPresetSchema({
+    supplierNip: '8722386467',
+    supplierName: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    preset: 'OGRODNIK_SITE_POOL',
+  });
+
+  const wz = makeDoc({
+    id: 'wz_1621',
+    typ: 'WZ',
+    numer: 'WZP/1621/2026/D',
+    data: '2026-11-17',
+    supplierName: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    supplierNip: '8722386467',
+    siteName: 'TC DĘBICA H400 ŚCIANA',
+    items: [
+      {
+        lp: 4,
+        name: 'GWOŹDZIE BUD. 90,100MM',
+        qty: 4.235,
+        unit: 'kg',
+        unitNet: 6.95,
+        net: 29.43,
+      },
+      {
+        lp: 5,
+        name: 'GWOŹDZIE BUD. 90,100MM',
+        qty: 0.765,
+        unit: 'kg',
+        unitNet: 6.95,
+        net: 5.32,
+      },
+    ],
+  });
+
+  const fv = makeDoc({
+    id: 'fv_3058',
+    typ: 'FAKTURA_VAT',
+    numer: 'FA/3058/2026/D',
+    data: '2026-11-30',
+    supplierName: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    supplierNip: '8722386467',
+    siteName: 'TC DĘBICA H400 ŚCIANA',
+    items: [
+      {
+        lp: 11,
+        name: 'GWOŹDZIE BUD. 90,100MM',
+        qty: 5,
+        unit: 'kg',
+        unitNet: 6.95,
+        net: 34.75,
+      },
+    ],
+  });
+
+  const res = runDeterministicSettlement({
+    siteName: 'TC DĘBICA H400 ŚCIANA',
+    supplierNip: '8722386467',
+    supplierName: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    invoices: [fv],
+    wzDocs: [wz],
+    schema,
+  });
+
+  assert.equal(res.lineMatches.length, 1);
+  const m = res.lineMatches[0];
+  assert.equal(m.matchedQuantityTotal, 5);
+  assert.equal(m.wzSources.length, 2);
+  assert.equal(m.wzSources[0].wzQuantityAllocated, 4.235);
+  assert.equal(m.wzSources[1].wzQuantityAllocated, 0.765);
+  assert.equal(m.wzTotalNetMatched, 34.75);
+  assert.equal(m.discountNetPln, 0);
+  assert.equal(m.status, 'MATCHED_OK');
+  assert.equal(res.openWzRemainders.length, 0);
+});

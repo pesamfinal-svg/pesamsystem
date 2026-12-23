@@ -529,6 +529,18 @@ Zwróć wyłącznie poprawny JSON:
 
     // 5. FAZA 3: Kompozytor Raportu (Gemini składa bloki wizualne na zweryfikowanych danych)
     const tComp = Date.now();
+    const auditExplanations = reports.flatMap((r) =>
+      (r.wyjasnieniaAudytuAi ?? []).map((e) => ({
+        raportId: r.id,
+        budowa: r.meta.siteName,
+        dostawca: r.meta.supplierName,
+        pozycja: e.productName || null,
+        faktura: e.invoiceNumber || null,
+        werdykt: e.verdict || null,
+        wyjasnienie: e.explanationPl,
+        dodal: e.addedBy,
+      }))
+    );
     const verifiedToolBundle = {
       okres: monthKey,
       budowy: siteNames,
@@ -559,6 +571,7 @@ Zwróć wyłącznie poprawny JSON:
       drobneWydatkiZPlacu: expensesFindings,
       telemetriaObiegu: workflowTelemetry,
       porownanieHistoryczne: historicalBenchmark,
+      wyjasnieniaAudytuBiura: auditExplanations,
       wytyczneMozgu: plan.editorialFocus,
       teczkiBudow: existingDossiers.map((d) => ({
         budowa: d.meta.siteName,
@@ -580,7 +593,8 @@ Twoje zadanie: złożyć profesjonalny, wizualny raport zarządczy po polsku dla
 1. NIE wymyślaj żadnej liczby, kwoty, numeru dokumentu ani dostawcy — używaj wyłącznie danych z JSON poniżej.
 2. Stosuj się do wymagań ze schematu użytkownika (\`schemat.wymagania\`), ewentualnego \`polecenieAdHoc\` oraz wytycznych redakcyjnych Mózgu (\`wytyczneMozgu\`).
 3. Zawsze uwzględnij standardowy rdzeń KPI i kontroli podpisów ORAZ wpleć ciekawe wnioski operacyjne z \`telemetriaObiegu\` (np. udział wgrań z telefonu vs web, czasy SLA, najwolniej podpisywane dokumenty) i \`porownanieHistoryczne\` (zmiany cen względem wcześniejszych dostaw), jeśli są dostępne w danych.
-4. Dobieraj najlepsze bloki wizualne:
+4. Jeśli w danych występuje \`wyjasnieniaAudytuBiura\` (niepuste), MUSISZ je wyraźnie przywołać w raporcie (np. w \`CHECKLIST_AUDIT\`, \`CALLOUT_ALERT\` lub \`NARRATIVE\`), aby Dyrektor i Szef dokładnie widzieli, dlaczego dana rozbieżność została zweryfikowana i zaakceptowana przez Biuro.
+5. Dobieraj najlepsze bloki wizualne:
    - \`KPI_GRID\` na górze (4–5 kluczowych liczb: Suma FV netto, WZ netto, Rabaty, Podpisane FV, Alerty).
    - \`NARRATIVE\` (krótkie podsumowanie zarządcze, kluczowe wnioski, 1 konkretna rekomendacja decyzyjna).
    - \`CHECKLIST_AUDIT\` dla kontroli podpisów i spełnienia wymagań schematu (status: "PASS" | "WARN" | "FAIL" | "INFO", z numerami dokumentów w \`evidenceDocs\`).

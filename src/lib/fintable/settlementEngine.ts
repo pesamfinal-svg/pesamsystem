@@ -23,6 +23,7 @@ import type {
   IncomingDocumentLineRow,
   IncomingDocumentRecord,
   SettlementApprovalStage,
+  SettlementAuditExplanation,
   SettlementLearnedAlias,
   SettlementLineMatch,
   SettlementLineStatus,
@@ -80,6 +81,10 @@ export function normalizeDocNumberKey(docNumber: string): string {
 
 function round2(n: number): number {
   return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+function round3(n: number): number {
+  return Math.round((n + Number.EPSILON) * 1000) / 1000;
 }
 
 function toNum(val: unknown): number | null {
@@ -687,15 +692,18 @@ export function runDeterministicSettlement(params: {
 
         if (allocInWzUnits <= 0.0001) continue;
 
-        cand.wzLine.remainingQuantity = Math.max(0, round2(cand.wzLine.remainingQuantity - allocInWzUnits));
-        qtyStillNeeded = Math.max(0, round2(qtyStillNeeded - allocInInvUnits));
+        cand.wzLine.remainingQuantity = Math.max(0, round3(cand.wzLine.remainingQuantity - allocInWzUnits));
+        qtyStillNeeded = Math.max(0, round3(qtyStillNeeded - allocInInvUnits));
         matchedWzDocIds.add(cand.wzLine.documentId);
 
+        const isFullWzLine = Math.abs(allocInWzUnits - cand.wzLine.quantity) <= 0.0005;
         const wzNetAlloc =
-          cand.wzLine.unitNetPrice !== null
-            ? round2(cand.wzLine.unitNetPrice * allocInWzUnits)
-            : cand.wzLine.netValue !== null && cand.wzLine.quantity > 0
-              ? round2((cand.wzLine.netValue / cand.wzLine.quantity) * allocInWzUnits)
+          cand.wzLine.netValue !== null && cand.wzLine.quantity > 0
+            ? isFullWzLine
+              ? round2(cand.wzLine.netValue)
+              : round2((cand.wzLine.netValue / cand.wzLine.quantity) * allocInWzUnits)
+            : cand.wzLine.unitNetPrice !== null
+              ? round2(cand.wzLine.unitNetPrice * allocInWzUnits)
               : null;
 
         wzSources.push({
@@ -705,7 +713,7 @@ export function runDeterministicSettlement(params: {
           wzLineLp: cand.wzLine.lp,
           wzProductName: cand.wzLine.productName,
           wzCode: cand.wzLine.code || undefined,
-          wzQuantityAllocated: round2(allocInWzUnits),
+          wzQuantityAllocated: round3(allocInWzUnits),
           wzUnit: cand.wzLine.unit,
           wzUnitNetPrice: cand.wzLine.unitNetPrice,
           wzNetAllocated: wzNetAlloc,
@@ -720,7 +728,7 @@ export function runDeterministicSettlement(params: {
         }
       }
 
-      const matchedQtyTotal = round2(invLine.quantity - qtyStillNeeded);
+      const matchedQtyTotal = round3(invLine.quantity - qtyStillNeeded);
       const wzTotalNetMatched =
         wzSources.length > 0 && wzSources.every((s) => s.wzNetAllocated !== null)
           ? round2(wzSources.reduce((acc, s) => acc + (s.wzNetAllocated || 0), 0))
@@ -858,7 +866,7 @@ export function runDeterministicSettlement(params: {
 
   // Step 3: Collect remaining open WZ items (not yet invoiced / partially settled)
   const openWzRemainders: SettlementOpenWzRemainder[] = wzLinesPool
-    .filter((w) => w.remainingQuantity > 0.01)
+    .filter((w) => w.remainingQuantity > 0.001)
     .map((w) => ({
       wzDocumentId: w.documentId,
       wzNumber: w.documentNumber,
@@ -867,8 +875,8 @@ export function runDeterministicSettlement(params: {
       productName: w.productName,
       code: w.code || undefined,
       originalQuantity: w.quantity,
-      settledQuantity: round2(w.quantity - w.remainingQuantity),
-      remainingQuantity: round2(w.remainingQuantity),
+      settledQuantity: round3(w.quantity - w.remainingQuantity),
+      remainingQuantity: round3(w.remainingQuantity),
       unit: w.unit,
       unitNetPrice: w.unitNetPrice,
       remainingNetValue:
@@ -1083,8 +1091,18 @@ export function buildSettlementReportRecord(params: {
   biuroStamp?: SettlementVirtualStamp | null;
   monthKey?: string;
   routing?: SettlementRoutingInfo | null;
+  auditExplanations?: SettlementAuditExplanation[];
 }): SettlementReportRecord {
-  const { run, schema, invoices, allSupplierWzDocs, biuroStamp, monthKey, routing } = params;
+  const {
+    run,
+    schema,
+    invoices,
+    allSupplierWzDocs,
+    biuroStamp,
+    monthKey,
+    routing,
+    auditExplanations,
+  } = params;
   const nowIso = new Date().toISOString();
   const derivedMonthKey =
     (monthKey && /^\d{4}-\d{2}$/.test(monthKey) ? monthKey : '') ||
@@ -1194,6 +1212,14 @@ export function buildSettlementReportRecord(params: {
     );
   }
 
+  if (auditExplanations && auditExplanations.length > 0) {
+    for (const e of auditExplanations) {
+      wnioskiPl.push(
+        `[Wyjaśnienie audytu AI${e.productName ? ` · ${e.productName}` : ''}]: ${e.explanationPl}`
+      );
+    }
+  }
+
   const czyCzegosBrakuje = totalIssues > 0;
   const podsumowaniePl = czyCzegosBrakuje
     ? `Wykryto ${totalIssues} nieścisłości (brakujące WZ lub rozbieżności cen/ilości) — sprawdź zaznaczone na czerwono pozycje przed akceptacją.`
@@ -1269,6 +1295,9 @@ export function buildSettlementReportRecord(params: {
       rekomendacjaPl,
     },
     sladWykonania: run.trace,
+    ...(auditExplanations && auditExplanations.length > 0
+      ? { wyjasnieniaAudytuAi: auditExplanations }
+      : {}),
     obiegAkceptacji: {
       etap,
       pieczatki: biuroStamp ? [biuroStamp] : [],

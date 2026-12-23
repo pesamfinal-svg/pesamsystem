@@ -27,6 +27,7 @@ import type {
   IncomingDocumentRecord,
   OperatorProfile,
   PesamOsUserSummary,
+  SettlementAuditExplanation,
   SettlementLearnedAlias,
   SettlementLineMatch,
   SettlementReportRecord,
@@ -67,6 +68,9 @@ interface SettlementStapledDeskProps {
   onExportCsv: () => void;
   onOpenReportJson: () => void;
   getAuthToken?: () => Promise<string | null>;
+  auditExplanations?: SettlementAuditExplanation[];
+  onAddAuditExplanation?: (item: SettlementAuditExplanation) => void;
+  onRemoveAuditExplanation?: (id: string) => void;
   renderDualScanPane: (params: {
     leftDoc: IncomingDocumentRecord | null;
     rightDoc: IncomingDocumentRecord | null;
@@ -135,6 +139,9 @@ export function SettlementStapledDesk({
   onExportCsv,
   onOpenReportJson,
   getAuthToken,
+  auditExplanations = [],
+  onAddAuditExplanation,
+  onRemoveAuditExplanation,
   renderDualScanPane,
 }: SettlementStapledDeskProps) {
   const [expandedInvoiceIds, setExpandedInvoiceIds] = useState<Record<string, boolean>>({});
@@ -170,11 +177,16 @@ export function SettlementStapledDesk({
   const [qaError, setQaError] = useState<string | null>(null);
   const [qaMessages, setQaMessages] = useState<
     Array<{
+      msgId?: string;
       role: 'user' | 'ai';
       text: string;
       modelUsed?: string;
       verdict?: string;
       mathBreakdown?: string[];
+      focusLineId?: string;
+      invoiceNumber?: string;
+      invoiceLineLp?: number;
+      productName?: string;
     }>
   >([]);
 
@@ -266,11 +278,16 @@ export function SettlementStapledDesk({
         setQaMessages((prev) => [
           ...prev,
           {
+            msgId: `qa_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
             role: 'ai',
             text: json.answer!,
             modelUsed: json.modelUsed,
             verdict: json.verdict,
             mathBreakdown: json.mathBreakdown,
+            focusLineId: focusLine?.id,
+            invoiceNumber: focusLine?.invoiceNumber,
+            invoiceLineLp: focusLine?.invoiceLineLp,
+            productName: focusLine?.invoiceProductName,
           },
         ]);
       }
@@ -895,6 +912,56 @@ export function SettlementStapledDesk({
                           ))}
                         </ul>
                       )}
+                      {msg.role === 'ai' && msg.msgId && onAddAuditExplanation && (() => {
+                        const alreadySaved = auditExplanations.some((e) => e.id === msg.msgId);
+                        return (
+                          <div className="mt-2.5 pt-2 border-t border-white/15 flex flex-wrap items-center justify-between gap-2">
+                            {alreadySaved ? (
+                              <>
+                                <span className="inline-flex items-center gap-1 text-[11px] font-bold text-emerald-300">
+                                  <CheckCircle2 className="w-3.5 h-3.5" />
+                                  Dopisano do teczki rozliczenia
+                                </span>
+                                {onRemoveAuditExplanation && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onRemoveAuditExplanation(msg.msgId!)}
+                                    className="text-[11px] text-purple-200 hover:text-white underline cursor-pointer"
+                                  >
+                                    Usuń
+                                  </button>
+                                )}
+                              </>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onAddAuditExplanation({
+                                    id: msg.msgId!,
+                                    lineId: msg.focusLineId,
+                                    invoiceNumber: msg.invoiceNumber,
+                                    invoiceLineLp: msg.invoiceLineLp,
+                                    productName: msg.productName,
+                                    verdict: msg.verdict,
+                                    modelUsed: msg.modelUsed,
+                                    explanationPl: msg.text,
+                                    mathBreakdown: msg.mathBreakdown,
+                                    addedBy: activeOperator.name,
+                                    addedAtIso: new Date().toISOString(),
+                                  })
+                                }
+                                className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-emerald-500 hover:bg-emerald-400 text-slate-950 text-[11px] font-extrabold cursor-pointer transition"
+                              >
+                                + Dopisz wyjaśnienie{' '}
+                                {msg.productName
+                                  ? `do pozycji „${msg.productName}”`
+                                  : 'do teczki rozliczenia'}{' '}
+                                (dla Raportowca i Dyrektora)
+                              </button>
+                            )}
+                          </div>
+                        );
+                      })()}
                     </div>
                   ))}
                 </div>
@@ -1518,6 +1585,21 @@ export function SettlementStapledDesk({
                     <p className="text-[11px] text-slate-700 leading-relaxed">
                       {settlementOverview.sentence}
                     </p>
+                    {auditExplanations.length > 0 && (
+                      <div className="rounded-lg border border-purple-200 bg-purple-50/80 px-2.5 py-1.5 space-y-1">
+                        <div className="text-[10px] font-extrabold text-purple-900">
+                          Dołączone wyjaśnienia audytu AI ({auditExplanations.length}) — widoczne dla Raportowca i Dyrektora
+                        </div>
+                        <ul className="space-y-0.5 text-[11px] text-purple-950 list-disc list-inside">
+                          {auditExplanations.map((e) => (
+                            <li key={e.id} className="truncate">
+                              {e.productName ? <strong>{e.productName}: </strong> : null}
+                              {e.explanationPl}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    )}
                   </div>
                 )}
               </section>

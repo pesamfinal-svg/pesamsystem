@@ -1591,6 +1591,20 @@ export interface SettlementRoutingInfo {
   emailSent?: boolean;
 }
 
+export interface SettlementAuditExplanation {
+  id: string;
+  lineId?: string;
+  invoiceNumber?: string;
+  invoiceLineLp?: number;
+  productName?: string;
+  verdict?: string;
+  modelUsed?: string;
+  explanationPl: string;
+  mathBreakdown?: string[];
+  addedBy: string;
+  addedAtIso: string;
+}
+
 export interface SettlementReportRecord {
   id: string;
   formatVersion: 'QDLATY_SETTLEMENT_REPORT_V1';
@@ -1658,6 +1672,7 @@ export interface SettlementReportRecord {
     rekomendacjaPl: string;
   };
   sladWykonania: SettlementTraceStep[];
+  wyjasnieniaAudytuAi?: SettlementAuditExplanation[];
   obiegAkceptacji: {
     etap: SettlementApprovalStage;
     pieczatki: SettlementVirtualStamp[];
