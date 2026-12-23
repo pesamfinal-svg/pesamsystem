@@ -11,11 +11,30 @@ import {
   Pin,
   PinOff,
   Plus,
+  Settings2,
   Sparkles,
   Table2,
   Trash2,
+  X,
 } from 'lucide-react';
-import type { DirectorMacroRecord } from '@/lib/fintable/types';
+import type { DirectorMacroRecord, DirectorMacroStep } from '@/lib/fintable/types';
+
+function summarizeMacroStepShort(step: DirectorMacroStep): string {
+  switch (step.type) {
+    case 'filter':
+      return `Filtr: ${step.field} ${step.operator} ${Array.isArray(step.value) ? step.value.join(', ') : String(step.value ?? '')}`;
+    case 'computed_column':
+      return `Kolumna: ${step.label} = ${step.expression}`;
+    case 'group_by':
+      return `Grupuj: ${step.groupFields.join(', ')}`;
+    case 'sort':
+      return `Sortuj: ${step.field} (${step.direction === 'desc' ? 'malejąco' : 'rosnąco'})`;
+    case 'highlight':
+      return `Podświetl (${step.color}): ${step.field} ${step.operator} ${step.value}`;
+    case 'select_columns':
+      return `Kolumny: ${step.visibleColumns.length}`;
+  }
+}
 
 interface DirectorMacroBarProps {
   macros: DirectorMacroRecord[];
@@ -45,6 +64,8 @@ export function DirectorMacroBar({
 }: DirectorMacroBarProps) {
   const [openGroup, setOpenGroup] = useState<string | null>(null);
   const [openSubGroup, setOpenSubGroup] = useState<string | null>(null);
+  const [hoveredMacroId, setHoveredMacroId] = useState<string | null>(null);
+  const [managerOpen, setManagerOpen] = useState(false);
   const barRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -125,17 +146,20 @@ export function DirectorMacroBar({
 
   const renderMacroMenuItem = (m: DirectorMacroRecord) => {
     const isActive = activeMacroId === m.id;
+    const isHovered = hoveredMacroId === m.id;
     return (
       <div
         key={m.id}
         role="menuitem"
+        onMouseEnter={() => setHoveredMacroId(m.id)}
+        onMouseLeave={() => setHoveredMacroId((prev) => (prev === m.id ? null : prev))}
         onClick={() => {
           onSelectMacro(m.id);
           setOpenGroup(null);
           setOpenSubGroup(null);
+          setHoveredMacroId(null);
         }}
-        title={m.description || m.name}
-        className={`group/item flex items-center gap-2.5 px-3 py-2 mx-1.5 rounded-lg text-[12px] transition cursor-pointer ${
+        className={`relative group/item flex items-center gap-2.5 px-3 py-2 mx-1.5 rounded-lg text-[12px] transition cursor-pointer ${
           isActive
             ? 'bg-indigo-50 text-indigo-900 font-semibold'
             : 'text-slate-700 hover:bg-slate-100/90 font-medium'
@@ -156,6 +180,7 @@ export function DirectorMacroBar({
               e.stopPropagation();
               setOpenGroup(null);
               setOpenSubGroup(null);
+              setHoveredMacroId(null);
               onEditMacro(m, 'form');
             }}
             title="Edytuj makro"
@@ -183,6 +208,7 @@ export function DirectorMacroBar({
                 e.stopPropagation();
                 setOpenGroup(null);
                 setOpenSubGroup(null);
+                setHoveredMacroId(null);
                 onDeleteMacro(m);
               }}
               title="Usuń makro"
@@ -192,6 +218,35 @@ export function DirectorMacroBar({
             </button>
           )}
         </div>
+
+        {/* Natychmiastowy żółtawy dymek informacyjny obok pozycji (nie zasłania jej) */}
+        {isHovered && (
+          <div
+            role="tooltip"
+            className="pointer-events-none absolute left-full top-0 ml-2.5 z-[90] w-64 rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 shadow-lg text-amber-950 text-[11px] leading-snug"
+          >
+            <div className="font-extrabold text-amber-950">{m.name}</div>
+            {m.description && (
+              <div className="mt-1 text-amber-900/90">{m.description}</div>
+            )}
+            {m.steps?.length > 0 && (
+              <ul className="mt-1.5 pt-1.5 border-t border-amber-200/80 space-y-0.5 text-[10px] font-mono text-amber-900">
+                {m.steps.slice(0, 4).map((st) => (
+                  <li key={st.id} className="truncate">
+                    • {summarizeMacroStepShort(st)}
+                  </li>
+                ))}
+                {m.steps.length > 4 && (
+                  <li className="text-amber-700">+ jeszcze {m.steps.length - 4}…</li>
+                )}
+              </ul>
+            )}
+            <div className="mt-1 text-[9px] font-semibold text-amber-700/80">
+              {m.tabGroup ? `${m.tabGroup}${m.subGroup ? ` › ${m.subGroup}` : ''}` : 'Zakładka główna'} ·{' '}
+              {m.visibility === 'PRIVATE' ? 'Prywatne' : 'Wspólne'}
+            </div>
+          </div>
+        )}
       </div>
     );
   };
@@ -407,14 +462,186 @@ export function DirectorMacroBar({
         );
       })}
 
-      <button
-        type="button"
-        onClick={() => onOpenNewAssistant()}
-        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-dashed border-indigo-400 bg-indigo-50/70 hover:bg-indigo-100 text-indigo-800 text-[11px] font-bold cursor-pointer ml-auto"
-      >
-        <Plus className="w-3.5 h-3.5" />
-        Nowe makro AI
-      </button>
+      <div className="ml-auto flex items-center gap-1.5">
+        <button
+          type="button"
+          onClick={() => {
+            setOpenGroup(null);
+            setOpenSubGroup(null);
+            setManagerOpen(true);
+          }}
+          title="Zarządzaj wszystkimi zakładkami, podmenu i makrami"
+          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-bold cursor-pointer"
+        >
+          <Settings2 className="w-3.5 h-3.5 text-slate-500" />
+          Zarządzaj ({macros.length})
+        </button>
+        <button
+          type="button"
+          onClick={() => onOpenNewAssistant()}
+          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-dashed border-indigo-400 bg-indigo-50/70 hover:bg-indigo-100 text-indigo-800 text-[11px] font-bold cursor-pointer"
+        >
+          <Plus className="w-3.5 h-3.5" />
+          Nowe makro AI
+        </button>
+      </div>
+
+      {/* Modal zarządzania zakładkami i makrami */}
+      {managerOpen && (
+        <div
+          className="fixed inset-0 z-[95] bg-slate-950/45 backdrop-blur-[1px] flex items-center justify-center p-3"
+          onClick={() => setManagerOpen(false)}
+        >
+          <div
+            className="bg-white w-full max-w-2xl max-h-[85vh] rounded-2xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <Settings2 className="w-4 h-4 text-indigo-600" />
+                <div>
+                  <h3 className="text-sm font-black text-slate-900">
+                    Zarządzanie zakładkami i makrami ({macros.length})
+                  </h3>
+                  <p className="text-[10px] text-slate-500">
+                    Przypinaj, odpinaj, edytuj zakładkę/podmenu lub usuwaj zapisane filtry.
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setManagerOpen(false)}
+                className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </header>
+
+            <div className="flex-1 overflow-y-auto p-3 space-y-2">
+              {macros.length === 0 ? (
+                <div className="py-10 text-center text-slate-500">
+                  Brak zapisanych zakładek i makr. Kliknij „Nowe makro AI”, aby dodać pierwsze.
+                </div>
+              ) : (
+                macros.map((m) => {
+                  const isActive = activeMacroId === m.id;
+                  return (
+                    <div
+                      key={m.id}
+                      className={`rounded-xl border px-3 py-2.5 flex flex-wrap items-center justify-between gap-2 ${
+                        isActive
+                          ? 'border-indigo-300 bg-indigo-50/60'
+                          : 'border-slate-200 bg-white hover:bg-slate-50/70'
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-extrabold text-slate-900 truncate">{m.name}</span>
+                          {m.tabGroup && (
+                            <span className="px-1.5 py-0.2 rounded bg-slate-100 border border-slate-200 text-slate-700 text-[10px] font-semibold">
+                              {m.tabGroup}
+                              {m.subGroup ? ` › ${m.subGroup}` : ''}
+                            </span>
+                          )}
+                          <span
+                            className={`px-1.5 py-0.2 rounded text-[9px] font-bold ${
+                              m.pinned
+                                ? 'bg-emerald-50 text-emerald-800 border border-emerald-200'
+                                : 'bg-slate-100 text-slate-500 border border-slate-200'
+                            }`}
+                          >
+                            {m.pinned ? 'Przypięte' : 'Odpięte'}
+                          </span>
+                          <span className="text-[9px] text-slate-400">
+                            {m.visibility === 'PRIVATE' ? 'Prywatne' : 'Wspólne'}
+                          </span>
+                        </div>
+                        {m.description && (
+                          <div className="text-[11px] text-slate-600 truncate">{m.description}</div>
+                        )}
+                        {m.steps?.length > 0 && (
+                          <div className="text-[10px] font-mono text-slate-400 truncate">
+                            {m.steps.map(summarizeMacroStepShort).join(' · ')}
+                          </div>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-1 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectMacro(m.id);
+                            setManagerOpen(false);
+                          }}
+                          className="px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-[10px] font-bold cursor-pointer"
+                        >
+                          Otwórz
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setManagerOpen(false);
+                            onEditMacro(m, 'form');
+                          }}
+                          title="Edytuj nazwę, zakładkę, podmenu i reguły"
+                          className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 cursor-pointer"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                        </button>
+                        {onTogglePin && (
+                          <button
+                            type="button"
+                            onClick={() => onTogglePin(m)}
+                            title={m.pinned ? 'Odepnij z paska zakładek' : 'Przypnij do paska zakładek'}
+                            className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 cursor-pointer"
+                          >
+                            {m.pinned ? (
+                              <PinOff className="w-3.5 h-3.5" />
+                            ) : (
+                              <Pin className="w-3.5 h-3.5" />
+                            )}
+                          </button>
+                        )}
+                        {onDeleteMacro && (
+                          <button
+                            type="button"
+                            onClick={() => onDeleteMacro(m)}
+                            title="Usuń makro"
+                            className="p-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 cursor-pointer"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+
+            <footer className="px-4 py-2.5 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setManagerOpen(false);
+                  onOpenNewAssistant();
+                }}
+                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-[11px] font-bold cursor-pointer"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                Nowe makro AI
+              </button>
+              <button
+                type="button"
+                onClick={() => setManagerOpen(false)}
+                className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-bold cursor-pointer"
+              >
+                Zamknij
+              </button>
+            </footer>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
