@@ -474,6 +474,14 @@ export function SettlementStapledDesk({
     return openWzDocs.filter((wz) => !matchedIds.has(wz.meta.documentId));
   }, [runResult, openWzDocs]);
 
+  // Avoid showing individual lines of a completely loose WZ as duplicate "RESZTKA" entries
+  const partialWzRemainders = useMemo(() => {
+    const looseIds = new Set(looseWzDocs.map((wz) => wz.meta.documentId));
+    return (runResult?.openWzRemainders ?? []).filter(
+      (rem) => !looseIds.has(rem.wzDocumentId)
+    );
+  }, [runResult, looseWzDocs]);
+
   const unmatchedInvoiceLines = useMemo(() => {
     if (!runResult) return [];
     return runResult.lineMatches.filter(
@@ -590,7 +598,7 @@ export function SettlementStapledDesk({
     looseWzDocs.length +
     unmatchedInvoiceLines.length +
     (runResult?.missingWzAlerts.length ?? 0) +
-    (runResult?.openWzRemainders.length ?? 0);
+    partialWzRemainders.length;
 
   const isTableClean = Boolean(runResult && openInvoices.length > 0 && unmatchedTotalCount === 0);
 
@@ -1241,8 +1249,8 @@ export function SettlementStapledDesk({
               </button>
             ))}
 
-            {/* Częściowe resztki WZ */}
-            {(runResult?.openWzRemainders ?? []).map((rem, idx) => (
+            {/* Częściowe resztki WZ (tylko dla częściowo rozliczonych WZ — bez dublowania luźnych WZ) */}
+            {partialWzRemainders.map((rem, idx) => (
               <div
                 key={`rem-${rem.wzDocumentId}-${rem.wzLineLp}-${idx}`}
                 className="px-3.5 py-2.5 bg-amber-50/30 flex items-center justify-between gap-2 hover:bg-amber-50/60"
@@ -1315,7 +1323,7 @@ export function SettlementStapledDesk({
             {looseWzDocs.length === 0 &&
               unmatchedInvoiceLines.length === 0 &&
               (runResult?.missingWzAlerts.length ?? 0) === 0 &&
-              (runResult?.openWzRemainders.length ?? 0) === 0 && (
+              partialWzRemainders.length === 0 && (
                 <div className="p-8 text-center text-xs text-emerald-700 space-y-1">
                   <CheckCircle2 className="w-6 h-6 text-emerald-500 mx-auto" />
                   <div className="font-bold">Stół jest czysty!</div>

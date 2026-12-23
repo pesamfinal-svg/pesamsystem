@@ -1353,6 +1353,19 @@ export function SiteSettlementStatusWidget({
                                 {stageLabel}
                                 {routedTo ? ` (${routedTo})` : ''}
                               </span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setViewingAiReport(matchedAiReport);
+                                  setViewingAiSettlementReport(sr);
+                                  setReportModalTab('desk');
+                                }}
+                                className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-800 font-bold cursor-pointer transition"
+                                title="Otwórz stół faktur i spięcie WZ ↔ FV dla tego rozliczenia"
+                              >
+                                <Eye className="w-2.5 h-2.5" />
+                                Podgląd FV↔WZ
+                              </button>
                               {matchedAiReport && (
                                 <button
                                   type="button"
@@ -1511,7 +1524,7 @@ export function SiteSettlementStatusWidget({
       </div>
 
       {/* Modal: Podgląd wygenerowanego Raportu AI + osadzony Stół faktur */}
-      {viewingAiReport && (
+      {(viewingAiReport || viewingAiSettlementReport) && (
         <div
           className={`fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[1px] flex items-center justify-center ${
             reportModalFullscreen ? 'p-0' : 'p-4'
@@ -1533,11 +1546,15 @@ export function SiteSettlementStatusWidget({
             <header className="px-5 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
               <div className="font-extrabold text-sm text-slate-900 flex items-center gap-2">
                 <Bot className="w-4 h-4 text-purple-700 shrink-0" />
-                <span>{viewingAiReport.title}</span>
+                <span>
+                  {viewingAiReport
+                    ? viewingAiReport.title
+                    : `Stół rozliczenia: ${viewingAiSettlementReport?.meta.invoiceNumbers.join(', ') || viewingAiSettlementReport?.id}`}
+                </span>
               </div>
 
               <div className="flex items-center gap-2">
-                {viewingAiSettlementReport && (
+                {viewingAiSettlementReport && viewingAiReport && (
                   <div className="inline-flex rounded-xl border border-slate-200 bg-white p-0.5 text-xs font-bold">
                     <button
                       type="button"
@@ -1629,9 +1646,9 @@ export function SiteSettlementStatusWidget({
                     </div>
                   )}
                 />
-              ) : (
+              ) : viewingAiReport ? (
                 <ExecutiveReportRenderer report={viewingAiReport} getAuthToken={getAuthToken} />
-              )}
+              ) : null}
             </div>
           </div>
         </div>
