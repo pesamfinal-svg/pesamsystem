@@ -2,6 +2,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
+  AlertTriangle,
   ArrowLeft,
   Bot,
   CheckCircle2,
@@ -418,6 +419,24 @@ function FinTableWorkspace() {
   const [openOsAppRequest, setOpenOsAppRequest] = useState<OsDesktopWidgetKind | null>(null);
   const [resetPersonalOnSave, setResetPersonalOnSave] = useState<boolean>(true);
   const [showAndroidApkModal, setShowAndroidApkModal] = useState(false);
+  const [duplicateConflict, setDuplicateConflict] = useState<{
+    incomingDoc: IncomingDocumentRecord;
+    existingDocumentId: string;
+    existingSummary?: {
+      documentId: string;
+      numer: string;
+      typ: string;
+      dataWystawienia: string;
+      dostawca: string;
+      budowa: string;
+      razemNetto: number | null;
+      razemBrutto: number | null;
+      statusPodpisu: string;
+      savedAtIso: string;
+    };
+    error: string;
+    overwriting?: boolean;
+  } | null>(null);
   const [pendingSiteConflictHint, setPendingSiteConflictHint] = useState<{
     rawText: string;
     sourceLabel: string;
@@ -2792,18 +2811,52 @@ function FinTableWorkspace() {
               }),
             ].slice(0, 100)
           );
-          // Zapisz zaktualizowany dokument również w Firestore (nadpisując roboczy wpis 0,00 PLN)
+          // Zapisz zaktualizowany dokument również w Firestore (i wykryj 409 duplikat, żeby dać człowiekowi decyzję)
           void (async () => {
             const token = await getFintableAuthToken();
             if (!token) return;
-            await fetch('/api/fintable/os/sync-documents', {
-              method: 'POST',
-              headers: {
-                'Content-Type': 'application/json',
-                Authorization: `Bearer ${token}`,
-              },
-              body: JSON.stringify({ action: 'UPSERT_DOCUMENT', document: rec }),
-            }).catch(() => {});
+            try {
+              const upsertRes = await fetch('/api/fintable/os/sync-documents', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({ action: 'UPSERT_DOCUMENT', document: rec }),
+              });
+              const upsertJson = (await upsertRes.json().catch(() => null)) as {
+                success?: boolean;
+                duplicate?: boolean;
+                existingDocumentId?: string;
+                existingSummary?: {
+                  documentId: string;
+                  numer: string;
+                  typ: string;
+                  dataWystawienia: string;
+                  dostawca: string;
+                  budowa: string;
+                  razemNetto: number | null;
+                  razemBrutto: number | null;
+                  statusPodpisu: string;
+                  savedAtIso: string;
+                };
+                error?: string;
+              } | null;
+              if (upsertRes.status === 409 && upsertJson?.duplicate && upsertJson.existingDocumentId) {
+                // Roll back the optimistic insert of the duplicate copy
+                setIncomingDocuments((prev) =>
+                  prev.filter((r) => r.meta.documentId !== rec.meta.documentId)
+                );
+                setDuplicateConflict({
+                  incomingDoc: rec,
+                  existingDocumentId: upsertJson.existingDocumentId,
+                  existingSummary: upsertJson.existingSummary,
+                  error: upsertJson.error || 'Ten dokument już istnieje w systemie.',
+                });
+              }
+            } catch {
+              // ignore transient network errors
+            }
           })();
           // Persist original uploaded scan/PDF into IndexedDB for instant zoomable modal preview
           void saveDocumentOriginalFile({
@@ -5490,6 +5543,172 @@ function FinTableWorkspace() {
         open={showAndroidApkModal}
         onClose={() => setShowAndroidApkModal(false)}
       />
+
+      {/* Modal wykrytego duplikatu dokumentu (decyzja człowieka: otwórz istniejący / odrzuć / nadpisz) */}
+      {duplicateConflict && (
+        <div
+          className="fixed inset-0 z-[100] bg-slate-950/55 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => !duplicateConflict.overwriting && setDuplicateConflict(null)}
+        >
+          <div
+            className="bg-white w-full max-w-xl rounded-2xl border border-amber-300 shadow-2xl overflow-hidden text-xs"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="px-5 py-3.5 bg-amber-50 border-b border-amber-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <AlertTriangle className="w-5 h-5 text-amber-600 shrink-0" />
+                <div>
+                  <h3 className="text-sm font-black text-amber-950">
+                    Wykryto duplikat dokumentu
+                  </h3>
+                  <p className="text-[11px] text-amber-800">
+                    {duplicateConflict.error} Wybierz, co chcesz zrobić.
+                  </p>
+                </div>
+              </div>
+            </header>
+
+            <div className="p-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1">
+                <div className="text-[10px] font-extrabold uppercase text-slate-500">
+                  Już w systemie (oryginał)
+                </div>
+                <div className="font-mono font-black text-slate-900">
+                  {duplicateConflict.existingSummary?.numer || duplicateConflict.incomingDoc.dokument.numer}
+                </div>
+                <div className="text-[11px] text-slate-700">
+                  {duplicateConflict.existingSummary?.dostawca || duplicateConflict.incomingDoc.dostawca.nazwa}
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  Data: {duplicateConflict.existingSummary?.dataWystawienia || '—'} · Budowa:{' '}
+                  {duplicateConflict.existingSummary?.budowa || '—'}
+                </div>
+                <div className="font-mono font-bold text-slate-900 pt-1">
+                  Netto: {fmtMoney(duplicateConflict.existingSummary?.razemNetto ?? 0)} zł · Brutto:{' '}
+                  {fmtMoney(duplicateConflict.existingSummary?.razemBrutto ?? 0)} zł
+                </div>
+                {duplicateConflict.existingSummary?.savedAtIso && (
+                  <div className="text-[10px] text-slate-400">
+                    Wgrano: {duplicateConflict.existingSummary.savedAtIso.slice(0, 16).replace('T', ' ')}
+                  </div>
+                )}
+              </div>
+
+              <div className="rounded-xl border border-amber-300 bg-amber-50/40 p-3 space-y-1">
+                <div className="text-[10px] font-extrabold uppercase text-amber-800">
+                  Nowo wgrany plik (duplikat)
+                </div>
+                <div className="font-mono font-black text-slate-900">
+                  {duplicateConflict.incomingDoc.dokument.numer}
+                </div>
+                <div className="text-[11px] text-slate-700">
+                  {duplicateConflict.incomingDoc.dostawca.nazwa}
+                </div>
+                <div className="text-[10px] text-slate-500">
+                  Data: {duplicateConflict.incomingDoc.dokument.dataWystawienia || '—'} · Budowa:{' '}
+                  {duplicateConflict.incomingDoc.polaDodatkowe?.przypisanaBudowa || 'Nieprzypisana'}
+                </div>
+                <div className="font-mono font-bold text-slate-900 pt-1">
+                  Netto: {fmtMoney(duplicateConflict.incomingDoc.podsumowanie.razemNetto ?? 0)} zł · Brutto:{' '}
+                  {fmtMoney(duplicateConflict.incomingDoc.podsumowanie.razemBrutto ?? 0)} zł
+                </div>
+              </div>
+            </div>
+
+            <footer className="px-4 py-3 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <button
+                type="button"
+                disabled={duplicateConflict.overwriting}
+                onClick={() => {
+                  const targetId = duplicateConflict.existingDocumentId;
+                  const existingLocal = incomingDocuments.find(
+                    (d) => d.meta.documentId === targetId
+                  );
+                  setDuplicateConflict(null);
+                  if (existingLocal) {
+                    setOriginalPreviewRequest({
+                      documentId: existingLocal.meta.documentId,
+                      documentNumber: existingLocal.dokument.numer,
+                      supplierName: existingLocal.dostawca.nazwa,
+                      supplierNip: existingLocal.dostawca.nip,
+                      templateId: existingLocal.meta.templateId,
+                      fallbackMimeType: existingLocal.meta.originalMimeType || undefined,
+                    });
+                  } else {
+                    showBanner(
+                      `Otwórz dokument „${duplicateConflict.existingSummary?.numer || duplicateConflict.incomingDoc.dokument.numer}” z listy Spływające.`
+                    );
+                  }
+                }}
+                className="px-3 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 text-indigo-900 font-bold cursor-pointer"
+              >
+                Otwórz istniejący dokument
+              </button>
+
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={duplicateConflict.overwriting}
+                  onClick={() => {
+                    setDuplicateConflict(null);
+                    showBanner('Duplikat został odrzucony — w bazie pozostał pierwotny dokument.');
+                  }}
+                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-bold cursor-pointer"
+                >
+                  Odrzuć duplikat
+                </button>
+                <button
+                  type="button"
+                  disabled={duplicateConflict.overwriting}
+                  onClick={() => {
+                    const overwriteDoc: IncomingDocumentRecord = {
+                      ...duplicateConflict.incomingDoc,
+                      meta: {
+                        ...duplicateConflict.incomingDoc.meta,
+                        documentId: duplicateConflict.existingDocumentId,
+                      },
+                    };
+                    setDuplicateConflict((prev) => (prev ? { ...prev, overwriting: true } : null));
+                    void (async () => {
+                      try {
+                        const token = await getFintableAuthToken();
+                        if (token) {
+                          const res = await fetch('/api/fintable/os/sync-documents', {
+                            method: 'POST',
+                            headers: {
+                              'Content-Type': 'application/json',
+                              Authorization: `Bearer ${token}`,
+                            },
+                            body: JSON.stringify({
+                              action: 'UPSERT_DOCUMENT',
+                              allowUpdateExisting: true,
+                              document: overwriteDoc,
+                            }),
+                          });
+                          if (res.ok) {
+                            setIncomingDocuments((prev) => [
+                              overwriteDoc,
+                              ...prev.filter((r) => r.meta.documentId !== overwriteDoc.meta.documentId),
+                            ]);
+                            showBanner(
+                              `Nadpisano istniejący dokument ${overwriteDoc.dokument.numer} nową wersją.`
+                            );
+                          }
+                        }
+                      } finally {
+                        setDuplicateConflict(null);
+                      }
+                    })();
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold cursor-pointer"
+                >
+                  {duplicateConflict.overwriting ? 'Nadpisuję…' : 'Nadpisz istniejący'}
+                </button>
+              </div>
+            </footer>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

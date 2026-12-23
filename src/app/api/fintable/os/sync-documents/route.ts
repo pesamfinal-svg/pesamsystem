@@ -482,6 +482,18 @@ export async function POST(req: Request) {
                 success: false,
                 duplicate: true,
                 existingDocumentId: dupData.meta?.documentId || existingDup.id,
+                existingSummary: {
+                  documentId: dupData.meta?.documentId || existingDup.id,
+                  numer: dupData.dokument?.numer || '',
+                  typ: dupData.dokument?.typ || '',
+                  dataWystawienia: dupData.dokument?.dataWystawienia || '',
+                  dostawca: dupData.dostawca?.nazwa || '',
+                  budowa: dupData.polaDodatkowe?.przypisanaBudowa || 'Nieprzypisana',
+                  razemNetto: dupData.podsumowanie?.razemNetto ?? null,
+                  razemBrutto: dupData.podsumowanie?.razemBrutto ?? null,
+                  statusPodpisu: dupData.obiegPodpisow?.status || 'OCZEKUJE_NA_PODPIS',
+                  savedAtIso: dupData.meta?.originalSavedAtIso || dupData.meta?.processedAtIso || '',
+                },
                 error: 'Dokument o tym numerze i NIP dostawcy już istnieje w bazie.',
               },
               { status: 409, headers: NO_STORE_HEADERS }
