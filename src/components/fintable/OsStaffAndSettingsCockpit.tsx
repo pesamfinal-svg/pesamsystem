@@ -106,6 +106,8 @@ type RoleFilter = 'ALL' | 'ADMIN' | 'BIURO' | 'KIEROWNIK' | 'PLAC';
 
 const ALL_OS_ROLES: OsFunctionalRole[] = [
   'ADMIN',
+  'SZEF',
+  'DYREKTOR',
   'BIURO',
   'KIEROWNIK',
   'MAGAZYNIER',
@@ -1366,6 +1368,33 @@ export function OsStaffAndSettingsCockpit({
                     <strong className="text-slate-800">{selectedEmployee.deviceId}</strong>
                   </div>
                 )}
+
+                {selectedUser?.registeredDevices &&
+                  selectedUser.registeredDevices.length > 0 && (
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 p-2.5 space-y-1.5 text-[11px]">
+                      <div className="font-bold text-emerald-950">
+                        Zarejestrowane urządzenia Push / Android ({selectedUser.registeredDevices.length}):
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {selectedUser.registeredDevices.map((dev, idx) => (
+                          <button
+                            key={`${dev.label}-${idx}`}
+                            type="button"
+                            onClick={() => setDeviceLabelDraft(dev.label)}
+                            title="Kliknij, aby wstawić jako etykietę urządzenia"
+                            className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-900 font-semibold cursor-pointer"
+                          >
+                            <span>{dev.label}</span>
+                            {dev.platform && (
+                              <span className="text-[9px] font-mono text-emerald-700/80 uppercase">
+                                {dev.platform}
+                              </span>
+                            )}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                 {/* Signature actions bar */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-1">

@@ -23,8 +23,10 @@ import {
   refreshSiteDossierInFirestore,
 } from '@/lib/fintable/server/siteDossierServer';
 import {
+  notifyAccountantsDuplicateViaMessenger,
   notifyAccountantsNewDraftTemplateViaMessenger,
   notifySiteManagersViaMessenger,
+  resolveDuplicateAlertsViaMessenger,
 } from '@/lib/fintable/server/messengerNotify';
 import {
   UNREADABLE_DOCUMENT_DATE_LABEL,
@@ -349,7 +351,8 @@ export async function POST(req: Request) {
         | 'APPROVE_SETTLEMENT'
         | 'ROLLBACK_SETTLEMENT'
         | 'REASSIGN_DOCUMENT_SITE'
-        | 'NOTIFY_DRAFT_TEMPLATE';
+        | 'NOTIFY_DRAFT_TEMPLATE'
+        | 'RESOLVE_DUPLICATE_ALERT';
       reportId?: string;
       resetSchemaToo?: boolean;
       document?: IncomingDocumentRecord;
@@ -358,6 +361,9 @@ export async function POST(req: Request) {
       schema?: SettlementSchema;
       schemaId?: string;
       allowUpdateExisting?: boolean;
+      notifyAccountantsOnDuplicate?: boolean;
+      sourceChannel?: string;
+      existingDocumentId?: string;
       targetSiteId?: string;
       targetSiteName?: string;
       addAliasText?: string;
@@ -455,6 +461,12 @@ export async function POST(req: Request) {
       return NextResponse.json({ success: true, deletedCount }, { headers: NO_STORE_HEADERS });
     }
 
+    if (body.action === 'RESOLVE_DUPLICATE_ALERT' && body.existingDocumentId) {
+      const safeDupId = sanitizeId(body.existingDocumentId);
+      const { deletedCount } = await resolveDuplicateAlertsViaMessenger(safeDupId);
+      return NextResponse.json({ success: true, deletedCount }, { headers: NO_STORE_HEADERS });
+    }
+
     if (body.action === 'UPSERT_DOCUMENT' && body.document?.meta?.documentId) {
       const safeId = sanitizeId(body.document.meta.documentId);
       const docRef = adminDb.collection('fintable_documents').doc(safeId);
@@ -477,13 +489,35 @@ export async function POST(req: Request) {
           });
           if (existingDup) {
             const dupData = existingDup.data() as IncomingDocumentRecord;
+            const existingDocId = dupData.meta?.documentId || existingDup.id;
+            const uploaderRole = String(auth.actor?.role || '').toUpperCase();
+            const isAccountantActor = /ADMIN|BIURO|KSIEG|KSIĘG|SZEF/.test(uploaderRole);
+            if (!isAccountantActor || body.notifyAccountantsOnDuplicate) {
+              await notifyAccountantsDuplicateViaMessenger({
+                existingDocumentId: existingDocId,
+                documentNumber: body.document.dokument?.numer || dupData.dokument?.numer || existingDocId,
+                documentType: body.document.dokument?.typ || dupData.dokument?.typ || 'WZ',
+                supplierName: body.document.dostawca?.nazwa || dupData.dostawca?.nazwa || 'Dostawca',
+                siteName:
+                  String(
+                    body.document.polaDodatkowe?.przypisanaBudowa ||
+                      dupData.polaDodatkowe?.przypisanaBudowa ||
+                      ''
+                  ).trim() || undefined,
+                totalGross: body.document.podsumowanie?.razemBrutto ?? null,
+                senderUid: auth.actor?.uid || undefined,
+                senderName: auth.actor?.name || auth.actor?.email || 'Kierownik',
+                senderRole: uploaderRole || 'KIEROWNIK',
+                sourceChannel: body.sourceChannel || 'WWW',
+              }).catch(() => {});
+            }
             return NextResponse.json(
               {
                 success: false,
                 duplicate: true,
-                existingDocumentId: dupData.meta?.documentId || existingDup.id,
+                existingDocumentId: existingDocId,
                 existingSummary: {
-                  documentId: dupData.meta?.documentId || existingDup.id,
+                  documentId: existingDocId,
                   numer: dupData.dokument?.numer || '',
                   typ: dupData.dokument?.typ || '',
                   dataWystawienia: dupData.dokument?.dataWystawienia || '',
@@ -596,6 +630,9 @@ export async function POST(req: Request) {
             senderRole: auth.actor.role || 'Biuro',
           }).catch(() => {});
         }
+      }
+      if (body.allowUpdateExisting) {
+        await resolveDuplicateAlertsViaMessenger(safeId).catch(() => {});
       }
       return NextResponse.json({ success: true, id: safeId }, { headers: NO_STORE_HEADERS });
     }

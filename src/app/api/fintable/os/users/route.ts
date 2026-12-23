@@ -98,6 +98,40 @@ export async function GET(req: Request) {
         ? data.assignedSites.map(String)
         : [];
       const fullSiteAccess = assignedSitesArr.includes('ALL');
+      const rawFcmTokens = Array.isArray(data.fcmTokens) ? data.fcmTokens : [];
+      const registeredDevices = rawFcmTokens
+        .slice(0, 8)
+        .map((entry, idx) => {
+          if (typeof entry === 'string') {
+            return { label: `Urządzenie Push #${idx + 1}`, platform: 'PUSH' };
+          }
+          if (entry && typeof entry === 'object') {
+            const obj = entry as Record<string, unknown>;
+            const platform =
+              typeof obj.platform === 'string' && obj.platform.trim()
+                ? obj.platform.trim()
+                : typeof obj.os === 'string' && obj.os.trim()
+                  ? obj.os.trim()
+                  : 'Android / Push';
+            const devName =
+              typeof obj.deviceName === 'string' && obj.deviceName.trim()
+                ? obj.deviceName.trim()
+                : typeof obj.label === 'string' && obj.label.trim()
+                  ? obj.label.trim()
+                  : typeof obj.model === 'string' && obj.model.trim()
+                    ? obj.model.trim()
+                    : `Urządzenie ${platform}`;
+            const updatedAtIso =
+              typeof obj.updatedAt === 'string'
+                ? obj.updatedAt
+                : typeof obj.createdAt === 'string'
+                  ? obj.createdAt
+                  : undefined;
+            return { label: devName, platform, ...(updatedAtIso ? { updatedAtIso } : {}) };
+          }
+          return null;
+        })
+        .filter((d): d is { label: string; platform: string; updatedAtIso?: string } => Boolean(d));
 
       return {
         uid: d.id,
@@ -114,6 +148,7 @@ export async function GET(req: Request) {
         managedSiteNames,
         assignedSitesCount: assignedSitesArr.length,
         fullSiteAccess,
+        registeredDevices,
       };
     });
 

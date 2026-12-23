@@ -927,7 +927,8 @@ export const DESKTOP_PAGE_TEMPLATES: {
 export function buildDefaultPagesForOsRoles(roles: OsFunctionalRole[]): OsDesktopPage[] {
   const roleSet = new Set<OsFunctionalRole>(roles.length > 0 ? roles : ['KIEROWCA']);
   const isAdminRole = roleSet.has('ADMIN');
-  const isOffice = isAdminRole || roleSet.has('BIURO');
+  const isExecutive = isAdminRole || roleSet.has('SZEF') || roleSet.has('DYREKTOR');
+  const isOffice = isExecutive || roleSet.has('BIURO');
   const isManager = isOffice || roleSet.has('KIEROWNIK');
 
   const ingestEnabled = true;

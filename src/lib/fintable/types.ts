@@ -1139,6 +1139,8 @@ export type OsDesktopDomainCategory =
 
 export type OsFunctionalRole =
   | 'ADMIN'
+  | 'SZEF'
+  | 'DYREKTOR'
   | 'BIURO'
   | 'KIEROWNIK'
   | 'MAGAZYNIER'
@@ -1335,6 +1337,11 @@ export interface PesamOsUserSummary {
   managedSiteNames?: string[];
   assignedSitesCount?: number;
   fullSiteAccess?: boolean;
+  registeredDevices?: Array<{
+    label: string;
+    platform?: string;
+    updatedAtIso?: string;
+  }>;
 }
 
 export interface QdlatyOsJsonPack {
@@ -2313,6 +2320,7 @@ export interface OsMessengerMessage {
     settlementLineId?: string;
     lineQuestionId?: string;
     productName?: string;
+    duplicateConflictKey?: string;
   };
   replyToMessageId?: string;
   pushDelivery?: {

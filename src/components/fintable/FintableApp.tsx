@@ -2827,7 +2827,12 @@ function FinTableWorkspace() {
                   'Content-Type': 'application/json',
                   Authorization: `Bearer ${token}`,
                 },
-                body: JSON.stringify({ action: 'UPSERT_DOCUMENT', document: rec }),
+                body: JSON.stringify({
+                  action: 'UPSERT_DOCUMENT',
+                  document: rec,
+                  notifyAccountantsOnDuplicate: !activePermissions.canApproveCorrections,
+                  sourceChannel: 'WWW',
+                }),
               });
               const upsertJson = (await upsertRes.json().catch(() => null)) as {
                 success?: boolean;
@@ -5655,66 +5660,100 @@ function FinTableWorkspace() {
                 Otwórz istniejący dokument
               </button>
 
-              <div className="flex items-center gap-2">
-                <button
-                  type="button"
-                  disabled={duplicateConflict.overwriting}
-                  onClick={() => {
-                    setDuplicateConflict(null);
-                    showBanner('Duplikat został odrzucony — w bazie pozostał pierwotny dokument.');
-                  }}
-                  className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-bold cursor-pointer"
-                >
-                  Odrzuć duplikat
-                </button>
-                <button
-                  type="button"
-                  disabled={duplicateConflict.overwriting}
-                  onClick={() => {
-                    const overwriteDoc: IncomingDocumentRecord = {
-                      ...duplicateConflict.incomingDoc,
-                      meta: {
-                        ...duplicateConflict.incomingDoc.meta,
-                        documentId: duplicateConflict.existingDocumentId,
-                      },
-                    };
-                    setDuplicateConflict((prev) => (prev ? { ...prev, overwriting: true } : null));
-                    void (async () => {
-                      try {
+              {activePermissions.canApproveCorrections ? (
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={duplicateConflict.overwriting}
+                    onClick={() => {
+                      const resolvedDupId = duplicateConflict.existingDocumentId;
+                      setDuplicateConflict(null);
+                      void (async () => {
                         const token = await getFintableAuthToken();
                         if (token) {
-                          const res = await fetch('/api/fintable/os/sync-documents', {
+                          await fetch('/api/fintable/os/sync-documents', {
                             method: 'POST',
                             headers: {
                               'Content-Type': 'application/json',
                               Authorization: `Bearer ${token}`,
                             },
                             body: JSON.stringify({
-                              action: 'UPSERT_DOCUMENT',
-                              allowUpdateExisting: true,
-                              document: overwriteDoc,
+                              action: 'RESOLVE_DUPLICATE_ALERT',
+                              existingDocumentId: resolvedDupId,
                             }),
-                          });
-                          if (res.ok) {
-                            setIncomingDocuments((prev) => [
-                              overwriteDoc,
-                              ...prev.filter((r) => r.meta.documentId !== overwriteDoc.meta.documentId),
-                            ]);
-                            showBanner(
-                              `Nadpisano istniejący dokument ${overwriteDoc.dokument.numer} nową wersją.`
-                            );
-                          }
+                          }).catch(() => {});
                         }
-                      } finally {
-                        setDuplicateConflict(null);
-                      }
-                    })();
-                  }}
-                  className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold cursor-pointer"
-                >
-                  {duplicateConflict.overwriting ? 'Nadpisuję…' : 'Nadpisz istniejący'}
-                </button>
-              </div>
+                      })();
+                      showBanner(
+                        'Duplikat odrzucony — powiadomienie zostało usunięte u pozostałych księgowych.'
+                      );
+                    }}
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-bold cursor-pointer"
+                  >
+                    Odrzuć duplikat
+                  </button>
+                  <button
+                    type="button"
+                    disabled={duplicateConflict.overwriting}
+                    onClick={() => {
+                      const overwriteDoc: IncomingDocumentRecord = {
+                        ...duplicateConflict.incomingDoc,
+                        meta: {
+                          ...duplicateConflict.incomingDoc.meta,
+                          documentId: duplicateConflict.existingDocumentId,
+                        },
+                      };
+                      setDuplicateConflict((prev) => (prev ? { ...prev, overwriting: true } : null));
+                      void (async () => {
+                        try {
+                          const token = await getFintableAuthToken();
+                          if (token) {
+                            const res = await fetch('/api/fintable/os/sync-documents', {
+                              method: 'POST',
+                              headers: {
+                                'Content-Type': 'application/json',
+                                Authorization: `Bearer ${token}`,
+                              },
+                              body: JSON.stringify({
+                                action: 'UPSERT_DOCUMENT',
+                                allowUpdateExisting: true,
+                                document: overwriteDoc,
+                              }),
+                            });
+                            if (res.ok) {
+                              setIncomingDocuments((prev) => [
+                                overwriteDoc,
+                                ...prev.filter((r) => r.meta.documentId !== overwriteDoc.meta.documentId),
+                              ]);
+                              showBanner(
+                                `Nadpisano istniejący dokument ${overwriteDoc.dokument.numer} — alert duplikatu zamknięty u wszystkich księgowych.`
+                              );
+                            }
+                          }
+                        } finally {
+                          setDuplicateConflict(null);
+                        }
+                      })();
+                    }}
+                    className="px-3 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold cursor-pointer"
+                  >
+                    {duplicateConflict.overwriting ? 'Nadpisuję…' : 'Nadpisz istniejący'}
+                  </button>
+                </div>
+              ) : (
+                <div className="flex items-center gap-2">
+                  <span className="text-[11px] font-semibold text-amber-900">
+                    Przekazano na Messenger do weryfikacji księgowości.
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => setDuplicateConflict(null)}
+                    className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-bold cursor-pointer"
+                  >
+                    Rozumiem
+                  </button>
+                </div>
+              )}
             </footer>
           </div>
         </div>

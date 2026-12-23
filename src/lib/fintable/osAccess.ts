@@ -95,6 +95,8 @@ export function pesamUserToOperator(user: OsAuthUserLike): OperatorProfile {
 
 export const OS_FUNCTIONAL_ROLE_LABELS: Record<OsFunctionalRole, string> = {
   ADMIN: 'Admin OS',
+  SZEF: 'Szef / Zarząd',
+  DYREKTOR: 'Dyrektor',
   BIURO: 'Biuro / Księgowość',
   KIEROWNIK: 'Kierownik budowy',
   MAGAZYNIER: 'Magazynier',
@@ -112,6 +114,18 @@ export function deriveInitialOsRolesFromPesam(
     .toLowerCase();
 
   const roles: OsFunctionalRole[] = [];
+  if (
+    haystack.includes('szef') ||
+    haystack.includes('prezes') ||
+    haystack.includes('zarząd') ||
+    haystack.includes('zarzad') ||
+    haystack.includes('boss')
+  ) {
+    roles.push('SZEF');
+  }
+  if (haystack.includes('dyrektor') || haystack.includes('director')) {
+    roles.push('DYREKTOR');
+  }
   if (
     haystack.includes('biuro') ||
     haystack.includes('księg') ||
@@ -184,6 +198,16 @@ export function computePermissionsFromOsRoles(
         result.canManageTemplates = true;
         result.canDeleteDocuments = true;
         result.canManagePermissions = true;
+        break;
+      case 'SZEF':
+      case 'DYREKTOR':
+        result.canUploadDocuments = true;
+        result.canSignDocuments = true;
+        result.canApproveSignatures = true;
+        result.canEditAmounts = true;
+        result.canApproveCorrections = true;
+        result.canSendToAccountingReview = true;
+        result.canManageTemplates = true;
         break;
       case 'BIURO':
         result.canUploadDocuments = true;
