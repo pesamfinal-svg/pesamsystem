@@ -13,11 +13,23 @@ import {
   appendSiteKnowledgeBlockInFirestore,
   refreshSiteDossierInFirestore,
 } from '@/lib/fintable/server/siteDossierServer';
+import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
+import {
+  extractDocSignatureStatus,
+} from '@/lib/fintable/reportToolsEngine';
+import {
+  resolveDocumentDateKey,
+  resolveDocumentMonthKey,
+} from '@/lib/shared/date-utils';
 import type {
+  DirectorLineOverride,
+  DirectorStandaloneInvoiceRecord,
+  IncomingDocumentRecord,
   SettlementApprovalStage,
   SettlementReportRecord,
   SettlementRoutingInfo,
   SettlementVirtualStamp,
+  VirtualCostSplitEntry,
 } from '@/lib/fintable/types';
 
 export const runtime = 'nodejs';
@@ -42,11 +54,131 @@ function round2(n: number): number {
   return Math.round((n + Number.EPSILON) * 100) / 100;
 }
 
+function sanitizeCustomFields(
+  raw: Record<string, unknown> | undefined
+): Record<string, string | number | boolean | null> | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: Record<string, string | number | boolean | null> = {};
+  for (const [k, v] of Object.entries(raw)) {
+    const cleanKey = k.replace(/[^a-zA-Z0-9_]/g, '').slice(0, 48);
+    if (!cleanKey) continue;
+    if (v === null || v === undefined) {
+      out[cleanKey] = null;
+    } else if (typeof v === 'boolean') {
+      out[cleanKey] = v;
+    } else if (typeof v === 'number' && Number.isFinite(v)) {
+      out[cleanKey] = v;
+    } else if (typeof v === 'string') {
+      out[cleanKey] = v.trim().slice(0, 300);
+    }
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sanitizeVirtualSplit(
+  raw: VirtualCostSplitEntry[] | undefined
+): VirtualCostSplitEntry[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const cleaned = raw
+    .filter((s) => s && typeof s.siteName === 'string' && s.siteName.trim().length > 0)
+    .slice(0, 20)
+    .map((s) => ({
+      siteName: s.siteName.trim().slice(0, 140),
+      amountNet: round2(Math.max(0, Number(s.amountNet) || 0)),
+      ...(s.percent !== undefined && Number.isFinite(Number(s.percent))
+        ? { percent: round2(Math.max(0, Math.min(100, Number(s.percent)))) }
+        : {}),
+      ...(s.note?.trim() ? { note: s.note.trim().slice(0, 300) } : {}),
+    }))
+    .filter((s) => s.amountNet > 0);
+  return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function sanitizeDirectorEditsMap(
+  existing: Record<string, DirectorLineOverride> | undefined,
+  incoming: Record<string, DirectorLineOverride> | undefined,
+  actorName: string,
+  nowIso: string
+): { cleaned: Record<string, DirectorLineOverride>; targetSites: Set<string> } {
+  const cleaned: Record<string, DirectorLineOverride> = { ...(existing ?? {}) };
+  const targetSites = new Set<string>();
+  for (const [lineId, patch] of Object.entries(incoming ?? {})) {
+    if (!patch || typeof patch !== 'object') continue;
+    const customFields = sanitizeCustomFields(
+      patch.customFields as Record<string, unknown> | undefined
+    );
+    const virtualSplit = sanitizeVirtualSplit(patch.virtualSplit);
+    const reassigned = patch.reassignedSiteName?.trim().slice(0, 140);
+    if (reassigned) targetSites.add(reassigned);
+    if (virtualSplit) {
+      for (const sp of virtualSplit) targetSites.add(sp.siteName);
+    }
+    cleaned[lineId] = {
+      ...(patch.category?.trim() ? { category: patch.category.trim().slice(0, 120) } : {}),
+      ...(reassigned ? { reassignedSiteName: reassigned } : {}),
+      ...(patch.directorNote?.trim() ? { directorNote: patch.directorNote.trim().slice(0, 500) } : {}),
+      ...(customFields ? { customFields } : {}),
+      ...(virtualSplit ? { virtualSplit } : {}),
+      updatedBy: actorName,
+      updatedAtIso: nowIso,
+    };
+  }
+  return { cleaned, targetSites };
+}
+
+function extractStandaloneInvoiceLines(doc: IncomingDocumentRecord): DirectorStandaloneInvoiceRecord['lines'] {
+  const rawRows = Array.isArray(doc.tabelaPozycji) ? doc.tabelaPozycji : [];
+  return rawRows.map((row, idx) => {
+    const printed = row.zWydruku ?? {};
+    const calc = row.wirtualneWyliczone ?? {};
+    const findVal = (re: RegExp): string | number | null => {
+      for (const [k, v] of Object.entries(printed)) {
+        if (v !== null && v !== undefined && v !== '' && re.test(k)) return v;
+      }
+      for (const [k, v] of Object.entries(calc)) {
+        if (v !== null && v !== undefined && v !== '' && re.test(k)) return v;
+      }
+      return null;
+    };
+    const toNum = (v: string | number | null, fallback = 0): number => {
+      if (typeof v === 'number' && Number.isFinite(v)) return v;
+      if (typeof v === 'string') {
+        const n = Number(v.replace(/\s+/g, '').replace(',', '.'));
+        if (Number.isFinite(n)) return n;
+      }
+      return fallback;
+    };
+    const nameRaw = findVal(/nazwa|towar|us[łl]ug|produkt|opis|pozycja/i);
+    const qtyRaw = findVal(/ilo[śs][ćc]|qty/i);
+    const unitRaw = findVal(/j\.?m\.?|jedn/i);
+    const netRaw = findVal(/warto[śs][ćc].*netto|netto/i);
+    const unitPriceRaw = findVal(/cena.*netto|cena/i);
+    const grossRaw = findVal(/brutto/i);
+    const lpRaw = findVal(/^l\.?p\.?$/i);
+    const qty = toNum(qtyRaw, 1);
+    const net = round2(toNum(netRaw, 0));
+    const unitPrice = unitPriceRaw !== null ? round2(toNum(unitPriceRaw, 0)) : qty > 0 ? round2(net / qty) : net;
+    return {
+      id: `line_${idx + 1}`,
+      lp: Math.max(1, Math.trunc(toNum(lpRaw, idx + 1))),
+      productName: String(nameRaw || `Pozycja ${idx + 1}`).trim(),
+      quantity: qty,
+      unit: String(unitRaw || 'szt').trim(),
+      unitPriceNet: unitPrice,
+      netValue: net,
+      grossValue: grossRaw !== null ? round2(toNum(grossRaw, 0)) : null,
+    };
+  });
+}
+
 export async function GET(req: Request) {
   const auth = await verifyApiRequestAuth(req);
   if (!auth.ok) return auth.response;
 
   try {
+    const { searchParams } = new URL(req.url);
+    const includeStandalone = searchParams.get('includeStandaloneInvoices') === '1';
+
     const snap = await adminDb.collection('settlement_reports').limit(150).get();
     const reports: SettlementReportRecord[] = snap.docs
       .map((d) => ({ ...(d.data() as SettlementReportRecord), id: d.id }))
@@ -56,18 +188,66 @@ export async function GET(req: Request) {
         )
       );
 
+    let standaloneInvoices: DirectorStandaloneInvoiceRecord[] = [];
+    if (includeStandalone) {
+      const settledDocIds = new Set<string>();
+      for (const r of reports) {
+        for (const id of r.meta?.invoiceIds ?? []) settledDocIds.add(id);
+      }
+      const docsSnap = await adminDb.collection('fintable_documents').limit(250).get().catch(() => null);
+      if (docsSnap) {
+        for (const d of docsSnap.docs) {
+          const data = d.data() as IncomingDocumentRecord & {
+            korektyDyrektora?: Record<string, DirectorLineOverride>;
+          };
+          const docType = data.dokument?.typ;
+          if (docType !== 'FAKTURA_VAT' && docType !== 'FAKTURA_ZALICZKOWA') continue;
+          const docId = data.meta?.documentId || d.id;
+          if (settledDocIds.has(docId) || settledDocIds.has(d.id)) continue;
+          const hasWzLinked =
+            Array.isArray(data.stanRozliczenia?.powiazaneDokumenty) &&
+            data.stanRozliczenia!.powiazaneDokumenty.some((n) => /wz/i.test(String(n)));
+          if (hasWzLinked) continue;
+          const sig = extractDocSignatureStatus(data);
+          const issueDate = resolveDocumentDateKey(data.dokument?.dataWystawienia) || String(data.meta?.processedAtIso || '').slice(0, 10);
+          const monthKey = resolveDocumentMonthKey(data.dokument?.dataWystawienia) || issueDate.slice(0, 7);
+          const lines = extractStandaloneInvoiceLines(data);
+          standaloneInvoices.push({
+            id: d.id,
+            documentId: docId,
+            invoiceNumber: data.dokument?.numer || d.id,
+            issueDate,
+            monthKey,
+            siteName: extractSiteLabel(data) || 'Nieprzypisana',
+            supplierName: data.dostawca?.nazwa || 'Nieznany dostawca',
+            supplierNip: data.dostawca?.nip || '',
+            totalNet: round2(Number(data.podsumowanie?.razemNetto ?? 0)),
+            totalGross: round2(Number(data.podsumowanie?.razemBrutto ?? 0)),
+            signed: sig.signed,
+            signedBy: sig.signedBy,
+            docType,
+            lines,
+            ...(data.korektyDyrektora ? { korektyDyrektora: data.korektyDyrektora } : {}),
+          });
+        }
+        standaloneInvoices.sort((a, b) => b.issueDate.localeCompare(a.issueDate));
+      }
+    }
+
     const availableMonths = Array.from(
-      new Set(
-        reports
+      new Set([
+        ...reports
           .map((r) => r.meta?.monthKey || String(r.createdAtIso || '').slice(0, 7))
-          .filter((m) => /^\d{4}-\d{2}$/.test(m))
-      )
+          .filter((m) => /^\d{4}-\d{2}$/.test(m)),
+        ...standaloneInvoices.map((i) => i.monthKey).filter((m) => /^\d{4}-\d{2}$/.test(m)),
+      ])
     ).sort((a, b) => b.localeCompare(a));
 
     return NextResponse.json(
       {
         success: true,
         reports,
+        ...(includeStandalone ? { standaloneInvoices } : {}),
         currentUserUid: auth.actor.uid || '',
         availableMonths,
       },
@@ -92,6 +272,7 @@ export async function POST(req: Request) {
         | 'STAMP_APPROVAL'
         | 'ROUTE_TO_RECIPIENT'
         | 'SAVE_DIRECTOR_EDITS'
+        | 'SAVE_DIRECTOR_EDITS_BATCH'
         | 'GENERATE_BOSS_AI_REPORT';
       reportId?: string;
       stampRole?: 'BIURO' | 'DYREKTOR' | 'PREZES';
@@ -105,17 +286,92 @@ export async function POST(req: Request) {
       assignedToEmail?: string;
       note?: string;
       sendEmail?: boolean;
-      directorEdits?: Record<
-        string,
-        {
-          category?: string;
-          reassignedSiteName?: string;
-          directorNote?: string;
-          updatedBy?: string;
-          updatedAtIso?: string;
-        }
-      >;
+      directorEdits?: Record<string, DirectorLineOverride>;
+      batchItems?: Array<{
+        sourceType: 'FV_WZ' | 'FV_NO_WZ';
+        sourceId: string;
+        directorEdits: Record<string, DirectorLineOverride>;
+      }>;
     };
+
+    if (body.action === 'SAVE_DIRECTOR_EDITS_BATCH' && Array.isArray(body.batchItems)) {
+      const nowIso = new Date().toISOString();
+      const actorName = String(body.operatorName || auth.actor?.name || auth.actor?.email || 'Dyrektor').trim();
+      const updatedReports: SettlementReportRecord[] = [];
+      const updatedStandaloneIds: Array<{ sourceId: string; korektyDyrektora: Record<string, DirectorLineOverride> }> = [];
+      const sitesToRefresh = new Set<string>();
+
+      for (const item of body.batchItems.slice(0, 60)) {
+        if (!item?.sourceId || !item.directorEdits) continue;
+        const safeId = sanitizeId(item.sourceId);
+
+        if (item.sourceType === 'FV_NO_WZ') {
+          const docRef = adminDb.collection('fintable_documents').doc(safeId);
+          const snap = await docRef.get().catch(() => null);
+          if (!snap?.exists) continue;
+          const existingDoc = snap.data() as IncomingDocumentRecord & {
+            korektyDyrektora?: Record<string, DirectorLineOverride>;
+          };
+          const { cleaned, targetSites } = sanitizeDirectorEditsMap(
+            existingDoc.korektyDyrektora,
+            item.directorEdits,
+            actorName,
+            nowIso
+          );
+          await docRef.set({ korektyDyrektora: cleaned }, { merge: true });
+          const srcSite = extractSiteLabel(existingDoc);
+          if (srcSite && srcSite !== 'Nieprzypisana') sitesToRefresh.add(srcSite);
+          for (const ts of targetSites) sitesToRefresh.add(ts);
+          updatedStandaloneIds.push({ sourceId: safeId, korektyDyrektora: cleaned });
+        } else {
+          const docRef = adminDb.collection('settlement_reports').doc(safeId);
+          const snap = await docRef.get().catch(() => null);
+          if (!snap?.exists) continue;
+          const existing = snap.data() as SettlementReportRecord;
+          const { cleaned, targetSites } = sanitizeDirectorEditsMap(
+            existing.korektyDyrektora,
+            item.directorEdits,
+            actorName,
+            nowIso
+          );
+          const updated: SettlementReportRecord = {
+            ...existing,
+            id: safeId,
+            updatedAtIso: nowIso,
+            korektyDyrektora: cleaned,
+          };
+          await docRef.set({ korektyDyrektora: cleaned, updatedAtIso: nowIso }, { merge: true });
+          if (updated.meta?.siteName) {
+            sitesToRefresh.add(updated.meta.siteName);
+            await appendSiteKnowledgeBlockInFirestore(updated.meta.siteName, {
+              timestampIso: nowIso,
+              monthKey: updated.meta.monthKey || nowIso.slice(0, 7),
+              eventType: 'SETTLEMENT_STAMPED',
+              actor: `${actorName} (DYREKTOR)`,
+              summaryPl: `Zapisano zbiorcze korekty Dyrektora w arkuszu rozliczenia (${Object.keys(cleaned).length} poz.).`,
+              refs: { settlementReportId: safeId },
+              payload: { editedLinesCount: Object.keys(cleaned).length },
+            }).catch(() => {});
+          }
+          for (const ts of targetSites) sitesToRefresh.add(ts);
+          updatedReports.push(updated);
+        }
+      }
+
+      for (const siteName of Array.from(sitesToRefresh).slice(0, 12)) {
+        await refreshSiteDossierInFirestore(siteName).catch(() => {});
+      }
+
+      return NextResponse.json(
+        {
+          success: true,
+          updatedReports,
+          updatedStandalone: updatedStandaloneIds,
+          refreshedSites: Array.from(sitesToRefresh),
+        },
+        { headers: NO_STORE_HEADERS }
+      );
+    }
 
     if (body.action === 'SAVE_DIRECTOR_EDITS' && body.reportId) {
       const safeId = sanitizeId(body.reportId);
@@ -131,32 +387,12 @@ export async function POST(req: Request) {
       const existing = snap.data() as SettlementReportRecord;
       const nowIso = new Date().toISOString();
       const actorName = String(body.operatorName || auth.actor?.name || auth.actor?.email || 'Dyrektor').trim();
-      const incomingEdits = body.directorEdits ?? {};
-      const cleanedEdits: Record<
-        string,
-        {
-          category?: string;
-          reassignedSiteName?: string;
-          directorNote?: string;
-          updatedBy?: string;
-          updatedAtIso?: string;
-        }
-      > = { ...(existing.korektyDyrektora ?? {}) };
-
-      for (const [lineId, patch] of Object.entries(incomingEdits)) {
-        if (!patch || typeof patch !== 'object') continue;
-        cleanedEdits[lineId] = {
-          ...(patch.category?.trim() ? { category: patch.category.trim().slice(0, 120) } : {}),
-          ...(patch.reassignedSiteName?.trim()
-            ? { reassignedSiteName: patch.reassignedSiteName.trim().slice(0, 140) }
-            : {}),
-          ...(patch.directorNote?.trim()
-            ? { directorNote: patch.directorNote.trim().slice(0, 500) }
-            : {}),
-          updatedBy: actorName,
-          updatedAtIso: nowIso,
-        };
-      }
+      const { cleaned: cleanedEdits, targetSites } = sanitizeDirectorEditsMap(
+        existing.korektyDyrektora,
+        body.directorEdits,
+        actorName,
+        nowIso
+      );
 
       const updated: SettlementReportRecord = {
         ...existing,
@@ -166,7 +402,9 @@ export async function POST(req: Request) {
       };
       await docRef.set({ korektyDyrektora: cleanedEdits, updatedAtIso: nowIso }, { merge: true });
 
+      const sitesToRefresh = new Set<string>(targetSites);
       if (updated.meta?.siteName) {
+        sitesToRefresh.add(updated.meta.siteName);
         await appendSiteKnowledgeBlockInFirestore(updated.meta.siteName, {
           timestampIso: nowIso,
           monthKey: updated.meta.monthKey || nowIso.slice(0, 7),
@@ -176,6 +414,9 @@ export async function POST(req: Request) {
           refs: { settlementReportId: safeId },
           payload: { editedLinesCount: Object.keys(cleanedEdits).length },
         }).catch(() => {});
+      }
+      for (const siteName of Array.from(sitesToRefresh).slice(0, 10)) {
+        await refreshSiteDossierInFirestore(siteName).catch(() => {});
       }
 
       return NextResponse.json({ success: true, report: updated }, { headers: NO_STORE_HEADERS });

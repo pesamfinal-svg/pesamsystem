@@ -178,6 +178,14 @@ export async function GET(req: Request) {
   try {
     const { searchParams } = new URL(req.url);
     const withUid = String(searchParams.get('withUid') || '').trim();
+    const filterLineIdsRaw = String(searchParams.get('settlementLineIds') || '').trim();
+    const filterReportIdsRaw = String(searchParams.get('settlementReportIds') || '').trim();
+    const filterLineIds = filterLineIdsRaw
+      ? new Set(filterLineIdsRaw.split(',').map((s) => s.trim()).filter(Boolean))
+      : null;
+    const filterReportIds = filterReportIdsRaw
+      ? new Set(filterReportIdsRaw.split(',').map((s) => s.trim()).filter(Boolean))
+      : null;
 
     const [usersSnap, rolesSnap, msgSnap] = await Promise.all([
       adminDb.collection('users').get(),
@@ -206,7 +214,13 @@ export async function GET(req: Request) {
     if (msgSnap) {
       for (const d of msgSnap.docs) {
         const m = { ...(d.data() as OsMessengerMessage), id: d.id };
-        if (m.senderUid !== currentUserUid && m.recipientUid !== currentUserUid) continue;
+        const isParticipant = m.senderUid === currentUserUid || m.recipientUid === currentUserUid;
+        const matchesLineFilter =
+          (filterLineIds && m.context?.settlementLineId && filterLineIds.has(m.context.settlementLineId)) ||
+          (filterReportIds && m.context?.settlementReportId && filterReportIds.has(m.context.settlementReportId));
+
+        if (!isParticipant && !matchesLineFilter) continue;
+        if ((filterLineIds || filterReportIds) && !matchesLineFilter) continue;
 
         const peerUid = m.senderUid === currentUserUid ? m.recipientUid : m.senderUid;
         if (m.recipientUid === currentUserUid && !m.readAtIso) {
@@ -326,6 +340,7 @@ export async function POST(req: Request) {
       text?: string;
       transcribedFromVoice?: boolean;
       context?: OsMessengerMessage['context'];
+      replyToMessageId?: string;
       sendPush?: boolean;
       linkToKnowledge?: boolean;
     };
@@ -382,6 +397,41 @@ export async function POST(req: Request) {
     const recipientData = (recipientSnap?.data() || {}) as Record<string, unknown>;
     const recipientTokens = extractFcmTokens(recipientData.fcmTokens);
 
+    // Jeśli to odpowiedź na istniejącą wiadomość, dziedziczymy kontekst pozycji arkusza
+    let mergedContext: OsMessengerMessage['context'] | undefined = body.context
+      ? { ...body.context }
+      : undefined;
+    const replyToMessageId = body.replyToMessageId ? sanitizeId(body.replyToMessageId) : '';
+    if (replyToMessageId) {
+      const parentSnap = await adminDb.collection(MESSAGES_COL).doc(replyToMessageId).get().catch(() => null);
+      if (parentSnap?.exists) {
+        const parentMsg = parentSnap.data() as OsMessengerMessage;
+        if (parentMsg.context) {
+          mergedContext = {
+            ...parentMsg.context,
+            ...(mergedContext ?? {}),
+            settlementReportId:
+              mergedContext?.settlementReportId || parentMsg.context.settlementReportId,
+            settlementLineId:
+              mergedContext?.settlementLineId || parentMsg.context.settlementLineId,
+            lineQuestionId:
+              mergedContext?.lineQuestionId || parentMsg.context.lineQuestionId || parentMsg.id,
+            productName: mergedContext?.productName || parentMsg.context.productName,
+          };
+        }
+      }
+    }
+
+    const hasAnyContext = Boolean(
+      mergedContext &&
+        (mergedContext.siteName ||
+          mergedContext.documentId ||
+          mergedContext.documentNumber ||
+          mergedContext.settlementReportId ||
+          mergedContext.settlementLineId ||
+          mergedContext.lineQuestionId)
+    );
+
     const message: OsMessengerMessage = {
       id: msgId,
       threadId,
@@ -395,13 +445,26 @@ export async function POST(req: Request) {
       ...(category ? { category } : {}),
       text,
       ...(body.transcribedFromVoice ? { transcribedFromVoice: true } : {}),
-      ...(body.context && (body.context.siteName || body.context.documentId || body.context.documentNumber)
+      ...(replyToMessageId ? { replyToMessageId } : {}),
+      ...(hasAnyContext && mergedContext
         ? {
             context: {
-              ...(body.context.siteName ? { siteName: String(body.context.siteName).slice(0, 120) } : {}),
-              ...(body.context.documentId ? { documentId: String(body.context.documentId).slice(0, 120) } : {}),
-              ...(body.context.documentNumber ? { documentNumber: String(body.context.documentNumber).slice(0, 80) } : {}),
-              ...(body.context.documentType ? { documentType: String(body.context.documentType).slice(0, 40) } : {}),
+              ...(mergedContext.siteName ? { siteName: String(mergedContext.siteName).slice(0, 120) } : {}),
+              ...(mergedContext.documentId ? { documentId: String(mergedContext.documentId).slice(0, 120) } : {}),
+              ...(mergedContext.documentNumber ? { documentNumber: String(mergedContext.documentNumber).slice(0, 80) } : {}),
+              ...(mergedContext.documentType ? { documentType: String(mergedContext.documentType).slice(0, 40) } : {}),
+              ...(mergedContext.settlementReportId
+                ? { settlementReportId: String(mergedContext.settlementReportId).slice(0, 120) }
+                : {}),
+              ...(mergedContext.settlementLineId
+                ? { settlementLineId: String(mergedContext.settlementLineId).slice(0, 140) }
+                : {}),
+              ...(mergedContext.lineQuestionId
+                ? { lineQuestionId: String(mergedContext.lineQuestionId).slice(0, 140) }
+                : {}),
+              ...(mergedContext.productName
+                ? { productName: String(mergedContext.productName).slice(0, 160) }
+                : {}),
             },
           }
         : {}),

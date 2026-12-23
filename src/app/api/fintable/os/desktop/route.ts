@@ -7,7 +7,9 @@ import {
   getDefaultPermissionsForRole,
 } from '@/lib/fintable/osDesktopEngine';
 import { resolveServerOsActor } from '@/lib/fintable/server/osAuthServer';
+import { DirectorSheetPrefsSchema } from '@/lib/fintable/directorMacroSchema';
 import type {
+  DirectorSheetUserPreferences,
   OsDesktopPage,
   OsDesktopWidgetConfig,
   SignaturePolicyConfig,
@@ -63,6 +65,7 @@ export async function PUT(req: Request) {
     const body = (await req.json()) as {
       personalWidgets?: OsDesktopWidgetConfig[] | null;
       personalPages?: OsDesktopPage[] | null;
+      directorSheetPrefs?: DirectorSheetUserPreferences | null;
       resetPersonal?: boolean;
     };
 
@@ -71,6 +74,45 @@ export async function PUT(req: Request) {
     const existing = existingSnap.exists
       ? (existingSnap.data() as StoredOsDesktop)
       : null;
+
+    // Zapis preferencji rozmiaru / układu arkusza Dyrekcji działa niezależnie od blokady widgetów pulpitu
+    if (body.directorSheetPrefs && !body.personalWidgets && !body.personalPages && !body.resetPersonal) {
+      const prefsParsed = DirectorSheetPrefsSchema.safeParse(body.directorSheetPrefs);
+      if (!prefsParsed.success) {
+        return NextResponse.json(
+          { success: false, error: 'Nieprawidłowe ustawienia arkusza Dyrekcji.' },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      const mergedPrefs: DirectorSheetUserPreferences = {
+        ...(existing?.directorSheetPrefs ?? {}),
+        ...prefsParsed.data,
+      };
+      const nowPrefs = new Date().toISOString();
+      if (!existing) {
+        const initialDoc: StoredOsDesktop = {
+          uid: actor.uid,
+          widgets: getDefaultOsWidgetsForRole(actor.operator.role),
+          layoutVersion: OS_DESKTOP_LAYOUT_VERSION,
+          permissions: getDefaultPermissionsForRole(actor.operator.role),
+          visibleTabs: { settlements: actor.isAdmin },
+          locked: false,
+          updatedByUid: actor.uid,
+          updatedAtIso: nowPrefs,
+          directorSheetPrefs: mergedPrefs,
+        };
+        await docRef.set(initialDoc);
+        return NextResponse.json(
+          { success: true, desktop: initialDoc },
+          { headers: NO_STORE_HEADERS }
+        );
+      }
+      await docRef.set({ directorSheetPrefs: mergedPrefs, personalUpdatedAtIso: nowPrefs }, { merge: true });
+      return NextResponse.json(
+        { success: true, desktop: { ...existing, directorSheetPrefs: mergedPrefs } },
+        { headers: NO_STORE_HEADERS }
+      );
+    }
 
     if (existing?.locked && !actor.isAdmin) {
       return NextResponse.json(

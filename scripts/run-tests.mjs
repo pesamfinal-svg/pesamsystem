@@ -31,6 +31,8 @@ const testEntries = [
   'src/lib/fintable/siteKnowledgeChain.test.ts',
   'src/lib/fintable/executiveReportPdf.test.ts',
   'src/lib/fintable/messengerHelpers.test.ts',
+  'src/lib/fintable/safeExpressionEvaluator.test.ts',
+  'src/lib/fintable/directorMacroEngine.test.ts',
   'src/types/shared/ingestTask.test.ts',
 ];
 

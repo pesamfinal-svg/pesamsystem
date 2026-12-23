@@ -18,16 +18,28 @@ import {
   Send,
   ShieldCheck,
   Sparkles,
+  Table2,
   Tag,
   X,
 } from 'lucide-react';
+import {
+  buildUnifiedDirectorRows,
+  type DirectorSheetRow,
+} from '@/lib/fintable/directorMacroEngine';
+import { DirectorMacroBar } from './DirectorMacroBar';
+import { DirectorRowQuestionModal } from './DirectorRowQuestionModal';
+import { DirectorSpreadsheetGrid } from './DirectorSpreadsheetGrid';
 import { ExecutiveReportRenderer } from './ExecutiveReportRenderer';
 import { PesamUserPicker } from './PesamUserPicker';
 import { ReportSchemaCreatorModal } from './ReportSchemaCreatorModal';
 import type {
+  DirectorCustomColumnDef,
+  DirectorMacroRecord,
+  DirectorSheetUserPreferences,
   ExecutiveReportSchema,
   GeneratedExecutiveReport,
   OperatorProfile,
+  OsMessengerMessage,
   PesamOsUserSummary,
   SettlementApprovalStage,
   SettlementReportRecord,
@@ -169,6 +181,15 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
   const [historyOpen, setHistoryOpen] = useState(false);
   const [reportHistory, setReportHistory] = useState<GeneratedExecutiveReport[]>([]);
 
+  // Wspólny Arkusz Dyrekcji & Makra dla Szefa
+  const [bossViewMode, setBossViewMode] = useState<'list' | 'sheet'>('list');
+  const [bossMacros, setBossMacros] = useState<DirectorMacroRecord[]>([]);
+  const [bossCustomCols, setBossCustomCols] = useState<DirectorCustomColumnDef[]>([]);
+  const [bossActiveMacroId, setBossActiveMacroId] = useState<string | null>(null);
+  const [bossSheetPrefs, setBossSheetPrefs] = useState<DirectorSheetUserPreferences>({});
+  const [bossRowMessages, setBossRowMessages] = useState<OsMessengerMessage[]>([]);
+  const [bossQuestionRow, setBossQuestionRow] = useState<DirectorSheetRow | null>(null);
+
   // Modal „Wyślij / Przekaż do...”
   const [routeModalReport, setRouteModalReport] = useState<SettlementReportRecord | null>(null);
   const [recipientUsers, setRecipientUsers] = useState<PesamOsUserSummary[]>([]);
@@ -305,6 +326,70 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
       return true;
     });
   }, [reports, stageFilter, monthFilter, siteFilter, currentUserUid]);
+
+  const loadBossSheetMeta = useCallback(async () => {
+    try {
+      const token = await getAuthToken();
+      const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
+      const [mRes, msgRes, uRes] = await Promise.all([
+        fetch('/api/fintable/os/director-macros', { headers, cache: 'no-store' }),
+        fetch('/api/fintable/os/messenger', { headers, cache: 'no-store' }),
+        fetch('/api/fintable/os/users', { headers, cache: 'no-store' }),
+      ]);
+      if (mRes.ok) {
+        const mj = (await mRes.json()) as {
+          success?: boolean;
+          macros?: DirectorMacroRecord[];
+          customColumns?: DirectorCustomColumnDef[];
+        };
+        if (mj.success) {
+          setBossMacros(mj.macros ?? []);
+          setBossCustomCols(mj.customColumns ?? []);
+        }
+      }
+      if (msgRes.ok) {
+        const msj = (await msgRes.json()) as {
+          success?: boolean;
+          messages?: OsMessengerMessage[];
+        };
+        if (msj.success) setBossRowMessages(msj.messages ?? []);
+      }
+      if (uRes.ok) {
+        const uj = (await uRes.json()) as {
+          success?: boolean;
+          users?: PesamOsUserSummary[];
+        };
+        if (uj.success) setRecipientUsers(uj.users ?? []);
+      }
+    } catch {
+      // fail-soft
+    }
+  }, [getAuthToken]);
+
+  useEffect(() => {
+    if (bossViewMode === 'sheet') {
+      void loadBossSheetMeta();
+    }
+  }, [bossViewMode, loadBossSheetMeta]);
+
+  const bossSheetRows = useMemo(
+    () => buildUnifiedDirectorRows({ reports: visibleReports }),
+    [visibleReports]
+  );
+
+  const bossActiveMacroSteps = useMemo(
+    () => bossMacros.find((m) => m.id === bossActiveMacroId)?.steps ?? [],
+    [bossMacros, bossActiveMacroId]
+  );
+
+  const bossRowMsgCounts = useMemo(() => {
+    const map: Record<string, number> = {};
+    for (const m of bossRowMessages) {
+      const lid = m.context?.settlementLineId;
+      if (lid) map[lid] = (map[lid] ?? 0) + 1;
+    }
+    return map;
+  }, [bossRowMessages]);
 
   const handleStamp = async (
     reportId: string,
@@ -812,6 +897,27 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
+          <div className="inline-flex rounded-xl border border-slate-300 bg-slate-100 p-0.5">
+            <button
+              type="button"
+              onClick={() => setBossViewMode('list')}
+              className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                bossViewMode === 'list' ? 'bg-white text-slate-900 shadow-2xs' : 'text-slate-600'
+              }`}
+            >
+              Lista pakietów
+            </button>
+            <button
+              type="button"
+              onClick={() => setBossViewMode('sheet')}
+              className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer ${
+                bossViewMode === 'sheet' ? 'bg-indigo-600 text-white shadow-2xs' : 'text-slate-600'
+              }`}
+            >
+              <Table2 className="w-3.5 h-3.5" />
+              Arkusz Dyrekcji &amp; Makra
+            </button>
+          </div>
           <select
             value={monthFilter}
             onChange={(e) => setMonthFilter(e.target.value)}
@@ -839,8 +945,41 @@ export const SettlementApprovalsWorkspace: React.FC<SettlementApprovalsWorkspace
         </div>
       </div>
 
-      {/* Lista raportów rozliczeń */}
-      {loading ? (
+      {/* Wspólny Arkusz Dyrekcji & Makra (podgląd dla Prezesa) */}
+      {bossViewMode === 'sheet' && !loading ? (
+        <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden shadow-2xs">
+          <DirectorMacroBar
+            macros={bossMacros}
+            activeMacroId={bossActiveMacroId}
+            onSelectMacro={(id) => setBossActiveMacroId(id)}
+            onOpenNewAssistant={() => setBossViewMode('list')}
+            onEditMacro={() => setBossViewMode('list')}
+          />
+          <DirectorSpreadsheetGrid
+            rows={bossSheetRows}
+            siteOptions={availableSites}
+            customColumns={bossCustomCols}
+            activeMacroSteps={bossActiveMacroSteps}
+            activeMacroName={bossMacros.find((m) => m.id === bossActiveMacroId)?.name}
+            prefs={bossSheetPrefs}
+            onPrefsChange={(patch) => setBossSheetPrefs((prev) => ({ ...prev, ...patch }))}
+            onUpdateRow={() => {}}
+            onOpenRowQuestion={(r) => setBossQuestionRow(r)}
+            onOpenVirtualSplit={() => {}}
+            rowMessageCounts={bossRowMsgCounts}
+            readOnly
+          />
+          <DirectorRowQuestionModal
+            row={bossQuestionRow}
+            currentUserUid={currentUserUid}
+            messages={bossRowMessages}
+            users={recipientUsers}
+            getAuthToken={getAuthToken}
+            onMessageSent={(msg) => setBossRowMessages((prev) => [...prev, msg])}
+            onClose={() => setBossQuestionRow(null)}
+          />
+        </div>
+      ) : loading ? (
         <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center text-xs text-slate-500 flex items-center justify-center gap-2">
           <Loader2 className="h-4 w-4 animate-spin" />
           <span>Ładowanie raportów rozliczeń z Firestore...</span>

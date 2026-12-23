@@ -527,13 +527,28 @@ export function rebuildSiteDossier(params: {
     }
     supplierMap.set(supKey, prevSup);
 
-    // Kategorie materiałów
-    for (const cat of s.kategoryzacja?.kategorieMaterialow ?? []) {
-      const cKey = cat.kategoria || 'Materiały budowlane (ogólne)';
-      const prevCat = catMap.get(cKey) ?? { kategoria: cKey, sumaNetto: 0, liczbaPozycji: 0 };
-      prevCat.sumaNetto = round2(prevCat.sumaNetto + Number(cat.sumaNetto ?? 0));
-      prevCat.liczbaPozycji += Number(cat.liczbaPozycji ?? 0);
-      catMap.set(cKey, prevCat);
+    // Kategorie materiałów (z priorytetem kategorii nadanej przez Dyrektora)
+    const dirEdits = s.korektyDyrektora ?? {};
+    const hasDirectorCategories = (s.powiazaniaPozycji ?? []).some((line) =>
+      Boolean(dirEdits[line.id]?.category?.trim())
+    );
+    if (hasDirectorCategories) {
+      for (const line of s.powiazaniaPozycji ?? []) {
+        const cKey =
+          dirEdits[line.id]?.category?.trim() || 'Materiały budowlane (ogólne)';
+        const prevCat = catMap.get(cKey) ?? { kategoria: cKey, sumaNetto: 0, liczbaPozycji: 0 };
+        prevCat.sumaNetto = round2(prevCat.sumaNetto + Number(line.invoiceNetValue ?? 0));
+        prevCat.liczbaPozycji += 1;
+        catMap.set(cKey, prevCat);
+      }
+    } else {
+      for (const cat of s.kategoryzacja?.kategorieMaterialow ?? []) {
+        const cKey = cat.kategoria || 'Materiały budowlane (ogólne)';
+        const prevCat = catMap.get(cKey) ?? { kategoria: cKey, sumaNetto: 0, liczbaPozycji: 0 };
+        prevCat.sumaNetto = round2(prevCat.sumaNetto + Number(cat.sumaNetto ?? 0));
+        prevCat.liczbaPozycji += Number(cat.liczbaPozycji ?? 0);
+        catMap.set(cKey, prevCat);
+      }
     }
 
     // Indeks materiałów z rozliczonych pozycji
@@ -648,6 +663,96 @@ export function rebuildSiteDossier(params: {
     }))
     .sort((a, b) => b.createdAtIso.localeCompare(a.createdAtIso));
 
+  // Wirtualne korekty Dyrektora (przeniesienia między budowami oraz podziały procentowe/kwotowe)
+  let przeniesieniaWychodzaceNetto = 0;
+  let przeniesieniaPrzychodzaceNetto = 0;
+  let liczbaPozycjiSkorygowanych = 0;
+  const podzialyWirtualne: Array<{
+    sourceSite: string;
+    targetSite: string;
+    productName: string;
+    invoiceNumber: string;
+    amountNet: number;
+    note?: string;
+  }> = [];
+
+  for (const s of params.settlements) {
+    const edits = s.korektyDyrektora ?? {};
+    const sourceNorm = normalizePolishKey(s.meta?.siteName || '');
+    const isSource = sourceNorm === targetNorm;
+    for (const line of s.powiazaniaPozycji ?? []) {
+      const ov = edits[line.id];
+      if (!ov) continue;
+      const lineNet = Number(line.invoiceNetValue ?? 0);
+      const hasAnyEdit = Boolean(
+        ov.category?.trim() ||
+          ov.directorNote?.trim() ||
+          (ov.reassignedSiteName && normalizePolishKey(ov.reassignedSiteName) !== sourceNorm) ||
+          (Array.isArray(ov.virtualSplit) && ov.virtualSplit.length > 0) ||
+          (ov.customFields && Object.keys(ov.customFields).length > 0)
+      );
+      if (isSource && hasAnyEdit) {
+        liczbaPozycjiSkorygowanych += 1;
+      }
+
+      if (Array.isArray(ov.virtualSplit) && ov.virtualSplit.length > 0) {
+        for (const sp of ov.virtualSplit) {
+          const spTargetNorm = normalizePolishKey(sp.siteName);
+          const amt = round2(Number(sp.amountNet ?? 0));
+          if (amt <= 0) continue;
+          if (isSource && spTargetNorm !== targetNorm) {
+            przeniesieniaWychodzaceNetto = round2(przeniesieniaWychodzaceNetto + amt);
+            podzialyWirtualne.push({
+              sourceSite: s.meta.siteName,
+              targetSite: sp.siteName,
+              productName: line.invoiceProductName,
+              invoiceNumber: line.invoiceNumber,
+              amountNet: amt,
+              ...(sp.note ? { note: sp.note } : {}),
+            });
+          } else if (!isSource && spTargetNorm === targetNorm) {
+            przeniesieniaPrzychodzaceNetto = round2(przeniesieniaPrzychodzaceNetto + amt);
+            podzialyWirtualne.push({
+              sourceSite: s.meta.siteName,
+              targetSite: sp.siteName,
+              productName: line.invoiceProductName,
+              invoiceNumber: line.invoiceNumber,
+              amountNet: amt,
+              ...(sp.note ? { note: sp.note } : {}),
+            });
+          }
+        }
+      } else if (ov.reassignedSiteName?.trim()) {
+        const destNorm = normalizePolishKey(ov.reassignedSiteName);
+        if (isSource && destNorm !== targetNorm) {
+          przeniesieniaWychodzaceNetto = round2(przeniesieniaWychodzaceNetto + lineNet);
+          podzialyWirtualne.push({
+            sourceSite: s.meta.siteName,
+            targetSite: ov.reassignedSiteName,
+            productName: line.invoiceProductName,
+            invoiceNumber: line.invoiceNumber,
+            amountNet: round2(lineNet),
+            ...(ov.directorNote ? { note: ov.directorNote } : {}),
+          });
+        } else if (!isSource && destNorm === targetNorm) {
+          przeniesieniaPrzychodzaceNetto = round2(przeniesieniaPrzychodzaceNetto + lineNet);
+          podzialyWirtualne.push({
+            sourceSite: s.meta.siteName,
+            targetSite: ov.reassignedSiteName,
+            productName: line.invoiceProductName,
+            invoiceNumber: line.invoiceNumber,
+            amountNet: round2(lineNet),
+            ...(ov.directorNote ? { note: ov.directorNote } : {}),
+          });
+        }
+      }
+    }
+  }
+
+  const bilansPoKorektachNetto = round2(
+    totalInvNet - przeniesieniaWychodzaceNetto + przeniesieniaPrzychodzaceNetto
+  );
+
   let dossier: SiteDossierRecord = {
     id: toSiteDossierId(params.siteName),
     formatVersion: 'QDLATY_SITE_DOSSIER_V1',
@@ -691,6 +796,13 @@ export function rebuildSiteDossier(params: {
     ...(params.existingDossier?.lancuchWiedzy
       ? { lancuchWiedzy: params.existingDossier.lancuchWiedzy }
       : {}),
+    korektyDyrektora: {
+      przeniesieniaWychodzaceNetto,
+      przeniesieniaPrzychodzaceNetto,
+      bilansPoKorektachNetto,
+      liczbaPozycjiSkorygowanych,
+      podzialyWirtualne: podzialyWirtualne.slice(0, 100),
+    },
   };
 
   for (const aiRep of siteAiReports) {

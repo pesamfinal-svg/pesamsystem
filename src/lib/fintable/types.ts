@@ -1293,6 +1293,15 @@ export interface UserOsSettings {
   updatedAtIso: string;
 }
 
+export interface DirectorSheetUserPreferences {
+  sheetHeightPx?: number;
+  sidebarWidthPx?: number;
+  density?: 'compact' | 'normal' | 'comfortable';
+  columnWidths?: Record<string, number>;
+  hiddenColumns?: string[];
+  pinnedColumns?: string[];
+}
+
 export interface StoredOsDesktop {
   uid: string;
   widgets: OsDesktopWidgetConfig[];
@@ -1304,6 +1313,7 @@ export interface StoredOsDesktop {
   personalWidgets?: OsDesktopWidgetConfig[];
   personalPages?: OsDesktopPage[];
   personalUpdatedAtIso?: string;
+  directorSheetPrefs?: DirectorSheetUserPreferences;
   locked: boolean;
   updatedByUid: string;
   updatedAtIso: string;
@@ -1609,12 +1619,153 @@ export interface SettlementAuditExplanation {
   addedAtIso: string;
 }
 
+export interface VirtualCostSplitEntry {
+  siteName: string;
+  amountNet: number;
+  percent?: number;
+  note?: string;
+}
+
 export interface DirectorLineOverride {
   category?: string;
   reassignedSiteName?: string;
+  virtualSplit?: VirtualCostSplitEntry[];
   directorNote?: string;
+  customFields?: Record<string, string | number | boolean | null>;
   updatedBy?: string;
   updatedAtIso?: string;
+}
+
+export type DirectorCustomColumnType =
+  | 'text'
+  | 'number'
+  | 'currency'
+  | 'select'
+  | 'boolean'
+  | 'date';
+
+export interface DirectorCustomColumnDef {
+  key: string;
+  label: string;
+  type: DirectorCustomColumnType;
+  options?: string[];
+  defaultVisible: boolean;
+  visibility?: 'SHARED_MANAGEMENT' | 'PRIVATE';
+  syncToSiteDossier: boolean;
+  dossierTaxonomyKey?: string;
+  createdByUid?: string;
+  createdBy: string;
+  createdAtIso: string;
+}
+
+export type DirectorMacroFilterOperator =
+  | 'eq'
+  | 'neq'
+  | 'gt'
+  | 'gte'
+  | 'lt'
+  | 'lte'
+  | 'contains'
+  | 'not_contains'
+  | 'is_empty'
+  | 'is_not_empty'
+  | 'in';
+
+export type DirectorMacroHighlightColor = 'amber' | 'rose' | 'emerald' | 'indigo';
+
+export type DirectorMacroStep =
+  | {
+      id: string;
+      type: 'filter';
+      label?: string;
+      field: string;
+      operator: DirectorMacroFilterOperator;
+      value?: string | number | boolean | string[];
+    }
+  | {
+      id: string;
+      type: 'computed_column';
+      columnKey: string;
+      label: string;
+      format: 'currency' | 'number' | 'percent' | 'text' | 'boolean';
+      expression: string;
+    }
+  | {
+      id: string;
+      type: 'group_by';
+      groupFields: string[];
+      aggregations: Array<{
+        field: string;
+        op: 'sum' | 'avg' | 'min' | 'max' | 'count';
+        as: string;
+        label: string;
+        format?: 'currency' | 'number' | 'percent';
+      }>;
+    }
+  | {
+      id: string;
+      type: 'sort';
+      field: string;
+      direction: 'asc' | 'desc';
+    }
+  | {
+      id: string;
+      type: 'highlight';
+      label?: string;
+      field: string;
+      operator: 'gt' | 'gte' | 'lt' | 'lte' | 'eq' | 'contains';
+      value: string | number;
+      color: DirectorMacroHighlightColor;
+    }
+  | {
+      id: string;
+      type: 'select_columns';
+      visibleColumns: string[];
+    };
+
+export interface DirectorMacroRecord {
+  id: string;
+  name: string;
+  description: string;
+  pinned: boolean;
+  pinOrder: number;
+  visibility: 'SHARED_MANAGEMENT' | 'PRIVATE';
+  defaultScope?: 'SINGLE_REPORT' | 'SITE_MONTH' | 'ALL_REPORTS';
+  steps: DirectorMacroStep[];
+  createdByUid: string;
+  createdByName: string;
+  createdAtIso: string;
+  updatedAtIso: string;
+  version: number;
+}
+
+export interface DirectorStandaloneInvoiceLine {
+  id: string;
+  lp: number;
+  productName: string;
+  quantity: number;
+  unit: string;
+  unitPriceNet: number | null;
+  netValue: number;
+  grossValue?: number | null;
+}
+
+export interface DirectorStandaloneInvoiceRecord {
+  id: string;
+  documentId: string;
+  invoiceNumber: string;
+  issueDate: string;
+  monthKey: string;
+  siteName: string;
+  supplierName: string;
+  supplierNip: string;
+  totalNet: number;
+  totalGross: number;
+  signed: boolean;
+  signedBy?: string | null;
+  docType: DocumentType;
+  lines: DirectorStandaloneInvoiceLine[];
+  korektyDyrektora?: Record<string, DirectorLineOverride>;
 }
 
 export interface SettlementReportRecord {
@@ -2062,6 +2213,20 @@ export interface SiteDossierRecord {
   rejestrDokumentow?: SiteDossierDocumentRef[];
   grafParowan?: SiteDossierPairingLink[];
   lancuchWiedzy?: SiteDossierChainHead;
+  korektyDyrektora?: {
+    przeniesieniaWychodzaceNetto: number;
+    przeniesieniaPrzychodzaceNetto: number;
+    bilansPoKorektachNetto: number;
+    liczbaPozycjiSkorygowanych: number;
+    podzialyWirtualne: Array<{
+      sourceSite: string;
+      targetSite: string;
+      productName: string;
+      invoiceNumber: string;
+      amountNet: number;
+      note?: string;
+    }>;
+  };
 }
 
 // ============================================================================
@@ -2127,7 +2292,12 @@ export interface OsMessengerMessage {
     documentId?: string;
     documentNumber?: string;
     documentType?: string;
+    settlementReportId?: string;
+    settlementLineId?: string;
+    lineQuestionId?: string;
+    productName?: string;
   };
+  replyToMessageId?: string;
   pushDelivery?: {
     requested: boolean;
     attemptedTokens: number;

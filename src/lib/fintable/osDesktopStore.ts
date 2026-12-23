@@ -1,4 +1,5 @@
 import type {
+  DirectorSheetUserPreferences,
   EmployeeProfile,
   OperatorPermissions,
   OperatorProfile,
@@ -82,6 +83,20 @@ export async function saveMyPersonalWidgets(
     const err = (await res.json().catch(() => ({}))) as { error?: string };
     throw new Error(err.error || `Błąd zapisu układu (${res.status})`);
   }
+  const json = (await res.json()) as { desktop?: StoredOsDesktop | null };
+  return json.desktop ?? null;
+}
+
+export async function saveDirectorSheetPrefs(
+  token: string,
+  directorSheetPrefs: DirectorSheetUserPreferences
+): Promise<StoredOsDesktop | null> {
+  const res = await fetch('/api/fintable/os/desktop', {
+    method: 'PUT',
+    headers: authHeaders(token),
+    body: JSON.stringify({ directorSheetPrefs }),
+  });
+  if (!res.ok) return null;
   const json = (await res.json()) as { desktop?: StoredOsDesktop | null };
   return json.desktop ?? null;
 }

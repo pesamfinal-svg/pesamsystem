@@ -233,3 +233,45 @@ test('rebuildSiteDossier normalizes 27.11.2026 and 2026-11-25 and labels unreada
     ]
   );
 });
+
+test('rebuildSiteDossier applies director category overrides, full reassignments, and virtual splits across sites', () => {
+  const sA = makeSettlement('TUCHÓW', '2026-12', 1000, 'Stal zbrojeniowa');
+  sA.korektyDyrektora = {
+    lm_1: {
+      category: 'Konstrukcja stalowa',
+      virtualSplit: [
+        { siteName: 'TUCHÓW', amountNet: 600, percent: 60, note: 'Część główna' },
+        { siteName: 'DĘBICA', amountNet: 400, percent: 40, note: 'Transport na Dębicę' },
+      ],
+    },
+  };
+
+  const sB = makeSettlement('MAGAZYN', '2026-12', 300, 'Taśma malarska');
+  sB.korektyDyrektora = {
+    lm_1: {
+      reassignedSiteName: 'DĘBICA',
+      directorNote: 'Całość poszła na Dębicę',
+    },
+  };
+
+  const dossierA = rebuildSiteDossier({
+    siteName: 'TUCHÓW',
+    settlements: [sA, sB],
+    documents: [],
+  });
+  assert.equal(dossierA.bilansCalkowity.sumaFakturNetto, 1000);
+  assert.equal(dossierA.kategorieMaterialow[0].kategoria, 'Konstrukcja stalowa');
+  assert.equal(dossierA.korektyDyrektora?.przeniesieniaWychodzaceNetto, 400);
+  assert.equal(dossierA.korektyDyrektora?.przeniesieniaPrzychodzaceNetto, 0);
+  assert.equal(dossierA.korektyDyrektora?.bilansPoKorektachNetto, 600);
+
+  const dossierDebica = rebuildSiteDossier({
+    siteName: 'DĘBICA',
+    settlements: [sA, sB],
+    documents: [],
+  });
+  assert.equal(dossierDebica.bilansCalkowity.sumaFakturNetto, 0);
+  assert.equal(dossierDebica.korektyDyrektora?.przeniesieniaPrzychodzaceNetto, 700);
+  assert.equal(dossierDebica.korektyDyrektora?.bilansPoKorektachNetto, 700);
+  assert.equal(dossierDebica.korektyDyrektora?.podzialyWirtualne.length, 2);
+});
