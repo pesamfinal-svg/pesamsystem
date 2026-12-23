@@ -1746,6 +1746,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     onExportExcel={exportExcelReport}
                     onExportCsv={exportCsvCard}
                     onOpenReportJson={() => setReportJsonModalOpen(true)}
+                    getAuthToken={getAuthToken}
                     renderDualScanPane={({ leftDoc, rightDoc, highlightInvLp: hInv, highlightWzLp: hWz }) => (
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                         <DocumentQuickPreviewPane

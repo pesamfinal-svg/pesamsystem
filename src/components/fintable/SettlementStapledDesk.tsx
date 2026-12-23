@@ -66,6 +66,7 @@ interface SettlementStapledDeskProps {
   onExportExcel: () => void;
   onExportCsv: () => void;
   onOpenReportJson: () => void;
+  getAuthToken?: () => Promise<string | null>;
   renderDualScanPane: (params: {
     leftDoc: IncomingDocumentRecord | null;
     rightDoc: IncomingDocumentRecord | null;
@@ -133,6 +134,7 @@ export function SettlementStapledDesk({
   onExportExcel,
   onExportCsv,
   onOpenReportJson,
+  getAuthToken,
   renderDualScanPane,
 }: SettlementStapledDeskProps) {
   const [expandedInvoiceIds, setExpandedInvoiceIds] = useState<Record<string, boolean>>({});
@@ -160,6 +162,124 @@ export function SettlementStapledDesk({
   const [drawerWzId, setDrawerWzId] = useState<string | null>(null);
   const [highlightInvLp, setHighlightInvLp] = useState<number | null>(null);
   const [highlightWzLp, setHighlightWzLp] = useState<number | null>(null);
+
+  // Inline Gemini 4 auditor Q&A state
+  const [qaOpen, setQaOpen] = useState(false);
+  const [qaInput, setQaInput] = useState('');
+  const [qaLoading, setQaLoading] = useState(false);
+  const [qaError, setQaError] = useState<string | null>(null);
+  const [qaMessages, setQaMessages] = useState<
+    Array<{
+      role: 'user' | 'ai';
+      text: string;
+      modelUsed?: string;
+      verdict?: string;
+      mathBreakdown?: string[];
+    }>
+  >([]);
+
+  const askGemini4AboutSettlement = async (
+    question: string,
+    focusLine?: SettlementLineMatch | null
+  ) => {
+    const cleanQ = question.trim();
+    if (!cleanQ || qaLoading || !runResult) return;
+
+    setQaOpen(true);
+    setQaError(null);
+    setQaInput('');
+    setQaLoading(true);
+    const nextHistory = [...qaMessages, { role: 'user' as const, text: cleanQ }];
+    setQaMessages(nextHistory);
+
+    try {
+      const relevantDocIds = new Set<string>([
+        ...openInvoices.map((inv) => inv.meta.documentId),
+        ...runResult.wzIdsMatched,
+      ]);
+      const rawDocuments = Array.from(relevantDocIds)
+        .map((id) => docById.get(id))
+        .filter((d): d is IncomingDocumentRecord => Boolean(d))
+        .slice(0, 20)
+        .map((d) => ({
+          documentId: d.meta.documentId,
+          documentNumber: d.dokument.numer,
+          docType: d.dokument.typ,
+          totalNet: d.podsumowanie.razemNetto ?? null,
+          totalGross: d.podsumowanie.razemBrutto ?? null,
+          rows: (d.tabelaPozycji ?? []).slice(0, 50).map((r) => ({
+            lp: r.lp,
+            zWydruku: r.zWydruku ?? {},
+            wirtualneWyliczone: r.wirtualneWyliczone ?? {},
+          })),
+        }));
+
+      const token = getAuthToken ? await getAuthToken() : null;
+      const res = await fetch('/api/fintable/os/settlement-qa', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          question: cleanQ,
+          siteName,
+          supplierName,
+          schemaName: activeSchema?.schemaName ?? runResult.schemaName,
+          focusLineId: focusLine?.id ?? null,
+          runSummary: runResult.summary,
+          lineMatches: runResult.lineMatches.map((m) => ({
+            id: m.id,
+            invoiceNumber: m.invoiceNumber,
+            invoiceLineLp: m.invoiceLineLp,
+            invoiceProductName: m.invoiceProductName,
+            invoiceQuantity: m.invoiceQuantity,
+            invoiceUnit: m.invoiceUnit,
+            invoiceUnitNetPrice: m.invoiceUnitNetPrice,
+            invoiceNetValue: m.invoiceNetValue,
+            wzSources: m.wzSources,
+            matchedQuantityTotal: m.matchedQuantityTotal,
+            wzWeightedUnitNetPrice: m.wzWeightedUnitNetPrice,
+            wzTotalNetMatched: m.wzTotalNetMatched,
+            discountNetPln: m.discountNetPln,
+            status: m.status,
+            matchMethod: m.matchMethod,
+            matchConfidence: m.matchConfidence,
+            explanationPl: m.explanationPl,
+          })),
+          trace: runResult.trace,
+          rawDocuments,
+          history: qaMessages.slice(-6).map((m) => ({ role: m.role, text: m.text })),
+        }),
+      });
+      const json = (await res.json()) as {
+        success?: boolean;
+        answer?: string;
+        verdict?: string;
+        mathBreakdown?: string[];
+        modelUsed?: string;
+        error?: string;
+      };
+      if (!res.ok || !json.success || !json.answer) {
+        setQaError(json.error || 'Nie udało się uzyskać odpowiedzi od Gemini 4.');
+      } else {
+        setQaMessages((prev) => [
+          ...prev,
+          {
+            role: 'ai',
+            text: json.answer!,
+            modelUsed: json.modelUsed,
+            verdict: json.verdict,
+            mathBreakdown: json.mathBreakdown,
+          },
+        ]);
+      }
+    } catch {
+      setQaError('Błąd połączenia z serwerem audytu Gemini 4.');
+    } finally {
+      setQaLoading(false);
+    }
+  };
 
   const drift = useMemo(
     () =>
@@ -633,14 +753,30 @@ export function SettlementStapledDesk({
                         </div>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() => openLineScanComparison(m)}
-                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer shrink-0"
-                      >
-                        <Columns2 className="w-3.5 h-3.5" />
-                        Wycinek FV ↔ WZ
-                      </button>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            void askGemini4AboutSettlement(
+                              `Skąd dokładnie wynika różnica ${lineDiff > 0 ? '+' : ''}${fmtPln(lineDiff)} na pozycji "${m.invoiceProductName}" (${m.invoiceNumber} Lp ${m.invoiceLineLp})? Sprawdź krok po kroku surowe dane z FV i WZ oraz logikę parowania.`,
+                              m
+                            )
+                          }
+                          disabled={qaLoading}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-purple-300 bg-purple-50 hover:bg-purple-100 text-purple-900 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                        >
+                          <Bot className="w-3.5 h-3.5 text-purple-700" />
+                          Zapytaj Gemini 4
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => openLineScanComparison(m)}
+                          className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer shrink-0"
+                        >
+                          <Columns2 className="w-3.5 h-3.5" />
+                          Wycinek FV ↔ WZ
+                        </button>
+                      </div>
                     </div>
                   );
                 })}
@@ -650,22 +786,158 @@ export function SettlementStapledDesk({
 
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 border border-slate-200/80 px-3.5 py-2.5 text-xs text-slate-800">
             <p className="leading-relaxed flex-1 min-w-[240px]">{settlementOverview.sentence}</p>
-            <button
-              type="button"
-              onClick={() => {
-                setDrawerFilter('ALL');
-                openDetailsDrawer({
-                  invoiceId: openInvoices.length === 1 ? openInvoices[0].meta.documentId : null,
-                  wzId: runResult?.wzIdsMatched[0] ?? null,
-                  tab: 'table',
-                });
-              }}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer shrink-0"
-            >
-              <Table2 className="w-3.5 h-3.5" />
-              Podgląd pozycji ({settlementOverview.totalLines})
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setQaOpen((v) => !v)}
+                className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                  qaOpen
+                    ? 'border-purple-600 bg-purple-700 text-white'
+                    : 'border-purple-300 bg-purple-50 hover:bg-purple-100 text-purple-900'
+                }`}
+              >
+                <Bot className="w-3.5 h-3.5" />
+                Zapytaj Gemini 4
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setDrawerFilter('ALL');
+                  openDetailsDrawer({
+                    invoiceId: openInvoices.length === 1 ? openInvoices[0].meta.documentId : null,
+                    wzId: runResult?.wzIdsMatched[0] ?? null,
+                    tab: 'table',
+                  });
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer shrink-0"
+              >
+                <Table2 className="w-3.5 h-3.5" />
+                Podgląd pozycji ({settlementOverview.totalLines})
+              </button>
+            </div>
           </div>
+
+          {qaOpen && (
+            <div className="rounded-xl border border-purple-200 bg-purple-50/40 p-3.5 space-y-2.5 text-xs">
+              <div className="flex items-center justify-between gap-2">
+                <div className="font-extrabold text-purple-950 flex items-center gap-1.5">
+                  <Bot className="w-4 h-4 text-purple-700" />
+                  Audytor Gemini 4 — weryfikacja parowania i surowych danych OCR
+                </div>
+                <div className="flex items-center gap-1.5">
+                  {qaMessages.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setQaMessages([]);
+                        setQaError(null);
+                      }}
+                      className="text-[11px] font-semibold text-purple-700 hover:underline cursor-pointer"
+                    >
+                      Wyczyść
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => setQaOpen(false)}
+                    className="p-1 rounded-lg hover:bg-purple-100 text-purple-700 cursor-pointer"
+                    title="Zamknij panel Gemini 4"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                </div>
+              </div>
+
+              {qaMessages.length === 0 && !qaLoading && (
+                <div className="text-[11px] text-purple-900/80">
+                  Zapytaj o dowolną pozycję, różnicę kwot, metodę dopasowania z silnika parowania albo poproś o ponowne przeliczenie wierszy z OCR.
+                </div>
+              )}
+
+              {qaMessages.length > 0 && (
+                <div className="space-y-2 max-h-72 overflow-y-auto pr-1">
+                  {qaMessages.map((msg, idx) => (
+                    <div
+                      key={idx}
+                      className={`rounded-xl px-3 py-2 text-xs leading-relaxed ${
+                        msg.role === 'user'
+                          ? 'bg-white border border-slate-200 text-slate-900 ml-8'
+                          : 'bg-purple-950 text-purple-50 mr-4'
+                      }`}
+                    >
+                      {msg.role === 'ai' && (msg.modelUsed || msg.verdict) && (
+                        <div className="flex flex-wrap items-center gap-1.5 mb-1 text-[10px]">
+                          {msg.modelUsed && (
+                            <span className="px-1.5 py-0.2 rounded bg-purple-800 text-purple-200 font-mono">
+                              {msg.modelUsed}
+                            </span>
+                          )}
+                          {msg.verdict && (
+                            <span className="px-1.5 py-0.2 rounded bg-white/15 font-bold">
+                              {msg.verdict === 'ROUNDING'
+                                ? 'Zaokrąglenie'
+                                : msg.verdict === 'OCR_CHECK'
+                                  ? 'Sprawdź OCR na skanie'
+                                  : msg.verdict === 'PRICE_DIFF'
+                                    ? 'Różnica cenowa/ilościowa'
+                                    : msg.verdict === 'OK'
+                                      ? 'Zgodne'
+                                      : 'Info'}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <div className="whitespace-pre-wrap">{msg.text}</div>
+                      {msg.mathBreakdown && msg.mathBreakdown.length > 0 && (
+                        <ul className="mt-2 pt-2 border-t border-white/15 space-y-0.5 font-mono text-[11px] text-purple-100 list-disc list-inside">
+                          {msg.mathBreakdown.map((step, sIdx) => (
+                            <li key={sIdx}>{step}</li>
+                          ))}
+                        </ul>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {qaLoading && (
+                <div className="text-[11px] font-semibold text-purple-800 flex items-center gap-2">
+                  <span className="inline-block w-3.5 h-3.5 border-2 border-purple-600 border-t-transparent rounded-full animate-spin" />
+                  Gemini 4 sprawdza surowe wiersze OCR i ślad silnika parowania…
+                </div>
+              )}
+
+              {qaError && (
+                <div className="rounded-lg bg-rose-50 border border-rose-200 px-3 py-1.5 text-[11px] text-rose-800">
+                  {qaError}
+                </div>
+              )}
+
+              <form
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  void askGemini4AboutSettlement(qaInput);
+                }}
+                className="flex items-center gap-2"
+              >
+                <input
+                  type="text"
+                  value={qaInput}
+                  onChange={(e) => setQaInput(e.target.value)}
+                  placeholder="Np. Dlaczego na gwoździach jest +0,04 zł? Sprawdź ceny z WZ i FV…"
+                  className="flex-1 rounded-lg border border-purple-300 bg-white px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-purple-500/30"
+                />
+                <button
+                  type="submit"
+                  disabled={qaLoading || !qaInput.trim()}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-800 disabled:opacity-50 text-white text-xs font-bold cursor-pointer shrink-0"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  Wyślij
+                </button>
+              </form>
+            </div>
+          )}
         </div>
       )}
 
