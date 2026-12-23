@@ -1,10 +1,11 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
   Bot,
+  Calculator,
   CheckCircle2,
   ChevronDown,
   ChevronRight,
@@ -14,6 +15,10 @@ import {
   Eye,
   FileSpreadsheet,
   FileText,
+  FolderOpen,
+  Lock,
+  Maximize2,
+  Minimize2,
   Paperclip,
   Send,
   Sparkles,
@@ -67,10 +72,12 @@ interface SettlementStapledDeskProps {
   onExportExcel: () => void;
   onExportCsv: () => void;
   onOpenReportJson: () => void;
+  openWizardSignal?: number;
   getAuthToken?: () => Promise<string | null>;
   auditExplanations?: SettlementAuditExplanation[];
   onAddAuditExplanation?: (item: SettlementAuditExplanation) => void;
   onRemoveAuditExplanation?: (id: string) => void;
+  embeddedDeskOnly?: boolean;
   renderDualScanPane: (params: {
     leftDoc: IncomingDocumentRecord | null;
     rightDoc: IncomingDocumentRecord | null;
@@ -138,23 +145,109 @@ export function SettlementStapledDesk({
   onExportExcel,
   onExportCsv,
   onOpenReportJson,
+  openWizardSignal = 0,
   getAuthToken,
   auditExplanations = [],
   onAddAuditExplanation,
   onRemoveAuditExplanation,
+  embeddedDeskOnly = false,
   renderDualScanPane,
 }: SettlementStapledDeskProps) {
-  const [expandedInvoiceIds, setExpandedInvoiceIds] = useState<Record<string, boolean>>({});
+  const [explorerOpen, setExplorerOpen] = useState(Boolean(embeddedDeskOnly));
+  const [explorerFullscreen, setExplorerFullscreen] = useState(false);
+  const [explorerInvoiceId, setExplorerInvoiceId] = useState<string | null>(null);
+  const [explorerWzId, setExplorerWzId] = useState<string | null>(null);
+  const [explorerAbacusMode, setExplorerAbacusMode] = useState(false);
+  const [expandedAbacusLineId, setExpandedAbacusLineId] = useState<string | null>(null);
+  const [explorerScanLine, setExplorerScanLine] = useState<{
+    active: boolean;
+    invLp: number | null;
+    wzLp: number | null;
+  }>({ active: false, invLp: null, wzLp: null });
   const [reportWizardOpen, setReportWizardOpen] = useState(false);
+
+  useEffect(() => {
+    if (openWizardSignal > 0 && runResult && liveReportRecord) {
+      setReportWizardOpen(true);
+      setShowAllRecipients(false);
+      setIsEditingRecipient(!selectedRecipient);
+      onLoadRecipients();
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [openWizardSignal]);
+
+  const formatMatchMethodLabel = (method: SettlementLineMatch['matchMethod']): string => {
+    switch (method) {
+      case 'CODE_EXACT':
+        return 'Kod 1:1';
+      case 'LEARNED_ALIAS':
+        return 'Alias';
+      case 'NAME_EXACT':
+        return 'Nazwa';
+      case 'NAME_TOKENS':
+        return 'Tokeny nazw';
+      case 'UNIT_CONVERSION':
+        return 'Przelicznik j.m.';
+      case 'FLASH_LITE_SEMANTIC':
+        return 'AI semantyczne';
+      case 'MANUAL_OVERRIDE':
+        return 'Ręcznie';
+      default:
+        return method;
+    }
+  };
   const [showAllRecipients, setShowAllRecipients] = useState(false);
   const [isEditingRecipient, setIsEditingRecipient] = useState(false);
 
-  // Step 3: Report content checklist (what AI should include — never invents missing data)
+  // Step 3: Report content checklist (what AI should include — persisted per supplier)
+  const reportPrefsStorageKey = useMemo(() => {
+    const rawKey = activeSchema?.supplierNip || supplierName || 'default';
+    return `pesam_report_prefs_${rawKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+  }, [activeSchema?.supplierNip, supplierName]);
+
   const [repIncludeSignatures, setRepIncludeSignatures] = useState(true);
+  const [repIncludeRules, setRepIncludeRules] = useState(true);
   const [repIncludeTelemetry, setRepIncludeTelemetry] = useState(false);
   const [repIncludeHistory, setRepIncludeHistory] = useState(false);
   const [repIncludeExpenses, setRepIncludeExpenses] = useState(false);
   const [repCustomFocus, setRepCustomFocus] = useState('');
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      const raw = window.localStorage.getItem(reportPrefsStorageKey);
+      if (!raw) return;
+      const parsed = JSON.parse(raw) as Partial<{
+        signatures: boolean;
+        rules: boolean;
+        telemetry: boolean;
+        history: boolean;
+        expenses: boolean;
+      }>;
+      if (typeof parsed.signatures === 'boolean') setRepIncludeSignatures(parsed.signatures);
+      if (typeof parsed.rules === 'boolean') setRepIncludeRules(parsed.rules);
+      if (typeof parsed.telemetry === 'boolean') setRepIncludeTelemetry(parsed.telemetry);
+      if (typeof parsed.history === 'boolean') setRepIncludeHistory(parsed.history);
+      if (typeof parsed.expenses === 'boolean') setRepIncludeExpenses(parsed.expenses);
+    } catch {
+      // ignore storage errors
+    }
+  }, [reportPrefsStorageKey]);
+
+  const saveReportPrefs = (next: {
+    signatures: boolean;
+    rules: boolean;
+    telemetry: boolean;
+    history: boolean;
+    expenses: boolean;
+  }) => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem(reportPrefsStorageKey, JSON.stringify(next));
+    } catch {
+      // ignore
+    }
+  };
 
   const directorCandidates = useMemo(() => {
     const strictDirectors = recipientUsers.filter((u) =>
@@ -178,6 +271,7 @@ export function SettlementStapledDesk({
     const parts: string[] = [];
     parts.push('Bilans FV ↔ WZ i rabaty');
     if (repIncludeSignatures) parts.push('status podpisów FV i WZ (czy podpisane / czego brakuje)');
+    if (repIncludeRules) parts.push('kontrola reguł zakupowych budowy (Rules — czy były naruszenia lub blokady)');
     if (repIncludeTelemetry) parts.push('kanały wgrania (telefon vs komputer) i czasy obiegu (SLA)');
     if (repIncludeHistory) parts.push('porównanie cen z wcześniejszymi dostawami (jeśli są dane historyczne)');
     if (repIncludeExpenses) parts.push('drobne wydatki z placu (site_expenses, jeśli istnieją)');
@@ -562,7 +656,9 @@ export function SettlementStapledDesk({
 
   return (
     <div className="space-y-3">
-      {/* Circuit Breaker Drift Banner — only shown when saved schema fails to match new docs */}
+      {!embeddedDeskOnly && (
+        <>
+          {/* Circuit Breaker Drift Banner — only shown when saved schema fails to match new docs */}
       {drift.hasDrift && (
         <div
           className={`rounded-2xl border p-3.5 flex flex-wrap items-center justify-between gap-3 text-xs ${
@@ -1194,16 +1290,33 @@ export function SettlementStapledDesk({
         {/* RIGHT / FULL-WIDTH COLUMN: Spięte pakiety (Zszywacz: Faktura na górze + podpięte WZ) */}
         <section className={isTableClean ? 'space-y-3' : 'lg:col-span-7 space-y-3'}>
           <div className="rounded-2xl border border-slate-200 bg-white overflow-hidden">
-            <div className="px-3.5 py-2.5 border-b border-slate-200 bg-slate-50/80 flex items-center justify-between gap-2">
+            <div className="px-3.5 py-2.5 border-b border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
                 <Paperclip className="w-3.5 h-3.5 text-blue-600" />
                 Spięte pakiety (Faktura + podpięte WZ)
               </span>
-              {activeSchema && (
-                <span className="text-[10px] font-mono text-slate-500">
-                  Schemat v{activeSchema.version}
-                </span>
-              )}
+              <div className="flex items-center gap-2">
+                {openInvoices.length > 0 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExplorerInvoiceId(null);
+                      setExplorerWzId(null);
+                      setExplorerScanLine({ active: false, invLp: null, wzLp: null });
+                      setExplorerOpen(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-blue-600 hover:bg-blue-700 text-white text-[11px] font-bold cursor-pointer shadow-2xs"
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    Otwórz stół faktur ({openInvoices.length} FV)
+                  </button>
+                )}
+                {activeSchema && (
+                  <span className="text-[10px] font-mono text-slate-500">
+                    Schemat v{activeSchema.version}
+                  </span>
+                )}
+              </div>
             </div>
 
             {openInvoices.length === 0 ? (
@@ -1249,7 +1362,7 @@ export function SettlementStapledDesk({
                       ? invMatches.reduce((s, m) => s + (m.invoiceNetValue ?? 0), 0)
                       : inv.podsumowanie.razemNetto ?? inv.podsumowanie.razemBrutto ?? 0;
                   const invDiffPln = Math.round((invFvNetSum - invWzNetSum) * 100) / 100;
-                  const isExpanded = Boolean(expandedInvoiceIds[invId]);
+                  const isModalOpenForInv = explorerOpen && explorerInvoiceId === invId;
                   const matchedOkCount = invMatches.filter(
                     (m) => m.status === 'MATCHED_OK' || m.status === 'MATCHED_WITH_DISCOUNT'
                   ).length;
@@ -1274,19 +1387,22 @@ export function SettlementStapledDesk({
                       key={invId}
                       className="rounded-xl border border-slate-200 bg-white overflow-hidden shadow-2xs transition hover:border-blue-300"
                     >
-                      {/* Schematic Invoice Card Header */}
+                      {/* Schematic Invoice Card Header (opens Explorer modal at this invoice folder) */}
                       <div
-                        onClick={() =>
-                          setExpandedInvoiceIds((prev) => ({ ...prev, [invId]: !prev[invId] }))
-                        }
+                        onClick={() => {
+                          setExplorerInvoiceId(invId);
+                          setExplorerWzId(null);
+                          setExplorerScanLine({ active: false, invLp: null, wzLp: null });
+                          setExplorerOpen(true);
+                        }}
                         className="px-3.5 py-3 flex flex-wrap items-center justify-between gap-2 cursor-pointer select-none"
                       >
                         <div className="flex items-center gap-2.5 min-w-0">
-                          {isExpanded ? (
-                            <ChevronDown className="w-4 h-4 text-slate-400 shrink-0" />
-                          ) : (
-                            <ChevronRight className="w-4 h-4 text-slate-400 shrink-0" />
-                          )}
+                          <ChevronRight
+                            className={`w-4 h-4 shrink-0 transition ${
+                              isModalOpenForInv ? 'text-blue-600' : 'text-slate-400'
+                            }`}
+                          />
                           <span className="px-2 py-0.5 rounded bg-blue-700 text-white font-mono text-[10px] font-bold shrink-0">
                             FV
                           </span>
@@ -1295,7 +1411,8 @@ export function SettlementStapledDesk({
                               {inv.dokument.numer}
                             </div>
                             <div className="text-[11px] text-slate-500">
-                              {inv.dokument.dataWystawienia} · {extractLineDescriptors(inv, false).length} poz.
+                              {inv.dokument.dataWystawienia} · {extractLineDescriptors(inv, false).length} poz. ·{' '}
+                              <span className="text-blue-700 font-semibold">kliknij, aby zobaczyć spięte WZ</span>
                             </div>
                           </div>
                         </div>
@@ -1346,185 +1463,778 @@ export function SettlementStapledDesk({
                           </button>
                         </div>
                       </div>
-
-                      {/* Expanded stapled WZs underneath invoice */}
-                      {isExpanded && (
-                        <div className="border-t border-slate-100 bg-slate-50/70 px-4 py-3 space-y-2.5 text-xs">
-                          {stapledWzIds.length === 0 ? (
-                            <div className="text-[11px] text-rose-700 font-semibold">
-                              Żadna WZ nie została jeszcze przypięta do tej faktury.
-                            </div>
-                          ) : (
-                            <div className="space-y-1.5 border-l-2 border-blue-400 pl-3 ml-1.5">
-                              {stapledWzIds.map((wzId) => {
-                                const wzDoc = docById.get(wzId);
-                                if (!wzDoc) return null;
-                                const linesFromWz = invMatches.filter((m) =>
-                                  m.wzSources.some((s) => s.wzDocumentId === wzId)
-                                ).length;
-                                return (
-                                  <div
-                                    key={wzId}
-                                    className="rounded-lg border border-slate-200 bg-white px-3 py-2 flex flex-wrap items-center justify-between gap-2"
-                                  >
-                                    <div className="min-w-0 flex items-center gap-2">
-                                      <span className="px-1.5 py-0.2 rounded bg-slate-900 text-white font-mono text-[9px] font-bold">
-                                        WZ
-                                      </span>
-                                      <span className="font-mono font-bold text-slate-900 truncate">
-                                        {wzDoc.dokument.numer}
-                                      </span>
-                                      <span className="text-[10px] text-slate-500">
-                                        {wzDoc.dokument.dataWystawienia} · {linesFromWz} poz.
-                                      </span>
-                                    </div>
-                                    <div className="flex items-center gap-1.5 shrink-0">
-                                      <span className="font-mono font-semibold text-slate-800">
-                                        {fmtPln(wzDoc.podsumowanie.razemNetto ?? wzDoc.podsumowanie.razemBrutto)}
-                                      </span>
-                                      <button
-                                        type="button"
-                                        onClick={() => onOpenOriginalModal(wzDoc)}
-                                        className="p-1 rounded border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer"
-                                        title="Podgląd skanu WZ"
-                                      >
-                                        <Eye className="w-3 h-3" />
-                                      </button>
-                                      <button
-                                        type="button"
-                                        onClick={() =>
-                                          openDetailsDrawer({
-                                            invoiceId: invId,
-                                            wzId,
-                                            tab: 'scans',
-                                          })
-                                        }
-                                        className="px-2 py-0.5 rounded border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-800 text-[10px] font-bold cursor-pointer"
-                                      >
-                                        Porównaj
-                                      </button>
-                                    </div>
-                                  </div>
-                                );
-                              })}
-                            </div>
-                          )}
-
-                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-                            <div className="flex items-center gap-1.5 flex-wrap">
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openDetailsDrawer({
-                                    invoiceId: invId,
-                                    wzId: stapledWzIds[0] ?? null,
-                                    tab: 'table',
-                                  })
-                                }
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer"
-                              >
-                                <Table2 className="w-3.5 h-3.5" />
-                                Szczegóły dopasowań ({invMatches.length} poz.)
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() =>
-                                  openDetailsDrawer({
-                                    invoiceId: invId,
-                                    wzId: stapledWzIds[0] ?? null,
-                                    tab: 'scans',
-                                  })
-                                }
-                                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-[11px] font-bold cursor-pointer"
-                              >
-                                <Columns2 className="w-3.5 h-3.5" />
-                                Porównaj skany FV ↔ WZ
-                              </button>
-                            </div>
-                          </div>
-                        </div>
-                      )}
                     </div>
                   );
                 })}
               </div>
             )}
           </div>
-
-          {/* Compact Report Generation Trigger Strip (opens the Next-Step Report Wizard) */}
-          {runResult && liveReportRecord && (
-            <div className="rounded-2xl border border-emerald-300 bg-emerald-50/60 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-                <div className="min-w-0">
-                  <div className="font-extrabold text-emerald-950">
-                    Gotowe do zamknięcia i przekazania dalej ({activeOperator.name})
-                  </div>
-                  <div className="text-[11px] text-emerald-800/90">
-                    Okres: <span className="font-mono font-bold">{settlementMonthKey}</span>
-                    {selectedRecipient
-                      ? ` · Odbiorca: ${selectedRecipient.displayName}`
-                      : ' · Wybierz Dyrektora / odbiorcę w kreatorze'}
-                  </div>
-                </div>
-              </div>
-
-              <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                <button
-                  type="button"
-                  onClick={onExportExcel}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-900 text-[11px] font-bold cursor-pointer"
-                >
-                  <FileSpreadsheet className="w-3.5 h-3.5" />
-                  Excel
-                </button>
-                <button
-                  type="button"
-                  onClick={onExportCsv}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-bold cursor-pointer"
-                >
-                  <Download className="w-3.5 h-3.5" />
-                  CSV
-                </button>
-                <button
-                  type="button"
-                  onClick={onOpenReportJson}
-                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-800 text-[11px] font-bold cursor-pointer"
-                >
-                  <Code2 className="w-3.5 h-3.5" />
-                  JSON
-                </button>
-                <button
-                  type="button"
-                  disabled={isApproving}
-                  onClick={openReportWizard}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs cursor-pointer"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  Wygeneruj raport i prześlij dalej
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            </div>
-          )}
         </section>
-
-        {/* COMPACT CLEAN-TABLE FOOTER BAR (moved to bottom when 0 unmatched) */}
-        {isTableClean && (
-          <div className="rounded-xl border border-emerald-200 bg-emerald-50/60 px-4 py-2.5 flex items-center justify-between gap-2 text-xs text-emerald-900">
-            <div className="flex items-center gap-2">
-              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span className="font-bold">Stół jest czysty!</span>
-              <span className="text-emerald-800/90">
-                Wszystkie dokumenty WZ ({settlementOverview?.stapledWzCount ?? 0}) są przypięte do faktur — 0 niesparowanych.
-              </span>
-            </div>
-            <span className="px-2 py-0.5 rounded-full bg-emerald-100 font-mono text-[10px] font-bold text-emerald-800">
-              0 niesparowanych
-            </span>
-          </div>
-        )}
       </div>
+        </>
+      )}
+
+      {/* 3-LEVEL EXPLORER MODAL: Stół faktur (kafelki) -> WZ tej faktury -> Pozycje WZ ↔ FV */}
+      {(embeddedDeskOnly || explorerOpen) && (() => {
+        const selectedInv = explorerInvoiceId
+          ? openInvoices.find((i) => i.meta.documentId === explorerInvoiceId) ?? null
+          : null;
+        const selectedWz = explorerWzId ? docById.get(explorerWzId) ?? null : null;
+        const invMatches = selectedInv && runResult
+          ? runResult.lineMatches.filter((m) => m.invoiceDocumentId === selectedInv.meta.documentId)
+          : [];
+        const stapledWzIds = Array.from(
+          new Set(invMatches.flatMap((m) => m.wzSources.map((s) => s.wzDocumentId)))
+        );
+        const wzLineMatches = selectedInv && selectedWz
+          ? invMatches.filter((m) =>
+              m.wzSources.some((s) => s.wzDocumentId === selectedWz.meta.documentId)
+            )
+          : [];
+
+        const explorerCard = (
+          <div
+            className={
+              embeddedDeskOnly
+                ? 'bg-white rounded-2xl border border-slate-200 overflow-hidden flex flex-col'
+                : `bg-white shadow-2xl border border-slate-200 overflow-hidden flex flex-col ${
+                    explorerFullscreen
+                      ? 'w-screen h-screen rounded-none'
+                      : 'w-[95vw] max-w-6xl h-[86vh] rounded-2xl'
+                  }`
+            }
+            onClick={(e) => e.stopPropagation()}
+          >
+              {/* Explorer Breadcrumb Header */}
+              <header className="px-5 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5 text-xs font-bold min-w-0">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setExplorerInvoiceId(null);
+                      setExplorerWzId(null);
+                      setExplorerAbacusMode(false);
+                      setExpandedAbacusLineId(null);
+                      setExplorerScanLine({ active: false, invLp: null, wzLp: null });
+                    }}
+                    className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition cursor-pointer ${
+                      !selectedInv
+                        ? 'bg-slate-900 text-white'
+                        : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    <FolderOpen className="w-3.5 h-3.5" />
+                    Stół faktur ({openInvoices.length})
+                  </button>
+
+                  {selectedInv && (
+                    <>
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExplorerWzId(null);
+                          setExplorerAbacusMode(false);
+                          setExpandedAbacusLineId(null);
+                          setExplorerScanLine({ active: false, invLp: null, wzLp: null });
+                        }}
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-mono transition cursor-pointer ${
+                          !selectedWz && !explorerScanLine.active && !explorerAbacusMode
+                            ? 'bg-blue-700 text-white'
+                            : 'bg-white border border-slate-200 text-blue-800 hover:bg-blue-50'
+                        }`}
+                      >
+                        {selectedInv.dokument.numer} ({stapledWzIds.length} WZ)
+                      </button>
+                    </>
+                  )}
+
+                  {selectedWz && (
+                    <>
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExplorerScanLine({ active: false, invLp: null, wzLp: null })
+                        }
+                        className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-mono transition cursor-pointer ${
+                          !explorerScanLine.active
+                            ? 'bg-slate-900 text-white'
+                            : 'bg-white border border-slate-200 text-slate-800 hover:bg-slate-100'
+                        }`}
+                      >
+                        {selectedWz.dokument.numer} ({wzLineMatches.length} poz.)
+                      </button>
+                    </>
+                  )}
+
+                  {explorerAbacusMode && selectedInv && !explorerScanLine.active && (
+                    <>
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-emerald-700 text-white font-mono">
+                        Rozpisanie pozycji ({invMatches.length})
+                      </span>
+                    </>
+                  )}
+
+                  {explorerScanLine.active && (
+                    <>
+                      <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                      <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-indigo-700 text-white font-mono">
+                        Skany FV ↔ WZ
+                      </span>
+                    </>
+                  )}
+                </div>
+
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {selectedInv && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setExplorerScanLine({ active: false, invLp: null, wzLp: null });
+                        setExplorerWzId(null);
+                        setExplorerAbacusMode((v) => !v);
+                      }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                        explorerAbacusMode && !explorerScanLine.active
+                          ? 'border-emerald-600 bg-emerald-700 text-white'
+                          : 'border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900'
+                      }`}
+                      title="Pokaż jak zsumowały się ilości z wielu WZ na pozycje faktury"
+                    >
+                      <Calculator className="w-3.5 h-3.5" />
+                      Rozpisanie pozycji ({invMatches.length})
+                    </button>
+                  )}
+                  {selectedInv && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (explorerScanLine.active) {
+                          setExplorerScanLine({ active: false, invLp: null, wzLp: null });
+                        } else {
+                          setExplorerScanLine({
+                            active: true,
+                            invLp: invMatches[0]?.invoiceLineLp ?? null,
+                            wzLp:
+                              invMatches[0]?.wzSources.find(
+                                (s) =>
+                                  s.wzDocumentId ===
+                                  (selectedWz?.meta.documentId ?? stapledWzIds[0])
+                              )?.wzLineLp ?? null,
+                          });
+                        }
+                      }}
+                      className={`inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                        explorerScanLine.active
+                          ? 'border-indigo-600 bg-indigo-700 text-white'
+                          : 'border-slate-300 bg-white hover:bg-slate-100 text-slate-800'
+                      }`}
+                    >
+                      <Columns2 className="w-3.5 h-3.5" />
+                      {explorerScanLine.active ? '← Wróć ze skanów' : 'Skany FV ↔ WZ'}
+                    </button>
+                  )}
+                  {!embeddedDeskOnly && (
+                    <>
+                      <button
+                        type="button"
+                        onClick={() => setExplorerFullscreen((f) => !f)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-bold cursor-pointer"
+                        title={explorerFullscreen ? 'Zmniejsz okno' : 'Pełny ekran'}
+                      >
+                        {explorerFullscreen ? (
+                          <>
+                            <Minimize2 className="w-3.5 h-3.5" />
+                            Okno
+                          </>
+                        ) : (
+                          <>
+                            <Maximize2 className="w-3.5 h-3.5" />
+                            Pełny ekran
+                          </>
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setExplorerOpen(false)}
+                        className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer"
+                        title="Zamknij"
+                      >
+                        <X className="w-4 h-4" />
+                      </button>
+                    </>
+                  )}
+                </div>
+              </header>
+
+              {/* Explorer Body */}
+              <div className="p-5 overflow-y-auto flex-1 text-xs">
+                {/* LEVEL 4: Inline Scan Comparison inside the exact same Explorer table */}
+                {explorerScanLine.active && selectedInv && (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setExplorerScanLine({ active: false, invLp: null, wzLp: null })
+                        }
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-bold cursor-pointer"
+                      >
+                        ← Wróć do {selectedWz ? 'pozycji WZ' : 'listy WZ'}
+                      </button>
+                      <span className="text-[11px] text-slate-500">
+                        Pozostajesz na Stole faktur — zamknięcie tego widoku wraca do poprzedniego poziomu
+                      </span>
+                    </div>
+
+                    {renderDualScanPane({
+                      leftDoc: selectedInv,
+                      rightDoc:
+                        selectedWz ??
+                        (stapledWzIds[0] ? docById.get(stapledWzIds[0]) ?? null : allWzDocs[0] ?? null),
+                      highlightInvLp: explorerScanLine.invLp,
+                      highlightWzLp: explorerScanLine.wzLp,
+                    })}
+                  </div>
+                )}
+
+                {/* LEVEL 1: Grid of Invoice "folder cards" on the desk */}
+                {!explorerScanLine.active && !selectedInv && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
+                    {openInvoices.map((inv) => {
+                      const invId = inv.meta.documentId;
+                      const matches = runResult
+                        ? runResult.lineMatches.filter((m) => m.invoiceDocumentId === invId)
+                        : [];
+                      const wzCount = new Set(
+                        matches.flatMap((m) => m.wzSources.map((s) => s.wzDocumentId))
+                      ).size;
+                      const fvNet =
+                        matches.length > 0
+                          ? matches.reduce((s, m) => s + (m.invoiceNetValue ?? 0), 0)
+                          : inv.podsumowanie.razemNetto ?? inv.podsumowanie.razemBrutto ?? 0;
+                      const wzNet = matches.reduce((s, m) => s + (m.wzTotalNetMatched ?? 0), 0);
+                      const hasAlerts = matches.some(
+                        (m) =>
+                          m.status === 'EXTRA_ON_INVOICE_NO_WZ' ||
+                          m.status === 'PRICE_ALERT_HIGHER_ON_INVOICE' ||
+                          m.status === 'QTY_MISMATCH'
+                      );
+
+                      return (
+                        <button
+                          key={invId}
+                          type="button"
+                          onClick={() => {
+                            setExplorerInvoiceId(invId);
+                            setExplorerWzId(null);
+                          }}
+                          className="text-left rounded-2xl border border-slate-200 hover:border-blue-400 bg-slate-50/50 hover:bg-blue-50/40 p-4 space-y-2.5 transition cursor-pointer group shadow-2xs"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="p-2.5 rounded-xl bg-blue-600 text-white shadow-xs">
+                              <FolderOpen className="w-5 h-5" />
+                            </div>
+                            <span
+                              className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${
+                                hasAlerts
+                                  ? 'bg-rose-50 border-rose-200 text-rose-800'
+                                  : 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                              }`}
+                            >
+                              {hasAlerts ? 'Uwagi' : 'Zgodne 100%'}
+                            </span>
+                          </div>
+                          <div>
+                            <div className="font-mono text-sm font-black text-slate-900 group-hover:text-blue-800 truncate">
+                              {inv.dokument.numer}
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              {inv.dokument.dataWystawienia} · {matches.length || extractLineDescriptors(inv, false).length} poz. · {wzCount} WZ
+                            </div>
+                          </div>
+                          <div className="pt-2 border-t border-slate-200/80 flex items-center justify-between font-mono text-[11px]">
+                            <span className="text-slate-500">WZ: {fmtPln(wzNet)}</span>
+                            <strong className="text-slate-900">FV: {fmtPln(fvNet)}</strong>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {/* ABACUS ("Liczydło"): Invoice-centric sum breakdown (e.g. 2 + 8 = 10) */}
+                {!explorerScanLine.active && selectedInv && explorerAbacusMode && (() => {
+                  const multiSourceCount = invMatches.filter((m) => m.wzSources.length > 1).length;
+                  const totalFvSum = invMatches.reduce((s, m) => s + (m.invoiceNetValue ?? 0), 0);
+                  const totalWzSum = invMatches.reduce((s, m) => s + (m.wzTotalNetMatched ?? 0), 0);
+                  const totalDiff = Math.round((totalFvSum - totalWzSum) * 100) / 100;
+                  return (
+                    <div className="space-y-2.5">
+                      <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <Calculator className="w-4 h-4 text-emerald-700" />
+                          <span className="font-extrabold text-emerald-950">
+                            Rozpisanie pozycji faktury na dokumenty WZ — kliknij wiersz, aby zobaczyć rezerwacje
+                          </span>
+                          {multiSourceCount > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-indigo-100 border border-indigo-200 text-indigo-900 text-[10px] font-bold">
+                              {multiSourceCount} poz. łączonych z kilku WZ
+                            </span>
+                          )}
+                        </div>
+                        <div className="font-mono text-[11px] font-bold text-slate-800">
+                          Suma WZ: {fmtPln(totalWzSum)} → Suma FV: {fmtPln(totalFvSum)} (różnica:{' '}
+                          {totalDiff > 0 ? '+' : ''}
+                          {fmtPln(totalDiff)})
+                        </div>
+                      </div>
+
+                      <div className="space-y-1.5">
+                        {invMatches.map((m) => {
+                          const isOpen = expandedAbacusLineId === m.id;
+                          const isMulti = m.wzSources.length > 1;
+                          const fvNet = m.invoiceNetValue ?? 0;
+                          const wzNet = m.wzTotalNetMatched ?? 0;
+                          const diff = Math.round((fvNet - wzNet) * 100) / 100;
+                          const remaindersForLine = (runResult?.openWzRemainders ?? []).filter((rem) =>
+                            m.wzSources.some(
+                              (s) => s.wzDocumentId === rem.wzDocumentId && s.wzLineLp === rem.wzLineLp
+                            )
+                          );
+                          const remQty = remaindersForLine.reduce((s, r) => s + r.remainingQuantity, 0);
+
+                          return (
+                            <div
+                              key={m.id}
+                              className={`rounded-xl border transition overflow-hidden ${
+                                isMulti
+                                  ? 'border-indigo-200 bg-indigo-50/20'
+                                  : 'border-slate-200 bg-white'
+                              }`}
+                            >
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setExpandedAbacusLineId(isOpen ? null : m.id)
+                                }
+                                className="w-full text-left px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 cursor-pointer hover:bg-slate-50/80"
+                              >
+                                <div className="flex items-center gap-2 min-w-0 flex-1">
+                                  {isOpen ? (
+                                    <ChevronDown className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                                  ) : (
+                                    <ChevronRight className="w-3.5 h-3.5 text-slate-400 shrink-0" />
+                                  )}
+                                  <span className="font-mono text-[10px] font-bold text-slate-500 shrink-0">
+                                    Lp {m.invoiceLineLp}
+                                  </span>
+                                  <span className="font-extrabold text-slate-900 truncate">
+                                    {m.invoiceProductName}
+                                  </span>
+                                  {isMulti && (
+                                    <span className="px-2 py-0.5 rounded-full bg-indigo-600 text-white text-[10px] font-bold shrink-0">
+                                      {m.wzSources.length} źródła WZ
+                                    </span>
+                                  )}
+                                </div>
+
+                                <div className="flex items-center gap-3 font-mono text-[11px] shrink-0">
+                                  <span className="text-slate-600">
+                                    {m.wzSources.map((s) => `${s.wzQuantityAllocated}`).join(' + ') || '0'}{' '}
+                                    = <strong>{m.matchedQuantityTotal}</strong> / {m.invoiceQuantity}{' '}
+                                    {m.invoiceUnit}
+                                  </span>
+                                  <span className="font-extrabold text-slate-900">
+                                    {fmtPln(wzNet)} → {fmtPln(fvNet)}
+                                  </span>
+                                  <span
+                                    className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold ${
+                                      Math.abs(diff) <= 0.005
+                                        ? 'bg-emerald-100 text-emerald-800'
+                                        : diff < 0
+                                          ? 'bg-teal-100 text-teal-800'
+                                          : 'bg-rose-100 text-rose-800'
+                                    }`}
+                                  >
+                                    {Math.abs(diff) <= 0.005
+                                      ? '0,00 zł'
+                                      : `${diff > 0 ? '+' : ''}${fmtPln(diff)}`}
+                                  </span>
+                                </div>
+                              </button>
+
+                              {isOpen && (
+                                <div className="border-t border-slate-200 bg-slate-50/80 px-4 py-3 space-y-2.5 text-[11px]">
+                                  {m.wzSources.length === 0 ? (
+                                    <div className="text-rose-700 font-bold">
+                                      Brak podpiętych WZ do tej pozycji faktury.
+                                    </div>
+                                  ) : (
+                                    <div className="space-y-1.5">
+                                      <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                                        Rozbicie po dokumentach WZ (kłódka rezerwacji dla tej faktury)
+                                      </div>
+                                      <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                        {m.wzSources.map((s, idx) => {
+                                          const wzDoc = docById.get(s.wzDocumentId);
+                                          const origWzQty = wzDoc
+                                            ? extractLineDescriptors(wzDoc, false).find(
+                                                (l) => l.lp === s.wzLineLp
+                                              )?.quantity ?? s.wzQuantityAllocated
+                                            : s.wzQuantityAllocated;
+                                          const remEntry = (runResult?.openWzRemainders ?? []).find(
+                                            (rem) =>
+                                              rem.wzDocumentId === s.wzDocumentId &&
+                                              rem.wzLineLp === s.wzLineLp
+                                          );
+                                          const freeQty = remEntry?.remainingQuantity ?? 0;
+
+                                          return (
+                                            <div
+                                              key={`${s.wzDocumentId}-${s.wzLineLp}-${idx}`}
+                                              className="rounded-xl border border-slate-200 bg-white p-3 space-y-2"
+                                            >
+                                              <div className="flex items-center justify-between gap-2 pb-1.5 border-b border-slate-100">
+                                                <span className="font-mono font-bold text-slate-700 text-[11px]">
+                                                  {s.wzNumber} · Lp {s.wzLineLp}
+                                                </span>
+                                                <span className="inline-flex items-center gap-1 text-[10px] font-semibold text-emerald-700">
+                                                  <Lock className="w-3 h-3" />
+                                                  Zarezerwowane
+                                                </span>
+                                              </div>
+
+                                              <div className="grid grid-cols-3 gap-2">
+                                                <div>
+                                                  <div className="text-[10px] text-slate-600 font-semibold">
+                                                    Na WZ było
+                                                  </div>
+                                                  <div className="font-mono text-sm font-black text-slate-900">
+                                                    {origWzQty} {s.wzUnit}
+                                                  </div>
+                                                </div>
+
+                                                <div>
+                                                  <div className="text-[10px] text-slate-600 font-semibold">
+                                                    Spięto do tej FV
+                                                  </div>
+                                                  <div className="font-mono text-sm font-black text-emerald-700">
+                                                    {s.wzQuantityAllocated} {s.wzUnit}
+                                                  </div>
+                                                  <div className="font-mono text-[10px] text-slate-600">
+                                                    {fmtPln(s.wzNetAllocated)}
+                                                  </div>
+                                                </div>
+
+                                                <div className="text-right">
+                                                  <div className="text-[10px] text-slate-600 font-semibold">
+                                                    Wolne na inne FV
+                                                  </div>
+                                                  <div
+                                                    className={`font-mono text-sm font-black ${
+                                                      freeQty > 0.001
+                                                        ? 'text-amber-600'
+                                                        : 'text-slate-500'
+                                                    }`}
+                                                  >
+                                                    {freeQty} {s.wzUnit}
+                                                  </div>
+                                                </div>
+                                              </div>
+                                            </div>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+                                  )}
+
+                                  <div className="flex flex-wrap items-center justify-between gap-2 pt-1 border-t border-slate-200/80 text-slate-700">
+                                    <div className="font-mono flex flex-wrap items-center gap-1.5">
+                                      <span className="font-sans font-bold text-slate-600">Razem:</span>
+                                      <span>
+                                        {m.wzSources.map((s) => `${s.wzQuantityAllocated} ${s.wzUnit}`).join(' + ') || '0'}{' '}
+                                        = <strong className="text-emerald-800">{m.matchedQuantityTotal} {m.invoiceUnit} ({fmtPln(wzNet)})</strong>
+                                      </span>
+                                      <span className="text-slate-300">|</span>
+                                      <span>
+                                        Na FV: <strong>{m.invoiceQuantity} {m.invoiceUnit} ({fmtPln(fvNet)})</strong>
+                                      </span>
+                                      <span className="text-slate-300">|</span>
+                                      <span>
+                                        Wolne łącznie: <strong>{remQty} {m.invoiceUnit}</strong>
+                                      </span>
+                                    </div>
+                                    {m.wzSources[0] && (
+                                      <button
+                                        type="button"
+                                        onClick={() => {
+                                          setExplorerWzId(m.wzSources[0].wzDocumentId);
+                                          setExplorerScanLine({
+                                            active: true,
+                                            invLp: m.invoiceLineLp,
+                                            wzLp: m.wzSources[0].wzLineLp,
+                                          });
+                                        }}
+                                        className="px-2.5 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold cursor-pointer"
+                                      >
+                                        Pokaż w Pozycjach JSON →
+                                      </button>
+                                    )}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          );
+                        })}
+                      </div>
+                    </div>
+                  );
+                })()}
+
+                {/* LEVEL 2: WZ folders inside selected Invoice */}
+                {!explorerScanLine.active && selectedInv && !selectedWz && !explorerAbacusMode && (
+                  <div className="space-y-2">
+                    {stapledWzIds.length === 0 ? (
+                      <div className="p-8 text-center text-rose-700 font-semibold">
+                        Żadna WZ nie została jeszcze przypięta do tej faktury.
+                      </div>
+                    ) : (
+                      stapledWzIds.map((wzId) => {
+                        const wzDoc = docById.get(wzId);
+                        if (!wzDoc) return null;
+                        const wzLines = invMatches.filter((m) =>
+                          m.wzSources.some((s) => s.wzDocumentId === wzId)
+                        );
+                        const avgConfidencePct =
+                          wzLines.length > 0
+                            ? Math.round(
+                                (wzLines.reduce((acc, m) => acc + (m.matchConfidence ?? 0), 0) /
+                                  wzLines.length) *
+                                  100
+                              )
+                            : null;
+                        const uniqueMethods = Array.from(
+                          new Set(wzLines.map((m) => formatMatchMethodLabel(m.matchMethod)))
+                        );
+                        const hasIssueOnWz = wzLines.some(
+                          (m) =>
+                            m.status === 'PRICE_ALERT_HIGHER_ON_INVOICE' ||
+                            m.status === 'QTY_MISMATCH' ||
+                            m.status === 'EXTRA_ON_INVOICE_NO_WZ'
+                        );
+                        const discountOnWz = wzLines.reduce(
+                          (s, m) => s + (m.discountNetPln && m.discountNetPln > 0 ? m.discountNetPln : 0),
+                          0
+                        );
+
+                        return (
+                          <div
+                            key={wzId}
+                            onClick={() => setExplorerWzId(wzId)}
+                            className="rounded-xl border border-slate-200 bg-white hover:border-blue-400 hover:bg-blue-50/20 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-3 transition cursor-pointer"
+                          >
+                            <div className="min-w-[190px] flex items-center gap-2">
+                              <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white font-mono text-[10px] font-bold shrink-0">
+                                WZ
+                              </span>
+                              <div className="min-w-0">
+                                <div className="font-mono font-extrabold text-slate-900 truncate">
+                                  {wzDoc.dokument.numer}
+                                </div>
+                                <div className="text-[10px] text-slate-500">
+                                  {wzDoc.dokument.dataWystawienia} · {wzLines.length} poz. ·{' '}
+                                  <span className="text-blue-700 font-semibold">kliknij, aby zobaczyć pozycje</span>
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex-1 min-w-[200px] flex flex-wrap items-center justify-center gap-1.5">
+                              {uniqueMethods.map((methodLabel) => (
+                                <span
+                                  key={methodLabel}
+                                  className="px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px] font-bold"
+                                >
+                                  {methodLabel}
+                                </span>
+                              ))}
+                              {avgConfidencePct !== null && (
+                                <span
+                                  className={`px-2 py-0.5 rounded-full border font-mono text-[10px] font-extrabold ${
+                                    avgConfidencePct >= 90
+                                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                      : avgConfidencePct >= 75
+                                        ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                        : 'bg-rose-50 border-rose-200 text-rose-800'
+                                  }`}
+                                >
+                                  Pewność nazw: {avgConfidencePct}%
+                                </span>
+                              )}
+                              {hasIssueOnWz ? (
+                                <span className="px-2 py-0.5 rounded-full bg-rose-50 border border-rose-200 text-rose-800 text-[10px] font-bold">
+                                  Uwagi
+                                </span>
+                              ) : discountOnWz > 0.01 ? (
+                                <span className="px-2 py-0.5 rounded-full bg-teal-50 border border-teal-200 text-teal-800 text-[10px] font-bold">
+                                  Rabat −{fmtPln(discountOnWz)}
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
+                                  Zgodne 1:1
+                                </span>
+                              )}
+                            </div>
+
+                            <div
+                              className="flex items-center gap-1.5 shrink-0"
+                              onClick={(e) => e.stopPropagation()}
+                            >
+                              <span className="font-mono font-extrabold text-slate-900 mr-1">
+                                {fmtPln(wzDoc.podsumowanie.razemNetto ?? wzDoc.podsumowanie.razemBrutto)}
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => onOpenOriginalModal(wzDoc)}
+                                className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer"
+                                title="Podgląd skanu WZ"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const firstMatch = wzLines[0];
+                                  const firstSrc = firstMatch?.wzSources.find(
+                                    (s) => s.wzDocumentId === wzId
+                                  );
+                                  setExplorerWzId(wzId);
+                                  setExplorerScanLine({
+                                    active: true,
+                                    invLp: firstMatch?.invoiceLineLp ?? null,
+                                    wzLp: firstSrc?.wzLineLp ?? null,
+                                  });
+                                }}
+                                className="px-2.5 py-1 rounded-lg border border-blue-200 bg-blue-50 hover:bg-blue-100 text-blue-800 text-[11px] font-bold cursor-pointer"
+                              >
+                                Porównaj
+                              </button>
+                            </div>
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+
+                {/* LEVEL 3: Line-by-line comparison of selected WZ <-> Invoice */}
+                {!explorerScanLine.active && selectedInv && selectedWz && !explorerAbacusMode && (
+                  <div className="space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setExplorerWzId(null)}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-bold cursor-pointer"
+                      >
+                        ← Wróć do listy WZ
+                      </button>
+                      <span className="text-[11px] text-slate-500">
+                        Kliknij pozycję, aby otworzyć skan FV obok skanu WZ z podświetleniem wiersza
+                      </span>
+                    </div>
+
+                    <table className="w-full text-left text-xs border-collapse rounded-xl overflow-hidden border border-slate-200">
+                      <thead className="bg-slate-50 text-[10px] font-extrabold uppercase text-slate-500 border-b border-slate-200">
+                        <tr>
+                          <th className="p-2.5">Pozycja na WZ ({selectedWz.dokument.numer})</th>
+                          <th className="p-2.5 text-center">Dopasowanie</th>
+                          <th className="p-2.5">Pozycja na FV ({selectedInv.dokument.numer})</th>
+                          <th className="p-2.5 text-right">WZ → FV (Netto)</th>
+                          <th className="p-2.5">Status</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {wzLineMatches.map((m) => {
+                          const src = m.wzSources.find(
+                            (s) => s.wzDocumentId === selectedWz.meta.documentId
+                          );
+                          const pill = statusPill(m.status);
+                          const confPct = Math.round((m.matchConfidence ?? 0) * 100);
+                          return (
+                            <tr
+                              key={m.id}
+                              onClick={() => {
+                                setExplorerScanLine({
+                                  active: true,
+                                  invLp: m.invoiceLineLp,
+                                  wzLp: src?.wzLineLp ?? null,
+                                });
+                              }}
+                              className="hover:bg-blue-50/40 cursor-pointer"
+                            >
+                              <td className="p-2.5">
+                                <div className="font-bold text-slate-900">
+                                  {src?.wzProductName || m.invoiceProductName}
+                                </div>
+                                <div className="text-[10px] font-mono text-slate-500">
+                                  Lp {src?.wzLineLp ?? '—'} · {src?.wzQuantityAllocated ?? 0} {src?.wzUnit ?? ''}
+                                  {src?.wzUnitNetPrice !== null && src?.wzUnitNetPrice !== undefined
+                                    ? ` × ${fmtPln(src.wzUnitNetPrice)}`
+                                    : ''}
+                                </div>
+                              </td>
+                              <td className="p-2.5 text-center whitespace-nowrap">
+                                <span className="inline-flex px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px] font-bold">
+                                  {formatMatchMethodLabel(m.matchMethod)} · {confPct}%
+                                </span>
+                              </td>
+                              <td className="p-2.5">
+                                <div className="font-bold text-slate-900">{m.invoiceProductName}</div>
+                                <div className="text-[10px] font-mono text-slate-500">
+                                  Lp {m.invoiceLineLp} · {m.invoiceQuantity} {m.invoiceUnit}
+                                  {m.invoiceUnitNetPrice !== null
+                                    ? ` × ${fmtPln(m.invoiceUnitNetPrice)}`
+                                    : ''}
+                                </div>
+                              </td>
+                              <td className="p-2.5 text-right font-mono whitespace-nowrap">
+                                <span className="text-slate-600">{fmtPln(src?.wzNetAllocated ?? m.wzTotalNetMatched)}</span>
+                                {' → '}
+                                <strong className="text-slate-900">{fmtPln(m.invoiceNetValue)}</strong>
+                              </td>
+                              <td className="p-2.5 whitespace-nowrap">
+                                <span className={`inline-flex px-2 py-0.5 rounded-full border text-[10px] font-bold ${pill.cls}`}>
+                                  {pill.label}
+                                </span>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+              </div>
+            </div>
+        );
+
+        if (embeddedDeskOnly) {
+          return explorerCard;
+        }
+
+        return (
+          <div
+            className={`fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[1px] flex items-center justify-center ${
+              explorerFullscreen ? 'p-0' : 'p-3 sm:p-5'
+            }`}
+            onClick={() => setExplorerOpen(false)}
+          >
+            {explorerCard}
+          </div>
+        );
+      })()}
 
       {/* KREATOR RAPORTU I PRZEKAZANIA DALEJ (Biuro -> wybrany Dyrektor / Odbiorca) */}
       {reportWizardOpen && runResult && liveReportRecord && (
@@ -1775,15 +2485,20 @@ export function SettlementStapledDesk({
               {/* Krok 3: Pytanie AI — co powinno znaleźć się w raporcie */}
               <section className="space-y-2 rounded-xl border border-purple-200 bg-purple-50/40 p-3.5">
                 <div className="space-y-0.5">
-                  <h4 className="font-extrabold text-purple-950 flex items-center gap-1.5">
-                    <span className="w-5 h-5 rounded-full bg-purple-700 text-white text-[10px] inline-flex items-center justify-center font-mono">
-                      3
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h4 className="font-extrabold text-purple-950 flex items-center gap-1.5">
+                      <span className="w-5 h-5 rounded-full bg-purple-700 text-white text-[10px] inline-flex items-center justify-center font-mono">
+                        3
+                      </span>
+                      <Bot className="w-3.5 h-3.5 text-purple-700" />
+                      Co według Ciebie powinno znaleźć się w tym raporcie?
+                    </h4>
+                    <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 border border-purple-200">
+                      Ptaszki zapisywane dla dostawcy
                     </span>
-                    <Bot className="w-3.5 h-3.5 text-purple-700" />
-                    Co według Ciebie powinno znaleźć się w tym raporcie?
-                  </h4>
+                  </div>
                   <p className="text-[11px] text-purple-900/80 pl-6">
-                    Zaznacz punkty dla Agenta Raportowca. Jeśli do czegoś nie ma danych w systemie, napisze to wprost i niczego nie zmyśli.
+                    Zaznaczone punkty są pamiętane dla tego dostawcy i przekazywane do Mózgu Raportowca. Jeśli do czegoś nie ma danych w systemie, napisze to wprost i niczego nie zmyśli.
                   </p>
                 </div>
 
@@ -1791,22 +2506,77 @@ export function SettlementStapledDesk({
                   {[
                     {
                       checked: repIncludeSignatures,
-                      toggle: () => setRepIncludeSignatures((v) => !v),
+                      toggle: () => {
+                        const val = !repIncludeSignatures;
+                        setRepIncludeSignatures(val);
+                        saveReportPrefs({
+                          signatures: val,
+                          rules: repIncludeRules,
+                          telemetry: repIncludeTelemetry,
+                          history: repIncludeHistory,
+                          expenses: repIncludeExpenses,
+                        });
+                      },
                       label: 'Status podpisów FV i WZ',
                     },
                     {
+                      checked: repIncludeRules,
+                      toggle: () => {
+                        const val = !repIncludeRules;
+                        setRepIncludeRules(val);
+                        saveReportPrefs({
+                          signatures: repIncludeSignatures,
+                          rules: val,
+                          telemetry: repIncludeTelemetry,
+                          history: repIncludeHistory,
+                          expenses: repIncludeExpenses,
+                        });
+                      },
+                      label: 'Reguły zakupowe budowy (Rules)',
+                    },
+                    {
                       checked: repIncludeTelemetry,
-                      toggle: () => setRepIncludeTelemetry((v) => !v),
+                      toggle: () => {
+                        const val = !repIncludeTelemetry;
+                        setRepIncludeTelemetry(val);
+                        saveReportPrefs({
+                          signatures: repIncludeSignatures,
+                          rules: repIncludeRules,
+                          telemetry: val,
+                          history: repIncludeHistory,
+                          expenses: repIncludeExpenses,
+                        });
+                      },
                       label: 'Kanały wgrania i czasy (SLA)',
                     },
                     {
                       checked: repIncludeHistory,
-                      toggle: () => setRepIncludeHistory((v) => !v),
+                      toggle: () => {
+                        const val = !repIncludeHistory;
+                        setRepIncludeHistory(val);
+                        saveReportPrefs({
+                          signatures: repIncludeSignatures,
+                          rules: repIncludeRules,
+                          telemetry: repIncludeTelemetry,
+                          history: val,
+                          expenses: repIncludeExpenses,
+                        });
+                      },
                       label: 'Porównanie cen z historią',
                     },
                     {
                       checked: repIncludeExpenses,
-                      toggle: () => setRepIncludeExpenses((v) => !v),
+                      toggle: () => {
+                        const val = !repIncludeExpenses;
+                        setRepIncludeExpenses(val);
+                        saveReportPrefs({
+                          signatures: repIncludeSignatures,
+                          rules: repIncludeRules,
+                          telemetry: repIncludeTelemetry,
+                          history: repIncludeHistory,
+                          expenses: val,
+                        });
+                      },
                       label: 'Drobne wydatki z placu',
                     },
                   ].map((opt) => (
@@ -2203,5 +2973,138 @@ export function SettlementStapledDesk({
         </div>
       )}
     </div>
+  );
+}
+
+/**
+ * Osadzony widok Stołu faktur (WZ ↔ FV) do wykorzystania bezpośrednio wewnątrz Raportu Zarządczego
+ * lub Pulpitu Dyrekcji — bez zamykania raportu.
+ */
+export function ReportSettlementDeskTab({
+  reportRecord,
+  records,
+  onOpenOriginalModal,
+  renderDualScanPane,
+}: {
+  reportRecord: SettlementReportRecord;
+  records: IncomingDocumentRecord[];
+  onOpenOriginalModal?: (record: IncomingDocumentRecord) => void;
+  renderDualScanPane: SettlementStapledDeskProps['renderDualScanPane'];
+}) {
+  const docById = useMemo(() => {
+    const map = new Map<string, IncomingDocumentRecord>();
+    for (const r of records) {
+      map.set(r.meta.documentId, r);
+    }
+    return map;
+  }, [records]);
+
+  const openInvoices = useMemo(
+    () =>
+      reportRecord.meta.invoiceIds
+        .map((id) => docById.get(id))
+        .filter((d): d is IncomingDocumentRecord => Boolean(d)),
+    [reportRecord.meta.invoiceIds, docById]
+  );
+
+  const allWzDocs = useMemo(() => {
+    const ids = Array.from(
+      new Set([
+        ...reportRecord.meta.wzIdsMatched,
+        ...reportRecord.meta.wzIdsUnmatched,
+      ])
+    );
+    return ids
+      .map((id) => docById.get(id))
+      .filter((d): d is IncomingDocumentRecord => Boolean(d));
+  }, [reportRecord.meta.wzIdsMatched, reportRecord.meta.wzIdsUnmatched, docById]);
+
+  const reconstructedRunResult = useMemo<SettlementRunResult>(
+    () => ({
+      runId: reportRecord.meta.runId,
+      executedAtIso: reportRecord.createdAtIso,
+      siteName: reportRecord.meta.siteName,
+      supplierNip: reportRecord.meta.supplierNip,
+      supplierName: reportRecord.meta.supplierName,
+      schemaId: reportRecord.meta.schemaId,
+      schemaName: reportRecord.meta.schemaName,
+      executorModel: reportRecord.meta.executorModel,
+      invoiceIds: reportRecord.meta.invoiceIds,
+      wzIdsConsidered: [
+        ...reportRecord.meta.wzIdsMatched,
+        ...reportRecord.meta.wzIdsUnmatched,
+      ],
+      wzIdsMatched: reportRecord.meta.wzIdsMatched,
+      lineMatches: reportRecord.powiazaniaPozycji,
+      openWzRemainders: reportRecord.pozostaleNiepolaczone?.pozostalePozycjeWz ?? [],
+      missingWzAlerts: reportRecord.pozostaleNiepolaczone?.brakujaceWzDokumenty ?? [],
+      trace: reportRecord.sladWykonania ?? [],
+      summary: {
+        totalInvoiceNet: reportRecord.bilans?.sumaFakturNetto ?? 0,
+        totalWzMatchedNet: reportRecord.bilans?.sumaSparowanychWzNetto ?? 0,
+        totalDiscountSavedNet: reportRecord.bilans?.zaoszczedzonyRabatNetto ?? 0,
+        averageDiscountPct: reportRecord.bilans?.sredniRabatProcent ?? null,
+        matchedLinesCount: reportRecord.kategoryzacja?.liczbaPozycjiSparowanych ?? 0,
+        discountLinesCount: reportRecord.kategoryzacja?.liczbaPozycjiZRabatem ?? 0,
+        priceAlertCount: reportRecord.kategoryzacja?.liczbaProblemow ?? 0,
+        extraInvoiceLinesCount:
+          reportRecord.pozostaleNiepolaczone?.pozycjeFvBezWz?.length ?? 0,
+        transportLinesCount: 0,
+        openWzRemaindersCount: reportRecord.kategoryzacja?.liczbaResztekWz ?? 0,
+        missingWzDocsCount:
+          reportRecord.pozostaleNiepolaczone?.brakujaceWzDokumenty?.length ?? 0,
+        overallStatus:
+          reportRecord.kategoryzacja?.statusOgolny === 'ALERTY'
+            ? 'HAS_ALERTS'
+            : reportRecord.kategoryzacja?.statusOgolny === 'CZESCIOWE'
+              ? 'NEEDS_REVIEW'
+              : 'READY_TO_APPROVE',
+      },
+    }),
+    [reportRecord]
+  );
+
+  const noop = () => {};
+
+  return (
+    <SettlementStapledDesk
+      embeddedDeskOnly
+      siteName={reportRecord.meta.siteName}
+      supplierName={reportRecord.meta.supplierName}
+      openInvoices={openInvoices}
+      allWzDocs={allWzDocs}
+      openWzDocs={[]}
+      docById={docById}
+      activeSchema={reportRecord.schematMatematyczny?.schema ?? null}
+      runResult={reconstructedRunResult}
+      liveReportRecord={reportRecord}
+      suggestedAliases={[]}
+      activeOperator={{
+        id: 'report_viewer',
+        name: 'Podgląd raportu',
+        role: 'BIURO',
+      }}
+      isExecuting={false}
+      isApproving={false}
+      settlementMonthKey={reportRecord.meta.monthKey ?? ''}
+      biuroNote=""
+      selectedRecipient={null}
+      recipientUsers={[]}
+      loadingRecipients={false}
+      sendEmailToo={false}
+      onChangeMonthKey={noop}
+      onChangeBiuroNote={noop}
+      onLoadRecipients={noop}
+      onSelectRecipient={noop}
+      onToggleSendEmail={noop}
+      onApproveComplete={noop}
+      onSaveLearnedAliases={noop}
+      onRebuildSchemaWithAi={noop}
+      onOpenOriginalModal={onOpenOriginalModal ?? noop}
+      onExportExcel={noop}
+      onExportCsv={noop}
+      onOpenReportJson={noop}
+      renderDualScanPane={renderDualScanPane}
+    />
   );
 }

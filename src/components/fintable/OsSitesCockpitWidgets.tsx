@@ -1,29 +1,46 @@
 'use client';
 
-import React, { useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   BookOpen,
+  Bot,
   Building2,
   CheckCircle2,
   ChevronLeft,
   ChevronRight,
+  Clock,
   Eye,
   EyeOff,
   FileText,
   Filter,
+  FolderOpen,
+  Info,
+  Maximize2,
+  Minimize2,
   Plus,
+  RotateCcw,
   Scale,
   Search,
   Settings2,
   ShieldCheck,
   UserCheck,
+  X,
 } from 'lucide-react';
 import { getDocumentOriginStatus } from '@/lib/fintable/documentEnrichmentJs';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
+import {
+  resolveDocumentDateKey,
+  resolveDocumentMonthKey,
+} from '@/lib/shared/date-utils';
+import { ExecutiveReportRenderer } from './ExecutiveReportRenderer';
+import { ReportSettlementDeskTab } from './SettlementStapledDesk';
+import { DocumentQuickPreviewPane } from './SiteSettlementWorkspace';
 import type {
   ConstructionSite,
+  GeneratedExecutiveReport,
   IncomingDocumentRecord,
+  SettlementReportRecord,
 } from '@/lib/fintable/types';
 import type { SiteAuditSkill } from '@/lib/fintable/siteAuditSkills';
 
@@ -561,16 +578,121 @@ interface SiteSettlementStatusWidgetProps {
   sites: ConstructionSite[];
   records: IncomingDocumentRecord[];
   selectedSiteId: string | null;
+  getAuthToken?: () => Promise<string | null>;
   onOpenSettlementForSite: (siteName: string) => void;
+  onAfterRollback?: () => Promise<void> | void;
 }
 
 export function SiteSettlementStatusWidget({
   sites,
   records,
   selectedSiteId,
+  getAuthToken,
   onOpenSettlementForSite,
+  onAfterRollback,
 }: SiteSettlementStatusWidgetProps) {
   const [onlyWorkingSites, setOnlyWorkingSites] = useState(true);
+  const [selectedMonth, setSelectedMonth] = useState<string>('ALL');
+  const [openDocsTab, setOpenDocsTab] = useState<'WZ' | 'FV' | 'OTHER'>('WZ');
+  const [siteSettlementReports, setSiteSettlementReports] = useState<SettlementReportRecord[]>([]);
+  const [aiReports, setAiReports] = useState<GeneratedExecutiveReport[]>([]);
+  const [loadingReports, setLoadingReports] = useState(false);
+  const [confirmRollback, setConfirmRollback] = useState<{
+    reportId: string;
+    resetSchemaToo: boolean;
+  } | null>(null);
+  const [rollingBackId, setRollingBackId] = useState<string | null>(null);
+  const [rollbackNotice, setRollbackNotice] = useState<string | null>(null);
+  const [viewingAiReport, setViewingAiReport] = useState<GeneratedExecutiveReport | null>(null);
+  const [viewingAiSettlementReport, setViewingAiSettlementReport] =
+    useState<SettlementReportRecord | null>(null);
+  const [reportModalFullscreen, setReportModalFullscreen] = useState(false);
+  const [reportModalTab, setReportModalTab] = useState<'report' | 'desk'>('report');
+  const [activeInfoPopup, setActiveInfoPopup] = useState<{
+    title: string;
+    value: string;
+    description: string;
+    details?: string[];
+  } | null>(null);
+  const [infoPopupSearch, setInfoPopupSearch] = useState('');
+
+  const loadSiteSettlementHistory = useCallback(async () => {
+    if (!getAuthToken) return;
+    setLoadingReports(true);
+    try {
+      const token = await getAuthToken();
+      const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
+      const [srRes, aiRes] = await Promise.all([
+        fetch('/api/fintable/os/settlement-reports', { headers, cache: 'no-store' }),
+        fetch('/api/fintable/os/report-agent', { headers, cache: 'no-store' }),
+      ]);
+      if (srRes.ok) {
+        const srJson = (await srRes.json()) as {
+          success?: boolean;
+          reports?: SettlementReportRecord[];
+        };
+        if (srJson.success) setSiteSettlementReports(srJson.reports ?? []);
+      }
+      if (aiRes.ok) {
+        const aiJson = (await aiRes.json()) as {
+          success?: boolean;
+          reports?: GeneratedExecutiveReport[];
+        };
+        if (aiJson.success) setAiReports(aiJson.reports ?? []);
+      }
+    } catch {
+      // non-blocking
+    } finally {
+      setLoadingReports(false);
+    }
+  }, [getAuthToken]);
+
+  useEffect(() => {
+    void loadSiteSettlementHistory();
+  }, [loadSiteSettlementHistory, records.length]);
+
+  const handleRollback = async (reportId: string, resetSchemaToo: boolean) => {
+    if (!getAuthToken) return;
+    setRollingBackId(reportId);
+    setRollbackNotice(null);
+    try {
+      const token = await getAuthToken();
+      const res = await fetch('/api/fintable/os/sync-documents', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          action: 'ROLLBACK_SETTLEMENT',
+          reportId,
+          resetSchemaToo,
+        }),
+      });
+      const json = (await res.json()) as {
+        success?: boolean;
+        unlockedDocsCount?: number;
+        deletedSchemaId?: string | null;
+        error?: string;
+      };
+      if (res.ok && json.success) {
+        setConfirmRollback(null);
+        setRollbackNotice(
+          resetSchemaToo
+            ? `↩️ Cofnięto rozliczenie do stanu 0: odblokowano ${json.unlockedDocsCount ?? 0} dok. (FV/WZ zachowane) i usunięto schemat dostawcy.`
+            : `↩️ Cofnięto rozliczenie: odblokowano ${json.unlockedDocsCount ?? 0} dok. (FV/WZ zachowane) i usunięto raport.`
+        );
+        await loadSiteSettlementHistory();
+        await onAfterRollback?.();
+      } else {
+        setRollbackNotice(json.error || 'Nie udało się cofnąć rozliczenia.');
+      }
+    } catch {
+      setRollbackNotice('Błąd połączenia podczas cofania rozliczenia.');
+    } finally {
+      setRollingBackId(null);
+    }
+  };
 
   const { workingSites, allOrderedSites } = useMemo(() => {
     const active = sites.filter((s) => !s.inactive);
@@ -644,10 +766,29 @@ export function SiteSettlementStatusWidget({
     setCarouselIdx((i) => (i + 1) % orderedSites.length);
   };
 
+  const siteScopeMonths = useMemo(() => {
+    const activeNameLow = activeSite?.name.trim().toLowerCase() ?? '';
+    const set = new Set<string>();
+    for (const r of records) {
+      if (activeNameLow && extractSiteLabel(r).toLowerCase() !== activeNameLow) continue;
+      const mk = resolveDocumentMonthKey(r.dokument.dataWystawienia);
+      if (mk && /^\d{4}-\d{2}$/.test(mk)) set.add(mk);
+    }
+    for (const sr of siteSettlementReports) {
+      if (activeNameLow && sr.meta?.siteName?.trim().toLowerCase() !== activeNameLow) continue;
+      if (sr.meta?.monthKey && /^\d{4}-\d{2}$/.test(sr.meta.monthKey)) set.add(sr.meta.monthKey);
+    }
+    return Array.from(set).sort((a, b) => b.localeCompare(a));
+  }, [activeSite, records, siteSettlementReports]);
+
   const stats = useMemo(() => {
-    const scopeDocs = activeSite
+    const siteDocs = activeSite
       ? records.filter((r) => extractSiteLabel(r).toLowerCase() === activeSite.name.toLowerCase())
       : records;
+    const scopeDocs =
+      selectedMonth === 'ALL'
+        ? siteDocs
+        : siteDocs.filter((r) => resolveDocumentMonthKey(r.dokument.dataWystawienia) === selectedMonth);
 
     const wzDocs = scopeDocs.filter((r) => r.dokument.typ === 'WZ');
     const fvDocs = scopeDocs.filter(
@@ -661,6 +802,8 @@ export function SiteSettlementStatusWidget({
     );
 
     const openWzDocs = wzDocs.filter((r) => r.stanRozliczenia?.status !== 'ROZLICZONA');
+    const openFvDocs = fvDocs.filter((r) => r.stanRozliczenia?.status !== 'ROZLICZONA');
+    const openOtherDocs = otherDocs.filter((r) => r.stanRozliczenia?.status !== 'ROZLICZONA');
     const settledDocs = scopeDocs.filter((r) => r.stanRozliczenia?.status === 'ROZLICZONA');
     const unsignedDocs = scopeDocs.filter((r) => !getDocumentOriginStatus(r).isSigned);
     const biuroReviewDocs = scopeDocs.filter((r) => getDocumentOriginStatus(r).needsBiuro);
@@ -677,8 +820,14 @@ export function SiteSettlementStatusWidget({
       wzCount: wzDocs.length,
       fvCount: fvDocs.length,
       otherCount: otherDocs.length,
+      scopeDocs,
       openWzDocs,
+      openFvDocs,
+      openOtherDocs,
+      unsignedDocs,
+      settledDocs,
       openWzCount: openWzDocs.length,
+      openFvCount: openFvDocs.length,
       settledCount: settledDocs.length,
       unsignedCount: unsignedDocs.length,
       biuroReviewCount: biuroReviewDocs.length,
@@ -686,7 +835,29 @@ export function SiteSettlementStatusWidget({
       openGross,
       discountSaved,
     };
-  }, [activeSite, records]);
+  }, [activeSite, records, selectedMonth]);
+
+  const summarizeBySupplier = (docs: IncomingDocumentRecord[]) => {
+    const map = new Map<string, { name: string; wz: number; fv: number; net: number }>();
+    for (const d of docs) {
+      const name = d.dostawca.nazwa || 'Nieznany dostawca';
+      const key = name.trim().toLowerCase();
+      const cur = map.get(key) ?? { name, wz: 0, fv: 0, net: 0 };
+      if (d.dokument.typ === 'WZ') cur.wz += 1;
+      else cur.fv += 1;
+      cur.net += d.podsumowanie.razemNetto ?? 0;
+      map.set(key, cur);
+    }
+    return Array.from(map.values())
+      .sort((a, b) => b.net - a.net)
+      .slice(0, 4)
+      .map(
+        (s) =>
+          `${s.name}: ${s.wz > 0 ? `${s.wz} WZ` : ''}${s.wz > 0 && s.fv > 0 ? ', ' : ''}${
+            s.fv > 0 ? `${s.fv} FV` : ''
+          } — ${fmtPln(s.net)} netto`
+      );
+  };
 
   const metricCards = [
     {
@@ -694,8 +865,9 @@ export function SiteSettlementStatusWidget({
       value: String(stats.totalCount),
       sub: `WZ: ${stats.wzCount} · FV: ${stats.fvCount}${stats.otherCount > 0 ? ` · Inne: ${stats.otherCount}` : ''}`,
       tooltip:
-        'Łączna liczba wszystkich dokumentów (WZ, Faktury VAT, paragony i korekty) przypisanych do tej budowy.',
-      cls: 'border-slate-200 bg-white',
+        'Łączna liczba wszystkich dokumentów (WZ, Faktury VAT, paragony i korekty) przypisanych do tej budowy w wybranym okresie.',
+      details: summarizeBySupplier(stats.scopeDocs),
+      cls: 'border-slate-200 bg-white hover:border-slate-400',
       titleCls: 'text-slate-500',
       valCls: 'text-slate-900',
     },
@@ -705,7 +877,11 @@ export function SiteSettlementStatusWidget({
       sub: `Netto: ${fmtPln(stats.openNet)}`,
       tooltip:
         'Dokumenty wydania WZ, które nie zostały jeszcze sparowane i rozliczone z fakturą VAT od dostawcy.',
-      cls: 'border-indigo-200 bg-indigo-50/50',
+      details:
+        stats.openWzDocs.length > 0
+          ? summarizeBySupplier(stats.openWzDocs)
+          : ['Brak otwartych WZ — wszystkie dostawy z tego okresu są rozliczone.'],
+      cls: 'border-indigo-200 bg-indigo-50/50 hover:border-indigo-400',
       titleCls: 'text-indigo-700',
       valCls: 'text-indigo-950',
     },
@@ -715,7 +891,12 @@ export function SiteSettlementStatusWidget({
       sub: `Do księgowej: ${stats.biuroReviewCount}`,
       tooltip:
         'Dokumenty oczekujące na podpis odbioru przez kierownika lub przekazane do weryfikacji w biurze / księgowości.',
-      cls: 'border-amber-200 bg-amber-50/50',
+      details: [
+        `Oczekujące na podpis odbioru: ${stats.unsignedCount} dok.`,
+        `Przekazane do księgowej / Biura: ${stats.biuroReviewCount} dok.`,
+        ...summarizeBySupplier(stats.unsignedDocs),
+      ],
+      cls: 'border-amber-200 bg-amber-50/50 hover:border-amber-400',
       titleCls: 'text-amber-800',
       valCls: 'text-amber-950',
     },
@@ -725,14 +906,18 @@ export function SiteSettlementStatusWidget({
       sub: `Rabat: ${fmtPln(stats.discountSaved)}`,
       tooltip:
         'Liczba dokumentów w pełni rozliczonych oraz łączna kwota rabatów wypracowanych i zweryfikowanych na fakturach.',
-      cls: 'border-emerald-200 bg-emerald-50/50',
+      details: [
+        `Łącznie rozliczonych dokumentów: ${stats.settledCount} (${fmtPln(stats.discountSaved)} rabatu)`,
+        ...summarizeBySupplier(stats.settledDocs),
+      ],
+      cls: 'border-emerald-200 bg-emerald-50/50 hover:border-emerald-400',
       titleCls: 'text-emerald-700',
       valCls: 'text-emerald-950',
     },
   ];
 
   return (
-    <div className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-4 text-xs">
+    <div className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-4 items-start text-xs">
       {/* LEWY DUŻY WIDGET: TABLICA INFORMACYJNA BUDOWY ZE STRZAŁKAMI I PODPOWIEDZIAMI */}
       <div className="lg:col-span-8 rounded-2xl border border-slate-200 bg-slate-50/50 p-4 space-y-4">
         {/* Pasek ze strzałkami po bokach i dużą nazwą budowy w środku */}
@@ -774,6 +959,21 @@ export function SiteSettlementStatusWidget({
               <span>
                 Budowa {orderedSites.length > 0 ? `${safeIdx + 1} z ${orderedSites.length}` : '0 / 0'}
               </span>
+              {siteScopeMonths.length > 0 && (
+                <select
+                  aria-label="Wybierz miesiąc rozliczeń"
+                  value={selectedMonth}
+                  onChange={(e) => setSelectedMonth(e.target.value)}
+                  className="px-2 py-0.5 rounded-full border border-indigo-200 bg-indigo-50/70 text-[10px] font-bold text-indigo-900 cursor-pointer"
+                >
+                  <option value="ALL">Wszystkie miesiące</option>
+                  {siteScopeMonths.map((mk) => (
+                    <option key={mk} value={mk}>
+                      Miesiąc: {mk}
+                    </option>
+                  ))}
+                </select>
+              )}
               {allOrderedSites.length > workingSites.length && workingSites.length > 0 && (
                 <button
                   type="button"
@@ -803,74 +1003,450 @@ export function SiteSettlementStatusWidget({
           </button>
         </div>
 
-        {/* Kafelki informacyjne z objaśnieniem po najechaniu myszką */}
+        {/* Kafelki informacyjne — klikalne ze wskaźnikiem (i), dymek zawsze na środku ekranu */}
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-2.5">
           {metricCards.map((card) => (
-            <div
+            <button
               key={card.label}
-              title={card.tooltip}
-              className={`group relative rounded-xl border p-3 transition hover:shadow-sm cursor-help ${card.cls}`}
+              type="button"
+              onClick={() =>
+                setActiveInfoPopup({
+                  title: card.label,
+                  value: `${card.value} (${card.sub})`,
+                  description: card.tooltip,
+                  details: card.details,
+                })
+              }
+              className={`text-left relative rounded-xl border p-3 transition hover:shadow-sm cursor-pointer ${card.cls}`}
             >
-              <div className={`text-[10px] font-bold uppercase tracking-wider ${card.titleCls}`}>
-                {card.label}
+              <div className="flex items-start justify-between gap-1.5">
+                <div className={`text-[10px] font-bold uppercase tracking-wider ${card.titleCls}`}>
+                  {card.label}
+                </div>
+                <span
+                  aria-hidden="true"
+                  className="inline-flex items-center justify-center w-5 h-5 rounded-md bg-blue-600 text-white font-serif font-black text-[11px] leading-none shadow-2xs shrink-0"
+                >
+                  i
+                </span>
               </div>
               <div className={`text-xl font-extrabold font-mono mt-1 ${card.valCls}`}>
                 {card.value}
               </div>
               <div className={`text-[11px] mt-0.5 ${card.titleCls}`}>{card.sub}</div>
-
-              {/* Dymek objaśniający po najechaniu myszką */}
-              <div className="pointer-events-none opacity-0 group-hover:opacity-100 transition-opacity duration-150 absolute left-1/2 -translate-x-1/2 bottom-full mb-2 w-56 rounded-xl bg-slate-900 text-white p-2.5 text-[11px] leading-relaxed shadow-xl z-30">
-                <div className="font-bold text-blue-300 mb-0.5">{card.label}</div>
-                <div>{card.tooltip}</div>
-              </div>
-            </div>
+            </button>
           ))}
         </div>
 
-        {/* Lista otwartych WZ dla wybranej budowy */}
-        {stats.openWzDocs.length > 0 ? (
-          <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
-            <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-slate-700">
-              <span>Otwarte dostawy WZ czekające na fakturę ({stats.openWzDocs.length})</span>
-              <span className="font-mono text-slate-900">
-                Netto: {fmtPln(stats.openNet)} · Brutto: {fmtPln(stats.openGross)}
-              </span>
-            </div>
-            <div className="divide-y divide-slate-100 max-h-36 overflow-y-auto">
-              {stats.openWzDocs.map((r) => (
-                <div key={r.meta.documentId} className="flex items-center justify-between gap-2 px-3 py-2">
-                  <div className="min-w-0">
-                    <div className="font-mono font-semibold text-slate-900 truncate">
-                      {r.dokument.numer}
+        {/* Pasek podsumowania dla wybranej budowy i miesiąca: Rozliczenia w okresie + Pozostało do rozliczenia */}
+        {(() => {
+          const activeNameLow = activeSite?.name.trim().toLowerCase() ?? '';
+          const scopedReports = siteSettlementReports.filter((sr) => {
+            if (activeNameLow && sr.meta?.siteName?.trim().toLowerCase() !== activeNameLow) {
+              return false;
+            }
+            if (selectedMonth !== 'ALL' && sr.meta?.monthKey !== selectedMonth) {
+              return false;
+            }
+            return true;
+          });
+          const latestReport = scopedReports[0] ?? null;
+          const totalSettledNet = scopedReports.reduce(
+            (s, sr) => s + (sr.bilans?.sumaFakturNetto ?? 0),
+            0
+          );
+          const totalSettledWz = scopedReports.reduce(
+            (s, sr) => s + (sr.meta.wzIdsMatched?.length ?? 0),
+            0
+          );
+          const totalSettledFv = scopedReports.reduce(
+            (s, sr) => s + (sr.meta.invoiceIds?.length ?? 0),
+            0
+          );
+          const biuroActor =
+            latestReport?.obiegAkceptacji?.pieczatki?.find((p) => p.rola === 'BIURO')?.osoba ||
+            latestReport?.obiegAkceptacji?.routing?.routedByName ||
+            'Biuro';
+          const periodLabel = selectedMonth === 'ALL' ? 'wszystkie miesiące' : selectedMonth;
+          const hasOpen = stats.openWzCount > 0 || stats.openFvCount > 0;
+
+          return (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px]">
+              <button
+                type="button"
+                onClick={() =>
+                  setActiveInfoPopup({
+                    title: `Rozliczenia (${periodLabel})`,
+                    value: `${scopedReports.length} rozliczeń · ${totalSettledWz} WZ ↔ ${totalSettledFv} FV (${fmtPln(totalSettledNet)})`,
+                    description:
+                      'Wszystkie zatwierdzone paczki rozliczeniowe (FV ↔ WZ) wykonane dla tej budowy w wybranym okresie. W jednym miesiącu może być ich wiele (np. z 15. i 30. dnia).',
+                    details: scopedReports.map((sr) => {
+                      const biuroStamp = sr.obiegAkceptacji?.pieczatki?.find((p) => p.rola === 'BIURO');
+                      const dirStamp = sr.obiegAkceptacji?.pieczatki?.find((p) => p.rola === 'DYREKTOR');
+                      const bossStamp = sr.obiegAkceptacji?.pieczatki?.find((p) => p.rola === 'PREZES');
+                      const routedTo = sr.obiegAkceptacji?.routing?.assignedToName;
+                      const hasAi = aiReports.some((ar) => ar.reportIds?.includes(sr.id));
+                      const invText = sr.meta.invoiceNumbers.join(', ') || sr.id;
+                      const biuroLine = biuroStamp
+                        ? `Zatwierdzone przez księgowość (${biuroStamp.osoba}, ${biuroStamp.czasIso.slice(0, 16).replace('T', ' ')})`
+                        : 'Oczekuje na zatwierdzenie księgowości';
+                      const dirLine = dirStamp
+                        ? dirStamp.decyzja === 'UWAGI'
+                          ? `Dyrektor zgłosił uwagi (${dirStamp.osoba})`
+                          : `Podpisane przez Dyrektora (${dirStamp.osoba}, ${dirStamp.czasIso.slice(0, 16).replace('T', ' ')})`
+                        : routedTo
+                          ? `Dyrektor: oczekuje na podpis (wysłano do: ${routedTo})`
+                          : 'Dyrektor: oczekuje na podpis';
+                      const bossLine = bossStamp
+                        ? `Prezes: zatwierdzone (${bossStamp.osoba})`
+                        : dirStamp && dirStamp.decyzja === 'ZAAKCEPTOWANO'
+                          ? 'Prezes: oczekuje na akceptację'
+                          : 'Prezes: czeka na podpis Dyrektora';
+                      return `${invText} — sparowana z ${sr.meta.wzIdsMatched.length} WZ (${fmtPln(sr.bilans?.sumaFakturNetto ?? 0)} netto)\n• ${biuroLine}\n• ${dirLine}\n• ${bossLine}\n• Raport AI: ${hasAi ? 'wygenerowany' : 'brak'}`;
+                    }),
+                  })
+                }
+                className="text-left rounded-xl border border-slate-200 hover:border-slate-400 bg-white px-3 py-2 flex items-center justify-between gap-2 cursor-pointer transition"
+              >
+                {scopedReports.length > 0 && latestReport ? (
+                  <div className="min-w-0 flex-1">
+                    <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                      Rozliczenia ({periodLabel}): {scopedReports.length}
                     </div>
-                    <div className="text-[11px] text-slate-500 truncate">{r.dostawca.nazwa}</div>
+                    <div className="font-semibold text-slate-900 truncate">
+                      Ostatnie: {latestReport.createdAtIso?.slice(0, 10)} · {biuroActor} ·{' '}
+                      <span className="font-mono">
+                        {totalSettledWz} WZ ↔ {totalSettledFv} FV ({fmtPln(totalSettledNet)})
+                      </span>
+                    </div>
                   </div>
-                  <div className="text-right font-mono shrink-0">
-                    <div className="font-bold text-slate-900">
-                      {fmtPln(r.podsumowanie.razemNetto ?? 0)}{' '}
-                      <span className="text-[10px] font-normal text-slate-500">netto</span>
-                    </div>
-                    {r.podsumowanie.razemBrutto !== null && r.podsumowanie.razemBrutto !== undefined && (
-                      <div className="text-[10px] text-slate-500">
-                        {fmtPln(r.podsumowanie.razemBrutto)} brutto
-                      </div>
-                    )}
+                ) : (
+                  <div className="text-slate-500 flex-1">
+                    Brak rozliczeń w okresie ({periodLabel}).
+                  </div>
+                )}
+                <span
+                  aria-hidden="true"
+                  className="inline-flex items-center justify-center w-5 h-5 rounded-md bg-blue-600 text-white font-serif font-black text-[11px] leading-none shadow-2xs shrink-0"
+                >
+                  i
+                </span>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => {
+                  setInfoPopupSearch('');
+                  setActiveInfoPopup({
+                    title: `Pozostało do rozliczenia (${periodLabel})`,
+                    value: hasOpen
+                      ? `${stats.openWzCount} WZ (${fmtPln(stats.openNet)}) · ${stats.openFvCount} FV`
+                      : '0 otwartych WZ / 0 FV',
+                    description:
+                      'Podsumowanie otwartych dokumentów WZ i Faktur VAT z wybranego okresu wg dostawców (bez czekania na spięcie).',
+                    details: hasOpen
+                      ? summarizeBySupplier([...stats.openFvDocs, ...stats.openWzDocs])
+                      : ['Wszystkie dokumenty z tego okresu są już rozliczone.'],
+                  });
+                }}
+                className={`text-left rounded-xl border px-3 py-2 flex items-center justify-between gap-2 cursor-pointer transition ${
+                  hasOpen
+                    ? 'border-amber-300 hover:border-amber-500 bg-amber-50/70 text-amber-950'
+                    : 'border-emerald-200 hover:border-emerald-400 bg-emerald-50/50 text-emerald-900'
+                }`}
+              >
+                <div className="min-w-0 flex-1">
+                  <div className="text-[10px] font-bold uppercase tracking-wider opacity-80">
+                    Pozostało do rozliczenia ({periodLabel})
+                  </div>
+                  <div className="font-bold truncate">
+                    {hasOpen
+                      ? `${stats.openWzCount} WZ (${fmtPln(stats.openNet)}) · ${stats.openFvCount} FV czeka na spięcie`
+                      : 'Wszystkie dokumenty z tego okresu rozliczone (0 WZ / 0 FV)'}
                   </div>
                 </div>
-              ))}
+                <div className="flex items-center gap-1.5 shrink-0">
+                  {hasOpen && (
+                    <span className="px-2 py-0.5 rounded-full bg-amber-600 text-white font-mono text-[10px] font-extrabold">
+                      {stats.openWzCount + stats.openFvCount}
+                    </span>
+                  )}
+                  <span
+                    aria-hidden="true"
+                    className="inline-flex items-center justify-center w-5 h-5 rounded-md bg-blue-600 text-white font-serif font-black text-[11px] leading-none shadow-2xs shrink-0"
+                  >
+                    i
+                  </span>
+                </div>
+              </button>
             </div>
-          </div>
-        ) : (
-          <div className="py-5 text-center text-[11px] text-emerald-700 bg-emerald-50/40 border border-emerald-200 rounded-xl flex items-center justify-center gap-1.5">
-            <FileText className="w-3.5 h-3.5" />
-            <span>
-              {activeSite
-                ? `Brak otwartych WZ oczekujących na fakturę dla budowy ${activeSite.name}.`
-                : 'Brak otwartych WZ oczekujących na fakturę.'}
-            </span>
-          </div>
-        )}
+          );
+        })()}
+
+        {/* Lista otwartych dokumentów (przełącznik: WZ | FV | Inne + sumy netto/brutto) */}
+        {(() => {
+          const activeList =
+            openDocsTab === 'FV'
+              ? stats.openFvDocs
+              : openDocsTab === 'OTHER'
+                ? stats.openOtherDocs
+                : stats.openWzDocs;
+          const tabNet = activeList.reduce((s, r) => s + (r.podsumowanie.razemNetto ?? 0), 0);
+          const tabGross = activeList.reduce((s, r) => s + (r.podsumowanie.razemBrutto ?? 0), 0);
+          const anyOpenAtAll =
+            stats.openWzDocs.length + stats.openFvDocs.length + stats.openOtherDocs.length > 0;
+
+          if (!anyOpenAtAll) {
+            return (
+              <div className="py-3 text-center text-[11px] text-emerald-700 bg-emerald-50/40 border border-emerald-200 rounded-xl flex items-center justify-center gap-1.5">
+                <FileText className="w-3.5 h-3.5" />
+                <span>
+                  {activeSite
+                    ? `Brak otwartych dokumentów oczekujących na rozliczenie dla budowy ${activeSite.name}.`
+                    : 'Brak otwartych dokumentów oczekujących na rozliczenie.'}
+                </span>
+              </div>
+            );
+          }
+
+          return (
+            <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
+              <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-slate-700">
+                <div className="inline-flex items-center gap-1 p-0.5 rounded-lg bg-slate-200/70">
+                  {(
+                    [
+                      { id: 'WZ', label: `WZ (${stats.openWzDocs.length})` },
+                      { id: 'FV', label: `FV (${stats.openFvDocs.length})` },
+                      { id: 'OTHER', label: `Inne (${stats.openOtherDocs.length})` },
+                    ] as const
+                  ).map((t) => (
+                    <button
+                      key={t.id}
+                      type="button"
+                      onClick={() => setOpenDocsTab(t.id)}
+                      className={`px-2 py-0.5 rounded-md text-[10px] font-bold cursor-pointer transition ${
+                        openDocsTab === t.id
+                          ? 'bg-white text-slate-900 shadow-2xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      {t.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="font-mono text-slate-900">
+                  Netto: {fmtPln(tabNet)} · Brutto: {fmtPln(tabGross)}
+                </span>
+              </div>
+
+              {activeList.length === 0 ? (
+                <div className="px-3 py-4 text-center text-[11px] text-slate-500">
+                  Brak otwartych dokumentów w tej zakładce.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 max-h-40 overflow-y-auto">
+                  {activeList.map((r) => (
+                    <div key={r.meta.documentId} className="flex items-center justify-between gap-2 px-3 py-2">
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="px-1.5 py-0.2 rounded bg-slate-100 text-slate-700 font-mono text-[9px] font-bold">
+                            {r.dokument.typ === 'FAKTURA_VAT' || r.dokument.typ === 'FAKTURA_ZALICZKOWA'
+                              ? 'FV'
+                              : r.dokument.typ}
+                          </span>
+                          <span className="font-mono font-semibold text-slate-900 truncate">
+                            {r.dokument.numer}
+                          </span>
+                          <span className="text-[10px] text-slate-400 font-mono">
+                            {r.dokument.dataWystawienia}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 truncate">{r.dostawca.nazwa}</div>
+                      </div>
+                      <div className="text-right font-mono shrink-0">
+                        <div className="font-bold text-slate-900">
+                          {fmtPln(r.podsumowanie.razemNetto ?? 0)}{' '}
+                          <span className="text-[10px] font-normal text-slate-500">netto</span>
+                        </div>
+                        {r.podsumowanie.razemBrutto !== null && r.podsumowanie.razemBrutto !== undefined && (
+                          <div className="text-[10px] text-slate-500">
+                            {fmtPln(r.podsumowanie.razemBrutto)} brutto
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          );
+        })()}
+
+        {/* Historia rozliczeń tej budowy (wiele rozliczeń w miesiącu + cofanie przed raportem / do stanu 0) */}
+        {(() => {
+          const activeNameLow = activeSite?.name.trim().toLowerCase() ?? '';
+          const activeSiteReports = siteSettlementReports.filter((sr) => {
+            if (activeNameLow && sr.meta?.siteName?.trim().toLowerCase() !== activeNameLow) {
+              return false;
+            }
+            if (selectedMonth !== 'ALL' && sr.meta?.monthKey !== selectedMonth) {
+              return false;
+            }
+            return true;
+          });
+          return (
+            <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
+              <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-slate-700">
+                <span className="flex items-center gap-1.5">
+                  <Clock className="w-3.5 h-3.5 text-indigo-600" />
+                  Historia rozliczeń tej budowy ({activeSiteReports.length})
+                </span>
+                {loadingReports && (
+                  <span className="text-[10px] text-slate-400">Odświeżam…</span>
+                )}
+              </div>
+
+              {rollbackNotice && (
+                <div className="px-3 py-2 bg-indigo-50 border-b border-indigo-200 text-[11px] font-semibold text-indigo-950">
+                  {rollbackNotice}
+                </div>
+              )}
+
+              {activeSiteReports.length === 0 ? (
+                <div className="px-3 py-3 text-[11px] text-slate-500 text-center">
+                  Brak zapisanych rozliczeń dla tej budowy.
+                </div>
+              ) : (
+                <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto">
+                  {activeSiteReports.map((sr) => {
+                    const matchedAiReport = aiReports.find((ar) => ar.reportIds?.includes(sr.id)) ?? null;
+                    const stage = sr.obiegAkceptacji?.etap;
+                    const stageLabel =
+                      stage === 'ZATWIERDZONE_PREZES'
+                        ? 'Zatwierdzone (Prezes)'
+                        : stage === 'PODPISANE_DYREKTOR_DO_PREZESA'
+                          ? 'Podpisane przez Dyrektora'
+                          : stage === 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA'
+                            ? 'Wysłano do Dyrektora'
+                            : 'Do akceptacji Biura';
+                    const routedTo = sr.obiegAkceptacji?.routing?.assignedToName;
+                    const isConfirming = confirmRollback?.reportId === sr.id;
+                    const isBusy = rollingBackId === sr.id;
+
+                    return (
+                      <div key={sr.id} className="px-3 py-2.5 space-y-1.5">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="font-mono font-extrabold text-slate-900">
+                                {sr.meta.invoiceNumbers.join(', ') || sr.id}
+                              </span>
+                              <span className="text-[10px] text-slate-500">
+                                · {sr.meta.wzIdsMatched.length} WZ · {sr.meta.supplierName}
+                              </span>
+                            </div>
+                            <div className="text-[10px] text-slate-500 mt-0.5 flex flex-wrap items-center gap-1.5">
+                              <span>
+                                Rozliczono: {sr.createdAtIso?.slice(0, 16).replace('T', ' ')}
+                              </span>
+                              <span className="px-1.5 py-0.2 rounded-full bg-amber-50 border border-amber-200 text-amber-900 font-semibold">
+                                {stageLabel}
+                                {routedTo ? ` (${routedTo})` : ''}
+                              </span>
+                              {matchedAiReport && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setViewingAiReport(matchedAiReport);
+                                    setViewingAiSettlementReport(sr);
+                                    setReportModalTab('report');
+                                  }}
+                                  className="inline-flex items-center gap-0.5 px-2 py-0.5 rounded-full bg-purple-100 hover:bg-purple-200 border border-purple-300 text-purple-900 font-bold cursor-pointer transition"
+                                  title="Kliknij, aby wyświetlić wygenerowany Raport AI"
+                                >
+                                  <Bot className="w-2.5 h-2.5" />
+                                  Raport AI (otwórz)
+                                </button>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="text-right font-mono shrink-0">
+                            <div className="font-bold text-slate-900">
+                              {fmtPln(sr.bilans?.sumaFakturNetto ?? 0)}{' '}
+                              <span className="text-[10px] font-normal text-slate-500">netto</span>
+                            </div>
+                            {(sr.bilans?.zaoszczedzonyRabatNetto ?? 0) > 0 && (
+                              <div className="text-[10px] text-emerald-700 font-semibold">
+                                Rabat: {fmtPln(sr.bilans.zaoszczedzonyRabatNetto)}
+                              </div>
+                            )}
+                          </div>
+                        </div>
+
+                        {getAuthToken && (
+                          <div className="flex flex-wrap items-center justify-end gap-1.5">
+                            {isConfirming ? (
+                              <div className="flex flex-wrap items-center gap-1.5 bg-rose-50 border border-rose-200 rounded-lg px-2 py-1 text-[10px]">
+                                <span className="font-bold text-rose-900">
+                                  {confirmRollback.resetSchemaToo
+                                    ? 'Odblokować FV/WZ i usunąć schemat dostawcy (stan 0)?'
+                                    : 'Cofnąć rozliczenie i odblokować FV/WZ (skany zostają)?'}
+                                </span>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() =>
+                                    void handleRollback(sr.id, confirmRollback.resetSchemaToo)
+                                  }
+                                  className="px-2 py-0.5 rounded bg-rose-600 hover:bg-rose-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                                >
+                                  {isBusy ? 'Cofam…' : 'Potwierdź'}
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isBusy}
+                                  onClick={() => setConfirmRollback(null)}
+                                  className="px-2 py-0.5 rounded bg-white border border-slate-300 text-slate-700 font-semibold cursor-pointer"
+                                >
+                                  Anuluj
+                                </button>
+                              </div>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmRollback({ reportId: sr.id, resetSchemaToo: false })
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-[10px] font-semibold cursor-pointer"
+                                  title="Odblokuje FV i WZ (bez usuwania skanów) oraz usunie ten raport"
+                                >
+                                  <RotateCcw className="w-2.5 h-2.5" />
+                                  Cofnij rozliczenie
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setConfirmRollback({ reportId: sr.id, resetSchemaToo: true })
+                                  }
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-rose-200 bg-rose-50/70 hover:bg-rose-100 text-rose-800 text-[10px] font-semibold cursor-pointer"
+                                  title="Odblokuje FV/WZ i usunie schemat dostawcy — po wejściu w Rozlicz budowę uruchomi się Kreator od zera"
+                                >
+                                  Reset do stanu 0
+                                </button>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          );
+        })()}
       </div>
 
       {/* PRAWY WIDGET: GUZIK „ROZLICZ BUDOWĘ” PROWADZĄCY DO SILNIKA ROZLICZEŃ */}
@@ -905,6 +1481,198 @@ export function SiteSettlementStatusWidget({
           </div>
         </div>
       </div>
+
+      {/* Modal: Podgląd wygenerowanego Raportu AI + osadzony Stół faktur */}
+      {viewingAiReport && (
+        <div
+          className={`fixed inset-0 z-50 bg-slate-950/50 backdrop-blur-[1px] flex items-center justify-center ${
+            reportModalFullscreen ? 'p-0' : 'p-4'
+          }`}
+          onClick={() => {
+            setViewingAiReport(null);
+            setViewingAiSettlementReport(null);
+            setReportModalFullscreen(false);
+          }}
+        >
+          <div
+            className={`bg-white shadow-2xl border border-slate-200 overflow-hidden flex flex-col ${
+              reportModalFullscreen
+                ? 'w-screen h-screen rounded-none'
+                : 'w-full max-w-5xl max-h-[90vh] rounded-2xl'
+            }`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="px-5 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+              <div className="font-extrabold text-sm text-slate-900 flex items-center gap-2">
+                <Bot className="w-4 h-4 text-purple-700 shrink-0" />
+                <span>{viewingAiReport.title}</span>
+              </div>
+
+              <div className="flex items-center gap-2">
+                {viewingAiSettlementReport && (
+                  <div className="inline-flex rounded-xl border border-slate-200 bg-white p-0.5 text-xs font-bold">
+                    <button
+                      type="button"
+                      onClick={() => setReportModalTab('report')}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg transition cursor-pointer ${
+                        reportModalTab === 'report'
+                          ? 'bg-purple-700 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Bot className="w-3.5 h-3.5" />
+                      Raport Zarządczy
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setReportModalTab('desk')}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg transition cursor-pointer ${
+                        reportModalTab === 'desk'
+                          ? 'bg-blue-700 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <FolderOpen className="w-3.5 h-3.5" />
+                      Stół faktur ({viewingAiSettlementReport.meta.invoiceIds.length})
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() => setReportModalFullscreen((f) => !f)}
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-bold cursor-pointer"
+                  title={reportModalFullscreen ? 'Zmniejsz okno' : 'Pełny ekran'}
+                >
+                  {reportModalFullscreen ? (
+                    <>
+                      <Minimize2 className="w-3.5 h-3.5" />
+                      Okno
+                    </>
+                  ) : (
+                    <>
+                      <Maximize2 className="w-3.5 h-3.5" />
+                      Pełny ekran
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setViewingAiReport(null);
+                    setViewingAiSettlementReport(null);
+                    setReportModalFullscreen(false);
+                  }}
+                  className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer"
+                  title="Zamknij"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </header>
+            <div className="p-4 overflow-y-auto flex-1">
+              {reportModalTab === 'desk' && viewingAiSettlementReport ? (
+                <ReportSettlementDeskTab
+                  reportRecord={viewingAiSettlementReport}
+                  records={records}
+                  renderDualScanPane={({
+                    leftDoc,
+                    rightDoc,
+                    highlightInvLp,
+                    highlightWzLp,
+                  }) => (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <DocumentQuickPreviewPane
+                        doc={leftDoc}
+                        roleLabel="FAKTURA"
+                        highlightLp={highlightInvLp}
+                        getAuthToken={getAuthToken ?? (async () => null)}
+                        onOpenFullModal={() => {}}
+                        tall
+                      />
+                      <DocumentQuickPreviewPane
+                        doc={rightDoc}
+                        roleLabel="DOKUMENT WZ"
+                        highlightLp={highlightWzLp}
+                        getAuthToken={getAuthToken ?? (async () => null)}
+                        onOpenFullModal={() => {}}
+                        tall
+                      />
+                    </div>
+                  )}
+                />
+              ) : (
+                <ExecutiveReportRenderer report={viewingAiReport} getAuthToken={getAuthToken} />
+              )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Wyśrodkowany dymek/modal z informacją po kliknięciu w dowolny kafelek */}
+      {activeInfoPopup && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/40 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => setActiveInfoPopup(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-white shadow-2xl border border-slate-200 overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="px-4 py-3 border-b border-slate-200 bg-slate-50 flex items-center justify-between gap-2">
+              <div className="font-extrabold text-xs text-slate-900 flex items-center gap-1.5">
+                <Info className="w-4 h-4 text-indigo-600 shrink-0" />
+                <span>{activeInfoPopup.title}</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveInfoPopup(null)}
+                className="p-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer"
+                title="Zamknij"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </header>
+            <div className="p-4 space-y-2.5 text-xs">
+              <div className="font-mono font-extrabold text-sm text-slate-900">
+                {activeInfoPopup.value}
+              </div>
+              <p className="text-slate-600 leading-relaxed">{activeInfoPopup.description}</p>
+              {activeInfoPopup.details && activeInfoPopup.details.length > 0 && (() => {
+                const q = infoPopupSearch.trim().toLowerCase();
+                const visibleDetails = q
+                  ? activeInfoPopup.details.filter((line) => line.toLowerCase().includes(q))
+                  : activeInfoPopup.details;
+                return (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5 space-y-2 max-h-60 overflow-y-auto">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                        Podsumowanie ({visibleDetails.length})
+                      </span>
+                      {activeInfoPopup.details.length > 4 && (
+                        <input
+                          type="text"
+                          value={infoPopupSearch}
+                          onChange={(e) => setInfoPopupSearch(e.target.value)}
+                          placeholder="Filtruj…"
+                          className="w-36 rounded-md border border-slate-300 bg-white px-2 py-0.5 text-[11px] focus:outline-none"
+                        />
+                      )}
+                    </div>
+                    <ul className="space-y-1.5 text-[11px] font-sans text-slate-800 list-disc list-inside">
+                      {visibleDetails.map((line, i) => (
+                        <li key={i} className="whitespace-pre-line leading-relaxed">
+                          {line}
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+                );
+              })()}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }

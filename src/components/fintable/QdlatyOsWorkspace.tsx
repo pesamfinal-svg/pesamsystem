@@ -1597,6 +1597,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           sites={constructionSites}
           records={records}
           selectedSiteId={selectedSiteIdOnSitesDesktop}
+          getAuthToken={getAuthToken}
+          onAfterRollback={onSyncFromFirestore}
           onOpenSettlementForSite={(siteName) => {
             setSettlementInitialSite(siteName);
             setStageView('settlements');

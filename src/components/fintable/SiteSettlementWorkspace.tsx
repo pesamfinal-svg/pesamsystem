@@ -41,7 +41,8 @@ import {
 import * as XLSX from 'xlsx';
 import { SettlementApprovalsWorkspace } from './SettlementApprovalsWorkspace';
 import { SettlementSchemaWizard } from './SettlementSchemaWizard';
-import { SettlementStapledDesk } from './SettlementStapledDesk';
+import { ReportSettlementDeskTab, SettlementStapledDesk } from './SettlementStapledDesk';
+import { ExecutiveReportRenderer } from './ExecutiveReportRenderer';
 import { PesamUserPicker } from './PesamUserPicker';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import { getDocumentOriginalFile } from '@/lib/fintable/documentImageStore';
@@ -67,6 +68,7 @@ import type {
   SettlementRoutingInfo,
   SettlementRunResult,
   SettlementSchema,
+  GeneratedExecutiveReport,
   SettlementSemanticPairHint,
 } from '@/lib/fintable/types';
 
@@ -216,7 +218,7 @@ function statusPill(status: SettlementLineMatch['status']): { label: string; cls
   }
 }
 
-function DocumentQuickPreviewPane({
+export function DocumentQuickPreviewPane({
   doc,
   roleLabel,
   highlightLp,
@@ -231,7 +233,7 @@ function DocumentQuickPreviewPane({
   onOpenFullModal: (rec: IncomingDocumentRecord) => void;
   tall?: boolean;
 }) {
-  const [tab, setTab] = useState<'scan' | 'json'>('scan');
+  const [tab, setTab] = useState<'scan' | 'json'>('json');
   const [previewUrl, setPreviewUrl] = useState<string | null>(null);
   const [previewMime, setPreviewMime] = useState<string>('');
   const [loadingPreview, setLoadingPreview] = useState(false);
@@ -592,6 +594,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
     initialSiteName || siteBuckets[0]?.siteName || ''
   );
   const [auditExplanations, setAuditExplanations] = useState<SettlementAuditExplanation[]>([]);
+  const [openReportWizardSignal, setOpenReportWizardSignal] = useState(0);
 
   useEffect(() => {
     if (initialSiteName) {
@@ -646,6 +649,17 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   }, [activeSiteBucket]);
 
   const [selectedSupplierKey, setSelectedSupplierKey] = useState<string>('');
+  const [reportAgentModal, setReportAgentModal] = useState<{
+    fullscreen: boolean;
+    tab: 'report' | 'desk';
+    status: 'running' | 'done' | 'error';
+    siteName: string;
+    supplierName: string;
+    focusPrompt: string;
+    settlementReport: SettlementReportRecord;
+    report: GeneratedExecutiveReport | null;
+    errorMsg: string | null;
+  } | null>(null);
 
   useEffect(() => {
     if (supplierGroups.length > 0 && !supplierGroups.some((g) => g.supplierKey === selectedSupplierKey)) {
@@ -1129,11 +1143,27 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
       const updated = applyApprovedSettlementToRecords(records, runResult, activeOperator.name);
       await onApproveSettlement(updated, runResult, reportWithStamp);
 
-      // Non-blocking background run of Agent Raportowiec (Brain -> JS tools -> Flash writer)
+      // Live Agent Raportowiec (Brain -> JS tools -> Flash writer) with visible modal
+      const effectiveFocusPrompt = selectedRecipient
+        ? `Raport po rozliczeniu Biura dla odbiorcy: ${selectedRecipient.displayName} (${selectedRecipient.roleName || selectedRecipient.operatorRole || 'DYREKTOR'}). ${reportFocusPrompt || 'Podsumuj spięcie FV↔WZ, status podpisów oraz kluczowe wnioski operacyjne (jeśli brakuje danych, nie zmyślaj).'}`
+        : `Raport po rozliczeniu Biura. ${reportFocusPrompt || 'Podsumuj spięcie FV↔WZ, status podpisów oraz kluczowe wnioski operacyjne (jeśli brakuje danych, nie zmyślaj).'}`;
+
+      setReportAgentModal({
+        fullscreen: false,
+        tab: 'report',
+        status: 'running',
+        siteName: activeSiteBucket?.siteName || reportWithStamp.meta.siteName,
+        supplierName: activeSupplier.supplierName,
+        focusPrompt: effectiveFocusPrompt,
+        settlementReport: reportWithStamp,
+        report: null,
+        errorMsg: null,
+      });
+
       void (async () => {
         try {
           const token = await getAuthToken();
-          await fetch('/api/fintable/os/report-agent', {
+          const res = await fetch('/api/fintable/os/report-agent', {
             method: 'POST',
             headers: {
               'Content-Type': 'application/json',
@@ -1143,13 +1173,45 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
               reportIds: [reportWithStamp.id],
               monthKey: settlementMonthKey,
               saveToHistory: true,
-              adHocPrompt: selectedRecipient
-                ? `Raport po rozliczeniu Biura dla odbiorcy: ${selectedRecipient.displayName} (${selectedRecipient.roleName || selectedRecipient.operatorRole || 'DYREKTOR'}). ${reportFocusPrompt || 'Podsumuj spięcie FV↔WZ, status podpisów oraz kluczowe wnioski operacyjne (jeśli brakuje danych, nie zmyślaj).'}`
-                : `Raport po rozliczeniu Biura. ${reportFocusPrompt || 'Podsumuj spięcie FV↔WZ, status podpisów oraz kluczowe wnioski operacyjne (jeśli brakuje danych, nie zmyślaj).'}`,
+              adHocPrompt: effectiveFocusPrompt,
             }),
           });
-        } catch {
-          // Raportowiec działa w tle — błąd nie blokuje zatwierdzenia rozliczenia
+          const data = (await res.json().catch(() => ({}))) as {
+            ok?: boolean;
+            report?: GeneratedExecutiveReport;
+            error?: string;
+          };
+          if (!res.ok || !data.report) {
+            setReportAgentModal((prev) =>
+              prev
+                ? {
+                    ...prev,
+                    status: 'error',
+                    errorMsg: data.error || `Błąd serwera (${res.status})`,
+                  }
+                : null
+            );
+            return;
+          }
+          setReportAgentModal((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: 'done',
+                  report: data.report ?? null,
+                }
+              : null
+          );
+        } catch (err) {
+          setReportAgentModal((prev) =>
+            prev
+              ? {
+                  ...prev,
+                  status: 'error',
+                  errorMsg: err instanceof Error ? err.message : 'Błąd połączenia z Agentem Raportowcem',
+                }
+              : null
+          );
         }
       })();
 
@@ -1207,85 +1269,159 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
     }
   };
 
+  const autoFitSheetCols = (rows: Array<Record<string, unknown>> | unknown[][], minW = 10, maxW = 48) => {
+    if (rows.length === 0) return [];
+    const widths: number[] = [];
+    const isAoa = Array.isArray(rows[0]);
+    if (isAoa) {
+      for (const row of rows as unknown[][]) {
+        row.forEach((cell, idx) => {
+          const len = String(cell ?? '').length + 3;
+          widths[idx] = Math.min(maxW, Math.max(minW, widths[idx] ?? minW, len));
+        });
+      }
+    } else {
+      const objRows = rows as Array<Record<string, unknown>>;
+      const keys = Object.keys(objRows[0]);
+      keys.forEach((k, idx) => {
+        widths[idx] = Math.min(maxW, Math.max(minW, k.length + 3));
+      });
+      for (const r of objRows) {
+        keys.forEach((k, idx) => {
+          const len = String(r[k] ?? '').length + 3;
+          widths[idx] = Math.min(maxW, Math.max(widths[idx] ?? minW, len));
+        });
+      }
+    }
+    return widths.map((wch) => ({ wch }));
+  };
+
   const exportExcelReport = () => {
     if (!liveReportRecord) return;
     const wb = XLSX.utils.book_new();
 
+    const lineRows = liveReportRecord.powiazaniaPozycji.map((m) => {
+      const fvNet = m.invoiceNetValue ?? 0;
+      const wzNet = m.wzTotalNetMatched ?? 0;
+      const diff = Math.round((fvNet - wzNet) * 100) / 100;
+      const confPct = Math.round((m.matchConfidence ?? 0) * 100);
+      return {
+        Faktura: m.invoiceNumber,
+        'Lp FV': m.invoiceLineLp,
+        'Pozycja na fakturze': m.invoiceProductName,
+        'Ilość FV': m.invoiceQuantity,
+        'J.m.': m.invoiceUnit,
+        'Cena jedn. netto FV': m.invoiceUnitNetPrice ?? '',
+        'Wartość netto FV (zł)': fvNet,
+        'Podpięte WZ':
+          m.wzSources
+            .map((s) => `${s.wzNumber} (Lp ${s.wzLineLp}: ${s.wzQuantityAllocated} ${s.wzUnit})`)
+            .join(' + ') || 'brak WZ',
+        'Wartość netto WZ (zł)': wzNet,
+        'Różnica FV − WZ (zł)': diff,
+        'Pewność nazw (%)': confPct,
+        Status: statusPill(m.status).label,
+        Komentarz: m.explanationPl,
+      };
+    });
+    const totalFvSheet = Math.round(lineRows.reduce((s, r) => s + Number(r['Wartość netto FV (zł)'] || 0), 0) * 100) / 100;
+    const totalWzSheet = Math.round(lineRows.reduce((s, r) => s + Number(r['Wartość netto WZ (zł)'] || 0), 0) * 100) / 100;
+    const totalDiffSheet = Math.round((totalFvSheet - totalWzSheet) * 100) / 100;
+    lineRows.push({
+      Faktura: 'RAZEM',
+      'Lp FV': '' as unknown as number,
+      'Pozycja na fakturze': `Łącznie ${liveReportRecord.powiazaniaPozycji.length} pozycji`,
+      'Ilość FV': '' as unknown as number,
+      'J.m.': '',
+      'Cena jedn. netto FV': '',
+      'Wartość netto FV (zł)': totalFvSheet,
+      'Podpięte WZ': `${liveReportRecord.meta.wzNumbersMatched.length} WZ`,
+      'Wartość netto WZ (zł)': totalWzSheet,
+      'Różnica FV − WZ (zł)': totalDiffSheet,
+      'Pewność nazw (%)': '' as unknown as number,
+      Status: liveReportRecord.kategoryzacja.statusOgolny === 'GOTOWE' ? 'Zgodne' : 'Do sprawdzenia',
+      Komentarz: '',
+    });
+    const wsLines = XLSX.utils.json_to_sheet(lineRows);
+    wsLines['!cols'] = autoFitSheetCols(lineRows);
+    XLSX.utils.book_append_sheet(wb, wsLines, 'Pozycje FV-WZ');
+
+    const prettyDate = liveReportRecord.createdAtIso
+      ? liveReportRecord.createdAtIso.slice(0, 16).replace('T', ' ')
+      : '';
+    const statusPl =
+      liveReportRecord.kategoryzacja.statusOgolny === 'GOTOWE'
+        ? 'Gotowe (zgodne)'
+        : liveReportRecord.kategoryzacja.statusOgolny === 'CZESCIOWE'
+          ? 'Częściowe'
+          : 'Wymaga sprawdzenia';
     const summaryRows = [
-      ['Raport Rozliczenia Budowy (WZ ↔ Faktura)', liveReportRecord.id],
+      ['Raport Rozliczenia Budowy (WZ ↔ Faktura)', ''],
       ['Budowa', liveReportRecord.meta.siteName],
       ['Dostawca', `${liveReportRecord.meta.supplierName} (NIP: ${liveReportRecord.meta.supplierNip})`],
-      ['Schemat', `${liveReportRecord.meta.schemaName} (v${liveReportRecord.meta.schemaVersion})`],
-      ['Data wygenerowania', liveReportRecord.createdAtIso],
-      ['Status ogólny', liveReportRecord.kategoryzacja.statusOgolny],
+      ['Okres rozliczenia', liveReportRecord.meta.monthKey || prettyDate.slice(0, 7)],
+      ['Data zestawienia', prettyDate],
+      ['Status', statusPl],
       ['Faktury', liveReportRecord.meta.invoiceNumbers.join(', ')],
-      ['Sparowane WZ', liveReportRecord.meta.wzNumbersMatched.join(', ') || 'brak'],
+      ['Liczba podpiętych WZ', liveReportRecord.meta.wzNumbersMatched.length],
+      ['Podpięte WZ', liveReportRecord.meta.wzNumbersMatched.join(', ') || 'brak'],
       ['Niepołączone WZ', liveReportRecord.meta.wzNumbersUnmatched.join(', ') || 'brak'],
-      ['Suma Faktur netto (PLN)', liveReportRecord.bilans.sumaFakturNetto],
-      ['Suma sparowanych WZ netto (PLN)', liveReportRecord.bilans.sumaSparowanychWzNetto],
-      ['Zaoszczędzony rabat netto (PLN)', liveReportRecord.bilans.zaoszczedzonyRabatNetto],
-      ['Średni rabat (%)', liveReportRecord.bilans.sredniRabatProcent ?? 0],
-      ['Ocena AI', liveReportRecord.ocenaAi.podsumowaniePl],
+      ['Suma Faktur netto (zł)', liveReportRecord.bilans.sumaFakturNetto],
+      ['Suma podpiętych WZ netto (zł)', liveReportRecord.bilans.sumaSparowanychWzNetto],
+      ['Zaoszczędzony rabat netto (zł)', liveReportRecord.bilans.zaoszczedzonyRabatNetto],
+      ['Ocena', liveReportRecord.ocenaAi.podsumowaniePl],
       ['Rekomendacja', liveReportRecord.ocenaAi.rekomendacjaPl],
     ];
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.aoa_to_sheet(summaryRows), 'Podsumowanie');
-
-    const lineRows = liveReportRecord.powiazaniaPozycji.map((m) => ({
-      Faktura: m.invoiceNumber,
-      'Lp FV': m.invoiceLineLp,
-      'Towar na FV': m.invoiceProductName,
-      'Ilość FV': m.invoiceQuantity,
-      'J.m.': m.invoiceUnit,
-      'Cena netto FV': m.invoiceUnitNetPrice ?? '',
-      'Wartość netto FV': m.invoiceNetValue ?? '',
-      'Powiązane WZ': m.wzSources.map((s) => `${s.wzNumber} (${s.wzQuantityAllocated} ${s.wzUnit})`).join(' + '),
-      'Wartość netto WZ': m.wzTotalNetMatched ?? '',
-      'Rabat / Różnica PLN': m.discountNetPln ?? 0,
-      'Rabat %': m.discountPct ?? 0,
-      Status: statusPill(m.status).label,
-      Wyjaśnienie: m.explanationPl,
-    }));
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(lineRows), 'Polaczenia FV-WZ');
+    const wsSummary = XLSX.utils.aoa_to_sheet(summaryRows);
+    wsSummary['!cols'] = [{ wch: 32 }, { wch: 70 }];
+    XLSX.utils.book_append_sheet(wb, wsSummary, 'Podsumowanie');
 
     const unmatchedRows = [
       ...liveReportRecord.pozostaleNiepolaczone.caleNiepolaczoneWz.map((w) => ({
         Typ: 'CAŁA NIEPOŁĄCZONA WZ',
         Dokument: w.wzNumber,
         Pozycja: `${w.itemCount} pozycji`,
-        'Wartość netto PLN': w.totalNet,
-        'Ocena AI': w.ocenaAi,
+        'Wartość netto (zł)': w.totalNet,
+        'Ocena': w.ocenaAi,
       })),
       ...liveReportRecord.pozostaleNiepolaczone.pozostalePozycjeWz.map((r) => ({
         Typ: 'RESZTKA POZYCJI WZ',
         Dokument: r.wzNumber,
         Pozycja: `${r.productName} (zostało ${r.remainingQuantity}/${r.originalQuantity} ${r.unit})`,
-        'Wartość netto PLN': r.remainingNetValue ?? 0,
-        'Ocena AI': 'Przejdzie na kolejną fakturę',
+        'Wartość netto (zł)': r.remainingNetValue ?? 0,
+        'Ocena': 'Przejdzie na kolejną fakturę',
       })),
       ...liveReportRecord.pozostaleNiepolaczone.brakujaceWzDokumenty.map((a) => ({
         Typ: 'BRAKUJĄCA WZ',
         Dokument: a.missingWzNumber,
         Pozycja: a.invoiceNumber,
-        'Wartość netto PLN': '',
-        'Ocena AI': a.messagePl,
+        'Wartość netto (zł)': '',
+        'Ocena': a.messagePl,
       })),
     ];
-    XLSX.utils.book_append_sheet(
-      wb,
-      XLSX.utils.json_to_sheet(
-        unmatchedRows.length > 0
-          ? unmatchedRows
-          : [{ Typ: 'OK', Dokument: '-', Pozycja: 'Brak niepołączonych WZ i braków', 'Wartość netto PLN': 0, 'Ocena AI': 'Kompletne spięcie 100%' }]
-      ),
-      'Pozostale i Braki'
-    );
+    const finalUnmatched =
+      unmatchedRows.length > 0
+        ? unmatchedRows
+        : [
+            {
+              Typ: 'OK',
+              Dokument: '—',
+              Pozycja: 'Brak niepołączonych WZ i braków',
+              'Wartość netto (zł)': 0,
+              Ocena: 'Kompletne spięcie 100%',
+            },
+          ];
+    const wsUnmatched = XLSX.utils.json_to_sheet(finalUnmatched);
+    wsUnmatched['!cols'] = autoFitSheetCols(finalUnmatched);
+    XLSX.utils.book_append_sheet(wb, wsUnmatched, 'Pozostale i Braki');
 
     const schemaRows = liveReportRecord.schematMatematyczny.funkcjeMatematyczne.map((f) => ({
-      Kod: f.code,
-      Opis: f.label,
-      'Wzór matematyczny': f.formula,
+      Reguła: f.label,
+      'Zasada': f.formula,
     }));
-    XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(schemaRows), 'Schemat i Wzory');
+    const wsSchema = XLSX.utils.json_to_sheet(schemaRows);
+    wsSchema['!cols'] = autoFitSheetCols(schemaRows);
+    XLSX.utils.book_append_sheet(wb, wsSchema, 'Zasady rozliczenia');
 
     const safeName = `${liveReportRecord.meta.siteName}_${liveReportRecord.meta.supplierName}`
       .replace(/[^a-zA-Z0-9_-]+/g, '_')
@@ -1312,29 +1448,35 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
       'Lp FV',
       'Pozycja FV',
       'Ilość FV',
-      'Netto FV',
+      'Netto FV (zł)',
       'Powiązane WZ',
-      'Netto WZ',
-      'Rabat Netto PLN',
+      'Netto WZ (zł)',
+      'Różnica FV - WZ (zł)',
+      'Pewność nazw (%)',
       'Status',
       'Wyjaśnienie',
     ].join(';');
-    const rows = runResult.lineMatches.map((m) =>
-      [
+    const rows = runResult.lineMatches.map((m) => {
+      const fvNet = m.invoiceNetValue ?? 0;
+      const wzNet = m.wzTotalNetMatched ?? 0;
+      const diff = Math.round((fvNet - wzNet) * 100) / 100;
+      const confPct = Math.round((m.matchConfidence ?? 0) * 100);
+      return [
         runResult.siteName,
         runResult.supplierName,
         m.invoiceNumber,
         m.invoiceLineLp,
         `"${m.invoiceProductName.replace(/"/g, '""')}"`,
         `${m.invoiceQuantity} ${m.invoiceUnit}`,
-        m.invoiceNetValue ?? '',
-        `"${m.wzSources.map((s) => `${s.wzNumber} (${s.wzQuantityAllocated} ${s.wzUnit})`).join(', ')}"`,
-        m.wzTotalNetMatched ?? '',
-        m.discountNetPln ?? '',
-        m.status,
+        fvNet,
+        `"${m.wzSources.map((s) => `${s.wzNumber} (Lp ${s.wzLineLp}: ${s.wzQuantityAllocated} ${s.wzUnit})`).join(' + ')}"`,
+        wzNet,
+        diff,
+        confPct,
+        statusPill(m.status).label,
         `"${m.explanationPl.replace(/"/g, '""')}"`,
-      ].join(';')
-    );
+      ].join(';');
+    });
     const blob = new Blob(['\uFEFF' + [header, ...rows].join('\n')], {
       type: 'text/csv;charset=utf-8;',
     });
@@ -1557,6 +1699,64 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
               </div>
             )}
 
+            {activeSiteBucket && activeSupplier && runResult && liveReportRecord && !isEditingSchema && (
+              <div className="rounded-2xl border border-emerald-300 bg-emerald-50/70 p-3 space-y-2.5 text-xs">
+                <div className="flex items-start gap-2">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <div className="font-extrabold text-emerald-950 leading-snug">
+                      Gotowe do zamknięcia i przekazania dalej
+                    </div>
+                    <div className="text-[11px] text-emerald-800 mt-0.5">
+                      Okres: <span className="font-mono font-bold">{settlementMonthKey}</span> ·{' '}
+                      {runResult.summary.extraInvoiceLinesCount === 0 &&
+                      runResult.summary.missingWzDocsCount === 0
+                        ? 'Stół czysty (0 braków)'
+                        : `${runResult.summary.extraInvoiceLinesCount + runResult.summary.missingWzDocsCount} uwag`}
+                    </div>
+                  </div>
+                </div>
+
+                <button
+                  type="button"
+                  disabled={isApproving}
+                  onClick={() => setOpenReportWizardSignal((s) => s + 1)}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs cursor-pointer"
+                >
+                  <Send className="w-3.5 h-3.5" />
+                  <span>Wygeneruj raport i prześlij dalej</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+
+                <div className="grid grid-cols-3 gap-1.5">
+                  <button
+                    type="button"
+                    onClick={exportExcelReport}
+                    className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-900 text-[11px] font-bold cursor-pointer"
+                  >
+                    <FileSpreadsheet className="w-3 h-3" />
+                    Excel
+                  </button>
+                  <button
+                    type="button"
+                    onClick={exportCsvCard}
+                    className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-bold cursor-pointer"
+                  >
+                    <Download className="w-3 h-3" />
+                    CSV
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setReportJsonModalOpen(true)}
+                    className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-800 text-[11px] font-bold cursor-pointer"
+                  >
+                    <Code2 className="w-3 h-3" />
+                    JSON
+                  </button>
+                </div>
+              </div>
+            )}
+
             </div>
 
           {/* GŁÓWNY PANEL ROBOCZY: Kreator (nowy / dryf) albo Stół Księgowej (Zszywacz) */}
@@ -1742,6 +1942,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     onExportExcel={exportExcelReport}
                     onExportCsv={exportCsvCard}
                     onOpenReportJson={() => setReportJsonModalOpen(true)}
+                    openWizardSignal={openReportWizardSignal}
                     getAuthToken={getAuthToken}
                     auditExplanations={auditExplanations}
                     onAddAuditExplanation={(item) =>
@@ -1778,6 +1979,246 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
         </div>
       )}
       </>
+      )}
+
+      {/* Modal: Live Mózg Agenta Raportowca — co analizuje, jakie narzędzia pobiera i gotowy raport */}
+      {reportAgentModal && (
+        <div
+          className={`fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-[1px] flex items-center justify-center ${
+            reportAgentModal.fullscreen ? 'p-0' : 'p-4'
+          }`}
+          onClick={() => setReportAgentModal(null)}
+        >
+          <div
+            className={`bg-white shadow-2xl border border-slate-200 overflow-hidden flex flex-col ${
+              reportAgentModal.fullscreen
+                ? 'w-screen h-screen rounded-none'
+                : 'w-full max-w-5xl max-h-[90vh] rounded-2xl'
+            }`}
+            onClick={(e) => e.stopPropagation()}
+          >
+            <header className="px-5 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-extrabold text-sm text-slate-900">
+                <Brain className="w-4 h-4 text-purple-700 shrink-0" />
+                <span>
+                  Agent Raportowiec: {reportAgentModal.supplierName} · {reportAgentModal.siteName}
+                </span>
+                {reportAgentModal.status === 'running' && (
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-purple-100 text-purple-800 text-[10px] font-bold">
+                    <Loader2 className="w-3 h-3 animate-spin" />
+                    Mózg analizuje dane...
+                  </span>
+                )}
+              </div>
+
+              <div className="flex items-center gap-2">
+                {reportAgentModal.status === 'done' && (
+                  <div className="inline-flex rounded-xl border border-slate-200 bg-white p-0.5 text-xs font-bold">
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setReportAgentModal((prev) => (prev ? { ...prev, tab: 'report' } : null))
+                      }
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg transition cursor-pointer ${
+                        reportAgentModal.tab === 'report'
+                          ? 'bg-purple-700 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <Bot className="w-3.5 h-3.5" />
+                      Raport i Ślad Mózgu
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setReportAgentModal((prev) => (prev ? { ...prev, tab: 'desk' } : null))
+                      }
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg transition cursor-pointer ${
+                        reportAgentModal.tab === 'desk'
+                          ? 'bg-blue-700 text-white shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      <FileText className="w-3.5 h-3.5" />
+                      Stół faktur ({reportAgentModal.settlementReport.meta.invoiceIds.length})
+                    </button>
+                  </div>
+                )}
+
+                <button
+                  type="button"
+                  onClick={() =>
+                    setReportAgentModal((prev) =>
+                      prev ? { ...prev, fullscreen: !prev.fullscreen } : null
+                    )
+                  }
+                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-bold cursor-pointer"
+                >
+                  {reportAgentModal.fullscreen ? (
+                    <>
+                      <Minimize2 className="w-3.5 h-3.5" />
+                      Okno
+                    </>
+                  ) : (
+                    <>
+                      <Maximize2 className="w-3.5 h-3.5" />
+                      Pełny ekran
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setReportAgentModal(null)}
+                  className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 cursor-pointer"
+                  title="Zamknij"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+            </header>
+
+            <div className="p-5 overflow-y-auto flex-1 space-y-4 text-xs">
+              {reportAgentModal.status === 'running' && (
+                <div className="space-y-4">
+                  <div className="rounded-2xl border border-purple-200 bg-purple-50/70 p-4 space-y-2">
+                    <div className="flex items-center gap-2 font-extrabold text-purple-950 text-sm">
+                      <Loader2 className="w-4 h-4 animate-spin text-purple-700" />
+                      Mózg analizuje rozliczenie i wywołuje narzędzia Pobieracza...
+                    </div>
+                    <div className="text-[11px] text-purple-900 bg-white/80 rounded-xl border border-purple-200 p-2.5">
+                      <strong>Twoje wytyczne:</strong> {reportAgentModal.focusPrompt}
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {[
+                      {
+                        title: '1. Planer Narzędzi (Mózg)',
+                        desc: 'Układa plan pobrania danych dla zaznaczonych ptaszków i pytania ad-hoc',
+                      },
+                      {
+                        title: '2. Audyt Podpisów i Reguł Budowy (Rules)',
+                        desc: 'Sprawdza podpisy FV/WZ oraz ewentualne naruszenia zasad zakupowych budowy',
+                      },
+                      {
+                        title: '3. Pobieracz Danych i Historia Cen',
+                        desc: 'Porównuje ceny produktów z wcześniejszymi dostawami i skanuje pozycje',
+                      },
+                      {
+                        title: '4. Kanały wgrania (SLA) i Kompozytor',
+                        desc: 'Agreguje czasy obiegu, wydatki z placu i składa raport bez zmyślania',
+                      },
+                    ].map((step) => (
+                      <div
+                        key={step.title}
+                        className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 flex items-start gap-2.5"
+                      >
+                        <Cpu className="w-4 h-4 text-purple-600 shrink-0 mt-0.5 animate-pulse" />
+                        <div>
+                          <div className="font-bold text-slate-900">{step.title}</div>
+                          <div className="text-[11px] text-slate-600 mt-0.5">{step.desc}</div>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {reportAgentModal.status === 'error' && (
+                <div className="rounded-2xl border border-rose-200 bg-rose-50 p-4 text-rose-900 space-y-2">
+                  <div className="font-extrabold flex items-center gap-1.5">
+                    <AlertTriangle className="w-4 h-4 text-rose-600" />
+                    Nie udało się wygenerować raportu AI
+                  </div>
+                  <p className="text-xs">{reportAgentModal.errorMsg}</p>
+                </div>
+              )}
+
+              {reportAgentModal.status === 'done' && reportAgentModal.report && (
+                <>
+                  {reportAgentModal.tab === 'desk' ? (
+                    <ReportSettlementDeskTab
+                      reportRecord={reportAgentModal.settlementReport}
+                      records={records}
+                      onOpenOriginalModal={onOpenOriginalModal}
+                      renderDualScanPane={({
+                        leftDoc,
+                        rightDoc,
+                        highlightInvLp,
+                        highlightWzLp,
+                      }) => (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <DocumentQuickPreviewPane
+                            doc={leftDoc}
+                            roleLabel="FAKTURA"
+                            highlightLp={highlightInvLp}
+                            getAuthToken={getAuthToken}
+                            onOpenFullModal={onOpenOriginalModal}
+                            tall
+                          />
+                          <DocumentQuickPreviewPane
+                            doc={rightDoc}
+                            roleLabel="DOKUMENT WZ"
+                            highlightLp={highlightWzLp}
+                            getAuthToken={getAuthToken}
+                            onOpenFullModal={onOpenOriginalModal}
+                            tall
+                          />
+                        </div>
+                      )}
+                    />
+                  ) : (
+                    <div className="space-y-4">
+                      {/* Widoczny od razu ślad narzędzi: co dokładnie sprawdził i pobrał Mózg */}
+                      {reportAgentModal.report.agentTrace &&
+                        reportAgentModal.report.agentTrace.length > 0 && (
+                          <div className="rounded-2xl border border-indigo-200 bg-indigo-50/50 p-3.5 space-y-2">
+                            <div className="font-extrabold text-indigo-950 flex items-center gap-1.5 text-xs">
+                              <Database className="w-4 h-4 text-indigo-700" />
+                              Co dokładnie sprawdził i pobrał Mózg ({reportAgentModal.report.agentTrace.length} kroków):
+                            </div>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                              {reportAgentModal.report.agentTrace.map((step, i) => (
+                                <div
+                                  key={`${step.tool}-${i}`}
+                                  className="rounded-xl border border-slate-200 bg-white px-3 py-2 flex items-start justify-between gap-2"
+                                >
+                                  <div className="min-w-0">
+                                    <div className="font-bold text-slate-900 truncate">
+                                      {step.title}
+                                    </div>
+                                    <div className="text-[11px] text-slate-600 mt-0.5">
+                                      {step.detail}
+                                    </div>
+                                  </div>
+                                  <span
+                                    className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${
+                                      step.status === 'OK'
+                                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                        : step.status === 'WARN'
+                                          ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                          : 'bg-rose-50 border-rose-200 text-rose-800'
+                                    }`}
+                                  >
+                                    {step.status}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          </div>
+                        )}
+
+                      <ExecutiveReportRenderer
+                        report={reportAgentModal.report}
+                        getAuthToken={getAuthToken}
+                      />
+                    </div>
+                  )}
+                </>
+              )}
+            </div>
+          </div>
+        </div>
       )}
 
       {/* Modal: Ślad techniczny wykonania */}

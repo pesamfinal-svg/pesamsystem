@@ -286,6 +286,7 @@ Zwróć wyłącznie poprawny JSON:
 
     let brainModelUsed = 'fallback-default';
     let brainSucceeded = false;
+    const plannerErrors: string[] = [];
     for (const model of ['gemini-4-hydrogen', 'gemini-3.1-pro-preview', 'gemini-3.5-flash']) {
       try {
         const pRes = await ai.models.generateContent({
@@ -294,6 +295,10 @@ Zwróć wyłącznie poprawny JSON:
           config: { temperature: 0.1, responseMimeType: 'application/json' },
         });
         const parsedPlan = parseJsonObject(pRes.text || '');
+        if (!parsedPlan) {
+          plannerErrors.push(`${model}: niepoprawny JSON`);
+          continue;
+        }
         if (parsedPlan) {
           brainModelUsed = model;
           brainSucceeded = true;
@@ -340,8 +345,8 @@ Zwróć wyłącznie poprawny JSON:
           }
           break;
         }
-      } catch {
-        // spróbuj kolejnego modelu
+      } catch (err) {
+        plannerErrors.push(`${model}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
@@ -356,7 +361,7 @@ Zwróć wyłącznie poprawny JSON:
     agentTrace.push({
       tool: 'BRAIN_PLANNER',
       title: `Mózg / Planer (${brainModelUsed})`,
-      detail: `Wybrane narzędzia: ${chosenAngles.join(', ')}${plan.editorialFocus.length > 0 ? ` · Wytyczne: ${plan.editorialFocus.join(' | ')}` : ''}`,
+      detail: `Wybrane narzędzia: ${chosenAngles.join(', ')}${plan.editorialFocus.length > 0 ? ` · Wytyczne: ${plan.editorialFocus.join(' | ')}` : ''}${!brainSucceeded && plannerErrors.length > 0 ? ` · Powód fallbacku: ${plannerErrors.join('; ')}` : ''}`,
       matchedCount: chosenAngles.length,
       durationMs: Math.max(1, Date.now() - tBrain),
       status: brainSucceeded ? 'OK' : 'WARN',
@@ -673,6 +678,7 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON:
 }`;
 
     let finalReport: GeneratedExecutiveReport | null = null;
+    const composerErrors: string[] = [];
 
     for (const model of ['gemini-3.5-flash', 'gemini-4-hydrogen', 'gemini-3.1-pro-preview']) {
       try {
@@ -690,6 +696,10 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON:
           (b): b is ExecutiveReportBlock =>
             Boolean(b && typeof b === 'object' && VALID_BLOCK_TYPES.has(String((b as { type?: string }).type)))
         );
+        if (!parsed || validBlocks.length === 0) {
+          composerErrors.push(`${model}: brak poprawnych bloków JSON`);
+          continue;
+        }
         if (parsed && validBlocks.length > 0) {
           agentTrace.push({
             tool: 'COMPOSE_REPORT',
@@ -720,8 +730,8 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON:
           };
           break;
         }
-      } catch {
-        // spróbuj kolejnego modelu
+      } catch (err) {
+        composerErrors.push(`${model}: ${err instanceof Error ? err.message : String(err)}`);
       }
     }
 
@@ -729,7 +739,7 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON:
       agentTrace.push({
         tool: 'COMPOSE_REPORT',
         title: 'Kompozycja deterministyczna (fallback)',
-        detail: 'Model AI nie zwrócił bloków — użyto niezawodnego składu deterministycznego.',
+        detail: `Model AI nie zwrócił bloków — użyto niezawodnego składu deterministycznego.${composerErrors.length > 0 ? ` (${composerErrors.join('; ')})` : ''}`,
         durationMs: Math.max(1, Date.now() - tComp),
         status: 'WARN',
       });

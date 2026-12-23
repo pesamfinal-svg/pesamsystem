@@ -347,8 +347,11 @@ export async function POST(req: Request) {
         | 'DELETE_SCHEMA'
         | 'CLEAR_ALL_SCHEMAS'
         | 'APPROVE_SETTLEMENT'
+        | 'ROLLBACK_SETTLEMENT'
         | 'REASSIGN_DOCUMENT_SITE'
         | 'NOTIFY_DRAFT_TEMPLATE';
+      reportId?: string;
+      resetSchemaToo?: boolean;
       document?: IncomingDocumentRecord;
       documentId?: string;
       documentIds?: string[];
@@ -881,6 +884,83 @@ export async function POST(req: Request) {
           updatedCount: body.settledDocuments.length,
           purgeSignalsCount,
           savedReportId,
+        },
+        { headers: NO_STORE_HEADERS }
+      );
+    }
+
+    if (body.action === 'ROLLBACK_SETTLEMENT' && body.reportId) {
+      const safeReportId = sanitizeId(body.reportId);
+      const reportRef = adminDb.collection('settlement_reports').doc(safeReportId);
+      const reportSnap = await reportRef.get();
+      if (!reportSnap.exists) {
+        return NextResponse.json(
+          { success: false, error: 'Nie znaleziono wskazanego rozliczenia do cofnięcia.' },
+          { status: 404, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      const reportData = reportSnap.data() as {
+        meta?: {
+          invoiceIds?: string[];
+          wzIdsMatched?: string[];
+          wzIdsUnmatched?: string[];
+          schemaId?: string;
+        };
+      };
+      const docIdsToUnlock = Array.from(
+        new Set([
+          ...(reportData.meta?.invoiceIds ?? []),
+          ...(reportData.meta?.wzIdsMatched ?? []),
+        ])
+      ).filter(Boolean);
+
+      let unlockedDocsCount = 0;
+      for (const rawDocId of docIdsToUnlock) {
+        const safeDocId = sanitizeId(rawDocId);
+        const dRef = adminDb.collection('fintable_documents').doc(safeDocId);
+        const dSnap = await dRef.get();
+        if (!dSnap.exists) continue;
+        const dData = (dSnap.data() ?? {}) as Record<string, unknown>;
+        const nextDoc = { ...dData };
+        delete nextDoc.stanRozliczenia;
+        await dRef.set(nextDoc);
+        unlockedDocsCount += 1;
+      }
+
+      await reportRef.delete();
+
+      // Remove linked executive AI reports referencing only/this reportId (best effort)
+      try {
+        const aiSnap = await adminDb
+          .collection('executive_ai_reports')
+          .where('reportIds', 'array-contains', safeReportId)
+          .limit(20)
+          .get();
+        for (const aiDoc of aiSnap.docs) {
+          await aiDoc.ref.delete();
+        }
+      } catch {
+        // non-blocking
+      }
+
+      let deletedSchemaId: string | null = null;
+      if (body.resetSchemaToo && reportData.meta?.schemaId) {
+        const safeSchemaId = sanitizeId(reportData.meta.schemaId);
+        await adminDb
+          .collection('settlement_schemas')
+          .doc(safeSchemaId)
+          .delete()
+          .catch(() => {});
+        deletedSchemaId = safeSchemaId;
+      }
+
+      return NextResponse.json(
+        {
+          success: true,
+          unlockedDocsCount,
+          deletedReportId: safeReportId,
+          deletedSchemaId,
         },
         { headers: NO_STORE_HEADERS }
       );
