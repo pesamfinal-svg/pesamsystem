@@ -333,16 +333,19 @@ export function DocumentExplorerWorkspace({
   const contractorGroups = useMemo(() => {
     const map = new Map<string, { key: string; name: string; recs: IncomingDocumentRecord[]; totalGross: number }>();
     for (const item of enrichedRecords) {
+      const isSettledWz =
+        item.rec.dokument.typ === 'WZ' && item.rec.stanRozliczenia?.status === 'ROZLICZONA';
+      const addGross = isSettledWz ? 0 : item.rec.podsumowanie.razemBrutto ?? 0;
       const existing = map.get(item.contractorKey);
       if (existing) {
         existing.recs.push(item.rec);
-        existing.totalGross += item.rec.podsumowanie.razemBrutto ?? 0;
+        existing.totalGross += addGross;
       } else {
         map.set(item.contractorKey, {
           key: item.contractorKey,
           name: item.rec.dostawca.nazwa || item.rec.dostawca.nip || 'Kontrahent',
           recs: [item.rec],
-          totalGross: item.rec.podsumowanie.razemBrutto ?? 0,
+          totalGross: addGross,
         });
       }
     }
@@ -365,9 +368,13 @@ export function DocumentExplorerWorkspace({
       map.set(s.name, { id: s.id, name: s.name, count: 0, totalGross: 0 });
     }
     for (const item of enrichedRecords) {
+      const isSettledWz =
+        item.rec.dokument.typ === 'WZ' && item.rec.stanRozliczenia?.status === 'ROZLICZONA';
       const cur = map.get(item.siteLabel) ?? { name: item.siteLabel, count: 0, totalGross: 0 };
       cur.count += 1;
-      cur.totalGross += item.rec.podsumowanie.razemBrutto ?? 0;
+      if (!isSettledWz) {
+        cur.totalGross += item.rec.podsumowanie.razemBrutto ?? 0;
+      }
       map.set(item.siteLabel, cur);
     }
     return Array.from(map.values()).sort((a, b) => b.count - a.count || b.totalGross - a.totalGross);
@@ -515,16 +522,19 @@ export function DocumentExplorerWorkspace({
         key = item.origin.kind;
         label = item.origin.label;
       }
+      const isSettledWz =
+        item.rec.dokument.typ === 'WZ' && item.rec.stanRozliczenia?.status === 'ROZLICZONA';
+      const addGross = isSettledWz ? 0 : item.rec.podsumowanie.razemBrutto ?? 0;
       const existing = groups.get(key);
       if (existing) {
         existing.items.push(item);
-        existing.totalGross += item.rec.podsumowanie.razemBrutto ?? 0;
+        existing.totalGross += addGross;
       } else {
         groups.set(key, {
           key,
           label,
           items: [item],
-          totalGross: item.rec.podsumowanie.razemBrutto ?? 0,
+          totalGross: addGross,
         });
       }
     }

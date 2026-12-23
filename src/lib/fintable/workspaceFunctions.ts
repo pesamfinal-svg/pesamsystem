@@ -933,8 +933,12 @@ export function executeWorkspaceFunction(
       if (rec.kontrolaZasadBudowy?.maNaruszenia) {
         cur.alertCount += rec.kontrolaZasadBudowy.naruszenia.length;
       }
-      cur.totalNet += rec.podsumowanie.razemNetto ?? 0;
-      cur.totalGross += rec.podsumowanie.razemBrutto ?? 0;
+      const isSettledWz =
+        rec.dokument.typ === 'WZ' && rec.stanRozliczenia?.status === 'ROZLICZONA';
+      if (!isSettledWz) {
+        cur.totalNet += rec.podsumowanie.razemNetto ?? 0;
+        cur.totalGross += rec.podsumowanie.razemBrutto ?? 0;
+      }
       byGroup.set(key, cur);
     }
     const isTimeAxis =

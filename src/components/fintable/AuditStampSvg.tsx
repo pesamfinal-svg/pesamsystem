@@ -25,7 +25,13 @@ export function AuditStampSvg({
     ? report.hasRoundingAnnotation
       ? 'Σ OK · ZAOKR. JEDN. POTWIERDZONE'
       : 'Σ NETTO + VAT = BRUTTO (Δ 0,00)'
-    : `WYKRYTO ROZBIEŻNOŚĆ (Δ ${fmtMoney(report.deltaGross)})`;
+    : Math.abs(report.deltaGross) > 0.005
+      ? `WYKRYTO ROZBIEŻNOŚĆ (Δ ${fmtMoney(report.deltaGross)})`
+      : Math.abs(report.deltaVat) > 0.005
+        ? `RÓŻNICA NA VAT (Δ ${fmtMoney(report.deltaVat)})`
+        : Math.abs(report.deltaNet) > 0.005
+          ? `RÓŻNICA NA NETTO (Δ ${fmtMoney(report.deltaNet)})`
+          : 'NIEZGODNA REGUŁA VAT / POZ.';
 
   const displayDate = issueDate || new Date().toISOString().slice(0, 10);
   const shortDocNum = documentNumber.length > 18 ? `${documentNumber.slice(0, 16)}…` : documentNumber;

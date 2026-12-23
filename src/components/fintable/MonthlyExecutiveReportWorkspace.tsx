@@ -314,10 +314,14 @@ export function MonthlyExecutiveReportWorkspace({
         invoicedGross += gross;
       }
 
-      const role = contractorInfo.byKey.get(getContractorRoleKey(rec))?.role ?? 'DOSTAWCA_MATERIALOW';
-      if (role === 'PODWYKONAWCA_USLUG') subcontractorsGross += gross;
-      else if (role === 'MIESZANY') mixedGross += gross;
-      else materialsGross += gross;
+      const isSettledWz =
+        rec.dokument.typ === 'WZ' && rec.stanRozliczenia?.status === 'ROZLICZONA';
+      if (!isSettledWz) {
+        const role = contractorInfo.byKey.get(getContractorRoleKey(rec))?.role ?? 'DOSTAWCA_MATERIALOW';
+        if (role === 'PODWYKONAWCA_USLUG') subcontractorsGross += gross;
+        else if (role === 'MIESZANY') mixedGross += gross;
+        else materialsGross += gross;
+      }
     }
 
     const manualAdjustmentsNet = adjustments.reduce((acc, a) => acc + (Number(a.amountNet) || 0), 0);

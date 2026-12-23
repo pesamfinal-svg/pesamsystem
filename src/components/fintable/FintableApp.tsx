@@ -4339,6 +4339,70 @@ function FinTableWorkspace() {
                 setSelectedLineNo(null);
                 setReplaySignal((s) => s + 1);
               }}
+              onAcceptRoundingSkill={async (skillId) => {
+                const targetTpl = matchedExistingTemplate ?? generatedTemplate;
+                if (!targetTpl || !documentState) return;
+                const prevProfile: NonNullable<ContractorTemplate['mathProfile']> =
+                  targetTpl.mathProfile ?? {
+                    proposedByModel: 'accounting-approval',
+                    pricingBasis: 'NET_UNIT_TO_NET_AND_VAT',
+                    vatAggregationMode: 'PER_LINE',
+                    roundingPolicy: 'HALF_UP_2DP',
+                    scaledVatTolerancePerUnit: 0.005,
+                    hardInvariants: [],
+                    lineFormulas: [],
+                    summaryFormulas: [],
+                    auditSkillIds: [],
+                    aiRationale: '',
+                  };
+                const nextSkills = Array.from(
+                  new Set([
+                    ...(prevProfile.auditSkillIds ?? []),
+                    skillId,
+                  ])
+                );
+                const updatedTpl: ContractorTemplate = {
+                  ...targetTpl,
+                  mathProfile: {
+                    ...prevProfile,
+                    roundingPolicy: 'GROSS_UNIT_ROUNDING_ALLOWED',
+                    scaledVatTolerancePerUnit:
+                      prevProfile.scaledVatTolerancePerUnit ?? 0.005,
+                    auditSkillIds: nextSkills,
+                  },
+                };
+                await handleSaveTemplate(updatedTpl);
+                const freshReport = verifyDocumentMath(documentState, updatedTpl);
+                if (activeIncomingDocId) {
+                  const targetRec = incomingDocuments.find(
+                    (r) => r.meta.documentId === activeIncomingDocId
+                  );
+                  if (targetRec) {
+                    const assignedSite = documentState.siteMatch?.matchedSiteId
+                      ? constructionSites.find(
+                          (s) => s.id === documentState.siteMatch?.matchedSiteId
+                        ) ?? null
+                      : null;
+                    const corrected = applyCorrectionToIncomingRecord({
+                      record: targetRec,
+                      updatedDocument: documentState,
+                      mathReport: freshReport,
+                      template: updatedTpl,
+                      actor: activeOperator,
+                      note: `Zaakceptowano zaokrąglenie ERP (${skillId}) dla typu ${updatedTpl.documentType}.`,
+                      assignedSite,
+                    });
+                    setIncomingDocuments((prev) =>
+                      prev.map((r) =>
+                        r.meta.documentId === activeIncomingDocId ? corrected : r
+                      )
+                    );
+                  }
+                }
+                showBanner(
+                  `Zapisano regułę ${skillId} wyłącznie w szablonie ${updatedTpl.contractorName} (${updatedTpl.documentType}) — bez zmian w kolumnach i fakturach.`
+                );
+              }}
               onSaveTemplate={handleSaveTemplate}
               onHighlightRegion={(highlight) => {
                 setMagnifierHighlight(highlight);

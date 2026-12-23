@@ -98,8 +98,12 @@ export function SitesOverviewGridWidget({
       let openWz = 0;
       let alerts = 0;
       for (const r of siteDocs) {
-        gross += r.podsumowanie.razemBrutto ?? 0;
-        net += r.podsumowanie.razemNetto ?? 0;
+        const isSettledWz =
+          r.dokument.typ === 'WZ' && r.stanRozliczenia?.status === 'ROZLICZONA';
+        if (!isSettledWz) {
+          gross += r.podsumowanie.razemBrutto ?? 0;
+          net += r.podsumowanie.razemNetto ?? 0;
+        }
         if (r.dokument.typ === 'WZ' && r.stanRozliczenia?.status !== 'ROZLICZONA') {
           openWz += 1;
         }

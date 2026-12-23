@@ -29,6 +29,7 @@ import type {
   DocumentClassificationProfile,
   ExtractedFinancialDocument,
   IncomingDocumentRecord,
+  MathAuditSkillId,
   MathVerificationReport,
   OperatorProfile,
   VisualCommandBookmark,
@@ -200,6 +201,7 @@ interface FiszkaWorkspaceProps {
   hasPendingEdits?: boolean;
   onSendToAccountingReview?: (reason: string) => void;
   onSaveAndApproveCorrection?: (note?: string) => void;
+  onAcceptRoundingSkill?: (skillId: MathAuditSkillId) => Promise<void> | void;
 }
 
 export function FiszkaWorkspace({
@@ -243,6 +245,7 @@ export function FiszkaWorkspace({
   hasPendingEdits = false,
   onSendToAccountingReview,
   onSaveAndApproveCorrection,
+  onAcceptRoundingSkill,
 }: FiszkaWorkspaceProps) {
   const mathHasError = !mathReport.isVerified;
   const classification = doc.classification ?? template.extractionRules.classificationProfile;
@@ -355,7 +358,14 @@ export function FiszkaWorkspace({
               onSelectLine={onSelectLine}
               onReplayAudit={onReplayAudit}
             />
-            <MathProofPanel embedded report={mathReport} currency={doc.currency} />
+            <MathProofPanel
+              embedded
+              report={mathReport}
+              currency={doc.currency}
+              templateDocType={template?.documentType}
+              templateName={template?.templateName}
+              onAcceptRoundingSkill={onAcceptRoundingSkill}
+            />
           </div>
         );
 

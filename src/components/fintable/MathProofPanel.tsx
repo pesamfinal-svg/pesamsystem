@@ -2,16 +2,40 @@
 import React from 'react';
 import { AlertTriangle, CheckCircle2, Info } from 'lucide-react';
 import { fmtMoney } from '@/lib/fintable/mathEngine';
-import type { MathVerificationReport } from '@/lib/fintable/types';
+import type { MathAuditSkillId, MathVerificationReport } from '@/lib/fintable/types';
 
 interface MathProofPanelProps {
   report: MathVerificationReport;
   currency: string;
   embedded?: boolean;
+  templateDocType?: string;
+  templateName?: string;
+  onAcceptRoundingSkill?: (skillId: MathAuditSkillId) => Promise<void> | void;
 }
 
-export function MathProofPanel({ report, currency, embedded = false }: MathProofPanelProps) {
+export function MathProofPanel({
+  report,
+  currency,
+  embedded = false,
+  templateDocType,
+  templateName,
+  onAcceptRoundingSkill,
+}: MathProofPanelProps) {
   const isInfoBanner = report.isVerified && report.hasRoundingAnnotation;
+  const [acceptingSkill, setAcceptingSkill] = React.useState(false);
+
+  const canOfferRoundingSkill =
+    !report.isVerified &&
+    Boolean(onAcceptRoundingSkill) &&
+    Math.abs(report.deltaGross) <= 0.005 &&
+    Math.abs(report.deltaNet) <= 0.005 &&
+    Math.abs(report.deltaVat) <= 0.005 &&
+    report.checks.some(
+      (c) =>
+        (!c.passed || c.severity === 'ERROR') &&
+        c.targetField === 'lineItems[].vatValue' &&
+        Math.abs(c.delta) <= 0.05
+    );
 
   return (
     <section
@@ -61,6 +85,39 @@ export function MathProofPanel({ report, currency, embedded = false }: MathProof
           </div>
         </div>
       </div>
+
+      {canOfferRoundingSkill && onAcceptRoundingSkill && (
+        <div className="px-4 py-3 bg-amber-50 border-b border-amber-200 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="space-y-0.5 min-w-0 flex-1">
+            <div className="font-bold text-amber-950">
+              Wszystkie sumy dokumentu zgadzają się co do grosza (Δ 0,00 {currency})
+            </div>
+            <div className="text-[11px] text-amber-900">
+              Różnica dotyczy wyłącznie zaokrąglenia VAT na pozycji (np.{' '}
+              <code className="font-mono">brutto − netto</code>). Zaakceptowanie doda regułę{' '}
+              <code className="font-mono font-semibold">LINE_VAT_ROUNDED_UNIT_GROSS_PAIR</code>{' '}
+              <strong>wyłącznie</strong> do szablonu{' '}
+              <strong>{templateName || templateDocType || 'tego typu dokumentu'}</strong> (nie
+              zmienia faktur ani mapowania kolumn).
+            </div>
+          </div>
+          <button
+            type="button"
+            disabled={acceptingSkill}
+            onClick={() => {
+              setAcceptingSkill(true);
+              void Promise.resolve(
+                onAcceptRoundingSkill('LINE_VAT_ROUNDED_UNIT_GROSS_PAIR')
+              ).finally(() => setAcceptingSkill(false));
+            }}
+            className="shrink-0 px-3.5 py-2 rounded-lg bg-emerald-700 hover:bg-emerald-800 disabled:opacity-50 text-white font-bold cursor-pointer transition shadow-xs"
+          >
+            {acceptingSkill
+              ? 'Zapisuję regułę…'
+              : `Akceptuj zaokrąglenie (${templateDocType || 'szablon'})`}
+          </button>
+        </div>
+      )}
 
       {report.activeAuditSkills && report.activeAuditSkills.length > 0 && (
         <div className="px-4 py-2 bg-slate-50/70 border-b border-slate-200 text-[11px] text-slate-600 flex flex-wrap items-center justify-between gap-2">
