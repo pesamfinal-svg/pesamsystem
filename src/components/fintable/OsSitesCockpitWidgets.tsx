@@ -1295,7 +1295,7 @@ export function SiteSettlementStatusWidget({
             return true;
           });
           return (
-            <div className="border border-slate-200 rounded-xl overflow-hidden bg-white">
+            <div id="site-settlement-history" className="border border-slate-200 rounded-xl overflow-hidden bg-white scroll-mt-4">
               <div className="px-3 py-2 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-[11px] font-bold text-slate-700">
                 <span className="flex items-center gap-1.5">
                   <Clock className="w-3.5 h-3.5 text-indigo-600" />
@@ -1467,15 +1467,43 @@ export function SiteSettlementStatusWidget({
         </div>
 
         <div className="space-y-2">
+          {(() => {
+            const hasOpenDocsToSettle = stats.openWzCount > 0 || stats.openFvCount > 0;
+            return (
+              <button
+                type="button"
+                disabled={!hasOpenDocsToSettle}
+                onClick={() => hasOpenDocsToSettle && onOpenSettlementForSite(activeSite?.name ?? '')}
+                title={
+                  hasOpenDocsToSettle
+                    ? 'Przejdź do silnika parowania WZ z fakturami VAT'
+                    : 'Brak otwartych dokumentów do rozliczenia dla tej budowy'
+                }
+                className={`w-full py-3.5 px-4 rounded-xl text-sm font-extrabold shadow-sm flex items-center justify-center gap-2 transition ${
+                  hasOpenDocsToSettle
+                    ? 'bg-blue-700 hover:bg-blue-800 text-white cursor-pointer'
+                    : 'bg-slate-200 text-slate-500 border border-slate-300 cursor-not-allowed shadow-none'
+                }`}
+              >
+                <Scale className="w-4 h-4" />
+                <span>{hasOpenDocsToSettle ? 'Rozlicz budowę' : 'Wszystko rozliczone'}</span>
+                {hasOpenDocsToSettle && <ChevronRight className="w-4 h-4" />}
+              </button>
+            );
+          })()}
+
           <button
             type="button"
-            onClick={() => onOpenSettlementForSite(activeSite?.name ?? '')}
-            className="w-full py-3.5 px-4 rounded-xl bg-blue-700 hover:bg-blue-800 text-white text-sm font-extrabold shadow-sm flex items-center justify-center gap-2 transition cursor-pointer"
+            onClick={() => {
+              const el = document.getElementById('site-settlement-history');
+              if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+            }}
+            className="w-full py-2 px-3 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer"
           >
-            <Scale className="w-4 h-4" />
-            <span>Rozlicz budowę</span>
-            <ChevronRight className="w-4 h-4" />
+            <Clock className="w-3.5 h-3.5 text-indigo-600" />
+            <span>Historia rozliczeń</span>
           </button>
+
           <div className="text-[11px] text-center text-slate-500">
             Kierownik: {activeSite?.managerName || 'Brak przypisanego'}
           </div>

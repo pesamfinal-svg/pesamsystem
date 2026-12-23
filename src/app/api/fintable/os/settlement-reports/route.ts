@@ -22,6 +22,7 @@ import {
   resolveDocumentMonthKey,
 } from '@/lib/shared/date-utils';
 import type {
+  DirectorEditHistoryEntry,
   DirectorLineOverride,
   DirectorStandaloneInvoiceRecord,
   IncomingDocumentRecord,
@@ -92,6 +93,80 @@ function sanitizeVirtualSplit(
     }))
     .filter((s) => s.amountNet > 0);
   return cleaned.length > 0 ? cleaned : undefined;
+}
+
+function stringifyAuditVal(val: unknown): string {
+  if (val === null || val === undefined || val === '') return '';
+  if (typeof val === 'string') return val.trim();
+  if (typeof val === 'number' || typeof val === 'boolean') return String(val);
+  try {
+    return JSON.stringify(val);
+  } catch {
+    return String(val);
+  }
+}
+
+function buildDirectorEditAuditEntries(
+  existing: Record<string, DirectorLineOverride> | undefined,
+  cleaned: Record<string, DirectorLineOverride>,
+  actorUid: string | null | undefined,
+  actorName: string,
+  nowIso: string,
+  postClose: boolean
+): DirectorEditHistoryEntry[] {
+  const entries: DirectorEditHistoryEntry[] = [];
+  const prevMap = existing ?? {};
+  for (const [lineId, nextOv] of Object.entries(cleaned)) {
+    const prevOv = prevMap[lineId] ?? {};
+    const fields: Array<{ key: string; oldVal: unknown; newVal: unknown }> = [
+      { key: 'category', oldVal: prevOv.category, newVal: nextOv.category },
+      {
+        key: 'reassignedSiteName',
+        oldVal: prevOv.reassignedSiteName,
+        newVal: nextOv.reassignedSiteName,
+      },
+      { key: 'directorNote', oldVal: prevOv.directorNote, newVal: nextOv.directorNote },
+      { key: 'virtualSplit', oldVal: prevOv.virtualSplit, newVal: nextOv.virtualSplit },
+    ];
+    for (const f of fields) {
+      const oldStr = stringifyAuditVal(f.oldVal);
+      const newStr = stringifyAuditVal(f.newVal);
+      if (oldStr !== newStr) {
+        entries.push({
+          id: `hist_${Date.now().toString(36)}_${entries.length}`,
+          atIso: nowIso,
+          ...(actorUid ? { actorUid } : {}),
+          actorName,
+          lineId,
+          field: f.key,
+          oldValue: oldStr.slice(0, 300),
+          newValue: newStr.slice(0, 300),
+          postClose,
+        });
+      }
+    }
+    const prevCf = prevOv.customFields ?? {};
+    const nextCf = nextOv.customFields ?? {};
+    const cfKeys = new Set([...Object.keys(prevCf), ...Object.keys(nextCf)]);
+    for (const ck of cfKeys) {
+      const oldStr = stringifyAuditVal(prevCf[ck]);
+      const newStr = stringifyAuditVal(nextCf[ck]);
+      if (oldStr !== newStr) {
+        entries.push({
+          id: `hist_${Date.now().toString(36)}_${entries.length}`,
+          atIso: nowIso,
+          ...(actorUid ? { actorUid } : {}),
+          actorName,
+          lineId,
+          field: `customFields.${ck}`,
+          oldValue: oldStr.slice(0, 300),
+          newValue: newStr.slice(0, 300),
+          postClose,
+        });
+      }
+    }
+  }
+  return entries;
 }
 
 function sanitizeDirectorEditsMap(
@@ -311,6 +386,7 @@ export async function POST(req: Request) {
           if (!snap?.exists) continue;
           const existingDoc = snap.data() as IncomingDocumentRecord & {
             korektyDyrektora?: Record<string, DirectorLineOverride>;
+            historiaKorektDyrektora?: DirectorEditHistoryEntry[];
           };
           const { cleaned, targetSites } = sanitizeDirectorEditsMap(
             existingDoc.korektyDyrektora,
@@ -318,7 +394,25 @@ export async function POST(req: Request) {
             actorName,
             nowIso
           );
-          await docRef.set({ korektyDyrektora: cleaned }, { merge: true });
+          const auditDelta = buildDirectorEditAuditEntries(
+            existingDoc.korektyDyrektora,
+            cleaned,
+            auth.actor?.uid,
+            actorName,
+            nowIso,
+            false
+          );
+          const nextHistory = [
+            ...(existingDoc.historiaKorektDyrektora ?? []),
+            ...auditDelta,
+          ].slice(-300);
+          await docRef.set(
+            {
+              korektyDyrektora: cleaned,
+              ...(auditDelta.length > 0 ? { historiaKorektDyrektora: nextHistory } : {}),
+            },
+            { merge: true }
+          );
           const srcSite = extractSiteLabel(existingDoc);
           if (srcSite && srcSite !== 'Nieprzypisana') sitesToRefresh.add(srcSite);
           for (const ts of targetSites) sitesToRefresh.add(ts);
@@ -334,13 +428,36 @@ export async function POST(req: Request) {
             actorName,
             nowIso
           );
+          const isPostClose =
+            existing.obiegAkceptacji?.etap === 'PODPISANE_DYREKTOR_DO_PREZESA' ||
+            existing.obiegAkceptacji?.etap === 'ZATWIERDZONE_PREZES';
+          const auditDelta = buildDirectorEditAuditEntries(
+            existing.korektyDyrektora,
+            cleaned,
+            auth.actor?.uid,
+            actorName,
+            nowIso,
+            isPostClose
+          );
+          const nextHistory = [
+            ...(existing.historiaKorektDyrektora ?? []),
+            ...auditDelta,
+          ].slice(-300);
           const updated: SettlementReportRecord = {
             ...existing,
             id: safeId,
             updatedAtIso: nowIso,
             korektyDyrektora: cleaned,
+            ...(nextHistory.length > 0 ? { historiaKorektDyrektora: nextHistory } : {}),
           };
-          await docRef.set({ korektyDyrektora: cleaned, updatedAtIso: nowIso }, { merge: true });
+          await docRef.set(
+            {
+              korektyDyrektora: cleaned,
+              updatedAtIso: nowIso,
+              ...(auditDelta.length > 0 ? { historiaKorektDyrektora: nextHistory } : {}),
+            },
+            { merge: true }
+          );
           if (updated.meta?.siteName) {
             sitesToRefresh.add(updated.meta.siteName);
             await appendSiteKnowledgeBlockInFirestore(updated.meta.siteName, {
@@ -394,13 +511,37 @@ export async function POST(req: Request) {
         nowIso
       );
 
+      const isPostClose =
+        existing.obiegAkceptacji?.etap === 'PODPISANE_DYREKTOR_DO_PREZESA' ||
+        existing.obiegAkceptacji?.etap === 'ZATWIERDZONE_PREZES';
+      const auditDelta = buildDirectorEditAuditEntries(
+        existing.korektyDyrektora,
+        cleanedEdits,
+        auth.actor?.uid,
+        actorName,
+        nowIso,
+        isPostClose
+      );
+      const nextHistory = [
+        ...(existing.historiaKorektDyrektora ?? []),
+        ...auditDelta,
+      ].slice(-300);
+
       const updated: SettlementReportRecord = {
         ...existing,
         id: safeId,
         updatedAtIso: nowIso,
         korektyDyrektora: cleanedEdits,
+        ...(nextHistory.length > 0 ? { historiaKorektDyrektora: nextHistory } : {}),
       };
-      await docRef.set({ korektyDyrektora: cleanedEdits, updatedAtIso: nowIso }, { merge: true });
+      await docRef.set(
+        {
+          korektyDyrektora: cleanedEdits,
+          updatedAtIso: nowIso,
+          ...(auditDelta.length > 0 ? { historiaKorektDyrektora: nextHistory } : {}),
+        },
+        { merge: true }
+      );
 
       const sitesToRefresh = new Set<string>(targetSites);
       if (updated.meta?.siteName) {

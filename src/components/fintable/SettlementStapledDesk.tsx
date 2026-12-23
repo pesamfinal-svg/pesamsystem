@@ -78,6 +78,10 @@ interface SettlementStapledDeskProps {
   onAddAuditExplanation?: (item: SettlementAuditExplanation) => void;
   onRemoveAuditExplanation?: (id: string) => void;
   embeddedDeskOnly?: boolean;
+  initialInvoiceId?: string | null;
+  initialWzId?: string | null;
+  initialLineId?: string | null;
+  initialAbacusMode?: boolean;
   renderDualScanPane: (params: {
     leftDoc: IncomingDocumentRecord | null;
     rightDoc: IncomingDocumentRecord | null;
@@ -151,20 +155,57 @@ export function SettlementStapledDesk({
   onAddAuditExplanation,
   onRemoveAuditExplanation,
   embeddedDeskOnly = false,
+  initialInvoiceId = null,
+  initialWzId = null,
+  initialLineId = null,
+  initialAbacusMode = false,
   renderDualScanPane,
 }: SettlementStapledDeskProps) {
   const [explorerOpen, setExplorerOpen] = useState(Boolean(embeddedDeskOnly));
   const [explorerFullscreen, setExplorerFullscreen] = useState(false);
-  const [explorerInvoiceId, setExplorerInvoiceId] = useState<string | null>(null);
-  const [explorerWzId, setExplorerWzId] = useState<string | null>(null);
-  const [explorerAbacusMode, setExplorerAbacusMode] = useState(false);
-  const [expandedAbacusLineId, setExpandedAbacusLineId] = useState<string | null>(null);
+  const [explorerInvoiceId, setExplorerInvoiceId] = useState<string | null>(
+    () =>
+      initialInvoiceId ??
+      (embeddedDeskOnly && openInvoices.length === 1 ? openInvoices[0].meta.documentId : null)
+  );
+  const [explorerWzId, setExplorerWzId] = useState<string | null>(() => initialWzId ?? null);
+  const [explorerAbacusMode, setExplorerAbacusMode] = useState<boolean>(
+    () => Boolean(initialAbacusMode || initialLineId)
+  );
+  const [expandedAbacusLineId, setExpandedAbacusLineId] = useState<string | null>(
+    () => initialLineId ?? null
+  );
+  const [focusedOnlyLineId, setFocusedOnlyLineId] = useState<string | null>(
+    () => initialLineId ?? null
+  );
   const [explorerScanLine, setExplorerScanLine] = useState<{
     active: boolean;
     invLp: number | null;
     wzLp: number | null;
   }>({ active: false, invLp: null, wzLp: null });
   const [reportWizardOpen, setReportWizardOpen] = useState(false);
+
+  useEffect(() => {
+    if (!embeddedDeskOnly) return;
+    const nextInvId =
+      initialInvoiceId ??
+      (openInvoices.length === 1 ? openInvoices[0].meta.documentId : null);
+    setExplorerInvoiceId(nextInvId);
+    setExplorerWzId(initialWzId ?? null);
+    if (initialLineId) {
+      setExplorerAbacusMode(true);
+      setExpandedAbacusLineId(initialLineId);
+      setFocusedOnlyLineId(initialLineId);
+    } else if (initialAbacusMode) {
+      setExplorerAbacusMode(true);
+      setFocusedOnlyLineId(null);
+    } else {
+      setExplorerAbacusMode(false);
+      setExpandedAbacusLineId(null);
+      setFocusedOnlyLineId(null);
+    }
+    setExplorerScanLine({ active: false, invLp: null, wzLp: null });
+  }, [embeddedDeskOnly, initialInvoiceId, initialWzId, initialLineId, initialAbacusMode, openInvoices]);
 
   useEffect(() => {
     if (openWizardSignal > 0 && runResult && liveReportRecord) {
@@ -1515,6 +1556,7 @@ export function SettlementStapledDesk({
                       setExplorerWzId(null);
                       setExplorerAbacusMode(false);
                       setExpandedAbacusLineId(null);
+                      setFocusedOnlyLineId(null);
                       setExplorerScanLine({ active: false, invLp: null, wzLp: null });
                     }}
                     className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg transition cursor-pointer ${
@@ -1536,6 +1578,7 @@ export function SettlementStapledDesk({
                           setExplorerWzId(null);
                           setExplorerAbacusMode(false);
                           setExpandedAbacusLineId(null);
+                          setFocusedOnlyLineId(null);
                           setExplorerScanLine({ active: false, invLp: null, wzLp: null });
                         }}
                         className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-mono transition cursor-pointer ${
@@ -1771,29 +1814,47 @@ export function SettlementStapledDesk({
                   const totalFvSum = invMatches.reduce((s, m) => s + (m.invoiceNetValue ?? 0), 0);
                   const totalWzSum = invMatches.reduce((s, m) => s + (m.wzTotalNetMatched ?? 0), 0);
                   const totalDiff = Math.round((totalFvSum - totalWzSum) * 100) / 100;
+                  const visibleMatches = focusedOnlyLineId
+                    ? invMatches.filter((m) => m.id === focusedOnlyLineId)
+                    : invMatches;
+                  const activeList = visibleMatches.length > 0 ? visibleMatches : invMatches;
+                  const isFocusedSingle = Boolean(focusedOnlyLineId && visibleMatches.length > 0);
                   return (
                     <div className="space-y-2.5">
                       <div className="rounded-xl border border-emerald-200 bg-emerald-50/50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
                         <div className="flex flex-wrap items-center gap-2">
                           <Calculator className="w-4 h-4 text-emerald-700" />
                           <span className="font-extrabold text-emerald-950">
-                            Rozpisanie pozycji faktury na dokumenty WZ — kliknij wiersz, aby zobaczyć rezerwacje
+                            {isFocusedSingle
+                              ? 'Bezpośredni podgląd spięcia wybranej pozycji FV ↔ WZ'
+                              : 'Rozpisanie pozycji faktury na dokumenty WZ — kliknij wiersz, aby zobaczyć rezerwacje'}
                           </span>
-                          {multiSourceCount > 0 && (
+                          {multiSourceCount > 0 && !isFocusedSingle && (
                             <span className="px-2 py-0.5 rounded-full bg-indigo-100 border border-indigo-200 text-indigo-900 text-[10px] font-bold">
                               {multiSourceCount} poz. łączonych z kilku WZ
                             </span>
                           )}
                         </div>
-                        <div className="font-mono text-[11px] font-bold text-slate-800">
-                          Suma WZ: {fmtPln(totalWzSum)} → Suma FV: {fmtPln(totalFvSum)} (różnica:{' '}
-                          {totalDiff > 0 ? '+' : ''}
-                          {fmtPln(totalDiff)})
+                        <div className="flex flex-wrap items-center gap-2">
+                          {isFocusedSingle && (
+                            <button
+                              type="button"
+                              onClick={() => setFocusedOnlyLineId(null)}
+                              className="px-2.5 py-1 rounded-lg border border-emerald-400 bg-white hover:bg-emerald-100 text-emerald-900 text-[11px] font-bold cursor-pointer"
+                            >
+                              Pokaż wszystkie pozycje faktury ({invMatches.length})
+                            </button>
+                          )}
+                          <div className="font-mono text-[11px] font-bold text-slate-800">
+                            Suma WZ: {fmtPln(totalWzSum)} → Suma FV: {fmtPln(totalFvSum)} (różnica:{' '}
+                            {totalDiff > 0 ? '+' : ''}
+                            {fmtPln(totalDiff)})
+                          </div>
                         </div>
                       </div>
 
                       <div className="space-y-1.5">
-                        {invMatches.map((m) => {
+                        {activeList.map((m) => {
                           const isOpen = expandedAbacusLineId === m.id;
                           const isMulti = m.wzSources.length > 1;
                           const fvNet = m.invoiceNetValue ?? 0;
@@ -2984,11 +3045,19 @@ export function ReportSettlementDeskTab({
   reportRecord,
   records,
   onOpenOriginalModal,
+  initialInvoiceId,
+  initialWzId,
+  initialLineId,
+  initialAbacusMode,
   renderDualScanPane,
 }: {
   reportRecord: SettlementReportRecord;
   records: IncomingDocumentRecord[];
   onOpenOriginalModal?: (record: IncomingDocumentRecord) => void;
+  initialInvoiceId?: string | null;
+  initialWzId?: string | null;
+  initialLineId?: string | null;
+  initialAbacusMode?: boolean;
   renderDualScanPane: SettlementStapledDeskProps['renderDualScanPane'];
 }) {
   const docById = useMemo(() => {
@@ -3069,6 +3138,10 @@ export function ReportSettlementDeskTab({
   return (
     <SettlementStapledDesk
       embeddedDeskOnly
+      initialInvoiceId={initialInvoiceId}
+      initialWzId={initialWzId}
+      initialLineId={initialLineId}
+      initialAbacusMode={initialAbacusMode}
       siteName={reportRecord.meta.siteName}
       supplierName={reportRecord.meta.supplierName}
       openInvoices={openInvoices}

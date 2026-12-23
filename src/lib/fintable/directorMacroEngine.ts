@@ -33,6 +33,9 @@ export interface DirectorSheetRow {
   wzSummary: string;
   wzCount: number;
   wzNumbers: string[];
+  wzQuantity: number;
+  wzUnit: string;
+  wzBreakdown: Array<{ wzNumber: string; quantity: number; unit: string; net: number }>;
   quantity: number;
   unit: string;
   unitPrice: number;
@@ -85,6 +88,10 @@ export interface DirectorMacroExecutionResult {
 
 function round2(n: number): number {
   return Math.round((n + Number.EPSILON) * 100) / 100;
+}
+
+function roundQty(n: number): number {
+  return Math.round((n + Number.EPSILON) * 10000) / 10000;
 }
 
 function normalizeText(val: unknown): string {
@@ -159,6 +166,16 @@ export function buildUnifiedDirectorRows(params: {
       const wzSummary = (m.wzSources ?? [])
         .map((s) => `${s.wzNumber} (${s.wzQuantityAllocated} ${s.wzUnit})`)
         .join(', ');
+      const wzBreakdown = (m.wzSources ?? []).map((s) => ({
+        wzNumber: s.wzNumber,
+        quantity: roundQty(Number(s.wzQuantityAllocated ?? 0)),
+        unit: s.wzUnit || m.invoiceUnit || 'szt',
+        net: round2(Number(s.wzNetAllocated ?? 0)),
+      }));
+      const wzQuantity = roundQty(
+        wzBreakdown.reduce((sum, item) => sum + item.quantity, 0)
+      );
+      const wzUnit = wzBreakdown[0]?.unit || m.invoiceUnit || 'szt';
 
       rows.push({
         rowKey: makeDirectorRowKey('FV_WZ', r.id, m.id),
@@ -176,6 +193,9 @@ export function buildUnifiedDirectorRows(params: {
         wzSummary,
         wzCount: wzNumbers.length,
         wzNumbers,
+        wzQuantity,
+        wzUnit,
+        wzBreakdown,
         quantity: qty,
         unit: m.invoiceUnit || 'szt',
         unitPrice,
@@ -257,6 +277,9 @@ export function buildUnifiedDirectorRows(params: {
         wzSummary: 'Bez WZ',
         wzCount: 0,
         wzNumbers: [],
+        wzQuantity: 0,
+        wzUnit: line.unit || 'szt',
+        wzBreakdown: [],
         quantity: qty,
         unit: line.unit || 'szt',
         unitPrice,
@@ -321,6 +344,8 @@ export function readDirectorRowField(row: DirectorSheetRow, field: string): Eval
       return row.wzSummary;
     case 'wzCount':
       return row.wzCount;
+    case 'wzQuantity':
+      return row.wzQuantity;
     case 'quantity':
       return row.quantity;
     case 'unit':
@@ -366,6 +391,7 @@ function buildEvalScope(row: DirectorSheetRow): EvalScope {
     product: row.productName,
     wzSummary: row.wzSummary,
     wzCount: row.wzCount,
+    wzQuantity: row.wzQuantity,
     quantity: row.quantity,
     unit: row.unit,
     unitPrice: row.unitPrice,
@@ -445,7 +471,8 @@ export const DIRECTOR_STANDARD_FIELDS: Array<{
   { key: 'productName', label: 'Pozycja / Materiał', type: 'text' },
   { key: 'wzSummary', label: 'Podpięte WZ', type: 'text' },
   { key: 'wzCount', label: 'Liczba WZ', type: 'number' },
-  { key: 'quantity', label: 'Ilość', type: 'number' },
+  { key: 'wzQuantity', label: 'Ilość WZ (suma)', type: 'number' },
+  { key: 'quantity', label: 'Ilość FV', type: 'number' },
   { key: 'unit', label: 'J.m.', type: 'text' },
   { key: 'unitPrice', label: 'Cena jedn. netto', type: 'currency' },
   { key: 'fvNet', label: 'FV netto (zł)', type: 'currency' },
@@ -582,10 +609,14 @@ export function executeDirectorMacro(
               aggs[agg.as] = 0;
               continue;
             }
-            if (agg.op === 'sum') aggs[agg.as] = round2(nums.reduce((s, n) => s + n, 0));
-            else if (agg.op === 'avg') aggs[agg.as] = round2(nums.reduce((s, n) => s + n, 0) / nums.length);
-            else if (agg.op === 'min') aggs[agg.as] = round2(Math.min(...nums));
-            else if (agg.op === 'max') aggs[agg.as] = round2(Math.max(...nums));
+            const roundAgg =
+              agg.field === 'quantity' || agg.field === 'wzQuantity' || agg.format === 'number'
+                ? roundQty
+                : round2;
+            if (agg.op === 'sum') aggs[agg.as] = roundAgg(nums.reduce((s, n) => s + n, 0));
+            else if (agg.op === 'avg') aggs[agg.as] = roundAgg(nums.reduce((s, n) => s + n, 0) / nums.length);
+            else if (agg.op === 'min') aggs[agg.as] = roundAgg(Math.min(...nums));
+            else if (agg.op === 'max') aggs[agg.as] = roundAgg(Math.max(...nums));
           }
           return { ...bucket, aggregations: aggs };
         });

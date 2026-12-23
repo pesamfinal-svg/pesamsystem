@@ -1753,6 +1753,18 @@ export interface DirectorStandaloneInvoiceLine {
   grossValue?: number | null;
 }
 
+export interface DirectorEditHistoryEntry {
+  id: string;
+  atIso: string;
+  actorUid?: string;
+  actorName: string;
+  lineId: string;
+  field: string;
+  oldValue: string;
+  newValue: string;
+  postClose: boolean;
+}
+
 export interface DirectorStandaloneInvoiceRecord {
   id: string;
   documentId: string;
@@ -1769,6 +1781,7 @@ export interface DirectorStandaloneInvoiceRecord {
   docType: DocumentType;
   lines: DirectorStandaloneInvoiceLine[];
   korektyDyrektora?: Record<string, DirectorLineOverride>;
+  historiaKorektDyrektora?: DirectorEditHistoryEntry[];
 }
 
 export interface SettlementReportRecord {
@@ -1840,6 +1853,7 @@ export interface SettlementReportRecord {
   sladWykonania: SettlementTraceStep[];
   wyjasnieniaAudytuAi?: SettlementAuditExplanation[];
   korektyDyrektora?: Record<string, DirectorLineOverride>;
+  historiaKorektDyrektora?: DirectorEditHistoryEntry[];
   obiegAkceptacji: {
     etap: SettlementApprovalStage;
     pieczatki: SettlementVirtualStamp[];

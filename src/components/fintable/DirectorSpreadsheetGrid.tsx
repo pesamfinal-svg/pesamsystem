@@ -8,6 +8,7 @@ import {
   ArrowUp,
   ArrowUpDown,
   ChevronDown,
+  ChevronLeft,
   ChevronRight,
   ChevronsLeft,
   ChevronsRight,
@@ -17,12 +18,16 @@ import {
   FileSpreadsheet,
   GripHorizontal,
   GripVertical,
+  Loader2,
+  Maximize2,
   MessageSquare,
+  Minimize2,
   MoreHorizontal,
   MoreVertical,
   Plus,
   RotateCcw,
   Search,
+  Sparkles,
   Split,
   X,
 } from 'lucide-react';
@@ -38,6 +43,11 @@ import {
   executeDirectorMacro,
   type DirectorSheetRow,
 } from '@/lib/fintable/directorMacroEngine';
+import { levenshtein } from '@/lib/fintable/incomingRouter';
+import {
+  normalizePolishSearchTokens,
+  polishRoughStem,
+} from '@/lib/fintable/semanticSearchEngine';
 import type {
   DirectorCustomColumnDef,
   DirectorLineOverride,
@@ -57,7 +67,9 @@ interface DirectorSpreadsheetGridProps {
   onOpenRowQuestion: (row: DirectorSheetRow) => void;
   onOpenVirtualSplit: (row: DirectorSheetRow) => void;
   onPreviewDocument?: (documentId: string) => void;
+  onPreviewRow?: (row: DirectorSheetRow) => void;
   onAddCustomColumn?: (col: Partial<DirectorCustomColumnDef>) => Promise<void>;
+  getAuthToken?: () => Promise<string | null>;
   rowMessageCounts?: Record<string, number>;
   readOnly?: boolean;
   isFullscreen?: boolean;
@@ -96,6 +108,33 @@ function fmtComputed(val: unknown, format: string): string {
   return String(val);
 }
 
+function foldPolish(text: string): string {
+  return String(text || '')
+    .toLowerCase()
+    .replace(/ł/g, 'l')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildRowSearchHaystack(r: DirectorSheetRow): string {
+  const customVals = Object.values(r.customFields ?? {})
+    .filter((v) => v !== null && v !== undefined && v !== '')
+    .map(String)
+    .join(' ');
+  return foldPolish(
+    `${r.productName} ${r.invoiceNumber} ${r.supplierName} ${r.wzSummary} ${r.wzNumbers.join(' ')} ${r.category} ${r.effectiveSiteName} ${r.directorNote} ${customVals}`
+  );
+}
+
+function maxFuzzyDist(tokenLen: number): number {
+  if (tokenLen >= 8) return 3;
+  if (tokenLen >= 5) return 2;
+  if (tokenLen >= 3) return 1;
+  return 0;
+}
+
 const HIGHLIGHT_CLS: Record<string, string> = {
   amber: 'bg-amber-100/70',
   rose: 'bg-rose-100/70',
@@ -115,12 +154,19 @@ export function DirectorSpreadsheetGrid({
   onOpenRowQuestion,
   onOpenVirtualSplit,
   onPreviewDocument,
+  onPreviewRow,
   onAddCustomColumn,
+  getAuthToken,
   rowMessageCounts = {},
   readOnly = false,
   isFullscreen = false,
 }: DirectorSpreadsheetGridProps) {
   const [search, setSearch] = useState('');
+  const [sheetFullscreen, setSheetFullscreen] = useState(false);
+  const [semanticMatchScores, setSemanticMatchScores] = useState<Map<string, number> | null>(null);
+  const [semanticMinScore, setSemanticMinScore] = useState<number>(0.48);
+  const [semanticLoading, setSemanticLoading] = useState(false);
+  const [semanticError, setSemanticError] = useState<string | null>(null);
   const [quickFilter, setQuickFilter] = useState<'ALL' | 'DIFFS' | 'NO_WZ' | 'EDITED' | 'WITH_MSG'>('ALL');
   const [sorting, setSorting] = useState<Array<{ id: string; desc: boolean }>>([]);
   const [showColMenu, setShowColMenu] = useState(false);
@@ -140,12 +186,106 @@ export function DirectorSpreadsheetGrid({
   const [newColSync, setNewColSync] = useState(false);
   const [addingCol, setAddingCol] = useState(false);
   const [liveHeight, setLiveHeight] = useState<number | null>(null);
+  const [canScrollLeft, setCanScrollLeft] = useState(false);
+  const [canScrollRight, setCanScrollRight] = useState(false);
 
   const dragStartRef = useRef<{ startY: number; startH: number } | null>(null);
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const autoScrollRafRef = useRef<number | null>(null);
+  const autoScrollDirRef = useRef<'left' | 'right' | null>(null);
+
+  const updateScrollEdges = () => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    setCanScrollLeft(el.scrollLeft > 4);
+    setCanScrollRight(el.scrollLeft + el.clientWidth < el.scrollWidth - 4);
+  };
+
+  const stopAutoScroll = () => {
+    autoScrollDirRef.current = null;
+    if (autoScrollRafRef.current !== null) {
+      cancelAnimationFrame(autoScrollRafRef.current);
+      autoScrollRafRef.current = null;
+    }
+  };
+
+  const startAutoScroll = (dir: 'left' | 'right') => {
+    stopAutoScroll();
+    autoScrollDirRef.current = dir;
+    const step = () => {
+      const el = scrollContainerRef.current;
+      if (!el || !autoScrollDirRef.current) {
+        stopAutoScroll();
+        return;
+      }
+      const delta = autoScrollDirRef.current === 'right' ? 9 : -9;
+      el.scrollLeft += delta;
+      updateScrollEdges();
+      const atStart = autoScrollDirRef.current === 'left' && el.scrollLeft <= 1;
+      const atEnd =
+        autoScrollDirRef.current === 'right' &&
+        el.scrollLeft + el.clientWidth >= el.scrollWidth - 1;
+      if (atStart || atEnd) {
+        stopAutoScroll();
+        return;
+      }
+      autoScrollRafRef.current = requestAnimationFrame(step);
+    };
+    autoScrollRafRef.current = requestAnimationFrame(step);
+  };
+
+  const nudgeScroll = (dir: 'left' | 'right') => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    el.scrollBy({ left: dir === 'right' ? 280 : -280, behavior: 'smooth' });
+  };
+
+  useEffect(() => {
+    const el = scrollContainerRef.current;
+    if (!el) return;
+    updateScrollEdges();
+    const onScroll = () => updateScrollEdges();
+    el.addEventListener('scroll', onScroll, { passive: true });
+    let ro: ResizeObserver | null = null;
+    if (typeof ResizeObserver !== 'undefined') {
+      ro = new ResizeObserver(() => updateScrollEdges());
+      ro.observe(el);
+      if (el.firstElementChild) ro.observe(el.firstElementChild);
+    }
+    return () => {
+      el.removeEventListener('scroll', onScroll);
+      ro?.disconnect();
+    };
+  }, [rows.length, customColumns.length, sheetFullscreen, isFullscreen, prefs.hiddenColumns, prefs.columnOrder, activeMacroSteps]);
+
+  useEffect(() => {
+    return () => stopAutoScroll();
+  }, []);
 
   const currentHeightPx = liveHeight ?? prefs.sheetHeightPx ?? 520;
   const density = prefs.density ?? 'normal';
   const cellPad = density === 'compact' ? 'px-1.5 py-1' : density === 'comfortable' ? 'px-2.5 py-2.5' : 'px-2 py-1.5';
+
+  const effectiveFullscreen = isFullscreen || sheetFullscreen;
+
+  useEffect(() => {
+    if (!sheetFullscreen) return;
+    const onEsc = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') setSheetFullscreen(false);
+    };
+    window.addEventListener('keydown', onEsc);
+    return () => window.removeEventListener('keydown', onEsc);
+  }, [sheetFullscreen]);
+
+  const handlePreviewRow = (r: DirectorSheetRow) => {
+    if (onPreviewRow) {
+      onPreviewRow(r);
+      return;
+    }
+    if (onPreviewDocument && (r.sourceId || r.documentId)) {
+      onPreviewDocument(r.sourceType === 'FV_WZ' ? r.sourceId : (r.documentId || r.sourceId));
+    }
+  };
 
   useEffect(() => {
     if (!colContextMenu) return;
@@ -167,22 +307,173 @@ export function DirectorSpreadsheetGrid({
     [rows, activeMacroSteps]
   );
 
-  // Apply quick UI search & pill filters
-  const filteredRows = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return macroResult.rows.filter((r) => {
+  // Apply quick UI pills + hybrid search (Tier 1: Polish diacritics/stems, Tier 2: Levenshtein fuzzy fallback)
+  const { filteredRows, searchMode } = useMemo(() => {
+    const base = macroResult.rows.filter((r) => {
       if (quickFilter === 'DIFFS' && Math.abs(r.diff) <= 0.005) return false;
       if (quickFilter === 'NO_WZ' && r.sourceType !== 'FV_NO_WZ') return false;
       if (quickFilter === 'EDITED' && !r.isEdited) return false;
       const msgKey = `${r.sourceId}::${r.lineId}`;
       if (quickFilter === 'WITH_MSG' && !rowMessageCounts[msgKey] && !rowMessageCounts[r.lineId]) return false;
-      if (q) {
-        const hay = `${r.productName} ${r.invoiceNumber} ${r.supplierName} ${r.wzSummary} ${r.category} ${r.effectiveSiteName} ${r.directorNote}`.toLowerCase();
-        if (!hay.includes(q)) return false;
-      }
       return true;
     });
-  }, [macroResult.rows, search, quickFilter, rowMessageCounts]);
+
+    const rawQ = foldPolish(search);
+    if (!rawQ) return { filteredRows: base, searchMode: 'NONE' as const };
+
+    const qTokens = normalizePolishSearchTokens(rawQ);
+    const haystacks = base.map((r) => buildRowSearchHaystack(r));
+
+    // Tier 1: exact diacritic-folded substring OR all tokens match by token/Polish stem/prefix
+    const exactHits: DirectorSheetRow[] = [];
+    for (let i = 0; i < base.length; i++) {
+      const hay = haystacks[i];
+      if (hay.includes(rawQ)) {
+        exactHits.push(base[i]);
+        continue;
+      }
+      if (qTokens.length > 0) {
+        const targetTokens = normalizePolishSearchTokens(hay);
+        const targetSet = new Set(targetTokens);
+        const targetStems = new Set(targetTokens.map(polishRoughStem));
+        const allMatch = qTokens.every((qt) => {
+          if (targetSet.has(qt)) return true;
+          const qStem = polishRoughStem(qt);
+          if (targetStems.has(qStem)) return true;
+          return targetTokens.some((tt) => tt.startsWith(qt) || (qStem.length >= 4 && tt.startsWith(qStem)));
+        });
+        if (allMatch) {
+          exactHits.push(base[i]);
+        }
+      }
+    }
+
+    if (exactHits.length > 0) {
+      return { filteredRows: exactHits, searchMode: 'EXACT' as const };
+    }
+
+    // Tier 2: Levenshtein typo-tolerant fallback (only when Tier 1 returns 0 rows and query >= 3 chars)
+    const fuzzyTokens = qTokens.filter((t) => t.length >= 3);
+    if (fuzzyTokens.length === 0) {
+      return { filteredRows: [], searchMode: 'EXACT' as const };
+    }
+
+    const fuzzyHits: Array<{ row: DirectorSheetRow; score: number }> = [];
+    for (let i = 0; i < base.length; i++) {
+      const targetTokens = normalizePolishSearchTokens(haystacks[i]);
+      if (targetTokens.length === 0) continue;
+      let totalDist = 0;
+      const allFuzzyOk = fuzzyTokens.every((qt) => {
+        const limit = maxFuzzyDist(qt.length);
+        let best = Infinity;
+        for (const tt of targetTokens) {
+          if (tt.includes(qt)) {
+            best = 0;
+            break;
+          }
+          // Skip obviously distant token lengths for speed
+          if (Math.abs(tt.length - qt.length) > limit) continue;
+          const d = levenshtein(qt, tt);
+          if (d < best) best = d;
+        }
+        if (best <= limit) {
+          totalDist += best;
+          return true;
+        }
+        return false;
+      });
+      if (allFuzzyOk) {
+        fuzzyHits.push({ row: base[i], score: totalDist });
+      }
+    }
+
+    fuzzyHits.sort((a, b) => a.score - b.score);
+    if (fuzzyHits.length > 0) {
+      return {
+        filteredRows: fuzzyHits.map((h) => h.row),
+        searchMode: 'FUZZY' as const,
+      };
+    }
+
+    // Tier 3: optional semantic embedding matches returned by /api/fintable/os/director-row-search
+    if (semanticMatchScores !== null) {
+      const semHits = base
+        .filter((r) => semanticMatchScores.has(r.rowKey))
+        .sort(
+          (a, b) =>
+            (semanticMatchScores.get(b.rowKey) ?? 0) -
+            (semanticMatchScores.get(a.rowKey) ?? 0)
+        );
+      return {
+        filteredRows: semHits,
+        searchMode: semHits.length > 0 ? ('SEMANTIC' as const) : ('NONE_FOUND' as const),
+      };
+    }
+
+    return {
+      filteredRows: [],
+      searchMode: 'NONE_FOUND' as const,
+    };
+  }, [macroResult.rows, search, quickFilter, rowMessageCounts, semanticMatchScores]);
+
+  useEffect(() => {
+    setSemanticMatchScores(null);
+    setSemanticMinScore(0.48);
+    setSemanticError(null);
+  }, [search]);
+
+  const handleSemanticRowSearch = async (minScore = 0.48) => {
+    const cleanQ = search.trim();
+    if (cleanQ.length < 3 || semanticLoading) return;
+    setSemanticLoading(true);
+    setSemanticError(null);
+    setSemanticMinScore(minScore);
+    try {
+      const token = getAuthToken ? await getAuthToken() : null;
+      const res = await fetch('/api/fintable/os/director-row-search', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          query: cleanQ,
+          minScore,
+          rows: macroResult.rows.slice(0, 200).map((r) => ({
+            rowKey: r.rowKey,
+            text: `${r.productName} | ${r.supplierName} | ${r.category} | ${r.effectiveSiteName} | ${r.invoiceNumber} | ${r.directorNote}`,
+          })),
+        }),
+      });
+      const json = (await res.json()) as {
+        success?: boolean;
+        matches?: Array<{ rowKey: string; score: number }>;
+        error?: string;
+      };
+      if (!res.ok || !json.success) {
+        setSemanticError(json.error || 'Nie udało się wyszukać kontekstowo.');
+      } else {
+        const nextMap = new Map<string, number>();
+        for (const m of json.matches ?? []) {
+          nextMap.set(m.rowKey, m.score);
+        }
+        setSemanticMatchScores(nextMap);
+      }
+    } catch {
+      setSemanticError('Błąd połączenia z wyszukiwarką AI.');
+    } finally {
+      setSemanticLoading(false);
+    }
+  };
+
+  const hasCategoryData = useMemo(
+    () => filteredRows.some((r) => Boolean(r.category && r.category.trim())),
+    [filteredRows]
+  );
+  const hasNoteData = useMemo(
+    () => filteredRows.some((r) => Boolean(r.directorNote && r.directorNote.trim())),
+    [filteredRows]
+  );
 
   const hiddenSet = useMemo(
     () => new Set(prefs.hiddenColumns ?? []),
@@ -228,14 +519,14 @@ export function DirectorSpreadsheetGrid({
               >
                 <MoreHorizontal className="w-3.5 h-3.5" />
               </button>
-              {onPreviewDocument && (r.sourceId || r.documentId) && (
+              {(onPreviewRow || onPreviewDocument) && (r.sourceId || r.documentId) && (
                 <button
                   type="button"
                   onClick={(e) => {
                     e.stopPropagation();
-                    onPreviewDocument(r.sourceType === 'FV_WZ' ? r.sourceId : (r.documentId || r.sourceId));
+                    handlePreviewRow(r);
                   }}
-                  title="Podgląd skanu FV ↔ WZ"
+                  title="Otwórz bezpośrednio to spięcie FV ↔ WZ"
                   className="p-1 rounded hover:bg-indigo-100 text-indigo-600 cursor-pointer"
                 >
                   <Eye className="w-3.5 h-3.5" />
@@ -261,17 +552,17 @@ export function DirectorSpreadsheetGrid({
                   <div className="px-2.5 py-1 border-b border-slate-100 font-bold text-slate-800 truncate">
                     {r.productName}
                   </div>
-                  {onPreviewDocument && (r.sourceId || r.documentId) && (
+                  {(onPreviewRow || onPreviewDocument) && (r.sourceId || r.documentId) && (
                     <button
                       type="button"
                       onClick={() => {
                         setOpenMenuRowKey(null);
-                        onPreviewDocument(r.sourceType === 'FV_WZ' ? r.sourceId : (r.documentId || r.sourceId));
+                        handlePreviewRow(r);
                       }}
                       className="w-full text-left px-2.5 py-1.5 hover:bg-slate-50 flex items-center gap-2 text-slate-700 cursor-pointer"
                     >
                       <Eye className="w-3.5 h-3.5 text-slate-500" />
-                      Podgląd skanu dokumentu
+                      Podgląd tego spięcia FV ↔ WZ
                     </button>
                   )}
                   <button
@@ -320,65 +611,85 @@ export function DirectorSpreadsheetGrid({
           ),
       },
       {
-        id: 'supplierName',
-        accessorKey: 'supplierName',
-        header: 'Dostawca',
-        cell: ({ row }) => (
-          <div className="max-w-[140px] truncate text-[10px] font-semibold text-slate-700" title={row.original.supplierName}>
-            {row.original.supplierName}
-          </div>
-        ),
-      },
-      {
         id: 'productName',
         accessorKey: 'productName',
         header: 'Pozycja / FV',
-        cell: ({ row }) => (
-          <div className="min-w-[180px]">
-            <div className="font-bold text-slate-900 leading-tight">{row.original.productName}</div>
-            <div className="text-[10px] font-mono text-slate-500">
-              {row.original.invoiceNumber} · Lp {row.original.invoiceLineLp}
-            </div>
-          </div>
-        ),
-      },
-      {
-        id: 'wzSummary',
-        accessorKey: 'wzSummary',
-        header: 'Podpięte WZ',
         cell: ({ row }) => {
           const r = row.original;
-          if (!r.wzSummary) {
-            return <div className="max-w-[150px] text-[10px] font-mono text-slate-400">—</div>;
-          }
-          if (onPreviewDocument) {
-            return (
-              <button
-                type="button"
-                onClick={() => onPreviewDocument(r.sourceType === 'FV_WZ' ? r.sourceId : (r.documentId || r.sourceId))}
-                title={`${r.wzSummary} — kliknij, aby otworzyć podgląd FV ↔ WZ`}
-                className="max-w-[150px] text-left text-[10px] font-mono text-indigo-700 hover:text-indigo-900 hover:underline truncate cursor-pointer"
-              >
-                {r.wzSummary}
-              </button>
-            );
-          }
+          const canPreview = Boolean((onPreviewRow || onPreviewDocument) && (r.sourceId || r.documentId));
           return (
-            <div className="max-w-[150px] text-[10px] font-mono text-blue-900 truncate" title={r.wzSummary}>
-              {r.wzSummary}
+            <div
+              onClick={canPreview ? () => handlePreviewRow(r) : undefined}
+              title={canPreview ? `${r.productName} — kliknij, aby otworzyć spięcie FV ↔ WZ` : r.productName}
+              className={`min-w-[120px] max-w-[205px] ${canPreview ? 'cursor-pointer group/prod' : ''}`}
+            >
+              <div className="flex items-center gap-1.5 min-w-0">
+                <div className={`font-bold text-slate-900 leading-tight truncate ${canPreview ? 'group-hover/prod:text-indigo-700' : ''}`}>
+                  {r.productName}
+                </div>
+                {searchMode === 'SEMANTIC' && semanticMatchScores?.has(r.rowKey) && (
+                  <span
+                    title="Trafność wyszukiwania kontekstowego AI"
+                    className="shrink-0 px-1 py-0.2 rounded bg-indigo-100 border border-indigo-200 text-indigo-800 text-[9px] font-mono font-bold"
+                  >
+                    AI {Math.round((semanticMatchScores.get(r.rowKey) ?? 0) * 100)}%
+                  </span>
+                )}
+              </div>
+              <div className="text-[10px] font-mono text-slate-500 truncate">
+                {r.invoiceNumber} · Lp {r.invoiceLineLp}
+              </div>
             </div>
           );
         },
       },
       {
+        id: 'supplierName',
+        accessorKey: 'supplierName',
+        header: 'Dostawca',
+        cell: ({ row }) => (
+          <div className="max-w-[98px] truncate text-[10px] font-semibold text-slate-700" title={row.original.supplierName}>
+            {row.original.supplierName}
+          </div>
+        ),
+      },
+      {
         id: 'quantity',
         accessorKey: 'quantity',
-        header: 'Ilość',
+        header: 'Il. FV',
         cell: ({ row }) => (
-          <div className="text-right font-mono whitespace-nowrap">
+          <div className="text-right font-mono font-semibold text-slate-900 whitespace-nowrap">
             {row.original.quantity} {row.original.unit}
           </div>
         ),
+      },
+      {
+        id: 'wzQuantity',
+        accessorKey: 'wzQuantity',
+        header: 'Il. WZ',
+        cell: ({ row }) => {
+          const r = row.original;
+          const hasWz = r.wzCount > 0;
+          const qtyDiff = hasWz && Math.abs(r.quantity - r.wzQuantity) > 0.001;
+          const tooltip = r.wzBreakdown.length
+            ? r.wzBreakdown.map((b) => `${b.wzNumber}: ${b.quantity} ${b.unit} (${fmtPln(b.net)})`).join('\n') +
+              `\nRazem: ${r.wzQuantity} ${r.wzUnit}`
+            : 'Brak podpiętych WZ';
+          return (
+            <div
+              title={tooltip}
+              className={`text-right font-mono whitespace-nowrap ${
+                !hasWz
+                  ? 'text-slate-400'
+                  : qtyDiff
+                    ? 'font-bold text-amber-700'
+                    : 'font-semibold text-slate-700'
+              }`}
+            >
+              {hasWz ? `${r.wzQuantity} ${r.wzUnit}` : '—'}
+            </div>
+          );
+        },
       },
       {
         id: 'fvNet',
@@ -423,27 +734,73 @@ export function DirectorSpreadsheetGrid({
         },
       },
       {
+        id: 'wzSummary',
+        accessorKey: 'wzSummary',
+        header: 'Podpięte WZ',
+        cell: ({ row }) => {
+          const r = row.original;
+          if (!r.wzCount) {
+            return <div className="text-[10px] font-mono text-slate-400 whitespace-nowrap">—</div>;
+          }
+          const label =
+            r.wzBreakdown.length === 1
+              ? r.wzBreakdown[0].wzNumber
+              : `${r.wzCount} WZ (${r.wzBreakdown.map((b) => b.quantity).join('+')} ${r.wzUnit})`;
+          const tooltip =
+            r.wzBreakdown
+              .map((b) => `${b.wzNumber}: ${b.quantity} ${b.unit} (${fmtPln(b.net)})`)
+              .join('\n') +
+            `\nRazem: ${r.wzQuantity} ${r.wzUnit} · ${fmtPln(r.wzNet)}` +
+            ((onPreviewRow || onPreviewDocument) ? '\nKliknij, aby otworzyć spięcie' : '');
+          if (onPreviewRow || onPreviewDocument) {
+            return (
+              <button
+                type="button"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  handlePreviewRow(r);
+                }}
+                title={tooltip}
+                className="max-w-[140px] text-left text-[10px] font-mono font-semibold text-indigo-700 hover:text-indigo-900 hover:underline truncate whitespace-nowrap cursor-pointer"
+              >
+                {label}
+              </button>
+            );
+          }
+          return (
+            <div className="max-w-[140px] text-[10px] font-mono text-slate-700 truncate whitespace-nowrap" title={tooltip}>
+              {label}
+            </div>
+          );
+        },
+      },
+      {
         id: 'category',
         accessorKey: 'category',
         header: 'Kategoria',
         cell: ({ row }) =>
           readOnly ? (
-            <span className="text-[11px] text-slate-700">{row.original.category || '—'}</span>
+            <span className="text-[11px] text-slate-700 truncate block max-w-[115px]">{row.original.category || '—'}</span>
           ) : (
             <input
               type="text"
               list="director-cat-list"
               value={row.original.category}
               onChange={(e) => onUpdateRow(row.original, { category: e.target.value })}
-              placeholder="Wybierz / wpisz…"
-              className="w-full min-w-[140px] rounded border border-slate-200 focus:border-indigo-500 bg-white px-2 py-1 text-[11px] focus:outline-none"
+              placeholder={hasCategoryData ? 'Kategoria…' : '+ kateg.'}
+              title={row.original.category || 'Kliknij, aby przypisać kategorię'}
+              className={`rounded border border-slate-200 focus:border-indigo-500 bg-white px-1.5 py-0.5 text-[11px] focus:outline-none transition-[width] duration-150 ${
+                hasCategoryData
+                  ? 'w-full min-w-[92px] max-w-[130px]'
+                  : 'w-[58px] focus:w-[135px] placeholder:text-slate-400'
+              }`}
             />
           ),
       },
       {
         id: 'effectiveSiteName',
         accessorKey: 'effectiveSiteName',
-        header: 'Budowa (wirtualnie)',
+        header: 'Budowa',
         cell: ({ row }) => {
           const r = row.original;
           const hasSplit = Boolean(r.virtualSplit && r.virtualSplit.length > 0);
@@ -451,8 +808,11 @@ export function DirectorSpreadsheetGrid({
             return (
               <button
                 type="button"
-                onClick={() => !readOnly && onOpenVirtualSplit(r)}
-                className="inline-flex items-center gap-1 px-2 py-1 rounded bg-amber-100 border border-amber-300 text-amber-950 font-bold text-[10px] cursor-pointer whitespace-nowrap"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  if (!readOnly) onOpenVirtualSplit(r);
+                }}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-950 font-bold text-[10px] cursor-pointer whitespace-nowrap"
               >
                 <Split className="w-3 h-3" />
                 Podzielone ({r.virtualSplit!.length})
@@ -460,7 +820,7 @@ export function DirectorSpreadsheetGrid({
             );
           }
           if (readOnly) {
-            return <span className="text-[11px] text-slate-700">{r.effectiveSiteName}</span>;
+            return <span className="text-[11px] text-slate-700 truncate block max-w-[115px]">{r.effectiveSiteName}</span>;
           }
           return (
             <select
@@ -468,7 +828,8 @@ export function DirectorSpreadsheetGrid({
               onChange={(e) =>
                 onUpdateRow(r, { reassignedSiteName: e.target.value })
               }
-              className="w-full min-w-[145px] rounded border border-slate-200 focus:border-indigo-500 bg-white px-1.5 py-1 text-[11px] focus:outline-none"
+              title={r.effectiveSiteName}
+              className="w-full min-w-[82px] max-w-[115px] rounded border border-slate-200 focus:border-indigo-500 bg-white px-1 py-0.5 text-[11px] focus:outline-none"
             >
               {siteOptions.map((s) => (
                 <option key={s} value={s}>
@@ -485,14 +846,19 @@ export function DirectorSpreadsheetGrid({
         header: 'Notatka',
         cell: ({ row }) =>
           readOnly ? (
-            <span className="text-[11px] text-slate-600">{row.original.directorNote || '—'}</span>
+            <span className="text-[11px] text-slate-600 truncate block max-w-[115px]">{row.original.directorNote || '—'}</span>
           ) : (
             <input
               type="text"
               value={row.original.directorNote}
               onChange={(e) => onUpdateRow(row.original, { directorNote: e.target.value })}
-              placeholder="Notatka…"
-              className="w-full min-w-[140px] rounded border border-slate-200 focus:border-indigo-500 bg-white px-2 py-1 text-[11px] focus:outline-none"
+              placeholder={hasNoteData ? 'Notatka…' : '+ not.'}
+              title={row.original.directorNote || 'Kliknij, aby dodać notatkę'}
+              className={`rounded border border-slate-200 focus:border-indigo-500 bg-white px-1.5 py-0.5 text-[11px] focus:outline-none transition-[width] duration-150 ${
+                hasNoteData
+                  ? 'w-full min-w-[85px] max-w-[125px]'
+                  : 'w-[52px] focus:w-[135px] placeholder:text-slate-400'
+              }`}
             />
           ),
       },
@@ -585,21 +951,35 @@ export function DirectorSpreadsheetGrid({
     return base;
   }, [
     customColumns,
+    hasCategoryData,
+    hasNoteData,
     macroResult.computedColumns,
     onOpenRowQuestion,
     onOpenVirtualSplit,
     onPreviewDocument,
+    onPreviewRow,
     onUpdateRow,
     openMenuRowKey,
     readOnly,
     rowMessageCounts,
+    searchMode,
+    semanticMatchScores,
     siteOptions,
   ]);
 
   const columns = useMemo<LegacyColumnDef<DirectorSheetRow>[]>(() => {
     const order = prefs.columnOrder;
     if (!order || order.length === 0) return rawColumns;
-    const orderIdx = new Map(order.map((id, i) => [id, i]));
+    // If the user has a saved legacy order from before `wzQuantity` was added,
+    // place `wzQuantity` right after `quantity` instead of dumping it at the far right.
+    const effectiveOrder = [...order];
+    if (!effectiveOrder.includes('wzQuantity')) {
+      const qtyIdx = effectiveOrder.indexOf('quantity');
+      if (qtyIdx !== -1) {
+        effectiveOrder.splice(qtyIdx + 1, 0, 'wzQuantity');
+      }
+    }
+    const orderIdx = new Map(effectiveOrder.map((id, i) => [id, i]));
     const actionsCol = rawColumns.find((c) => c.id === 'actions');
     const rest = rawColumns.filter((c) => c.id !== 'actions');
     rest.sort((a, b) => {
@@ -673,7 +1053,8 @@ export function DirectorSpreadsheetGrid({
         Lp: r.invoiceLineLp,
         Pozycja: r.productName,
         'Podpięte WZ': r.wzSummary,
-        'Ilość': r.quantity,
+        'Ilość FV': r.quantity,
+        'Ilość WZ': r.wzQuantity,
         'J.m.': r.unit,
         'FV netto (zł)': r.fvNet,
         'WZ netto (zł)': r.wzNet,
@@ -755,7 +1136,13 @@ export function DirectorSpreadsheetGrid({
   };
 
   return (
-    <div className="bg-white flex flex-col">
+    <div
+      className={
+        sheetFullscreen
+          ? 'fixed inset-0 z-[70] bg-white flex flex-col'
+          : 'bg-white flex flex-col'
+      }
+    >
       <datalist id="director-cat-list">
         {SUGGESTED_CATEGORIES.map((c) => (
           <option key={c} value={c} />
@@ -764,16 +1151,66 @@ export function DirectorSpreadsheetGrid({
 
       {/* Toolbar */}
       <div className="px-3 py-2 border-b border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-2">
-        <div className="relative flex-1 min-w-[200px] max-w-sm">
+        <div className="relative flex-1 min-w-[210px] max-w-sm">
           <Search className="w-3.5 h-3.5 text-slate-400 absolute left-2.5 top-1/2 -translate-y-1/2" />
           <input
             type="text"
             value={search}
+            spellCheck={false}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder="Szukaj pozycji, dostawcy, WZ, kategorii…"
-            className="w-full rounded-lg border border-slate-300 bg-white pl-8 pr-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+            placeholder="Szukaj (np. tasma, śruba, dostawca, WZ)…"
+            className="w-full rounded-lg border border-slate-300 bg-white pl-8 pr-28 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
           />
+          <div className="absolute right-1.5 top-1/2 -translate-y-1/2 flex items-center gap-1">
+            {searchMode === 'FUZZY' && (
+              <span
+                title="Nie znaleziono dokładnego dopasowania — pokazano najbliższe wyniki (Levenshtein)"
+                className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-200 text-amber-800 text-[9px] font-bold pointer-events-none whitespace-nowrap"
+              >
+                ≈ podobnie
+              </span>
+            )}
+            {searchMode === 'SEMANTIC' && (
+              <span
+                title="Dopasowane kontekstowo przez embeddingi AI (gemini-embedding-2), posortowane od najlepszych"
+                className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-indigo-100 border border-indigo-200 text-indigo-800 text-[9px] font-bold pointer-events-none whitespace-nowrap"
+              >
+                <Sparkles className="w-2.5 h-2.5" />
+                AI
+              </span>
+            )}
+            {searchMode === 'NONE_FOUND' && getAuthToken && search.trim().length >= 3 && semanticMatchScores === null && (
+              <button
+                type="button"
+                disabled={semanticLoading}
+                onClick={() => void handleSemanticRowSearch(0.48)}
+                title="Brak wyników dokładnych i Levenshtein — wyszukaj kontekstowo (embeddingi AI)"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-[9px] font-bold cursor-pointer whitespace-nowrap"
+              >
+                {semanticLoading ? (
+                  <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                ) : (
+                  <Sparkles className="w-2.5 h-2.5" />
+                )}
+                Szukaj AI
+              </button>
+            )}
+            {search.length > 0 && (
+              <button
+                type="button"
+                aria-label="Wyczyść wyszukiwanie"
+                title="Wyczyść wyszukiwanie"
+                onClick={() => setSearch('')}
+                className="p-0.5 rounded-full text-slate-400 hover:text-slate-700 hover:bg-slate-200/80 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
         </div>
+        {semanticError && (
+          <span className="text-[10px] text-rose-700 font-semibold">{semanticError}</span>
+        )}
 
         <div className="flex flex-wrap items-center gap-1">
           {(
@@ -918,6 +1355,30 @@ export function DirectorSpreadsheetGrid({
             <FileSpreadsheet className="w-3 h-3" />
             .xlsx
           </button>
+
+          <div className="pl-2 ml-0.5 border-l border-slate-300/90 flex items-center">
+            <button
+              type="button"
+              onClick={() => setSheetFullscreen((v) => !v)}
+              title={
+                sheetFullscreen
+                  ? 'Wyjdź z pełnego ekranu arkusza (Esc)'
+                  : 'Otwórz sam arkusz na pełnym ekranie'
+              }
+              className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg border text-[11px] font-extrabold shadow-xs cursor-pointer transition ${
+                sheetFullscreen
+                  ? 'border-indigo-700 bg-indigo-600 text-white hover:bg-indigo-700'
+                  : 'border-slate-900 bg-slate-900 text-white hover:bg-slate-800'
+              }`}
+            >
+              {sheetFullscreen ? (
+                <Minimize2 className="w-3.5 h-3.5" />
+              ) : (
+                <Maximize2 className="w-3.5 h-3.5" />
+              )}
+              {sheetFullscreen ? 'Wyjdź (Esc)' : 'Pełny ekran'}
+            </button>
+          </div>
         </div>
       </div>
 
@@ -927,26 +1388,67 @@ export function DirectorSpreadsheetGrid({
         </div>
       )}
 
-      {/* Scrollable grid container with persisted height */}
-      <div
-        className="overflow-auto relative"
-        style={isFullscreen ? { height: 'calc(100vh - 260px)', minHeight: 360 } : { height: currentHeightPx }}
+      {/* Scrollable grid wrapper with delicate hover auto-scroll edge strips */}
+      <div className={`relative ${sheetFullscreen ? 'flex-1 min-h-0 flex flex-col' : ''}`}>
+        {canScrollLeft && (
+          <button
+            type="button"
+            aria-label="Przewiń kolumny w lewo"
+            title="Najedź, aby płynnie przesunąć w lewo (lub kliknij)"
+            onPointerEnter={() => startAutoScroll('left')}
+            onPointerLeave={stopAutoScroll}
+            onClick={() => nudgeScroll('left')}
+            className="group/edge absolute left-0 top-0 bottom-0 z-30 w-8 flex items-center justify-start pl-1 bg-gradient-to-r from-white/90 via-white/40 to-transparent hover:from-indigo-50/90 hover:via-indigo-50/35 transition-colors cursor-w-resize"
+          >
+            <span className="h-14 w-4 rounded-full bg-slate-900/15 group-hover/edge:bg-indigo-600 text-slate-600 group-hover/edge:text-white flex items-center justify-center shadow-xs transition-all">
+              <ChevronLeft className="w-3 h-3" />
+            </span>
+          </button>
+        )}
+
+        {canScrollRight && (
+          <button
+            type="button"
+            aria-label="Przewiń kolumny w prawo"
+            title="Najedź, aby płynnie przesunąć w prawo (lub kliknij)"
+            onPointerEnter={() => startAutoScroll('right')}
+            onPointerLeave={stopAutoScroll}
+            onClick={() => nudgeScroll('right')}
+            className="group/edge absolute right-0 top-0 bottom-0 z-30 w-8 flex items-center justify-end pr-1 bg-gradient-to-l from-white/90 via-white/40 to-transparent hover:from-indigo-50/90 hover:via-indigo-50/35 transition-colors cursor-e-resize"
+          >
+            <span className="h-14 w-4 rounded-full bg-slate-900/15 group-hover/edge:bg-indigo-600 text-slate-600 group-hover/edge:text-white flex items-center justify-center shadow-xs transition-all">
+              <ChevronRight className="w-3 h-3" />
+            </span>
+          </button>
+        )}
+
+        {/* Scrollable grid container with persisted height and sticky header */}
+        <div
+          ref={scrollContainerRef}
+          className={`overflow-auto relative ${sheetFullscreen ? 'flex-1 min-h-0' : ''}`}
+          style={
+            sheetFullscreen
+              ? undefined
+            : isFullscreen
+              ? { height: 'calc(100vh - 250px)', minHeight: 360 }
+              : { height: currentHeightPx, maxHeight: 'calc(100vh - 260px)', minHeight: 300 }
+        }
       >
         {macroResult.grouped ? (
-          <table className="w-full text-left border-collapse text-[11px]">
-            <thead className="sticky top-0 z-10 bg-slate-100 text-[10px] font-extrabold uppercase text-slate-600 border-b border-slate-300">
+          <table className="w-full text-left border-separate border-spacing-0 text-[11px]">
+            <thead className="sticky top-0 z-20 bg-slate-100 text-[10px] font-extrabold uppercase text-slate-600 shadow-[0_1px_0_0_#cbd5e1]">
               <tr>
-                <th className="p-2 w-8" />
+                <th className="p-2 w-8 border-b border-r border-slate-200/70" />
                 {macroResult.grouped.groupFields.map((gf) => (
-                  <th key={gf} className="p-2">{gf}</th>
+                  <th key={gf} className="p-2 border-b border-r border-slate-200/70">{gf}</th>
                 ))}
-                <th className="p-2 text-right">Pozycji</th>
+                <th className="p-2 text-right border-b border-r border-slate-200/70">Pozycji</th>
                 {macroResult.grouped.aggregations.map((agg) => (
-                  <th key={agg.as} className="p-2 text-right">{agg.label}</th>
+                  <th key={agg.as} className="p-2 text-right border-b border-r border-slate-200/70 last:border-r-0">{agg.label}</th>
                 ))}
               </tr>
             </thead>
-            <tbody className="divide-y divide-slate-200">
+            <tbody>
               {macroResult.grouped.groups.map((g) => {
                 const exp = Boolean(expandedGroups[g.groupKey]);
                 return (
@@ -957,15 +1459,15 @@ export function DirectorSpreadsheetGrid({
                         setExpandedGroups((p) => ({ ...p, [g.groupKey]: !p[g.groupKey] }))
                       }
                     >
-                      <td className="p-2">
+                      <td className="p-2 border-b border-r border-slate-200/70">
                         {exp ? <ChevronDown className="w-3.5 h-3.5" /> : <ChevronRight className="w-3.5 h-3.5" />}
                       </td>
                       {macroResult.grouped!.groupFields.map((gf) => (
-                        <td key={gf} className="p-2 text-slate-900">{g.groupValues[gf]}</td>
+                        <td key={gf} className="p-2 text-slate-900 border-b border-r border-slate-200/70">{g.groupValues[gf]}</td>
                       ))}
-                      <td className="p-2 text-right font-mono">{g.rowCount}</td>
+                      <td className="p-2 text-right font-mono border-b border-r border-slate-200/70">{g.rowCount}</td>
                       {macroResult.grouped!.aggregations.map((agg) => (
-                        <td key={agg.as} className="p-2 text-right font-mono text-indigo-900">
+                        <td key={agg.as} className="p-2 text-right font-mono text-indigo-900 border-b border-r border-slate-200/70 last:border-r-0">
                           {agg.format === 'currency'
                             ? fmtPln(g.aggregations[agg.as])
                             : g.aggregations[agg.as]}
@@ -974,13 +1476,19 @@ export function DirectorSpreadsheetGrid({
                     </tr>
                     {exp &&
                       g.rows.map((sub) => (
-                        <tr key={sub.rowKey} className="bg-white text-[10px] text-slate-700">
-                          <td className="p-1.5" />
-                          <td colSpan={macroResult.grouped!.groupFields.length} className="p-1.5 pl-4">
+                        <tr
+                          key={sub.rowKey}
+                          onClick={(onPreviewRow || onPreviewDocument) ? () => handlePreviewRow(sub) : undefined}
+                          className={`bg-white text-[10px] text-slate-700 hover:bg-slate-50 ${
+                            (onPreviewRow || onPreviewDocument) ? 'cursor-pointer' : ''
+                          }`}
+                        >
+                          <td className="p-1.5 border-b border-r border-slate-200/60" />
+                          <td colSpan={macroResult.grouped!.groupFields.length} className="p-1.5 pl-4 border-b border-r border-slate-200/60">
                             {sub.productName} ({sub.invoiceNumber})
                           </td>
-                          <td className="p-1.5 text-right font-mono">{sub.quantity} {sub.unit}</td>
-                          <td colSpan={macroResult.grouped!.aggregations.length} className="p-1.5 text-right font-mono">
+                          <td className="p-1.5 text-right font-mono border-b border-r border-slate-200/60">{sub.quantity} {sub.unit}</td>
+                          <td colSpan={macroResult.grouped!.aggregations.length} className="p-1.5 text-right font-mono border-b border-slate-200/60">
                             FV: {fmtPln(sub.fvNet)} · WZ: {fmtPln(sub.wzNet)}
                           </td>
                         </tr>
@@ -991,14 +1499,30 @@ export function DirectorSpreadsheetGrid({
             </tbody>
           </table>
         ) : (
-          <table className="w-full text-left border-collapse text-[11px]">
-            <thead className="sticky top-0 z-10 bg-slate-100 text-[10px] font-extrabold uppercase text-slate-600 border-b border-slate-300">
+          <table className="w-full text-left border-separate border-spacing-0 text-[11px]">
+            <thead className="sticky top-0 z-20 bg-slate-100 text-[10px] font-extrabold uppercase text-slate-600 shadow-[0_1px_0_0_#cbd5e1]">
               {table.getHeaderGroups().map((hg) => (
                 <tr key={hg.id}>
                   {hg.headers.map((header) => {
+                    const colId = header.column.id;
                     const canSort = header.column.getCanSort();
-                    const isDataCol = header.column.id !== 'actions';
-                    const isDragTarget = isDataCol && dragOverColId === header.column.id && draggedColId !== header.column.id;
+                    const isDataCol = colId !== 'actions';
+                    const isDragTarget = isDataCol && dragOverColId === colId && draggedColId !== colId;
+                    const isNumRight =
+                      colId === 'quantity' ||
+                      colId === 'wzQuantity' ||
+                      colId === 'fvNet' ||
+                      colId === 'wzNet' ||
+                      colId === 'diff' ||
+                      colId.startsWith('computed.');
+                    const sepCls =
+                      colId === 'quantity'
+                        ? 'border-l border-l-slate-300/80'
+                        : colId === 'diff'
+                          ? 'border-r-slate-300/80'
+                          : '';
+                    const wzBgCls =
+                      colId === 'wzQuantity' || colId === 'wzNet' ? 'bg-slate-200/45' : '';
                     return (
                       <th
                         key={header.id}
@@ -1006,20 +1530,20 @@ export function DirectorSpreadsheetGrid({
                         onDragStart={
                           isDataCol
                             ? (e) => {
-                                setDraggedColId(header.column.id);
+                                setDraggedColId(colId);
                                 e.dataTransfer.effectAllowed = 'move';
-                                e.dataTransfer.setData('text/plain', header.column.id);
+                                e.dataTransfer.setData('text/plain', colId);
                               }
                             : undefined
                         }
                         onDragOver={
                           isDataCol
                             ? (e) => {
-                                if (!draggedColId || draggedColId === header.column.id) return;
+                                if (!draggedColId || draggedColId === colId) return;
                                 e.preventDefault();
                                 e.dataTransfer.dropEffect = 'move';
-                                if (dragOverColId !== header.column.id) {
-                                  setDragOverColId(header.column.id);
+                                if (dragOverColId !== colId) {
+                                  setDragOverColId(colId);
                                 }
                               }
                             : undefined
@@ -1029,8 +1553,8 @@ export function DirectorSpreadsheetGrid({
                             ? (e) => {
                                 e.preventDefault();
                                 const src = draggedColId || e.dataTransfer.getData('text/plain');
-                                if (src && src !== header.column.id) {
-                                  reorderColumnByDrop(src, header.column.id);
+                                if (src && src !== colId) {
+                                  reorderColumnByDrop(src, colId);
                                 }
                                 setDraggedColId(null);
                                 setDragOverColId(null);
@@ -1046,7 +1570,7 @@ export function DirectorSpreadsheetGrid({
                             ? (e) => {
                                 e.preventDefault();
                                 setColContextMenu({
-                                  colId: header.column.id,
+                                  colId,
                                   x: e.clientX,
                                   y: e.clientY,
                                 });
@@ -1058,19 +1582,21 @@ export function DirectorSpreadsheetGrid({
                             ? 'Przeciągnij kolumnę w lewo/prawo · Kliknij, aby sortować · Prawy przycisk lub ⋮: więcej opcji'
                             : undefined
                         }
-                        className={`group/th ${cellPad} whitespace-nowrap transition-colors ${
+                        className={`group/th relative ${cellPad} whitespace-nowrap border-b border-r border-slate-200/75 last:border-r-0 ${sepCls} ${wzBgCls} ${
+                          isNumRight ? 'text-right' : ''
+                        } transition-colors ${
                           isDataCol ? 'cursor-grab active:cursor-grabbing' : ''
                         } ${canSort ? 'select-none hover:bg-slate-200/70' : ''} ${
                           isDragTarget ? 'bg-indigo-100 border-l-2 border-l-indigo-600' : ''
                         }`}
                       >
-                        <div className="inline-flex items-center gap-1">
+                        <div className={`inline-flex items-center gap-0.5 ${isNumRight ? 'justify-end' : ''}`}>
                           <span
                             onClick={canSort ? header.column.getToggleSortingHandler() : undefined}
-                            className={`inline-flex items-center gap-1 ${canSort ? 'cursor-pointer' : ''}`}
+                            className={`inline-flex items-center gap-0.5 ${canSort ? 'cursor-pointer' : ''}`}
                           >
                             {flexRender(header.column.columnDef.header, header.getContext())}
-                            {canSort && <ArrowUpDown className="w-2.5 h-2.5 opacity-60" />}
+                            {canSort && <ArrowUpDown className="w-2.5 h-2.5 opacity-45 shrink-0" />}
                           </span>
                           {isDataCol && (
                             <button
@@ -1079,13 +1605,13 @@ export function DirectorSpreadsheetGrid({
                                 e.stopPropagation();
                                 const rect = (e.currentTarget as HTMLElement).getBoundingClientRect();
                                 setColContextMenu({
-                                  colId: header.column.id,
+                                  colId,
                                   x: rect.left,
                                   y: rect.bottom + 4,
                                 });
                               }}
                               title="Opcje kolumny (kolejność, ukryj, sortuj)"
-                              className="p-0.5 rounded opacity-45 group-hover/th:opacity-100 hover:bg-slate-300/70 text-slate-600 cursor-pointer transition-opacity"
+                              className="absolute right-0.5 top-1/2 -translate-y-1/2 p-0.5 rounded bg-slate-100/95 shadow-2xs opacity-0 group-hover/th:opacity-100 hover:bg-slate-300/90 text-slate-600 cursor-pointer transition-opacity"
                             >
                               <MoreVertical className="w-3 h-3" />
                             </button>
@@ -1097,23 +1623,40 @@ export function DirectorSpreadsheetGrid({
                 </tr>
               ))}
             </thead>
-            <tbody className="divide-y divide-slate-200">
+            <tbody>
               {table.getRowModel().rows.map((row) => {
                 const r = row.original;
                 const rowBg = r.highlightColor
                   ? HIGHLIGHT_CLS[r.highlightColor]
                   : r.isEdited
-                    ? 'bg-indigo-50/35'
+                    ? 'bg-indigo-50/30'
                     : Math.abs(r.diff) > 0.005
-                      ? 'bg-amber-50/30'
+                      ? 'bg-amber-50/25'
                       : 'bg-white';
                 return (
-                  <tr key={row.id} className={`${rowBg} hover:bg-slate-50`}>
-                    {row.getVisibleCells().map((cell) => (
-                      <td key={cell.id} className={`${cellPad} align-middle`}>
-                        {flexRender(cell.column.columnDef.cell, cell.getContext())}
-                      </td>
-                    ))}
+                  <tr
+                    key={row.id}
+                    className={`${rowBg} hover:bg-slate-50/90`}
+                  >
+                    {row.getVisibleCells().map((cell) => {
+                      const colId = cell.column.id;
+                      const sepCls =
+                        colId === 'quantity'
+                          ? 'border-l border-l-slate-300/80'
+                          : colId === 'diff'
+                            ? 'border-r-slate-300/80'
+                            : '';
+                      const wzBgCls =
+                        colId === 'wzQuantity' || colId === 'wzNet' ? 'bg-slate-50/55' : '';
+                      return (
+                        <td
+                          key={cell.id}
+                          className={`${cellPad} align-middle border-b border-r border-slate-200/65 last:border-r-0 ${sepCls} ${wzBgCls}`}
+                        >
+                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                        </td>
+                      );
+                    })}
                   </tr>
                 );
               })}
@@ -1121,38 +1664,130 @@ export function DirectorSpreadsheetGrid({
                 <tr>
                   <td
                     colSpan={Math.max(1, table.getVisibleLeafColumns().length)}
-                    className="p-10 text-center text-slate-500"
+                    className="p-10 text-center text-slate-500 border-b border-slate-200 space-y-2"
                   >
-                    Brak pozycji w arkuszu. Przeciągnij dokument z lewego panelu albo kliknij strzałkę „→”.
+                    {search.trim().length >= 3 && searchMode === 'NONE_FOUND' ? (
+                      <div className="space-y-2">
+                        <div>
+                          Nie znaleziono pozycji dla „<strong>{search.trim()}</strong>” (ani dokładnie, ani z tolerancją literówek).
+                        </div>
+                        {getAuthToken && semanticMatchScores === null && (
+                          <button
+                            type="button"
+                            disabled={semanticLoading}
+                            onClick={() => void handleSemanticRowSearch(0.48)}
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-xs font-bold cursor-pointer"
+                          >
+                            {semanticLoading ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                            ) : (
+                              <Sparkles className="w-3.5 h-3.5" />
+                            )}
+                            {semanticLoading ? 'Szukam kontekstowo…' : 'Spróbuj wyszukać kontekstowo (AI, ≥48%)'}
+                          </button>
+                        )}
+                        {getAuthToken && semanticMatchScores !== null && semanticMinScore > 0.4 && (
+                          <div className="space-y-1.5">
+                            <div className="text-[11px] text-slate-400">
+                              Brak wyników przy progu ≥{Math.round(semanticMinScore * 100)}%.
+                            </div>
+                            <button
+                              type="button"
+                              disabled={semanticLoading}
+                              onClick={() => void handleSemanticRowSearch(0.38)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-60 text-indigo-800 text-xs font-bold cursor-pointer"
+                            >
+                              {semanticLoading ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <Sparkles className="w-3.5 h-3.5" />
+                              )}
+                              Pokaż też słabsze (≥38%)
+                            </button>
+                          </div>
+                        )}
+                        {semanticMatchScores !== null && semanticMinScore <= 0.4 && (
+                          <div className="text-[11px] text-slate-400">
+                            Wyszukiwanie kontekstowe AI również nie znalazło dopasowań (nawet ≥38%).
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      'Brak pozycji w arkuszu. Przeciągnij dokument z lewego panelu albo kliknij strzałkę „→”.'
+                    )}
                   </td>
                 </tr>
               )}
             </tbody>
-            <tfoot className="sticky bottom-0 z-10 bg-slate-100 border-t-2 border-slate-300 font-mono font-extrabold text-slate-900">
+            <tfoot className="sticky bottom-0 z-20 bg-slate-100 font-mono font-extrabold text-slate-900 shadow-[0_-1px_0_0_#cbd5e1]">
               <tr>
-                <td colSpan={6} className="p-2 font-sans text-right text-[11px]">
-                  Suma widocznych ({filteredRows.length} poz.):
-                </td>
-                <td className="p-2 text-right whitespace-nowrap">{fmtPln(totals.fvNet)}</td>
-                <td className="p-2 text-right whitespace-nowrap">{fmtPln(totals.wzNet)}</td>
-                <td className="p-2 text-right whitespace-nowrap">
-                  {totals.diff > 0 ? '+' : ''}
-                  {fmtPln(totals.diff)}
-                </td>
-                <td
-                  colSpan={Math.max(1, table.getVisibleLeafColumns().length - 9)}
-                  className="p-2 font-sans text-[10px] font-semibold text-slate-600"
-                >
-                  Zmienione: {totals.editedCount}
-                </td>
+                {table.getVisibleLeafColumns().map((col, idx) => {
+                  const colId = col.id;
+                  const sepCls =
+                    colId === 'quantity'
+                      ? 'border-l border-l-slate-300/80'
+                      : colId === 'diff'
+                        ? 'border-r-slate-300/80'
+                        : '';
+                  const wzBgCls =
+                    colId === 'wzQuantity' || colId === 'wzNet' ? 'bg-slate-200/45' : '';
+                  const baseCls = `p-2 border-t border-r border-slate-200/75 last:border-r-0 whitespace-nowrap ${sepCls} ${wzBgCls}`;
+                  if (colId === 'productName') {
+                    return (
+                      <td key={colId} className={`${baseCls} font-sans text-[11px] text-slate-700`}>
+                        Suma ({filteredRows.length} poz.)
+                      </td>
+                    );
+                  }
+                  if (colId === 'fvNet') {
+                    return (
+                      <td key={colId} className={`${baseCls} text-right`}>
+                        {fmtPln(totals.fvNet)}
+                      </td>
+                    );
+                  }
+                  if (colId === 'wzNet') {
+                    return (
+                      <td key={colId} className={`${baseCls} text-right`}>
+                        {fmtPln(totals.wzNet)}
+                      </td>
+                    );
+                  }
+                  if (colId === 'diff') {
+                    return (
+                      <td
+                        key={colId}
+                        className={`${baseCls} text-right ${
+                          Math.abs(totals.diff) <= 0.005
+                            ? 'text-emerald-700'
+                            : totals.diff < 0
+                              ? 'text-teal-700'
+                              : 'text-rose-700'
+                        }`}
+                      >
+                        {totals.diff > 0 ? '+' : ''}
+                        {fmtPln(totals.diff)}
+                      </td>
+                    );
+                  }
+                  if (idx === table.getVisibleLeafColumns().length - 1 && totals.editedCount > 0) {
+                    return (
+                      <td key={colId} className={`${baseCls} font-sans text-[10px] font-semibold text-slate-600`}>
+                        Zmienione: {totals.editedCount}
+                      </td>
+                    );
+                  }
+                  return <td key={colId} className={baseCls} />;
+                })}
               </tr>
             </tfoot>
           </table>
         )}
+        </div>
       </div>
 
       {/* Bottom vertical resize handle */}
-      {!isFullscreen && (
+      {!effectiveFullscreen && (
         <div
           onPointerDown={onStartResize}
           title="Chwyć i przeciągnij, aby zmienić wysokość arkusza (zapisuje się w Twoich ustawieniach)"

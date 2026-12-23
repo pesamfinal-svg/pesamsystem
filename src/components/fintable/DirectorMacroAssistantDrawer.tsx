@@ -38,6 +38,7 @@ interface DirectorMacroAssistantDrawerProps {
   editingMacro: DirectorMacroRecord | null;
   defaultTabGroup?: string;
   existingTabGroups?: string[];
+  existingSubGroupsByTab?: Record<string, string[]>;
   allRows: DirectorSheetRow[];
   customColumns: DirectorCustomColumnDef[];
   getAuthToken: () => Promise<string | null>;
@@ -79,6 +80,7 @@ export function DirectorMacroAssistantDrawer({
   editingMacro,
   defaultTabGroup,
   existingTabGroups = [],
+  existingSubGroupsByTab = {},
   allRows,
   customColumns,
   getAuthToken,
@@ -139,6 +141,14 @@ export function DirectorMacroAssistantDrawer({
       ...customColumns.map((c) => ({ key: `custom.${c.key}`, label: `Własna: ${c.label}` })),
     ];
   }, [customColumns]);
+
+  const availableSubGroups = useMemo(() => {
+    const grp = tabGroup.trim();
+    if (grp && existingSubGroupsByTab[grp]?.length) {
+      return existingSubGroupsByTab[grp];
+    }
+    return existingSubGroupsByTab.__all__ ?? [];
+  }, [tabGroup, existingSubGroupsByTab]);
 
   const preview = useMemo(() => {
     if (steps.length === 0) return null;
@@ -367,29 +377,71 @@ export function DirectorMacroAssistantDrawer({
               </label>
               <input
                 type="text"
+                list="director-macro-sub-groups"
                 value={subGroup}
                 onChange={(e) => setSubGroup(e.target.value)}
-                placeholder="np. WZ, Faktury (tworzy >)"
+                placeholder="Wybierz istniejące lub wpisz nowe…"
                 className="w-full mt-0.5 rounded-lg border border-slate-300 px-2.5 py-1.5 text-xs font-semibold"
               />
+              {availableSubGroups.length > 0 && (
+                <datalist id="director-macro-sub-groups">
+                  {availableSubGroups.map((sg) => (
+                    <option key={sg} value={sg} />
+                  ))}
+                </datalist>
+              )}
             </div>
-            {existingTabGroups.length > 0 && (
-              <div className="sm:col-span-2 flex flex-wrap items-center gap-1">
-                <span className="text-[10px] text-slate-400 mr-1">Istniejące zakładki:</span>
-                {existingTabGroups.map((g) => (
-                  <button
-                    key={g}
-                    type="button"
-                    onClick={() => setTabGroup(g)}
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border cursor-pointer transition ${
-                      tabGroup.trim() === g
-                        ? 'bg-indigo-600 text-white border-indigo-600'
-                        : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-                    }`}
-                  >
-                    {g}
-                  </button>
-                ))}
+            {(existingTabGroups.length > 0 || availableSubGroups.length > 0) && (
+              <div className="sm:col-span-2 space-y-1.5">
+                {existingTabGroups.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-[10px] text-slate-400 mr-1">Istniejące zakładki:</span>
+                    {existingTabGroups.map((g) => (
+                      <button
+                        key={g}
+                        type="button"
+                        onClick={() => setTabGroup(g)}
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border cursor-pointer transition ${
+                          tabGroup.trim() === g
+                            ? 'bg-indigo-600 text-white border-indigo-600'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {g}
+                      </button>
+                    ))}
+                  </div>
+                )}
+                {availableSubGroups.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-1">
+                    <span className="text-[10px] text-slate-400 mr-1">Istniejące podmenu:</span>
+                    <button
+                      type="button"
+                      onClick={() => setSubGroup('')}
+                      className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border cursor-pointer transition ${
+                        subGroup.trim() === ''
+                          ? 'bg-slate-800 text-white border-slate-800'
+                          : 'bg-white text-slate-500 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      Bez podmenu
+                    </button>
+                    {availableSubGroups.map((sg) => (
+                      <button
+                        key={sg}
+                        type="button"
+                        onClick={() => setSubGroup(sg)}
+                        className={`px-2 py-0.5 rounded-full text-[10px] font-semibold border cursor-pointer transition ${
+                          subGroup.trim() === sg
+                            ? 'bg-indigo-600 text-white border-indigo-600'
+                            : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                        }`}
+                      >
+                        {sg}
+                      </button>
+                    ))}
+                  </div>
+                )}
               </div>
             )}
             <div className="sm:col-span-2">
@@ -856,7 +908,7 @@ export function DirectorMacroAssistantDrawer({
           )}
         </div>
 
-        <footer className="px-4 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
+        <footer className="px-4 py-3 pr-28 sm:pr-32 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
           <button
             type="button"
             disabled={steps.length === 0}

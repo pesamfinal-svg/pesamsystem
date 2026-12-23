@@ -67,6 +67,7 @@ interface DirectorDeskWorkspaceProps {
 type DirectorFilter =
   | 'TO_DIRECTOR'
   | 'ROUTED_TO_ME'
+  | 'HISTORY'
   | 'TO_BOSS'
   | 'APPROVED'
   | 'NO_WZ'
@@ -116,7 +117,7 @@ export function DirectorDeskWorkspace({
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
-  const [queueFilter, setQueueFilter] = useState<DirectorFilter>('ALL');
+  const [queueFilter, setQueueFilter] = useState<DirectorFilter>('TO_DIRECTOR');
   const [siteFilter, setSiteFilter] = useState<string>('ALL');
   const [monthFilter, setMonthFilter] = useState<string>('ALL');
 
@@ -161,6 +162,26 @@ export function DirectorDeskWorkspace({
     return Array.from(set);
   }, [macros]);
 
+  const existingSubGroupsByTab = useMemo(() => {
+    const map: Record<string, Set<string>> = {};
+    const allSubs = new Set<string>();
+    for (const m of macros) {
+      const grp = (m.tabGroup || '').trim();
+      const sub = (m.subGroup || '').trim();
+      if (!sub) continue;
+      allSubs.add(sub);
+      if (grp) {
+        if (!map[grp]) map[grp] = new Set<string>();
+        map[grp].add(sub);
+      }
+    }
+    const result: Record<string, string[]> = { __all__: Array.from(allSubs) };
+    for (const [grp, set] of Object.entries(map)) {
+      result[grp] = Array.from(set);
+    }
+    return result;
+  }, [macros]);
+
   // Draft edits keyed by `${sourceType}:${sourceId}` -> { [lineId]: DirectorLineOverride }
   const [draftEditsBySource, setDraftEditsBySource] = useState<
     Record<string, Record<string, DirectorLineOverride>>
@@ -177,8 +198,14 @@ export function DirectorDeskWorkspace({
   const [loadingIncomingRecords, setLoadingIncomingRecords] = useState(false);
   const [expandedWzCardIds, setExpandedWzCardIds] = useState<Record<string, boolean>>({});
   const [previewTarget, setPreviewTarget] = useState<
-    | { kind: 'report'; report: SettlementReportRecord }
-    | { kind: 'doc'; documentId: string; title: string }
+    | {
+        kind: 'report';
+        report: SettlementReportRecord;
+        initialInvoiceId?: string;
+        initialWzId?: string;
+        initialLineId?: string;
+      }
+    | { kind: 'doc'; documentId: string; title: string; highlightLp?: number | null }
     | null
   >(null);
 
@@ -210,11 +237,49 @@ export function DirectorDeskWorkspace({
   }, [getAuthToken, incomingRecords.length, loadingIncomingRecords]);
 
   const openReportPreview = useCallback(
-    (report: SettlementReportRecord) => {
+    (
+      report: SettlementReportRecord,
+      opts?: { initialInvoiceId?: string; initialWzId?: string; initialLineId?: string }
+    ) => {
       void ensureIncomingRecords();
-      setPreviewTarget({ kind: 'report', report });
+      setPreviewTarget({
+        kind: 'report',
+        report,
+        initialInvoiceId: opts?.initialInvoiceId ?? report.meta.invoiceIds?.[0],
+        initialWzId: opts?.initialWzId,
+        initialLineId: opts?.initialLineId,
+      });
     },
     [ensureIncomingRecords]
+  );
+
+  const openRowPreview = useCallback(
+    (row: DirectorSheetRow) => {
+      void ensureIncomingRecords();
+      if (row.sourceType === 'FV_WZ') {
+        const matchedReport = reports.find((rep) => rep.id === row.sourceId);
+        if (matchedReport) {
+          setPreviewTarget({
+            kind: 'report',
+            report: matchedReport,
+            initialInvoiceId: row.documentId ?? matchedReport.meta.invoiceIds?.[0],
+            initialLineId: row.lineId,
+          });
+          return;
+        }
+      }
+      const docId = row.documentId || row.sourceId;
+      const matchedStandalone = standaloneInvoices.find((inv) => inv.documentId === docId);
+      setPreviewTarget({
+        kind: 'doc',
+        documentId: docId,
+        title: matchedStandalone
+          ? `Faktura ${matchedStandalone.invoiceNumber} · ${row.productName}`
+          : row.productName || 'Podgląd dokumentu',
+        highlightLp: row.invoiceLineLp,
+      });
+    },
+    [ensureIncomingRecords, reports, standaloneInvoices]
   );
 
   const openDocumentPreview = useCallback(
@@ -224,7 +289,11 @@ export function DirectorDeskWorkspace({
         (rep) => rep.id === id || rep.meta.invoiceIds.includes(id)
       );
       if (matchedReport) {
-        setPreviewTarget({ kind: 'report', report: matchedReport });
+        setPreviewTarget({
+          kind: 'report',
+          report: matchedReport,
+          initialInvoiceId: matchedReport.meta.invoiceIds?.[0],
+        });
         return;
       }
       const matchedStandalone = standaloneInvoices.find((inv) => inv.documentId === id);
@@ -389,6 +458,13 @@ export function DirectorDeskWorkspace({
       const stage = r.obiegAkceptacji?.etap;
       if (queueFilter === 'TO_DIRECTOR' && stage !== 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA') return false;
       if (queueFilter === 'ROUTED_TO_ME' && r.obiegAkceptacji?.routing?.assignedToUid !== activeOperator.id) return false;
+      if (
+        queueFilter === 'HISTORY' &&
+        stage !== 'PODPISANE_DYREKTOR_DO_PREZESA' &&
+        stage !== 'ZATWIERDZONE_PREZES'
+      ) {
+        return false;
+      }
       if (queueFilter === 'TO_BOSS' && stage !== 'PODPISANE_DYREKTOR_DO_PREZESA') return false;
       if (queueFilter === 'APPROVED' && stage !== 'ZATWIERDZONE_PREZES') return false;
       if (siteFilter !== 'ALL' && r.meta?.siteName !== siteFilter) return false;
@@ -411,6 +487,11 @@ export function DirectorDeskWorkspace({
     routedToMe: reports.filter((r) => r.obiegAkceptacji?.routing?.assignedToUid === activeOperator.id).length,
     toBoss: reports.filter((r) => r.obiegAkceptacji?.etap === 'PODPISANE_DYREKTOR_DO_PREZESA').length,
     approved: reports.filter((r) => r.obiegAkceptacji?.etap === 'ZATWIERDZONE_PREZES').length,
+    history: reports.filter(
+      (r) =>
+        r.obiegAkceptacji?.etap === 'PODPISANE_DYREKTOR_DO_PREZESA' ||
+        r.obiegAkceptacji?.etap === 'ZATWIERDZONE_PREZES'
+    ).length,
     noWz: standaloneInvoices.length,
     all: reports.length + standaloneInvoices.length,
   }), [reports, standaloneInvoices, activeOperator.id]);
@@ -896,12 +977,11 @@ export function DirectorDeskWorkspace({
 
         {(
           [
-            { id: 'ALL', label: `Wszystkie (${counts.all})` },
             { id: 'TO_DIRECTOR', label: `Do podpisu (${counts.toDirector})` },
             { id: 'ROUTED_TO_ME', label: `Do mnie (${counts.routedToMe})` },
+            { id: 'HISTORY', label: `Historia (${counts.history})` },
             { id: 'NO_WZ', label: `FV bez WZ (${counts.noWz})` },
-            { id: 'TO_BOSS', label: `Do Prezesa (${counts.toBoss})` },
-            { id: 'APPROVED', label: `Zatwierdzone (${counts.approved})` },
+            { id: 'ALL', label: `Wszystkie (${counts.all})` },
           ] as const
         ).map((c) => (
           <button
@@ -1105,7 +1185,12 @@ export function DirectorDeskWorkspace({
                                       <button
                                         key={wzId}
                                         type="button"
-                                        onClick={() => openReportPreview(r)}
+                                        onClick={() =>
+                                          openReportPreview(r, {
+                                            initialInvoiceId: r.meta.invoiceIds?.[0],
+                                            initialWzId: wzId,
+                                          })
+                                        }
                                         className="w-full flex items-center justify-between gap-1.5 px-1.5 py-1 rounded-lg hover:bg-blue-50 text-left text-[10px] cursor-pointer"
                                       >
                                         <span className="inline-flex items-center gap-1 font-mono font-semibold text-slate-800 truncate">
@@ -1282,7 +1367,9 @@ export function DirectorDeskWorkspace({
               onOpenRowQuestion={(row) => setQuestionRow(row)}
               onOpenVirtualSplit={(row) => setSplitRow(row)}
               onPreviewDocument={openDocumentPreview}
+              onPreviewRow={openRowPreview}
               onAddCustomColumn={handleAddCustomColumn}
+              getAuthToken={getAuthToken}
               rowMessageCounts={rowMessageCounts}
               isFullscreen={isFullscreen}
             />
@@ -1347,6 +1434,7 @@ export function DirectorDeskWorkspace({
         editingMacro={editingMacro}
         defaultTabGroup={assistantDefaultTabGroup}
         existingTabGroups={existingTabGroups}
+        existingSubGroupsByTab={existingSubGroupsByTab}
         allRows={unifiedRows}
         customColumns={customColumns}
         getAuthToken={getAuthToken}
@@ -1423,6 +1511,9 @@ export function DirectorDeskWorkspace({
                 <ReportSettlementDeskTab
                   reportRecord={previewTarget.report}
                   records={incomingRecords}
+                  initialInvoiceId={previewTarget.initialInvoiceId}
+                  initialWzId={previewTarget.initialWzId}
+                  initialLineId={previewTarget.initialLineId}
                   renderDualScanPane={({
                     leftDoc,
                     rightDoc,
@@ -1456,7 +1547,7 @@ export function DirectorDeskWorkspace({
                     null
                   }
                   roleLabel="FAKTURA"
-                  highlightLp={null}
+                  highlightLp={previewTarget.highlightLp ?? null}
                   getAuthToken={getAuthToken}
                   onOpenFullModal={() => {}}
                   tall
