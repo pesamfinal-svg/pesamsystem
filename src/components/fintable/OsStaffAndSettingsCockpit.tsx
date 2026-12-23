@@ -122,6 +122,7 @@ const DESKTOP_WIDGET_DOMAINS: Record<string, OsDesktopWidgetKind[]> = {
   page_documents: [
     'LIVE_QUEUES_BAR',
     'APP_DOCUMENT_EXPLORER',
+    'OPEN_DOCS_AGING_KPI',
     'ITEM_CATALOG',
     'SIGNATURE_APPROVALS',
     'APPROVAL_CORRECTIONS',
@@ -134,11 +135,18 @@ const DESKTOP_WIDGET_DOMAINS: Record<string, OsDesktopWidgetKind[]> = {
     'RULE_ALERTS',
     'SITE_SETTLEMENT_STATUS',
     'APP_SETTLEMENTS',
-    'APP_DIRECTOR_DESK',
     'APP_SITES',
+  ],
+  page_settlements: [
+    'SITE_SETTLEMENT_STATUS',
+    'SETTLEMENT_AI_QUALITY_KPI',
+  ],
+  page_director: [
+    'APP_DIRECTOR_DESK',
   ],
   page_analytics: [
     'APP_MONTHLY_REPORT',
+    'COMPLIANCE_AND_SOD_KPI',
     'SITE_COSTS',
     'SUPPLIER_COSTS',
   ],
@@ -156,6 +164,8 @@ const CANONICAL_PAGE_META: Array<{ id: string; name: string; shortDesc: string }
   { id: 'page_ingest', name: 'Wgrywanie i Potok', shortDesc: 'Dropzone, Ctrl+V, zadania Android/Web' },
   { id: 'page_documents', name: 'Dokumenty i Obieg', shortDesc: 'Kolejki, wyszukiwarka, podpisy Tak/Nie' },
   { id: 'page_sites', name: 'Budowy i Zasady', shortDesc: 'Inwestycje, reguły zakupowe, WZ ↔ FV' },
+  { id: 'page_settlements', name: 'Rozliczenia', shortDesc: 'Stan rozliczeń WZ ↔ FV oraz skuteczność AI (Match Rate)' },
+  { id: 'page_director', name: 'Dyrekcja', shortDesc: 'Arkusz Dyrekcji, kategorie, przepisywanie budów i podpis do Szefa' },
   { id: 'page_analytics', name: 'Koszty i Raporty', shortDesc: 'Raport miesięczny, rankingi wydatków' },
   { id: 'page_registry', name: 'Kartoteki i OCR', shortDesc: 'Wzorce dostawców, fiszki OCR, APK' },
   { id: 'page_messenger', name: 'Messenger', shortDesc: 'Komunikator z budowami i biurem' },

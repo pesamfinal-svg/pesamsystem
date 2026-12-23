@@ -19,6 +19,7 @@ import {
   buildDefaultReportSchema,
   buildDeterministicFallbackReport,
   toolAggregateCosts,
+  toolAnalyzeP2pKpis,
   toolAnalyzeWorkflowTelemetry,
   toolAuditSignatures,
   toolAuditSiteRules,
@@ -487,6 +488,21 @@ Zwróć wyłącznie poprawny JSON:
             : 'OK',
     });
 
+    // 4b5. Wskaźniki P2P (Aging 0-7/8-14/15-30/30+, Match rate / Human override rate, Rozdział ról)
+    const tP2p = Date.now();
+    const p2pKpis = toolAnalyzeP2pKpis(reports, allDocs);
+    agentTrace.push({
+      tool: 'P2P_KPIS',
+      title: 'Wskaźniki P2P (Aging, Match Rate, Role)',
+      detail: `Match rate AI: ${p2pKpis.matchRatePct}% (poprawki człowieka: ${p2pKpis.humanOverrideRatePct}%) · Otwarte >30 dni: ${p2pKpis.agingBuckets.days30Plus} dok. · Rozdział ról (ta sama osoba): ${p2pKpis.sodSamePersonCount} dok.`,
+      matchedCount: p2pKpis.totalLines,
+      durationMs: Math.max(1, Date.now() - tP2p),
+      status:
+        p2pKpis.agingBuckets.days30Plus > 0 || p2pKpis.humanOverrideRatePct > 25
+          ? 'WARN'
+          : 'OK',
+    });
+
     // 4c. Pobieracz Danych (`executeSiteDataRetriever`)
     const pobieraczFindings: Array<{
       label: string;
@@ -594,6 +610,7 @@ Zwróć wyłącznie poprawny JSON:
       telemetriaObiegu: workflowTelemetry,
       porownanieHistoryczne: historicalBenchmark,
       kontrolaRegulBudowy: siteRulesAudit,
+      wskaznikiP2p: p2pKpis,
       wyjasnieniaAudytuBiura: auditExplanations,
       wytyczneMozgu: plan.editorialFocus,
       teczkiBudow: existingDossiers.map((d) => ({
@@ -749,6 +766,7 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON:
         costs,
         pobieraczFindings,
         expensesFindings,
+        p2pKpis,
         schema: activeSchema,
         adHocPrompt,
         monthKey,

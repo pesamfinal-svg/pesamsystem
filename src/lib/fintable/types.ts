@@ -1188,6 +1188,9 @@ export type OsDesktopWidgetKind =
   | 'RULE_ALERTS'
   | 'OS_MESSENGER'
   | 'OS_STAFF_AND_SETTINGS'
+  | 'OPEN_DOCS_AGING_KPI'
+  | 'SETTLEMENT_AI_QUALITY_KPI'
+  | 'COMPLIANCE_AND_SOD_KPI'
   | 'CUSTOM_FUNCTION';
 
 export type OsWidgetSortField = 'date' | 'gross' | 'net' | 'supplier' | 'docNo' | 'name';
@@ -1831,6 +1834,7 @@ export interface ReportAgentToolTrace {
     | 'READ_SITE_DOSSIER'
     | 'AUDIT_SIGNATURES'
     | 'AUDIT_SITE_RULES'
+    | 'P2P_KPIS'
     | 'AGGREGATE_COSTS'
     | 'WORKFLOW_TELEMETRY'
     | 'HISTORICAL_BENCHMARK'

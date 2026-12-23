@@ -626,6 +626,7 @@ export function buildDeterministicFallbackReport(params: {
   costs: CostAggregationResult;
   pobieraczFindings: Array<{ label: string; scope: ReportDataScope; output: SiteRetrieverOutput }>;
   expensesFindings?: SiteExpensesSummaryResult | null;
+  p2pKpis?: P2pKpisAuditResult | null;
   schema?: ExecutiveReportSchema | null;
   adHocPrompt?: string | null;
   monthKey?: string;
@@ -639,6 +640,7 @@ export function buildDeterministicFallbackReport(params: {
     costs,
     pobieraczFindings,
     expensesFindings,
+    p2pKpis,
     schema,
     adHocPrompt,
     monthKey,
@@ -743,6 +745,28 @@ export function buildDeterministicFallbackReport(params: {
           ? 'Brak alertów cenowych i brakujących dokumentów WZ.'
           : `Wykryto ${costs.totals.totalAlerts} alertów wymagających weryfikacji.`,
     },
+    ...(p2pKpis
+      ? [
+          {
+            label: `Skuteczność dopasowań AI (Match rate: ${p2pKpis.matchRatePct}%)`,
+            status: (p2pKpis.humanOverrideRatePct > 25 ? 'WARN' : 'PASS') as 'WARN' | 'PASS',
+            detail: `Auto: ${p2pKpis.autoMatchedLines}/${p2pKpis.totalLines} poz. · Poprawki człowieka: ${p2pKpis.humanOverrideLines} (${p2pKpis.humanOverrideRatePct}%) · Korekty Dyrektora: ${p2pKpis.directorOverrideCount}.`,
+          },
+          {
+            label: `Wiek otwartych dokumentów (Aging >30 dni: ${p2pKpis.agingBuckets.days30Plus})`,
+            status: (p2pKpis.agingBuckets.days30Plus > 0 ? 'WARN' : 'PASS') as 'WARN' | 'PASS',
+            detail: `0–7 dni: ${p2pKpis.agingBuckets.days0_7} · 8–14 dni: ${p2pKpis.agingBuckets.days8_14} · 15–30 dni: ${p2pKpis.agingBuckets.days15_30} · 30+ dni: ${p2pKpis.agingBuckets.days30Plus}.`,
+          },
+          {
+            label: 'Rozdział ról (Segregation of duties)',
+            status: (p2pKpis.sodSamePersonCount > 0 ? 'INFO' : 'PASS') as 'INFO' | 'PASS',
+            detail:
+              p2pKpis.sodSamePersonCount > 0
+                ? `${p2pKpis.sodSamePersonCount} dok. wgrane i zatwierdzone przez tę samą osobę (${p2pKpis.sodSamePersonNames.join(', ')}).`
+                : 'Rozdział ról zachowany (inne osoby wgrywały i zatwierdzały dokumenty).',
+          },
+        ]
+      : []),
   ];
   blocks.push({
     id: 'blk_checklist',
@@ -1307,5 +1331,173 @@ export function toolAuditSiteRules(
     warningsCount,
     blocksCount,
     violations: violations.slice(0, 30),
+  };
+}
+
+export interface P2pKpisAuditResult {
+  totalLines: number;
+  autoMatchedLines: number;
+  humanOverrideLines: number;
+  directorOverrideCount: number;
+  exceptionLines: number;
+  matchRatePct: number;
+  humanOverrideRatePct: number;
+  exceptionRatePct: number;
+  agingBuckets: {
+    totalOpenDocs: number;
+    days0_7: number;
+    days8_14: number;
+    days15_30: number;
+    days30Plus: number;
+  };
+  overdueDocs30Plus: Array<{
+    documentNumber: string;
+    docType: string;
+    supplierName: string;
+    siteName: string;
+    ageDays: number;
+  }>;
+  sodCheckedDocs: number;
+  sodSamePersonCount: number;
+  sodSamePersonNames: string[];
+}
+
+export function toolAnalyzeP2pKpis(
+  reports: SettlementReportRecord[],
+  allDocs: IncomingDocumentRecord[]
+): P2pKpisAuditResult {
+  let totalLines = 0;
+  let autoMatchedLines = 0;
+  let humanOverrideLines = 0;
+  let directorOverrideCount = 0;
+  let exceptionLines = 0;
+
+  const siteNamesSet = new Set<string>();
+  const bundleDocIds = new Set<string>();
+  const approversByReportId = new Map<string, Set<string>>();
+
+  for (const r of reports) {
+    if (r.meta.siteName) siteNamesSet.add(r.meta.siteName.toLowerCase());
+    directorOverrideCount += Object.keys(r.korektyDyrektora ?? {}).length;
+
+    const approvers = new Set<string>();
+    for (const stamp of r.obiegAkceptacji?.pieczatki ?? []) {
+      if (stamp.osoba) approvers.add(normalizeKey(stamp.osoba));
+    }
+    approversByReportId.set(r.id, approvers);
+
+    for (const id of [
+      ...(r.meta.invoiceIds ?? []),
+      ...(r.meta.wzIdsMatched ?? []),
+      ...(r.meta.wzIdsUnmatched ?? []),
+    ]) {
+      bundleDocIds.add(id);
+    }
+
+    for (const m of r.powiazaniaPozycji ?? []) {
+      totalLines += 1;
+      if (m.matchMethod === 'MANUAL_OVERRIDE') {
+        humanOverrideLines += 1;
+      } else if ((m.wzSources?.length ?? 0) > 0) {
+        autoMatchedLines += 1;
+      }
+      if (
+        m.status === 'EXTRA_ON_INVOICE_NO_WZ' ||
+        m.status === 'PRICE_ALERT_HIGHER_ON_INVOICE' ||
+        m.status === 'QTY_MISMATCH'
+      ) {
+        exceptionLines += 1;
+      }
+    }
+  }
+
+  const matchRatePct =
+    totalLines > 0 ? Math.round((autoMatchedLines / totalLines) * 100) : 100;
+  const humanOverrideRatePct =
+    totalLines > 0 ? Math.round((humanOverrideLines / totalLines) * 100) : 0;
+  const exceptionRatePct =
+    totalLines > 0 ? Math.round((exceptionLines / totalLines) * 100) : 0;
+
+  // Aging buckets for open (unsettled) docs on these sites
+  const nowMs = Date.now();
+  let totalOpenDocs = 0;
+  let days0_7 = 0;
+  let days8_14 = 0;
+  let days15_30 = 0;
+  let days30Plus = 0;
+  const overdueDocs30Plus: P2pKpisAuditResult['overdueDocs30Plus'] = [];
+
+  for (const doc of allDocs) {
+    if (doc.stanRozliczenia?.status === 'ROZLICZONA') continue;
+    const siteName = String(doc.polaDodatkowe?.przypisanaBudowa ?? '').trim();
+    if (siteNamesSet.size > 0 && siteName && !siteNamesSet.has(siteName.toLowerCase())) {
+      continue;
+    }
+    const issueDate = String(doc.dokument.dataWystawienia || '').trim();
+    const fallbackIso = doc.meta.originalSavedAtIso || doc.meta.processedAtIso || '';
+    const refMs = /^\d{4}-\d{2}-\d{2}$/.test(issueDate)
+      ? Date.parse(`${issueDate}T08:00:00.000Z`)
+      : Date.parse(fallbackIso);
+    if (!Number.isFinite(refMs)) continue;
+    const ageDays = Math.max(0, Math.floor((nowMs - refMs) / (1000 * 60 * 60 * 24)));
+    totalOpenDocs += 1;
+    if (ageDays <= 7) days0_7 += 1;
+    else if (ageDays <= 14) days8_14 += 1;
+    else if (ageDays <= 30) days15_30 += 1;
+    else {
+      days30Plus += 1;
+      overdueDocs30Plus.push({
+        documentNumber: doc.dokument.numer,
+        docType: doc.dokument.typ,
+        supplierName: doc.dostawca.nazwa,
+        siteName: siteName || 'Nieprzypisana',
+        ageDays,
+      });
+    }
+  }
+  overdueDocs30Plus.sort((a, b) => b.ageDays - a.ageDays);
+
+  // Segregation of duties (SoD): same person uploaded and approved
+  let sodCheckedDocs = 0;
+  let sodSamePersonCount = 0;
+  const sodNames = new Set<string>();
+  const allApprovers = new Set<string>();
+  for (const set of approversByReportId.values()) {
+    for (const a of set) allApprovers.add(a);
+  }
+
+  for (const doc of allDocs) {
+    if (!bundleDocIds.has(doc.meta.documentId)) continue;
+    const uploader = String(
+      doc.obiegPodpisow?.wprowadzil?.osoba || doc.polaDodatkowe?.wprowadzil || ''
+    ).trim();
+    if (!uploader) continue;
+    sodCheckedDocs += 1;
+    if (allApprovers.has(normalizeKey(uploader))) {
+      sodSamePersonCount += 1;
+      sodNames.add(uploader);
+    }
+  }
+
+  return {
+    totalLines,
+    autoMatchedLines,
+    humanOverrideLines,
+    directorOverrideCount,
+    exceptionLines,
+    matchRatePct,
+    humanOverrideRatePct,
+    exceptionRatePct,
+    agingBuckets: {
+      totalOpenDocs,
+      days0_7,
+      days8_14,
+      days15_30,
+      days30Plus,
+    },
+    overdueDocs30Plus: overdueDocs30Plus.slice(0, 10),
+    sodCheckedDocs,
+    sodSamePersonCount,
+    sodSamePersonNames: Array.from(sodNames),
   };
 }

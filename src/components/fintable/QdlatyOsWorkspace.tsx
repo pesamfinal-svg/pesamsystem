@@ -88,6 +88,11 @@ import {
   matchSavedFunctionOrInstantAction,
 } from '@/lib/fintable/workspaceFunctions';
 import { OsControlStrip, type OsStageView } from './OsControlStrip';
+import {
+  ComplianceAndSodKpiWidget,
+  OpenDocsAgingKpiWidget,
+  SettlementAiQualityKpiWidget,
+} from './OsP2pKpiWidgets';
 import { OsStaffAndSettingsCockpit } from './OsStaffAndSettingsCockpit';
 import { OsShareFunctionModal } from './OsShareFunctionModal';
 import { OsUiBlockRenderer } from './OsUiBlockRenderer';
@@ -1648,6 +1653,37 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       );
     }
 
+    if (w.kind === 'OPEN_DOCS_AGING_KPI') {
+      return (
+        <OpenDocsAgingKpiWidget
+          records={records}
+          onOpenDocumentInWorkspace={(docId) => {
+            const rec = records.find((r) => r.meta.documentId === docId);
+            if (rec) onOpenOriginalModal(rec);
+          }}
+        />
+      );
+    }
+
+    if (w.kind === 'SETTLEMENT_AI_QUALITY_KPI') {
+      return (
+        <SettlementAiQualityKpiWidget
+          records={records}
+          getAuthToken={getAuthToken}
+        />
+      );
+    }
+
+    if (w.kind === 'COMPLIANCE_AND_SOD_KPI') {
+      return (
+        <ComplianceAndSodKpiWidget
+          records={records}
+          sites={constructionSites}
+          getAuthToken={getAuthToken}
+        />
+      );
+    }
+
     if (w.kind === 'APP_DOCUMENT_EXPLORER' && w.tileMode === 'EXPANDED') {
       return (
         <DocumentExplorerWorkspace
@@ -2288,7 +2324,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
     (w) =>
       (w.kind === 'APP_DOCUMENT_EXPLORER' && w.tileMode === 'ICON') ||
       w.kind === 'APP_SETTLEMENTS' ||
-      w.kind === 'APP_DIRECTOR_DESK' ||
+      (w.kind === 'APP_DIRECTOR_DESK' && w.tileMode === 'ICON') ||
       w.kind === 'APP_MONTHLY_REPORT'
   );
   const secondaryAppWidgets = widgets.filter(
@@ -2305,6 +2341,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       w.kind !== 'HERO_UPLOAD_DROPZONE' &&
       w.kind !== 'LIVE_QUEUES_BAR' &&
       ((w.kind === 'APP_DOCUMENT_EXPLORER' && w.tileMode !== 'ICON') ||
+        (w.kind === 'APP_DIRECTOR_DESK' && w.tileMode !== 'ICON') ||
         !isSystemAppKind(w.kind))
   );
 

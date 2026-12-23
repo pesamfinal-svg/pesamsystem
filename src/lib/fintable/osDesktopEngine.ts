@@ -573,6 +573,45 @@ export const BUILTIN_WIDGET_CATALOG: BuiltinWidgetCatalogEntry[] = [
     defaultColSpan: 2,
     defaultSortBy: 'name',
   },
+  {
+    kind: 'OPEN_DOCS_AGING_KPI',
+    category: 'WIDGET',
+    domain: 'DOCUMENTS',
+    tier: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Wiek otwartych dokumentów (Aging)',
+    description: 'Grupuje nierozliczone WZ i FV wg wieku (0–7, 8–14, 15–30, 30+ dni) i wskazuje zaległości.',
+    purposeLabel: 'Wczesne wykrywanie dokumentów zalegających bez faktury lub rozliczenia.',
+    dataControlledLabel: 'Otwarte WZ i FV, daty wystawienia',
+    defaultColSpan: 2,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'SETTLEMENT_AI_QUALITY_KPI',
+    category: 'WIDGET',
+    domain: 'SITES',
+    tier: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Skuteczność AI i Poprawki (Match Rate)',
+    description: 'Pokazuje % automatycznych dopasowań AI, poprawki ręczne (Human Override Rate), wyjątki i zgodność podpisów.',
+    purposeLabel: 'Ocena jakości schematów dostawców oraz skali ręcznych interwencji Biura.',
+    dataControlledLabel: 'Raporty rozliczeń WZ↔FV, korekty, podpisy',
+    defaultColSpan: 2,
+    defaultSortBy: 'date',
+  },
+  {
+    kind: 'COMPLIANCE_AND_SOD_KPI',
+    category: 'WIDGET',
+    domain: 'ANALYTICS',
+    tier: 'WIDGET',
+    defaultTileMode: 'EXPANDED',
+    defaultTitle: 'Zgodność i Audyt (Podpisy, Reguły, Role)',
+    description: 'Zbiorczy wskaźnik podpisów, naruszeń reguł zakupowych budowy (Rules) oraz rozdziału ról (SoD).',
+    purposeLabel: 'Kontrola zgodności procesu obiegu dokumentów dla Dyrekcji i Szefa.',
+    dataControlledLabel: 'Podpisy, naruszenia Rules, rozdział ról wgrania/akceptacji',
+    defaultColSpan: 2,
+    defaultSortBy: 'date',
+  },
 ];
 
 export function isWidgetAllowedForOperator(
@@ -937,6 +976,15 @@ export function buildDefaultPagesForOsRoles(roles: OsFunctionalRole[]): OsDeskto
       enabled: isOffice,
       widgets: [
         makeExpandedWidget('w_settlement_status', 'SITE_SETTLEMENT_STATUS', 2),
+        makeExpandedWidget('w_settlement_ai_quality', 'SETTLEMENT_AI_QUALITY_KPI', 2),
+      ],
+    },
+    {
+      id: 'page_director',
+      name: 'Dyrekcja',
+      enabled: isOffice,
+      widgets: [
+        makeExpandedWidget('w_director_desk_main', 'APP_DIRECTOR_DESK', 2),
       ],
     },
     {
@@ -1075,6 +1123,20 @@ export function resolveOsDesktopPages(
         resolved.splice(sitesIdx + 1, 0, settlementPage);
       } else {
         resolved.push(settlementPage);
+      }
+    }
+    if (canOpenSettlements && !resolved.some((p) => p.id === 'page_director')) {
+      const settlementsIdx = resolved.findIndex((p) => p.id === 'page_settlements');
+      const directorPage: OsDesktopPage = {
+        id: 'page_director',
+        name: 'Dyrekcja',
+        enabled: true,
+        widgets: [makeExpandedWidget('w_director_desk_main', 'APP_DIRECTOR_DESK', 2)],
+      };
+      if (settlementsIdx >= 0) {
+        resolved.splice(settlementsIdx + 1, 0, directorPage);
+      } else {
+        resolved.push(directorPage);
       }
     }
     if (!resolved.some((p) => p.id === 'page_messenger')) {
