@@ -163,7 +163,9 @@ export function DirectorSpreadsheetGrid({
 }: DirectorSpreadsheetGridProps) {
   const [search, setSearch] = useState('');
   const [sheetFullscreen, setSheetFullscreen] = useState(false);
-  const [semanticMatchScores, setSemanticMatchScores] = useState<Map<string, number> | null>(null);
+  const [semanticMatchScores, setSemanticMatchScores] = useState<
+    Map<string, { score: number; reason?: string }> | null
+  >(null);
   const [semanticMinScore, setSemanticMinScore] = useState<number>(0.48);
   const [semanticLoading, setSemanticLoading] = useState(false);
   const [semanticError, setSemanticError] = useState<string | null>(null);
@@ -395,14 +397,14 @@ export function DirectorSpreadsheetGrid({
       };
     }
 
-    // Tier 3: optional semantic embedding matches returned by /api/fintable/os/director-row-search
+    // Tier 3: optional semantic AI matches returned by /api/fintable/os/director-row-search
     if (semanticMatchScores !== null) {
       const semHits = base
         .filter((r) => semanticMatchScores.has(r.rowKey))
         .sort(
           (a, b) =>
-            (semanticMatchScores.get(b.rowKey) ?? 0) -
-            (semanticMatchScores.get(a.rowKey) ?? 0)
+            (semanticMatchScores.get(b.rowKey)?.score ?? 0) -
+            (semanticMatchScores.get(a.rowKey)?.score ?? 0)
         );
       return {
         filteredRows: semHits,
@@ -441,21 +443,27 @@ export function DirectorSpreadsheetGrid({
           minScore,
           rows: macroResult.rows.slice(0, 200).map((r) => ({
             rowKey: r.rowKey,
-            text: `${r.productName} | ${r.supplierName} | ${r.category} | ${r.effectiveSiteName} | ${r.invoiceNumber} | ${r.directorNote}`,
+            text: [
+              r.productName,
+              r.category ? `kat:${r.category}` : '',
+              r.directorNote ? `not:${r.directorNote}` : '',
+            ]
+              .filter(Boolean)
+              .join(' | '),
           })),
         }),
       });
       const json = (await res.json()) as {
         success?: boolean;
-        matches?: Array<{ rowKey: string; score: number }>;
+        matches?: Array<{ rowKey: string; score: number; reason?: string }>;
         error?: string;
       };
       if (!res.ok || !json.success) {
         setSemanticError(json.error || 'Nie udało się wyszukać kontekstowo.');
       } else {
-        const nextMap = new Map<string, number>();
+        const nextMap = new Map<string, { score: number; reason?: string }>();
         for (const m of json.matches ?? []) {
-          nextMap.set(m.rowKey, m.score);
+          nextMap.set(m.rowKey, { score: m.score, reason: m.reason });
         }
         setSemanticMatchScores(nextMap);
       }
@@ -627,14 +635,21 @@ export function DirectorSpreadsheetGrid({
                 <div className={`font-bold text-slate-900 leading-tight truncate ${canPreview ? 'group-hover/prod:text-indigo-700' : ''}`}>
                   {r.productName}
                 </div>
-                {searchMode === 'SEMANTIC' && semanticMatchScores?.has(r.rowKey) && (
-                  <span
-                    title="Trafność wyszukiwania kontekstowego AI"
-                    className="shrink-0 px-1 py-0.2 rounded bg-indigo-100 border border-indigo-200 text-indigo-800 text-[9px] font-mono font-bold"
-                  >
-                    AI {Math.round((semanticMatchScores.get(r.rowKey) ?? 0) * 100)}%
-                  </span>
-                )}
+                {searchMode === 'SEMANTIC' && semanticMatchScores?.has(r.rowKey) && (() => {
+                  const hit = semanticMatchScores.get(r.rowKey)!;
+                  return (
+                    <span
+                      title={
+                        hit.reason
+                          ? `AI: ${hit.reason} (${Math.round(hit.score * 100)}%)`
+                          : `Trafność wyszukiwania kontekstowego AI: ${Math.round(hit.score * 100)}%`
+                      }
+                      className="shrink-0 px-1 py-0.2 rounded bg-indigo-100 border border-indigo-200 text-indigo-800 text-[9px] font-mono font-bold"
+                    >
+                      AI {Math.round(hit.score * 100)}%
+                    </span>
+                  );
+                })()}
               </div>
               <div className="text-[10px] font-mono text-slate-500 truncate">
                 {r.invoiceNumber} · Lp {r.invoiceLineLp}
