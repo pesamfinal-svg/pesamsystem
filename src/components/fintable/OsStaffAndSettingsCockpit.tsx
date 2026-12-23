@@ -134,6 +134,7 @@ const DESKTOP_WIDGET_DOMAINS: Record<string, OsDesktopWidgetKind[]> = {
     'RULE_ALERTS',
     'SITE_SETTLEMENT_STATUS',
     'APP_SETTLEMENTS',
+    'APP_DIRECTOR_DESK',
     'APP_SITES',
   ],
   page_analytics: [

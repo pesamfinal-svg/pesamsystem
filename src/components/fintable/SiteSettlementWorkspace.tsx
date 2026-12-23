@@ -1371,18 +1371,9 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
             <Scale className="h-3.5 w-3.5" />
             <span>Rozliczenia (Biuro)</span>
           </button>
-          <button
-            type="button"
-            onClick={() => setWorkspaceView('APPROVALS')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-black border cursor-pointer transition-colors ${
-              workspaceView === 'APPROVALS'
-                ? 'bg-emerald-700 text-white border-emerald-700'
-                : 'bg-white text-emerald-900 border-emerald-300 hover:bg-emerald-50'
-            }`}
-          >
-            <CheckCircle2 className="h-3.5 w-3.5" />
-            <span>Akceptacja (Dyrektor → Prezes) &amp; AI Raport</span>
-          </button>
+          <span className="text-[11px] text-slate-500 pl-2">
+            Akceptacja i raport AI przeniesione do pulpitu <strong>DYREKCJA</strong>
+          </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">

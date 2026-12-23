@@ -70,6 +70,18 @@ const MODULE_BLUEPRINTS: Partial<Record<OsDesktopWidgetKind, ModuleCodeBlueprint
     availableDataFields: ['stanRozliczenia.*', 'tabelaPozycji[].zWydruku (kod, nazwa, ilość, cena netto)', 'dostawca.nip', 'polaDodatkowe.przypisanaBudowa'],
     currentCapabilities: 'Parowanie WZ z fakturami wg schematów dostawcy (kod, alias, nazwa, przelicznik jednostek, kontrola rabatu WZ>=FV, alert droższej FV, otwarte resztki WZ, podgląd skanów obok siebie, zatwierdzenie i sygnał czyszczenia HD na telefonach).',
   },
+  APP_DIRECTOR_DESK: {
+    kind: 'APP_DIRECTOR_DESK',
+    moduleName: 'Pulpit Dyrekcji (DYREKCJA — arkusz rozliczeń i raport AI)',
+    files: [
+      'src/components/fintable/DirectorDeskWorkspace.tsx',
+      'src/app/api/fintable/os/settlement-reports/route.ts',
+      'src/app/api/fintable/os/report-agent/route.ts',
+    ],
+    firestoreCollections: ['settlement_reports', 'executive_ai_reports'],
+    availableDataFields: ['powiazaniaPozycji[]', 'korektyDyrektora.*', 'wyjasnieniaAudytuAi[]', 'obiegAkceptacji.*'],
+    currentCapabilities: 'Dedykowany pulpit dla Dyrekcji: arkusz a\'la Excel z edycją inline (kategoria, przepisanie budowy, notatka Dyrektora), eksport Excel, podgląd i generowanie raportu AI oraz podpis i przekazanie do Szefa.',
+  },
   APP_MONTHLY_REPORT: {
     kind: 'APP_MONTHLY_REPORT',
     moduleName: 'Raport Miesięczny dla Szefa (Budowa / Podwykonawca)',

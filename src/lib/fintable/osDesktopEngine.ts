@@ -403,6 +403,20 @@ export const BUILTIN_WIDGET_CATALOG: BuiltinWidgetCatalogEntry[] = [
     defaultSortBy: 'date',
   },
   {
+    kind: 'APP_DIRECTOR_DESK',
+    category: 'APP',
+    domain: 'SITES',
+    tier: 'PRIMARY_APP',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Pulpit Dyrekcji (DYREKCJA)',
+    description:
+      'Arkusz a\'la Excel dla Dyrektora: spięte rozliczenia FV ↔ WZ, przypisany raport AI, kategorie, przepisywanie budów, notatki i podpis do Szefa.',
+    purposeLabel: 'Praca Dyrekcji na spiętych rozliczeniach i przekazywanie dalej do Prezesa.',
+    dataControlledLabel: 'Raporty rozliczeń, kategorie pozycji, budowy, notatki Dyrektora, raport AI',
+    defaultColSpan: 2,
+    defaultSortBy: 'date',
+  },
+  {
     kind: 'APP_SITES',
     category: 'APP',
     domain: 'SITES',

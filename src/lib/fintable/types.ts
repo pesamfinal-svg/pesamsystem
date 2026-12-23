@@ -1170,6 +1170,7 @@ export type OsDesktopWidgetKind =
   | 'APP_UPLOAD'
   | 'APP_DATABASE'
   | 'APP_SETTLEMENTS'
+  | 'APP_DIRECTOR_DESK'
   | 'APP_TEMPLATES'
   | 'APP_SITES'
   | 'APP_EMPLOYEES'
@@ -1605,6 +1606,14 @@ export interface SettlementAuditExplanation {
   addedAtIso: string;
 }
 
+export interface DirectorLineOverride {
+  category?: string;
+  reassignedSiteName?: string;
+  directorNote?: string;
+  updatedBy?: string;
+  updatedAtIso?: string;
+}
+
 export interface SettlementReportRecord {
   id: string;
   formatVersion: 'QDLATY_SETTLEMENT_REPORT_V1';
@@ -1673,6 +1682,7 @@ export interface SettlementReportRecord {
   };
   sladWykonania: SettlementTraceStep[];
   wyjasnieniaAudytuAi?: SettlementAuditExplanation[];
+  korektyDyrektora?: Record<string, DirectorLineOverride>;
   obiegAkceptacji: {
     etap: SettlementApprovalStage;
     pieczatki: SettlementVirtualStamp[];

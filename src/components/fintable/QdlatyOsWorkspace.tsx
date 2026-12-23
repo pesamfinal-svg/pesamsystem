@@ -92,6 +92,7 @@ import { OsStaffAndSettingsCockpit } from './OsStaffAndSettingsCockpit';
 import { OsShareFunctionModal } from './OsShareFunctionModal';
 import { OsUiBlockRenderer } from './OsUiBlockRenderer';
 import { SiteSettlementWorkspace } from './SiteSettlementWorkspace';
+import { DirectorDeskWorkspace } from './DirectorDeskWorkspace';
 import { OsDropzoneHero } from './OsDropzoneHero';
 import { OsLiveQueuesBar, type QueueJumpTarget } from './OsLiveQueuesBar';
 import { OsBlockPickerModal } from './OsBlockPickerModal';
@@ -1382,6 +1383,13 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           subtitle: 'Parowanie dokumentów WZ z fakturami VAT i kontrola rabatów',
         };
       }
+      case 'APP_DIRECTOR_DESK':
+        return {
+          icon: <FileSpreadsheet className="w-6 h-6 text-purple-700" />,
+          accentBg: 'bg-purple-50 border-purple-200',
+          badgeText: 'DYREKCJA',
+          subtitle: 'Arkusz a\'la Excel, raport AI, kategorie, przepisywanie budów i podpis do Szefa',
+        };
       case 'APP_EMPLOYEES':
         return {
           icon: <Users className="w-6 h-6 text-emerald-700" />,
@@ -1594,6 +1602,18 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
             setStageView('settlements');
           }}
         />
+      );
+    }
+
+    if (w.kind === 'APP_DIRECTOR_DESK' && w.tileMode === 'EXPANDED') {
+      return (
+        <div className="p-3">
+          <DirectorDeskWorkspace
+            constructionSites={constructionSites}
+            activeOperator={activeOperator}
+            getAuthToken={getAuthToken || (async () => null)}
+          />
+        </div>
       );
     }
 
@@ -2266,6 +2286,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
     (w) =>
       (w.kind === 'APP_DOCUMENT_EXPLORER' && w.tileMode === 'ICON') ||
       w.kind === 'APP_SETTLEMENTS' ||
+      w.kind === 'APP_DIRECTOR_DESK' ||
       w.kind === 'APP_MONTHLY_REPORT'
   );
   const secondaryAppWidgets = widgets.filter(
@@ -2273,6 +2294,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       isSystemAppKind(w.kind) &&
       w.kind !== 'APP_DOCUMENT_EXPLORER' &&
       w.kind !== 'APP_SETTLEMENTS' &&
+      w.kind !== 'APP_DIRECTOR_DESK' &&
       w.kind !== 'APP_MONTHLY_REPORT' &&
       w.kind !== 'APP_ANDROID_APK'
   );
@@ -2569,6 +2591,13 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                   }}
                 />
               )}
+              {openAppKind === 'APP_DIRECTOR_DESK' && (
+                <DirectorDeskWorkspace
+                  constructionSites={constructionSites}
+                  activeOperator={activeOperator}
+                  getAuthToken={getAuthToken || (async () => null)}
+                />
+              )}
               {openAppKind === 'APP_UPLOAD' && renderUploadApp?.()}
               {openAppKind === 'APP_DATABASE' && renderDatabaseApp?.()}
               {openAppKind === 'APP_TEMPLATES' && renderTemplatesApp?.()}
@@ -2748,6 +2777,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                       const isStandaloneFullPageWidget =
                         w.kind === 'APP_DOCUMENT_EXPLORER' ||
                         w.kind === 'APP_SETTLEMENTS' ||
+                        w.kind === 'APP_DIRECTOR_DESK' ||
                         w.kind === 'SITE_SETTLEMENT_STATUS' ||
                         w.kind === 'SITES_OVERVIEW_GRID' ||
                         w.kind === 'OS_MESSENGER' ||

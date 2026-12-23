@@ -88,7 +88,11 @@ export async function POST(req: Request) {
 
   try {
     const body = (await req.json()) as {
-      action?: 'STAMP_APPROVAL' | 'ROUTE_TO_RECIPIENT' | 'GENERATE_BOSS_AI_REPORT';
+      action?:
+        | 'STAMP_APPROVAL'
+        | 'ROUTE_TO_RECIPIENT'
+        | 'SAVE_DIRECTOR_EDITS'
+        | 'GENERATE_BOSS_AI_REPORT';
       reportId?: string;
       stampRole?: 'BIURO' | 'DYREKTOR' | 'PREZES';
       operatorName?: string;
@@ -101,7 +105,81 @@ export async function POST(req: Request) {
       assignedToEmail?: string;
       note?: string;
       sendEmail?: boolean;
+      directorEdits?: Record<
+        string,
+        {
+          category?: string;
+          reassignedSiteName?: string;
+          directorNote?: string;
+          updatedBy?: string;
+          updatedAtIso?: string;
+        }
+      >;
     };
+
+    if (body.action === 'SAVE_DIRECTOR_EDITS' && body.reportId) {
+      const safeId = sanitizeId(body.reportId);
+      const docRef = adminDb.collection('settlement_reports').doc(safeId);
+      const snap = await docRef.get();
+      if (!snap.exists) {
+        return NextResponse.json(
+          { success: false, error: 'Nie znaleziono wskazanego raportu rozliczenia.' },
+          { status: 404, headers: NO_STORE_HEADERS }
+        );
+      }
+
+      const existing = snap.data() as SettlementReportRecord;
+      const nowIso = new Date().toISOString();
+      const actorName = String(body.operatorName || auth.actor?.name || auth.actor?.email || 'Dyrektor').trim();
+      const incomingEdits = body.directorEdits ?? {};
+      const cleanedEdits: Record<
+        string,
+        {
+          category?: string;
+          reassignedSiteName?: string;
+          directorNote?: string;
+          updatedBy?: string;
+          updatedAtIso?: string;
+        }
+      > = { ...(existing.korektyDyrektora ?? {}) };
+
+      for (const [lineId, patch] of Object.entries(incomingEdits)) {
+        if (!patch || typeof patch !== 'object') continue;
+        cleanedEdits[lineId] = {
+          ...(patch.category?.trim() ? { category: patch.category.trim().slice(0, 120) } : {}),
+          ...(patch.reassignedSiteName?.trim()
+            ? { reassignedSiteName: patch.reassignedSiteName.trim().slice(0, 140) }
+            : {}),
+          ...(patch.directorNote?.trim()
+            ? { directorNote: patch.directorNote.trim().slice(0, 500) }
+            : {}),
+          updatedBy: actorName,
+          updatedAtIso: nowIso,
+        };
+      }
+
+      const updated: SettlementReportRecord = {
+        ...existing,
+        id: safeId,
+        updatedAtIso: nowIso,
+        korektyDyrektora: cleanedEdits,
+      };
+      await docRef.set({ korektyDyrektora: cleanedEdits, updatedAtIso: nowIso }, { merge: true });
+
+      if (updated.meta?.siteName) {
+        await appendSiteKnowledgeBlockInFirestore(updated.meta.siteName, {
+          timestampIso: nowIso,
+          monthKey: updated.meta.monthKey || nowIso.slice(0, 7),
+          eventType: 'SETTLEMENT_STAMPED',
+          actor: `${actorName} (DYREKTOR)`,
+          summaryPl: `Zapisano korekty Dyrektora w arkuszu rozliczenia (${Object.keys(cleanedEdits).length} poz. z kategoriami/budowami/notatkami).`,
+          refs: { settlementReportId: safeId },
+          payload: { editedLinesCount: Object.keys(cleanedEdits).length },
+        }).catch(() => {});
+      }
+
+      return NextResponse.json({ success: true, report: updated }, { headers: NO_STORE_HEADERS });
+    }
 
     if (body.action === 'ROUTE_TO_RECIPIENT') {
       const targetIds = Array.isArray(body.reportIds) && body.reportIds.length > 0
