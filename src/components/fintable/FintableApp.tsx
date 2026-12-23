@@ -2801,6 +2801,11 @@ function FinTableWorkspace() {
           resolvedSavedDocId = rec.meta.documentId;
           setActiveIncomingDocId(rec.meta.documentId);
           const recDedupKey = `${rec.dokument.typ}::${normalizeNip(rec.dostawca?.nip || '')}::${(rec.dokument.numer || '').trim().toUpperCase()}`;
+          const displacedExistingDocs = incomingDocuments.filter((r) => {
+            if (r.meta.documentId === rec.meta.documentId) return false;
+            const rKey = `${r.dokument.typ}::${normalizeNip(r.dostawca?.nip || '')}::${(r.dokument.numer || '').trim().toUpperCase()}`;
+            return rKey === recDedupKey;
+          });
           setIncomingDocuments((prev) =>
             [
               rec,
@@ -2843,10 +2848,15 @@ function FinTableWorkspace() {
                 error?: string;
               } | null;
               if (upsertRes.status === 409 && upsertJson?.duplicate && upsertJson.existingDocumentId) {
-                // Roll back the optimistic insert of the duplicate copy
-                setIncomingDocuments((prev) =>
-                  prev.filter((r) => r.meta.documentId !== rec.meta.documentId)
-                );
+                // Roll back the optimistic insert AND restore the original document(s) in local state
+                setIncomingDocuments((prev) => {
+                  const withoutNew = prev.filter((r) => r.meta.documentId !== rec.meta.documentId);
+                  const existingIds = new Set(withoutNew.map((r) => r.meta.documentId));
+                  const restored = displacedExistingDocs.filter(
+                    (d) => !existingIds.has(d.meta.documentId)
+                  );
+                  return [...restored, ...withoutNew].slice(0, 100);
+                });
                 setDuplicateConflict({
                   incomingDoc: rec,
                   existingDocumentId: upsertJson.existingDocumentId,
