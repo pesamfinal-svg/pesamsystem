@@ -891,8 +891,13 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
         alerts: 0,
       };
       cur.docs += 1;
-      cur.net += rec.podsumowanie.razemNetto ?? 0;
-      cur.gross += rec.podsumowanie.razemBrutto ?? 0;
+      // Avoid double-counting WZ documents that are already settled/matched to an Invoice (FV)
+      const isSettledWz =
+        rec.dokument.typ === 'WZ' && rec.stanRozliczenia?.status === 'ROZLICZONA';
+      if (!isSettledWz) {
+        cur.net += rec.podsumowanie.razemNetto ?? 0;
+        cur.gross += rec.podsumowanie.razemBrutto ?? 0;
+      }
       cur.alerts += rec.kontrolaZasadBudowy?.naruszenia?.length ?? 0;
       map.set(site, cur);
     }
@@ -918,8 +923,13 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
         gross: 0,
       };
       cur.docs += 1;
-      cur.net += rec.podsumowanie.razemNetto ?? 0;
-      cur.gross += rec.podsumowanie.razemBrutto ?? 0;
+      // Avoid double-counting WZ documents that are already settled/matched to an Invoice (FV)
+      const isSettledWz =
+        rec.dokument.typ === 'WZ' && rec.stanRozliczenia?.status === 'ROZLICZONA';
+      if (!isSettledWz) {
+        cur.net += rec.podsumowanie.razemNetto ?? 0;
+        cur.gross += rec.podsumowanie.razemBrutto ?? 0;
+      }
       map.set(key, cur);
     }
     return Array.from(map.values()).sort((a, b) => b.gross - a.gross);
@@ -2082,18 +2092,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                   </div>
                   <div className="text-right font-mono tabular-nums">
                     <div className="font-semibold text-slate-900">{formatPln(row.gross)}</div>
-                    <div className="text-[11px] text-slate-500 flex items-center justify-end gap-2">
-                      <span>Netto {formatPln(row.net)}</span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSettlementInitialSite(row.fullName);
-                          setStageView('settlements');
-                        }}
-                        className="px-2 py-0.5 rounded bg-blue-50 hover:bg-blue-600 text-blue-700 hover:text-white border border-blue-200 text-[10px] font-bold transition cursor-pointer font-sans"
-                      >
-                        ⚖️ Rozlicz
-                      </button>
+                    <div className="text-[11px] text-slate-500">
+                      Netto {formatPln(row.net)}
                     </div>
                   </div>
                 </div>

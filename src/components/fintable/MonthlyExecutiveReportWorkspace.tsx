@@ -32,11 +32,13 @@ import {
 import type {
   ConstructionSite,
   ContractorBusinessRole,
+  GeneratedExecutiveReport,
   IncomingDocumentRecord,
   MonthlyExecutiveReportSnapshot,
   MonthlyReportAdjustment,
   OperatorProfile,
 } from '@/lib/fintable/types';
+import { ExecutiveReportModal } from './ExecutiveReportModal';
 import type { ReportAssistantContext } from './OsSlideOutAssistant';
 
 interface MonthlyExecutiveReportWorkspaceProps {
@@ -86,6 +88,49 @@ export function MonthlyExecutiveReportWorkspace({
   const [roleOverrides, setRoleOverrides] = useState<Record<string, ContractorBusinessRole>>(
     loadContractorRoleOverrides
   );
+
+  // Powiązane raporty AI (generowane przez Biuro/księgową oraz Dyrekcję)
+  const [linkedAiReports, setLinkedAiReports] = useState<GeneratedExecutiveReport[]>([]);
+  const [viewingAiModalOpen, setViewingAiModalOpen] = useState(false);
+
+  useEffect(() => {
+    let active = true;
+    void (async () => {
+      try {
+        const token = getAuthToken ? await getAuthToken() : null;
+        const res = await fetch('/api/fintable/os/report-agent', {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+          cache: 'no-store',
+        });
+        if (!res.ok) return;
+        const json = (await res.json()) as {
+          success?: boolean;
+          reports?: GeneratedExecutiveReport[];
+        };
+        if (active && json.success && Array.isArray(json.reports)) {
+          setLinkedAiReports(json.reports);
+        }
+      } catch {
+        // fail-soft
+      }
+    })();
+    return () => {
+      active = false;
+    };
+  }, [getAuthToken]);
+
+  const matchingAiReports = useMemo(() => {
+    const siteLow = siteName === 'ALL' ? '' : siteName.trim().toLowerCase();
+    return linkedAiReports.filter((rep) => {
+      if (siteLow) {
+        const repSites = (rep.siteNames ?? []).map((s) => s.trim().toLowerCase());
+        if (repSites.length > 0 && !repSites.includes(siteLow)) return false;
+      }
+      const repMonth = String(rep.monthKey ?? '').trim();
+      if (monthKey && repMonth && repMonth !== monthKey) return false;
+      return true;
+    });
+  }, [linkedAiReports, siteName, monthKey]);
 
   // Stan edycji Szefa
   const [executiveNotes, setExecutiveNotes] = useState('');
@@ -852,6 +897,35 @@ export function MonthlyExecutiveReportWorkspace({
           </div>
         </div>
 
+        {/* Powiązane raporty AI (Księgowa / Biuro / Dyrekcja) */}
+        {matchingAiReports.length > 0 && (
+          <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3.5 flex flex-wrap items-center justify-between gap-2 print:hidden">
+            <div className="flex items-center gap-2 min-w-0">
+              <Bot className="w-4 h-4 text-indigo-700 shrink-0" />
+              <div className="min-w-0">
+                <div className="text-xs font-extrabold text-indigo-950">
+                  Powiązane raporty AI (Biuro / Dyrekcja): {matchingAiReports.length}
+                </div>
+                <div className="text-[11px] text-indigo-800/80 truncate">
+                  {matchingAiReports
+                    .slice(0, 2)
+                    .map((r) => `${r.title || 'Raport AI'} (${(r.generatedAtIso || '').slice(0, 10)})`)
+                    .join(' · ')}
+                  {matchingAiReports.length > 2 ? '…' : ''}
+                </div>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={() => setViewingAiModalOpen(true)}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-bold cursor-pointer shrink-0"
+            >
+              <Eye className="w-3.5 h-3.5" />
+              Otwórz raporty ({matchingAiReports.length})
+            </button>
+          </div>
+        )}
+
         {/* Bloki na podpisy fizyczne (widoczne na wydruku A4 i na dole dokumentu) */}
         <div className="pt-8 grid grid-cols-2 lg:grid-cols-4 gap-6 text-[11px] text-slate-600">
           <SignatureSlot title="Sporządził (Biuro / Księgowość)" />
@@ -866,6 +940,17 @@ export function MonthlyExecutiveReportWorkspace({
           />
         </div>
       </article>
+
+      <ExecutiveReportModal
+        open={viewingAiModalOpen}
+        title="Powiązane raporty AI (Biuro / Dyrekcja)"
+        subtitle={`${siteName === 'ALL' ? 'Wszystkie budowy' : siteName} · ${monthKey}`}
+        reports={matchingAiReports}
+        generating={false}
+        onGenerate={() => {}}
+        onClose={() => setViewingAiModalOpen(false)}
+        getAuthToken={getAuthToken ?? (async () => null)}
+      />
     </div>
   );
 }

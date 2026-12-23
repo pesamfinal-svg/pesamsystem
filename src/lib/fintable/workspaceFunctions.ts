@@ -642,8 +642,13 @@ export function executeWorkspaceFunction(
       if (rec.kontrolaZasadBudowy?.maNaruszenia) {
         cur.alertCount += rec.kontrolaZasadBudowy.naruszenia.length;
       }
-      cur.totalNet += rec.podsumowanie.razemNetto ?? 0;
-      cur.totalGross += rec.podsumowanie.razemBrutto ?? 0;
+      // Avoid double-counting WZ documents that are already settled/matched to an Invoice (FV)
+      const isSettledWz =
+        rec.dokument.typ === 'WZ' && rec.stanRozliczenia?.status === 'ROZLICZONA';
+      if (!isSettledWz) {
+        cur.totalNet += rec.podsumowanie.razemNetto ?? 0;
+        cur.totalGross += rec.podsumowanie.razemBrutto ?? 0;
+      }
       bySite.set(label, cur);
     }
     const rows = Array.from(bySite.values())
@@ -685,8 +690,13 @@ export function executeWorkspaceFunction(
       if (rec.kontrolaZasadBudowy?.maNaruszenia) {
         cur.alertCount += rec.kontrolaZasadBudowy.naruszenia.length;
       }
-      cur.totalNet += rec.podsumowanie.razemNetto ?? 0;
-      cur.totalGross += rec.podsumowanie.razemBrutto ?? 0;
+      // Avoid double-counting WZ documents that are already settled/matched to an Invoice (FV)
+      const isSettledWz =
+        rec.dokument.typ === 'WZ' && rec.stanRozliczenia?.status === 'ROZLICZONA';
+      if (!isSettledWz) {
+        cur.totalNet += rec.podsumowanie.razemNetto ?? 0;
+        cur.totalGross += rec.podsumowanie.razemBrutto ?? 0;
+      }
       bySup.set(key, cur);
     }
     const rows = Array.from(bySup.values())
