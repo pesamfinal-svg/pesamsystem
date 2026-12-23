@@ -319,6 +319,18 @@ export function SettlementStapledDesk({
         m.invoiceNetValue !== null &&
         m.invoiceNetValue - m.wzTotalNetMatched > 0.005
     );
+    const diffLines = lines
+      .filter(
+        (m) =>
+          m.wzTotalNetMatched !== null &&
+          m.invoiceNetValue !== null &&
+          Math.abs(m.invoiceNetValue - m.wzTotalNetMatched) > 0.005
+      )
+      .sort(
+        (a, b) =>
+          Math.abs((b.invoiceNetValue ?? 0) - (b.wzTotalNetMatched ?? 0)) -
+          Math.abs((a.invoiceNetValue ?? 0) - (a.wzTotalNetMatched ?? 0))
+      );
     const discountTotal = lines.reduce(
       (s, m) => s + (m.discountNetPln && m.discountNetPln > 0 ? m.discountNetPln : 0),
       0
@@ -361,9 +373,28 @@ export function SettlementStapledDesk({
       totalLines: lines.length,
       matchedOkCount,
       higherCount: higherLines.length,
+      diffLines,
       sentence: sentences.join(' '),
     };
   }, [runResult, openInvoices, unmatchedTotalCount]);
+
+  const openLineScanComparison = (m: SettlementLineMatch, wzSourceIdx = 0) => {
+    setDrawerInvoiceId(m.invoiceDocumentId);
+    setHighlightInvLp(m.invoiceLineLp);
+    setDrawerWzId(m.wzSources[wzSourceIdx]?.wzDocumentId ?? null);
+    setHighlightWzLp(m.wzSources[wzSourceIdx]?.wzLineLp ?? null);
+    setDrawerTab('scans');
+    setDrawerOpen(true);
+  };
+
+  const activeScanLine = useMemo(() => {
+    if (!runResult || !drawerInvoiceId || highlightInvLp === null) return null;
+    return (
+      runResult.lineMatches.find(
+        (m) => m.invoiceDocumentId === drawerInvoiceId && m.invoiceLineLp === highlightInvLp
+      ) ?? null
+    );
+  }, [runResult, drawerInvoiceId, highlightInvLp]);
 
   return (
     <div className="space-y-3">
@@ -413,47 +444,100 @@ export function SettlementStapledDesk({
         </div>
       )}
 
-      {/* TOP HUMAN SUMMARY CARD (3-second verdict: FV vs WZ + plain Polish summary) */}
+      {/* TOP HUMAN SUMMARY CARD (3-second verdict: FV vs WZ + plain Polish summary + 1-click audit) */}
       {settlementOverview && (
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs space-y-3">
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-            <div className="rounded-xl border border-blue-100 bg-blue-50/50 px-3.5 py-2.5">
-              <div className="text-[10px] font-extrabold uppercase tracking-wider text-blue-700">
-                Na fakturach (FV netto)
+            <button
+              type="button"
+              onClick={() => {
+                if (openInvoices.length === 1) {
+                  onOpenOriginalModal(openInvoices[0]);
+                } else {
+                  openDetailsDrawer({
+                    invoiceId: openInvoices[0]?.meta.documentId ?? null,
+                    wzId: runResult?.wzIdsMatched[0] ?? null,
+                    tab: 'scans',
+                  });
+                }
+              }}
+              className="text-left rounded-xl border border-blue-100 hover:border-blue-400 bg-blue-50/50 hover:bg-blue-50 px-3.5 py-2.5 transition cursor-pointer group"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-blue-700">
+                  Na fakturach (FV netto)
+                </span>
+                <Eye className="w-3.5 h-3.5 text-blue-400 group-hover:text-blue-700" />
               </div>
               <div className="mt-0.5 font-mono text-lg font-black text-slate-900">
                 {fmtPln(settlementOverview.totalFvNet)}
               </div>
-              <div className="text-[11px] text-slate-500">
-                {openInvoices.length} FV · {settlementOverview.totalLines} poz.
+              <div className="text-[11px] text-slate-500 flex items-center justify-between gap-1">
+                <span>
+                  {openInvoices.length} FV · {settlementOverview.totalLines} poz.
+                </span>
+                <span className="text-[10px] font-semibold text-blue-700">Oryginał FV →</span>
               </div>
-            </div>
+            </button>
 
-            <div className="rounded-xl border border-slate-200 bg-slate-50/70 px-3.5 py-2.5">
-              <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600">
-                Na podpiętych WZ (netto)
+            <button
+              type="button"
+              onClick={() => {
+                setDrawerFilter('ALL');
+                openDetailsDrawer({
+                  invoiceId: openInvoices.length === 1 ? openInvoices[0].meta.documentId : null,
+                  wzId: runResult?.wzIdsMatched[0] ?? null,
+                  tab: 'table',
+                });
+              }}
+              className="text-left rounded-xl border border-slate-200 hover:border-slate-400 bg-slate-50/70 hover:bg-slate-100/80 px-3.5 py-2.5 transition cursor-pointer group"
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600">
+                  Na podpiętych WZ (netto)
+                </span>
+                <Table2 className="w-3.5 h-3.5 text-slate-400 group-hover:text-slate-700" />
               </div>
               <div className="mt-0.5 font-mono text-lg font-black text-slate-900">
                 {fmtPln(settlementOverview.totalWzNet)}
               </div>
-              <div className="text-[11px] text-slate-500">
-                {settlementOverview.stapledWzCount} WZ · {settlementOverview.matchedOkCount}/{settlementOverview.totalLines} sparowanych
+              <div className="text-[11px] text-slate-500 flex items-center justify-between gap-1">
+                <span>
+                  {settlementOverview.stapledWzCount} WZ · {settlementOverview.matchedOkCount}/{settlementOverview.totalLines} sparowanych
+                </span>
+                <span className="text-[10px] font-semibold text-slate-700">Tabela WZ →</span>
               </div>
-            </div>
+            </button>
 
-            <div
-              className={`rounded-xl border px-3.5 py-2.5 ${
+            <button
+              type="button"
+              onClick={() => {
+                if (settlementOverview.diffLines.length === 1) {
+                  openLineScanComparison(settlementOverview.diffLines[0]);
+                } else {
+                  setDrawerFilter(settlementOverview.diffLines.length > 1 ? 'PROBLEMS' : 'ALL');
+                  openDetailsDrawer({
+                    invoiceId: openInvoices.length === 1 ? openInvoices[0].meta.documentId : null,
+                    wzId: runResult?.wzIdsMatched[0] ?? null,
+                    tab: 'table',
+                  });
+                }
+              }}
+              className={`text-left rounded-xl border px-3.5 py-2.5 transition cursor-pointer ${
                 Math.abs(settlementOverview.diffPln) <= 0.005
-                  ? 'border-emerald-200 bg-emerald-50/60'
+                  ? 'border-emerald-200 hover:border-emerald-400 bg-emerald-50/60'
                   : settlementOverview.diffPln < 0
-                    ? 'border-teal-200 bg-teal-50/60'
-                    : settlementOverview.diffPln <= 1
-                      ? 'border-amber-200 bg-amber-50/70'
-                      : 'border-rose-200 bg-rose-50/70'
+                    ? 'border-teal-200 hover:border-teal-400 bg-teal-50/60'
+                    : 'border-rose-300 hover:border-rose-500 bg-rose-50/70'
               }`}
             >
-              <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600">
-                Różnica (FV − WZ)
+              <div className="flex items-center justify-between gap-2">
+                <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600">
+                  Różnica (FV − WZ)
+                </span>
+                {settlementOverview.diffLines.length > 0 && (
+                  <Columns2 className="w-3.5 h-3.5 text-rose-500" />
+                )}
               </div>
               <div
                 className={`mt-0.5 font-mono text-lg font-black ${
@@ -461,37 +545,121 @@ export function SettlementStapledDesk({
                     ? 'text-emerald-800'
                     : settlementOverview.diffPln < 0
                       ? 'text-teal-800'
-                      : settlementOverview.diffPln <= 1
-                        ? 'text-amber-900'
-                        : 'text-rose-800'
+                      : 'text-rose-800'
                 }`}
               >
                 {settlementOverview.diffPln > 0 ? '+' : ''}
                 {fmtPln(settlementOverview.diffPln)}
               </div>
-              <div className="text-[11px] text-slate-600">
+              <div className="text-[11px] font-semibold text-slate-700">
                 {Math.abs(settlementOverview.diffPln) <= 0.005
                   ? 'Idealnie 1:1'
                   : settlementOverview.diffPln < 0
-                    ? 'Taniej na FV (rabat)'
-                    : settlementOverview.diffPln <= 1
-                      ? 'Drobne zaokrąglenie'
-                      : 'Drożej na FV — sprawdź!'}
+                    ? `Taniej na FV (${settlementOverview.diffLines.length} poz.) →`
+                    : `Sprawdź różnicę (${settlementOverview.diffLines.length} poz.) →`}
+              </div>
+            </button>
+          </div>
+
+          {settlementOverview.diffLines.length > 0 && (
+            <div className="rounded-xl border border-amber-200 bg-amber-50/50 p-3 space-y-2">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="text-[11px] font-extrabold text-amber-950 flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                  Skąd wynika różnica? ({settlementOverview.diffLines.length}{' '}
+                  {settlementOverview.diffLines.length === 1 ? 'pozycja' : 'pozycji'})
+                </div>
+                {settlementOverview.diffLines.length > 6 && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setDrawerFilter('PROBLEMS');
+                      openDetailsDrawer({
+                        invoiceId: openInvoices.length === 1 ? openInvoices[0].meta.documentId : null,
+                        wzId: runResult?.wzIdsMatched[0] ?? null,
+                        tab: 'table',
+                      });
+                    }}
+                    className="text-[11px] font-bold text-amber-900 hover:underline cursor-pointer"
+                  >
+                    Pokaż wszystkie ({settlementOverview.diffLines.length})
+                  </button>
+                )}
+              </div>
+
+              <div className="space-y-1.5">
+                {settlementOverview.diffLines.slice(0, 6).map((m) => {
+                  const lineDiff = Math.round(((m.invoiceNetValue ?? 0) - (m.wzTotalNetMatched ?? 0)) * 100) / 100;
+                  const isHigher = lineDiff > 0;
+                  const wzSummary =
+                    m.wzSources.length > 0
+                      ? m.wzSources
+                          .map((s) => `${s.wzNumber} (Lp ${s.wzLineLp}: ${s.wzQuantityAllocated} ${s.wzUnit})`)
+                          .join(' + ')
+                      : 'brak WZ';
+                  return (
+                    <div
+                      key={m.id}
+                      className="rounded-lg border border-amber-200/80 bg-white px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0 flex-1 space-y-0.5">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-extrabold text-slate-900">{m.invoiceProductName}</span>
+                          <span className="font-mono text-[10px] text-slate-500">
+                            {m.invoiceNumber} · Lp {m.invoiceLineLp}
+                          </span>
+                          <span
+                            className={`px-1.5 py-0.2 rounded-full font-mono text-[10px] font-bold ${
+                              isHigher
+                                ? 'bg-rose-100 text-rose-800'
+                                : 'bg-teal-100 text-teal-800'
+                            }`}
+                          >
+                            {isHigher ? '+' : ''}
+                            {fmtPln(lineDiff)}
+                          </span>
+                        </div>
+                        <div className="text-[11px] font-mono text-slate-600 leading-snug">
+                          <span>
+                            FV: {m.invoiceQuantity} {m.invoiceUnit}
+                            {m.invoiceUnitNetPrice !== null ? ` × ${fmtPln(m.invoiceUnitNetPrice)}` : ''} ={' '}
+                            <strong className="text-slate-900">{fmtPln(m.invoiceNetValue)}</strong>
+                          </span>
+                          <span className="mx-1.5 text-slate-300">|</span>
+                          <span>
+                            WZ: {wzSummary} ={' '}
+                            <strong className="text-slate-900">{fmtPln(m.wzTotalNetMatched)}</strong>
+                          </span>
+                        </div>
+                      </div>
+
+                      <button
+                        type="button"
+                        onClick={() => openLineScanComparison(m)}
+                        className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer shrink-0"
+                      >
+                        <Columns2 className="w-3.5 h-3.5" />
+                        Wycinek FV ↔ WZ
+                      </button>
+                    </div>
+                  );
+                })}
               </div>
             </div>
-          </div>
+          )}
 
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 border border-slate-200/80 px-3.5 py-2.5 text-xs text-slate-800">
             <p className="leading-relaxed flex-1 min-w-[240px]">{settlementOverview.sentence}</p>
             <button
               type="button"
-              onClick={() =>
+              onClick={() => {
+                setDrawerFilter('ALL');
                 openDetailsDrawer({
                   invoiceId: openInvoices.length === 1 ? openInvoices[0].meta.documentId : null,
                   wzId: runResult?.wzIdsMatched[0] ?? null,
                   tab: 'table',
-                })
-              }
+                });
+              }}
               className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer shrink-0"
             >
               <Table2 className="w-3.5 h-3.5" />
@@ -1444,7 +1612,101 @@ export function SettlementStapledDesk({
                 </table>
               </div>
             ) : (
-              <div className="flex-1 min-h-0 overflow-auto p-3">
+              <div className="flex-1 min-h-0 overflow-auto p-3 space-y-3">
+                {activeScanLine && (
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs space-y-2">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="space-y-0.5">
+                        <div className="text-[10px] font-extrabold uppercase tracking-wider text-blue-700">
+                          Pozycja FV (tabela OCR)
+                        </div>
+                        <div className="font-bold text-slate-900">
+                          {activeScanLine.invoiceProductName}{' '}
+                          <span className="font-mono font-normal text-slate-500">
+                            · {activeScanLine.invoiceNumber} Lp {activeScanLine.invoiceLineLp}
+                          </span>
+                        </div>
+                        <div className="font-mono text-[11px] text-slate-700">
+                          {activeScanLine.invoiceQuantity} {activeScanLine.invoiceUnit} · cena jedn.:{' '}
+                          <strong>{fmtPln(activeScanLine.invoiceUnitNetPrice)}</strong> · netto:{' '}
+                          <strong className="text-slate-900">
+                            {fmtPln(activeScanLine.invoiceNetValue)}
+                          </strong>
+                        </div>
+                      </div>
+
+                      {(() => {
+                        const scanDiff =
+                          activeScanLine.invoiceNetValue !== null &&
+                          activeScanLine.wzTotalNetMatched !== null
+                            ? Math.round(
+                                (activeScanLine.invoiceNetValue -
+                                  activeScanLine.wzTotalNetMatched) *
+                                  100
+                              ) / 100
+                            : null;
+                        return (
+                          <div className="text-right font-mono space-y-0.5">
+                            <div className="text-[11px] text-slate-600">
+                              Suma WZ netto:{' '}
+                              <strong className="text-slate-900">
+                                {fmtPln(activeScanLine.wzTotalNetMatched)}
+                              </strong>
+                            </div>
+                            {scanDiff !== null && (
+                              <span
+                                className={`inline-flex px-2 py-0.5 rounded-full text-[11px] font-bold ${
+                                  Math.abs(scanDiff) <= 0.005
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : scanDiff < 0
+                                      ? 'bg-teal-100 text-teal-800'
+                                      : 'bg-rose-100 text-rose-800'
+                                }`}
+                              >
+                                Różnica (FV − WZ): {scanDiff > 0 ? '+' : ''}
+                                {fmtPln(scanDiff)}
+                              </span>
+                            )}
+                          </div>
+                        );
+                      })()}
+                    </div>
+
+                    {activeScanLine.wzSources.length > 0 && (
+                      <div className="pt-1.5 border-t border-slate-200/80 space-y-1">
+                        <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
+                          Podpięte wiersze WZ (tabela OCR — kliknij, aby podświetlić na skanie po prawej)
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {activeScanLine.wzSources.map((s, idx) => {
+                            const isActive =
+                              drawerWzId === s.wzDocumentId && highlightWzLp === s.wzLineLp;
+                            return (
+                              <button
+                                key={`${s.wzDocumentId}-${s.wzLineLp}-${idx}`}
+                                type="button"
+                                onClick={() => {
+                                  setDrawerWzId(s.wzDocumentId);
+                                  setHighlightWzLp(s.wzLineLp);
+                                }}
+                                className={`px-2.5 py-1 rounded-lg border font-mono text-[11px] transition cursor-pointer ${
+                                  isActive
+                                    ? 'border-blue-600 bg-blue-600 text-white font-bold shadow-xs'
+                                    : 'border-slate-300 bg-white hover:border-blue-400 text-slate-800'
+                                }`}
+                              >
+                                {s.wzNumber} · Lp {s.wzLineLp} · {s.wzQuantityAllocated} {s.wzUnit}
+                                {s.wzUnitNetPrice !== null ? ` × ${fmtPln(s.wzUnitNetPrice)}` : ''}
+                                {s.wzNetAllocated !== null ? ` = ${fmtPln(s.wzNetAllocated)}` : ''}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
                 {renderDualScanPane({
                   leftDoc: drawerInvoiceId ? docById.get(drawerInvoiceId) ?? null : openInvoices[0] ?? null,
                   rightDoc: drawerWzId ? docById.get(drawerWzId) ?? null : allWzDocs[0] ?? null,
