@@ -130,6 +130,7 @@ export function DirectorSpreadsheetGrid({
     y: number;
   } | null>(null);
   const [draggedColId, setDraggedColId] = useState<string | null>(null);
+  const [dragOverColId, setDragOverColId] = useState<string | null>(null);
   const [openMenuRowKey, setOpenMenuRowKey] = useState<string | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
   const [showAddColModal, setShowAddColModal] = useState(false);
@@ -997,9 +998,49 @@ export function DirectorSpreadsheetGrid({
                   {hg.headers.map((header) => {
                     const canSort = header.column.getCanSort();
                     const isDataCol = header.column.id !== 'actions';
+                    const isDragTarget = isDataCol && dragOverColId === header.column.id && draggedColId !== header.column.id;
                     return (
                       <th
                         key={header.id}
+                        draggable={isDataCol}
+                        onDragStart={
+                          isDataCol
+                            ? (e) => {
+                                setDraggedColId(header.column.id);
+                                e.dataTransfer.effectAllowed = 'move';
+                                e.dataTransfer.setData('text/plain', header.column.id);
+                              }
+                            : undefined
+                        }
+                        onDragOver={
+                          isDataCol
+                            ? (e) => {
+                                if (!draggedColId || draggedColId === header.column.id) return;
+                                e.preventDefault();
+                                e.dataTransfer.dropEffect = 'move';
+                                if (dragOverColId !== header.column.id) {
+                                  setDragOverColId(header.column.id);
+                                }
+                              }
+                            : undefined
+                        }
+                        onDrop={
+                          isDataCol
+                            ? (e) => {
+                                e.preventDefault();
+                                const src = draggedColId || e.dataTransfer.getData('text/plain');
+                                if (src && src !== header.column.id) {
+                                  reorderColumnByDrop(src, header.column.id);
+                                }
+                                setDraggedColId(null);
+                                setDragOverColId(null);
+                              }
+                            : undefined
+                        }
+                        onDragEnd={() => {
+                          setDraggedColId(null);
+                          setDragOverColId(null);
+                        }}
                         onContextMenu={
                           isDataCol
                             ? (e) => {
@@ -1014,11 +1055,13 @@ export function DirectorSpreadsheetGrid({
                         }
                         title={
                           isDataCol
-                            ? 'Kliknij nazwę, aby sortować · Prawy przycisk lub ⋮, aby zmienić kolejność / ukryć'
+                            ? 'Przeciągnij kolumnę w lewo/prawo · Kliknij, aby sortować · Prawy przycisk lub ⋮: więcej opcji'
                             : undefined
                         }
-                        className={`group/th ${cellPad} whitespace-nowrap ${
-                          canSort ? 'select-none hover:bg-slate-200/70' : ''
+                        className={`group/th ${cellPad} whitespace-nowrap transition-colors ${
+                          isDataCol ? 'cursor-grab active:cursor-grabbing' : ''
+                        } ${canSort ? 'select-none hover:bg-slate-200/70' : ''} ${
+                          isDragTarget ? 'bg-indigo-100 border-l-2 border-l-indigo-600' : ''
                         }`}
                       >
                         <div className="inline-flex items-center gap-1">
