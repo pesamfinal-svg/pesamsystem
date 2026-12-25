@@ -73,6 +73,7 @@ interface DirectorSpreadsheetGridProps {
   rowMessageCounts?: Record<string, number>;
   readOnly?: boolean;
   isFullscreen?: boolean;
+  headerSlot?: React.ReactNode;
 }
 
 const SUGGESTED_CATEGORIES = [
@@ -160,6 +161,7 @@ export function DirectorSpreadsheetGrid({
   rowMessageCounts = {},
   readOnly = false,
   isFullscreen = false,
+  headerSlot,
 }: DirectorSpreadsheetGridProps) {
   const [search, setSearch] = useState('');
   const [sheetFullscreen, setSheetFullscreen] = useState(false);
@@ -1163,6 +1165,12 @@ export function DirectorSpreadsheetGrid({
           <option key={c} value={c} />
         ))}
       </datalist>
+
+      {headerSlot && (
+        <div className={sheetFullscreen ? 'relative z-40 shrink-0' : 'relative z-30'}>
+          {headerSlot}
+        </div>
+      )}
 
       {/* Toolbar */}
       <div className="px-3 py-2 border-b border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-2">

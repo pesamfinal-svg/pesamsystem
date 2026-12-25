@@ -1331,30 +1331,6 @@ export function DirectorDeskWorkspace({
               )}
             </div>
 
-            <DirectorMacroBar
-              macros={macros}
-              activeMacroId={tempSteps ? '__temp__' : activeMacroId}
-              onSelectMacro={(id) => {
-                setTempSteps(null);
-                setTempName(undefined);
-                setActiveMacroId(id);
-              }}
-              onOpenNewAssistant={(defaultTabGroup) => {
-                setEditingMacro(null);
-                setAssistantDefaultTabGroup(defaultTabGroup);
-                setAssistantMode('ai');
-                setAssistantOpen(true);
-              }}
-              onEditMacro={(macro, mode) => {
-                setEditingMacro(macro);
-                setAssistantDefaultTabGroup(undefined);
-                setAssistantMode(mode);
-                setAssistantOpen(true);
-              }}
-              onTogglePin={(m) => void handleTogglePin(m)}
-              onDeleteMacro={(m) => void handleDeleteMacro(m)}
-            />
-
             <DirectorSpreadsheetGrid
               rows={unifiedRows}
               siteOptions={allSiteOptions}
@@ -1372,6 +1348,31 @@ export function DirectorDeskWorkspace({
               getAuthToken={getAuthToken}
               rowMessageCounts={rowMessageCounts}
               isFullscreen={isFullscreen}
+              headerSlot={
+                <DirectorMacroBar
+                  macros={macros}
+                  activeMacroId={tempSteps ? '__temp__' : activeMacroId}
+                  onSelectMacro={(id) => {
+                    setTempSteps(null);
+                    setTempName(undefined);
+                    setActiveMacroId(id);
+                  }}
+                  onOpenNewAssistant={(defaultTabGroup) => {
+                    setEditingMacro(null);
+                    setAssistantDefaultTabGroup(defaultTabGroup);
+                    setAssistantMode('ai');
+                    setAssistantOpen(true);
+                  }}
+                  onEditMacro={(macro, mode) => {
+                    setEditingMacro(macro);
+                    setAssistantDefaultTabGroup(undefined);
+                    setAssistantMode(mode);
+                    setAssistantOpen(true);
+                  }}
+                  onTogglePin={(m) => void handleTogglePin(m)}
+                  onDeleteMacro={(m) => void handleDeleteMacro(m)}
+                />
+              }
             />
           </div>
 
