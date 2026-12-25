@@ -222,6 +222,8 @@ export function DocumentQuickPreviewPane({
   doc,
   roleLabel,
   highlightLp,
+  highlightLps,
+  onSelectLine,
   getAuthToken,
   onOpenFullModal,
   tall = false,
@@ -229,6 +231,8 @@ export function DocumentQuickPreviewPane({
   doc: IncomingDocumentRecord | null;
   roleLabel: string;
   highlightLp?: number | null;
+  highlightLps?: number[];
+  onSelectLine?: (lp: number) => void;
   getAuthToken: () => Promise<string | null>;
   onOpenFullModal: (rec: IncomingDocumentRecord) => void;
   tall?: boolean;
@@ -498,20 +502,40 @@ export function DocumentQuickPreviewPane({
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-100">
-              {lines.map((l) => (
-                <tr
-                  key={`${doc.meta.documentId}-${l.lp}`}
-                  className={highlightLp === l.lp ? 'bg-blue-50 font-semibold' : ''}
-                >
-                  <td className="p-1.5 font-mono text-slate-500">{l.lp}</td>
-                  <td className="p-1.5 text-slate-900">{l.productName}</td>
-                  <td className="p-1.5 text-right font-mono">
-                    {l.quantity} {l.unit}
-                  </td>
-                  <td className="p-1.5 text-right font-mono">{fmtPln(l.unitNetPrice)}</td>
-                  <td className="p-1.5 text-right font-mono">{fmtPln(l.netValue)}</td>
-                </tr>
-              ))}
+              {lines.map((l) => {
+                const isActive = highlightLp === l.lp;
+                const isPaired = Boolean(highlightLps && highlightLps.includes(l.lp));
+                return (
+                  <tr
+                    key={`${doc.meta.documentId}-${l.lp}`}
+                    onClick={() => onSelectLine?.(l.lp)}
+                    className={`${onSelectLine ? 'cursor-pointer hover:bg-blue-50/70' : ''} transition-colors ${
+                      isActive
+                        ? 'bg-blue-100/90 ring-1 ring-inset ring-blue-400 font-bold'
+                        : isPaired
+                          ? 'bg-emerald-50 border-l-4 border-l-emerald-500 font-semibold'
+                          : ''
+                    }`}
+                  >
+                    <td className="p-1.5 font-mono text-slate-500 whitespace-nowrap">
+                      {isPaired && (
+                        <span
+                          className={`inline-block w-1.5 h-1.5 rounded-full mr-1 align-middle ${
+                            isActive ? 'bg-blue-600' : 'bg-emerald-500'
+                          }`}
+                        />
+                      )}
+                      {l.lp}
+                    </td>
+                    <td className="p-1.5 text-slate-900">{l.productName}</td>
+                    <td className="p-1.5 text-right font-mono">
+                      {l.quantity} {l.unit}
+                    </td>
+                    <td className="p-1.5 text-right font-mono">{fmtPln(l.unitNetPrice)}</td>
+                    <td className="p-1.5 text-right font-mono">{fmtPln(l.netValue)}</td>
+                  </tr>
+                );
+              })}
             </tbody>
           </table>
         )}
@@ -1951,12 +1975,23 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     onRemoveAuditExplanation={(id) =>
                       setAuditExplanations((prev) => prev.filter((x) => x.id !== id))
                     }
-                    renderDualScanPane={({ leftDoc, rightDoc, highlightInvLp: hInv, highlightWzLp: hWz }) => (
+                    renderDualScanPane={({
+                      leftDoc,
+                      rightDoc,
+                      highlightInvLp: hInv,
+                      highlightWzLp: hWz,
+                      highlightInvLps: hInvList,
+                      highlightWzLps: hWzList,
+                      onSelectInvLp,
+                      onSelectWzLp,
+                    }) => (
                       <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                         <DocumentQuickPreviewPane
                           doc={leftDoc}
                           roleLabel="FAKTURA"
                           highlightLp={hInv}
+                          highlightLps={hInvList}
+                          onSelectLine={onSelectInvLp}
                           getAuthToken={getAuthToken}
                           onOpenFullModal={onOpenOriginalModal}
                           tall
@@ -1965,6 +2000,8 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                           doc={rightDoc}
                           roleLabel="DOKUMENT WZ"
                           highlightLp={hWz}
+                          highlightLps={hWzList}
+                          onSelectLine={onSelectWzLp}
                           getAuthToken={getAuthToken}
                           onOpenFullModal={onOpenOriginalModal}
                           tall
@@ -2146,12 +2183,18 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                         rightDoc,
                         highlightInvLp,
                         highlightWzLp,
+                        highlightInvLps,
+                        highlightWzLps,
+                        onSelectInvLp,
+                        onSelectWzLp,
                       }) => (
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                           <DocumentQuickPreviewPane
                             doc={leftDoc}
                             roleLabel="FAKTURA"
                             highlightLp={highlightInvLp}
+                            highlightLps={highlightInvLps}
+                            onSelectLine={onSelectInvLp}
                             getAuthToken={getAuthToken}
                             onOpenFullModal={onOpenOriginalModal}
                             tall
@@ -2160,6 +2203,8 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                             doc={rightDoc}
                             roleLabel="DOKUMENT WZ"
                             highlightLp={highlightWzLp}
+                            highlightLps={highlightWzLps}
+                            onSelectLine={onSelectWzLp}
                             getAuthToken={getAuthToken}
                             onOpenFullModal={onOpenOriginalModal}
                             tall

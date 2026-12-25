@@ -87,6 +87,10 @@ interface SettlementStapledDeskProps {
     rightDoc: IncomingDocumentRecord | null;
     highlightInvLp: number | null;
     highlightWzLp: number | null;
+    highlightInvLps?: number[];
+    highlightWzLps?: number[];
+    onSelectInvLp?: (lp: number) => void;
+    onSelectWzLp?: (lp: number) => void;
   }) => React.ReactNode;
 }
 
@@ -1723,33 +1727,181 @@ export function SettlementStapledDesk({
               {/* Explorer Body */}
               <div className="p-5 overflow-y-auto flex-1 text-xs">
                 {/* LEVEL 4: Inline Scan Comparison inside the exact same Explorer table */}
-                {explorerScanLine.active && selectedInv && (
-                  <div className="space-y-3">
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setExplorerScanLine({ active: false, invLp: null, wzLp: null })
-                        }
-                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-bold cursor-pointer"
-                      >
-                        ← Wróć do {selectedWz ? 'pozycji WZ' : 'listy WZ'}
-                      </button>
-                      <span className="text-[11px] text-slate-500">
-                        Pozostajesz na Stole faktur — zamknięcie tego widoku wraca do poprzedniego poziomu
-                      </span>
-                    </div>
+                {explorerScanLine.active && selectedInv && (() => {
+                  const availableWzIds =
+                    stapledWzIds.length > 0
+                      ? stapledWzIds
+                      : allWzDocs.map((w) => w.meta.documentId);
+                  const activeRightWz =
+                    selectedWz ??
+                    (availableWzIds[0] ? docById.get(availableWzIds[0]) ?? null : null);
+                  const activeRightWzId = activeRightWz?.meta.documentId ?? null;
+                  const activeWzIdx = activeRightWzId
+                    ? availableWzIds.indexOf(activeRightWzId)
+                    : -1;
 
-                    {renderDualScanPane({
-                      leftDoc: selectedInv,
-                      rightDoc:
-                        selectedWz ??
-                        (stapledWzIds[0] ? docById.get(stapledWzIds[0]) ?? null : allWzDocs[0] ?? null),
-                      highlightInvLp: explorerScanLine.invLp,
-                      highlightWzLp: explorerScanLine.wzLp,
-                    })}
-                  </div>
-                )}
+                  // Wszystkie pozycje sparowane między wybraną FV i aktualnie oglądaną WZ
+                  const pairMatches = activeRightWzId
+                    ? invMatches.filter((m) =>
+                        m.wzSources.some((s) => s.wzDocumentId === activeRightWzId)
+                      )
+                    : [];
+                  const highlightInvLps = Array.from(
+                    new Set(pairMatches.map((m) => m.invoiceLineLp))
+                  );
+                  const highlightWzLps = activeRightWzId
+                    ? Array.from(
+                        new Set(
+                          pairMatches.flatMap((m) =>
+                            m.wzSources
+                              .filter((s) => s.wzDocumentId === activeRightWzId)
+                              .map((s) => s.wzLineLp)
+                          )
+                        )
+                      )
+                    : [];
+
+                  const switchToWz = (wzId: string) => {
+                    const nextMatches = invMatches.filter((m) =>
+                      m.wzSources.some((s) => s.wzDocumentId === wzId)
+                    );
+                    const first = nextMatches[0] ?? null;
+                    const firstWzSrc = first?.wzSources.find((s) => s.wzDocumentId === wzId) ?? null;
+                    setExplorerWzId(wzId);
+                    setExplorerScanLine({
+                      active: true,
+                      invLp: first?.invoiceLineLp ?? null,
+                      wzLp: firstWzSrc?.wzLineLp ?? null,
+                    });
+                  };
+
+                  return (
+                    <div className="space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setExplorerScanLine({ active: false, invLp: null, wzLp: null })
+                            }
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-bold cursor-pointer"
+                          >
+                            ← Wróć do {selectedWz ? 'pozycji WZ' : 'listy WZ'}
+                          </button>
+
+                          {availableWzIds.length > 0 && (
+                            <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2 py-1">
+                              <span className="text-[10px] font-black uppercase text-slate-500 mr-1">
+                                WZ ({availableWzIds.length}):
+                              </span>
+                              {availableWzIds.length > 1 && (
+                                <button
+                                  type="button"
+                                  disabled={activeWzIdx <= 0}
+                                  onClick={() => {
+                                    if (activeWzIdx > 0) switchToWz(availableWzIds[activeWzIdx - 1]);
+                                  }}
+                                  className="px-1.5 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-35 text-[11px] font-bold cursor-pointer"
+                                  title="Poprzednia WZ"
+                                >
+                                  ←
+                                </button>
+                              )}
+                              {availableWzIds.map((wzId) => {
+                                const wDoc = docById.get(wzId);
+                                const isCurrent = wzId === activeRightWzId;
+                                const matchCount = invMatches.filter((m) =>
+                                  m.wzSources.some((s) => s.wzDocumentId === wzId)
+                                ).length;
+                                return (
+                                  <button
+                                    key={wzId}
+                                    type="button"
+                                    onClick={() => switchToWz(wzId)}
+                                    className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-lg font-mono text-[11px] font-bold border transition cursor-pointer ${
+                                      isCurrent
+                                        ? 'bg-indigo-700 text-white border-indigo-700 shadow-xs'
+                                        : 'bg-white text-slate-700 border-slate-200 hover:bg-indigo-50 hover:border-indigo-300'
+                                    }`}
+                                  >
+                                    <span>{wDoc?.dokument.numer || wzId}</span>
+                                    {matchCount > 0 && (
+                                      <span
+                                        className={`text-[10px] font-sans font-bold ${
+                                          isCurrent ? 'text-indigo-200' : 'text-emerald-700'
+                                        }`}
+                                      >
+                                        ({matchCount})
+                                      </span>
+                                    )}
+                                  </button>
+                                );
+                              })}
+                              {availableWzIds.length > 1 && (
+                                <button
+                                  type="button"
+                                  disabled={activeWzIdx < 0 || activeWzIdx >= availableWzIds.length - 1}
+                                  onClick={() => {
+                                    if (activeWzIdx >= 0 && activeWzIdx < availableWzIds.length - 1) {
+                                      switchToWz(availableWzIds[activeWzIdx + 1]);
+                                    }
+                                  }}
+                                  className="px-1.5 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-35 text-[11px] font-bold cursor-pointer"
+                                  title="Następna WZ"
+                                >
+                                  →
+                                </button>
+                              )}
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2 text-[11px] text-slate-500">
+                          {pairMatches.length > 0 && (
+                            <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-800">
+                              <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                              Zaznaczono sparowane pozycje: {pairMatches.length} (kliknij wiersz, aby podświetlić parę)
+                            </span>
+                          )}
+                        </div>
+                      </div>
+
+                      {renderDualScanPane({
+                        leftDoc: selectedInv,
+                        rightDoc: activeRightWz,
+                        highlightInvLp: explorerScanLine.invLp,
+                        highlightWzLp: explorerScanLine.wzLp,
+                        highlightInvLps,
+                        highlightWzLps,
+                        onSelectInvLp: (lp) => {
+                          const match = pairMatches.find((m) => m.invoiceLineLp === lp);
+                          const wzSrc = activeRightWzId
+                            ? match?.wzSources.find((s) => s.wzDocumentId === activeRightWzId)
+                            : undefined;
+                          setExplorerScanLine({
+                            active: true,
+                            invLp: lp,
+                            wzLp: wzSrc?.wzLineLp ?? null,
+                          });
+                        },
+                        onSelectWzLp: (lp) => {
+                          const match = activeRightWzId
+                            ? pairMatches.find((m) =>
+                                m.wzSources.some(
+                                  (s) => s.wzDocumentId === activeRightWzId && s.wzLineLp === lp
+                                )
+                              )
+                            : undefined;
+                          setExplorerScanLine({
+                            active: true,
+                            invLp: match?.invoiceLineLp ?? null,
+                            wzLp: lp,
+                          });
+                        },
+                      })}
+                    </div>
+                  );
+                })()}
 
                 {/* LEVEL 1: Grid of Invoice "folder cards" on the desk */}
                 {!explorerScanLine.active && !selectedInv && (

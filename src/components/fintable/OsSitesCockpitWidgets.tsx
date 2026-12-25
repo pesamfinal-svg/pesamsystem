@@ -1629,12 +1629,18 @@ export function SiteSettlementStatusWidget({
                     rightDoc,
                     highlightInvLp,
                     highlightWzLp,
+                    highlightInvLps,
+                    highlightWzLps,
+                    onSelectInvLp,
+                    onSelectWzLp,
                   }) => (
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                       <DocumentQuickPreviewPane
                         doc={leftDoc}
                         roleLabel="FAKTURA"
                         highlightLp={highlightInvLp}
+                        highlightLps={highlightInvLps}
+                        onSelectLine={onSelectInvLp}
                         getAuthToken={getAuthToken ?? (async () => null)}
                         onOpenFullModal={() => {}}
                         tall
@@ -1643,6 +1649,8 @@ export function SiteSettlementStatusWidget({
                         doc={rightDoc}
                         roleLabel="DOKUMENT WZ"
                         highlightLp={highlightWzLp}
+                        highlightLps={highlightWzLps}
+                        onSelectLine={onSelectWzLp}
                         getAuthToken={getAuthToken ?? (async () => null)}
                         onOpenFullModal={() => {}}
                         tall
