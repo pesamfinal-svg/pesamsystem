@@ -3182,12 +3182,180 @@ export function SettlementStapledDesk({
                   </div>
                 )}
 
-                {renderDualScanPane({
-                  leftDoc: drawerInvoiceId ? docById.get(drawerInvoiceId) ?? null : openInvoices[0] ?? null,
-                  rightDoc: drawerWzId ? docById.get(drawerWzId) ?? null : allWzDocs[0] ?? null,
-                  highlightInvLp,
-                  highlightWzLp,
-                })}
+                {(() => {
+                  const activeLeftInv = drawerInvoiceId
+                    ? docById.get(drawerInvoiceId) ?? null
+                    : openInvoices[0] ?? null;
+                  const activeLeftInvId = activeLeftInv?.meta.documentId ?? null;
+                  const drawerInvMatches =
+                    activeLeftInvId && runResult
+                      ? runResult.lineMatches.filter((m) => m.invoiceDocumentId === activeLeftInvId)
+                      : [];
+                  const drawerStapledWzIds = Array.from(
+                    new Set(
+                      drawerInvMatches.flatMap((m) => m.wzSources.map((s) => s.wzDocumentId))
+                    )
+                  );
+                  const availableDrawerWzIds =
+                    drawerStapledWzIds.length > 0
+                      ? drawerStapledWzIds
+                      : allWzDocs.map((w) => w.meta.documentId);
+                  const activeRightWz = drawerWzId
+                    ? docById.get(drawerWzId) ?? null
+                    : availableDrawerWzIds[0]
+                      ? docById.get(availableDrawerWzIds[0]) ?? null
+                      : allWzDocs[0] ?? null;
+                  const activeRightWzId = activeRightWz?.meta.documentId ?? null;
+                  const activeDrawerWzIdx = activeRightWzId
+                    ? availableDrawerWzIds.indexOf(activeRightWzId)
+                    : -1;
+
+                  const drawerPairMatches = activeRightWzId
+                    ? drawerInvMatches.filter((m) =>
+                        m.wzSources.some((s) => s.wzDocumentId === activeRightWzId)
+                      )
+                    : [];
+                  const drawerHighlightInvLps = Array.from(
+                    new Set(drawerPairMatches.map((m) => m.invoiceLineLp))
+                  );
+                  const drawerHighlightWzLps = activeRightWzId
+                    ? Array.from(
+                        new Set(
+                          drawerPairMatches.flatMap((m) =>
+                            m.wzSources
+                              .filter((s) => s.wzDocumentId === activeRightWzId)
+                              .map((s) => s.wzLineLp)
+                          )
+                        )
+                      )
+                    : [];
+
+                  const switchDrawerWz = (wzId: string) => {
+                    const nextMatches = drawerInvMatches.filter((m) =>
+                      m.wzSources.some((s) => s.wzDocumentId === wzId)
+                    );
+                    const first = nextMatches[0] ?? null;
+                    const firstWzSrc = first?.wzSources.find((s) => s.wzDocumentId === wzId) ?? null;
+                    setDrawerWzId(wzId);
+                    setHighlightInvLp(first?.invoiceLineLp ?? null);
+                    setHighlightWzLp(firstWzSrc?.wzLineLp ?? null);
+                  };
+
+                  return (
+                    <div className="space-y-2.5">
+                      {availableDrawerWzIds.length > 0 && (
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5">
+                            <span className="text-[10px] font-black uppercase text-slate-500 mr-1">
+                              Podpięte WZ ({availableDrawerWzIds.length}):
+                            </span>
+                            {availableDrawerWzIds.length > 1 && (
+                              <button
+                                type="button"
+                                disabled={activeDrawerWzIdx <= 0}
+                                onClick={() => {
+                                  if (activeDrawerWzIdx > 0) {
+                                    switchDrawerWz(availableDrawerWzIds[activeDrawerWzIdx - 1]);
+                                  }
+                                }}
+                                className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-35 text-xs font-bold cursor-pointer"
+                                title="Poprzednia WZ"
+                              >
+                                ←
+                              </button>
+                            )}
+                            {availableDrawerWzIds.map((wzId) => {
+                              const wDoc = docById.get(wzId);
+                              const isCurrent = wzId === activeRightWzId;
+                              const matchCount = drawerInvMatches.filter((m) =>
+                                m.wzSources.some((s) => s.wzDocumentId === wzId)
+                              ).length;
+                              return (
+                                <button
+                                  key={wzId}
+                                  type="button"
+                                  onClick={() => switchDrawerWz(wzId)}
+                                  className={`inline-flex items-center gap-1 px-2.5 py-0.5 rounded-lg font-mono text-[11px] font-bold border transition cursor-pointer ${
+                                    isCurrent
+                                      ? 'bg-indigo-700 text-white border-indigo-700 shadow-xs'
+                                      : 'bg-white text-slate-700 border-slate-200 hover:bg-indigo-50 hover:border-indigo-300'
+                                  }`}
+                                >
+                                  <span>{wDoc?.dokument.numer || wzId}</span>
+                                  {matchCount > 0 && (
+                                    <span
+                                      className={`text-[10px] font-sans font-bold ${
+                                        isCurrent ? 'text-indigo-200' : 'text-emerald-700'
+                                      }`}
+                                    >
+                                      ({matchCount})
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })}
+                            {availableDrawerWzIds.length > 1 && (
+                              <button
+                                type="button"
+                                disabled={
+                                  activeDrawerWzIdx < 0 ||
+                                  activeDrawerWzIdx >= availableDrawerWzIds.length - 1
+                                }
+                                onClick={() => {
+                                  if (
+                                    activeDrawerWzIdx >= 0 &&
+                                    activeDrawerWzIdx < availableDrawerWzIds.length - 1
+                                  ) {
+                                    switchDrawerWz(availableDrawerWzIds[activeDrawerWzIdx + 1]);
+                                  }
+                                }}
+                                className="px-2 py-0.5 rounded border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-35 text-xs font-bold cursor-pointer"
+                                title="Następna WZ"
+                              >
+                                →
+                              </button>
+                            )}
+                          </div>
+
+                          {drawerPairMatches.length > 0 && (
+                            <span className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 px-2.5 py-1 text-[11px] font-bold text-emerald-800">
+                              <span className="w-2 h-2 rounded-full bg-emerald-500" />
+                              Zaznaczono wszystkie sparowane pozycje: {drawerPairMatches.length}
+                            </span>
+                          )}
+                        </div>
+                      )}
+
+                      {renderDualScanPane({
+                        leftDoc: activeLeftInv,
+                        rightDoc: activeRightWz,
+                        highlightInvLp,
+                        highlightWzLp,
+                        highlightInvLps: drawerHighlightInvLps,
+                        highlightWzLps: drawerHighlightWzLps,
+                        onSelectInvLp: (lp) => {
+                          const match = drawerPairMatches.find((m) => m.invoiceLineLp === lp);
+                          const wzSrc = activeRightWzId
+                            ? match?.wzSources.find((s) => s.wzDocumentId === activeRightWzId)
+                            : undefined;
+                          setHighlightInvLp(lp);
+                          setHighlightWzLp(wzSrc?.wzLineLp ?? null);
+                        },
+                        onSelectWzLp: (lp) => {
+                          const match = activeRightWzId
+                            ? drawerPairMatches.find((m) =>
+                                m.wzSources.some(
+                                  (s) => s.wzDocumentId === activeRightWzId && s.wzLineLp === lp
+                                )
+                              )
+                            : undefined;
+                          setHighlightInvLp(match?.invoiceLineLp ?? null);
+                          setHighlightWzLp(lp);
+                        },
+                      })}
+                    </div>
+                  );
+                })()}
               </div>
             )}
           </div>
