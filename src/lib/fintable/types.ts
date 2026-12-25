@@ -160,6 +160,15 @@ export interface DocumentTypeSignature {
   };
 }
 
+export interface TemplateSignaturePolicy {
+  managerSignature: 'REQUIRED' | 'NOT_REQUIRED';
+  reason?: string;
+  decidedByName: string;
+  decidedByUid: string;
+  decidedAtIso: string;
+  decidedOnVersion: number;
+}
+
 export interface TemplateVersioningMetadata {
   schemaVersion: number;
   lifecycleStatus: TemplateLifecycleStatus;
@@ -169,6 +178,7 @@ export interface TemplateVersioningMetadata {
   documentSignature: DocumentTypeSignature;
   createdAtIso?: string;
   replacedByVersion?: number;
+  signaturePolicy?: TemplateSignaturePolicy;
 }
 
 export type ColumnInterpretationKind =
@@ -217,6 +227,7 @@ export interface ContractorTemplate {
   source?: 'firestore' | 'builtin';
   createdAt?: string;
   updatedAt?: string;
+  signaturePolicy?: TemplateSignaturePolicy;
 }
 
 export interface PartyInfo {
@@ -394,7 +405,14 @@ export type DocumentApprovalStatus =
   | 'PODPISANY_AUTOMATYCZNIE'
   | 'PODPISANY_RECZNIE'
   | 'OCZEKUJE_NA_PODPIS'
-  | 'ZAKWESTIONOWANY';
+  | 'ZAKWESTIONOWANY'
+  | 'NIE_WYMAGA_PODPISU'
+  | 'DO_DECYZJI_BIURA';
+
+export type ManagerSignatureDecisionSource =
+  | 'BIURO_MANUAL'
+  | 'TEMPLATE_POLICY'
+  | 'PAPER_CONFIRMED';
 
 export interface DocumentApprovalWorkflow {
   status: DocumentApprovalStatus;
@@ -409,6 +427,15 @@ export interface DocumentApprovalWorkflow {
   podpisanoIso?: string;
   powodStatusu: string;
   komentarz?: string;
+  zrodloDecyzji?: ManagerSignatureDecisionSource;
+  powodBrakuWymogu?: string;
+  decyzjaPrzez?: {
+    uid?: string;
+    osoba: string;
+    rola?: string;
+    czasIso: string;
+  };
+  podpisNaPapierzePotwierdzony?: boolean;
 }
 
 export interface FinancialLineItem {
@@ -1098,6 +1125,7 @@ export interface OperatorPermissions {
   canManageTemplates: boolean;
   canDeleteDocuments: boolean;
   canManagePermissions: boolean;
+  canDecideManagerSignature?: boolean;
 }
 
 export type DocumentCorrectionStatus =
@@ -1303,6 +1331,11 @@ export interface DirectorSheetUserPreferences {
   hiddenColumns?: string[];
   columnOrder?: string[];
   pinnedColumns?: string[];
+  lastQueueFilter?: string;
+  lastSiteFilter?: string;
+  lastMonthFilter?: string;
+  lastTypeFilter?: string;
+  lastSignatureFilter?: string;
 }
 
 export interface StoredOsDesktop {
@@ -1773,6 +1806,45 @@ export interface DirectorEditHistoryEntry {
   postClose: boolean;
 }
 
+export interface LinkedSupportingDocumentRef {
+  documentId: string;
+  documentNumber: string;
+  docType: DocumentType;
+  siteName: string;
+  issueDate: string;
+  totalNet: number | null;
+  totalGross: number | null;
+  signed: boolean;
+  notRequired?: boolean;
+  signedBy?: string | null;
+  linkedByName: string;
+  linkedAtIso: string;
+  note?: string;
+}
+
+export type PackageSignatureVerdict =
+  | 'OK'
+  | 'PARTIAL'
+  | 'MISSING'
+  | 'PENDING_REVIEW'
+  | 'NOT_REQUIRED'
+  | 'NEEDS_DECISION';
+
+export interface PackageSignatureSummary {
+  verdict: PackageSignatureVerdict;
+  label: string;
+  detailReason: string;
+  wzSignedCount: number;
+  wzTotalCount: number;
+  unsignedDocs: Array<{ id: string; number: string; docType: DocumentType }>;
+  signers: string[];
+  fvStatus: DocumentApprovalStatus | 'BRAK';
+  fvDecidedBy?: string | null;
+  fvNotRequiredReason?: string | null;
+  linkedSupportingDocs: LinkedSupportingDocumentRef[];
+  sumaFakturBrutto: number | null;
+}
+
 export interface DirectorStandaloneInvoiceRecord {
   id: string;
   documentId: string;
@@ -1790,6 +1862,8 @@ export interface DirectorStandaloneInvoiceRecord {
   lines: DirectorStandaloneInvoiceLine[];
   korektyDyrektora?: Record<string, DirectorLineOverride>;
   historiaKorektDyrektora?: DirectorEditHistoryEntry[];
+  obiegPodpisow?: DocumentApprovalWorkflow;
+  podpisy?: PackageSignatureSummary;
 }
 
 export interface SettlementReportRecord {
@@ -1867,6 +1941,12 @@ export interface SettlementReportRecord {
     pieczatki: SettlementVirtualStamp[];
     routing?: SettlementRoutingInfo;
   };
+  podpisy?: PackageSignatureSummary;
+  biuroPrzekazalo?: {
+    osoba: string;
+    czasIso: string;
+    komentarz?: string;
+  } | null;
 }
 
 // ============================================================================

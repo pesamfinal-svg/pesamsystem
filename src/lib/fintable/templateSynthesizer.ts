@@ -169,6 +169,15 @@ const DocumentTypeSignatureSchema = z.object({
   }),
 });
 
+const TemplateSignaturePolicySchema = z.object({
+  managerSignature: z.enum(['REQUIRED', 'NOT_REQUIRED']),
+  reason: z.string().max(300).optional(),
+  decidedByName: z.string().max(160),
+  decidedByUid: z.string().max(128),
+  decidedAtIso: z.string().max(64),
+  decidedOnVersion: z.number().int().min(1).max(1000),
+});
+
 const TemplateVersioningSchema = z.object({
   schemaVersion: z.number().int().min(1).max(1000),
   lifecycleStatus: z.enum(['DRAFT', 'ACTIVE', 'DEPRECATED']),
@@ -178,6 +187,7 @@ const TemplateVersioningSchema = z.object({
   documentSignature: DocumentTypeSignatureSchema,
   createdAtIso: z.string().max(64).optional(),
   replacedByVersion: z.number().int().min(1).max(1000).optional(),
+  signaturePolicy: TemplateSignaturePolicySchema.optional(),
 });
 
 export const ContractorTemplateJsonSchema = z.object({
@@ -1050,6 +1060,13 @@ export function synthesizeContractorTemplate(
         : 'DRAFT';
   }
 
+  const inheritedSignaturePolicy =
+    existing &&
+    normalizeNip(existing.contractorNip) === normalizedNip &&
+    existing.documentType === doc.documentType
+      ? prevVersioning?.signaturePolicy ?? existing.signaturePolicy
+      : undefined;
+
   const versioning: TemplateVersioningMetadata = {
     schemaVersion,
     lifecycleStatus,
@@ -1060,6 +1077,7 @@ export function synthesizeContractorTemplate(
     createdAtIso: isNewDriftVersion
       ? new Date().toISOString()
       : prevVersioning?.createdAtIso ?? new Date().toISOString(),
+    ...(inheritedSignaturePolicy ? { signaturePolicy: inheritedSignaturePolicy } : {}),
   };
 
   const templateId = isNewDriftVersion
@@ -1096,6 +1114,7 @@ export function synthesizeContractorTemplate(
     },
     sampleCount: isNewDriftVersion ? 1 : (existing?.sampleCount ?? 0) + 1,
     source: isNewDriftVersion ? 'builtin' : existing?.source ?? 'builtin',
+    ...(inheritedSignaturePolicy ? { signaturePolicy: inheritedSignaturePolicy } : {}),
   };
 }
 
@@ -1119,8 +1138,33 @@ export function approveTemplateVersion(
     target.extractionRules.versioning?.headerFingerprint ||
     computeHeaderFingerprint(printedHeaders);
 
+  const inheritedPolicyForApproval =
+    target.extractionRules.versioning?.signaturePolicy ??
+    target.signaturePolicy ??
+    allTemplates
+      .filter(
+        (tpl) =>
+          tpl.id !== target.id &&
+          normalizeNip(tpl.contractorNip) === targetNip &&
+          tpl.documentType === target.documentType &&
+          (tpl.extractionRules.versioning?.signaturePolicy || tpl.signaturePolicy)
+      )
+      .sort((a, b) => getTemplateSchemaVersion(b) - getTemplateSchemaVersion(a))[0]
+      ?.extractionRules.versioning?.signaturePolicy ??
+    allTemplates
+      .filter(
+        (tpl) =>
+          tpl.id !== target.id &&
+          normalizeNip(tpl.contractorNip) === targetNip &&
+          tpl.documentType === target.documentType &&
+          tpl.signaturePolicy
+      )
+      .sort((a, b) => getTemplateSchemaVersion(b) - getTemplateSchemaVersion(a))[0]
+      ?.signaturePolicy;
+
   const approved: ContractorTemplate = {
     ...target,
+    ...(inheritedPolicyForApproval ? { signaturePolicy: inheritedPolicyForApproval } : {}),
     extractionRules: {
       ...target.extractionRules,
       versioning: {
@@ -1134,6 +1178,7 @@ export function approveTemplateVersion(
         headerFingerprint: targetFingerprint,
         documentSignature: getTemplateDocumentSignature(target),
         createdAtIso: target.extractionRules.versioning?.createdAtIso ?? new Date().toISOString(),
+        ...(inheritedPolicyForApproval ? { signaturePolicy: inheritedPolicyForApproval } : {}),
       },
     },
   };

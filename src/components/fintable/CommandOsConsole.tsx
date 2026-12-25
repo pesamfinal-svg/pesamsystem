@@ -496,7 +496,9 @@ export const CommandOsConsole: React.FC<CommandOsConsoleProps> = ({
                   {activeResult.documents.map((doc) => {
                     const st = doc.obiegPodpisow?.status;
                     const isSigned =
-                      st === 'PODPISANY_AUTOMATYCZNIE' || st === 'PODPISANY_RECZNIE';
+                      st === 'PODPISANY_AUTOMATYCZNIE' ||
+                      st === 'PODPISANY_RECZNIE' ||
+                      st === 'NIE_WYMAGA_PODPISU';
                     return (
                       <tr
                         key={doc.meta.documentId}

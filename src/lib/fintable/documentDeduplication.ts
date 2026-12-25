@@ -38,7 +38,11 @@ function normalizeRowName(val: string | number | null): string {
 }
 
 function isSignedStatus(status?: string | null): boolean {
-  return status === 'PODPISANY_RECZNIE' || status === 'PODPISANY_AUTOMATYCZNIE';
+  return (
+    status === 'PODPISANY_RECZNIE' ||
+    status === 'PODPISANY_AUTOMATYCZNIE' ||
+    status === 'NIE_WYMAGA_PODPISU'
+  );
 }
 
 function settlementRank(status?: DocumentSettlementStatus): number {

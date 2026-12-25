@@ -470,6 +470,9 @@ function mapFintableDocToItem(
           : 'FINAL_INVOICE';
 
   const obieg = raw.obiegPodpisow;
+  if (obieg?.status === 'NIE_WYMAGA_PODPISU' || obieg?.status === 'DO_DECYZJI_BIURA') {
+    return null;
+  }
   const isAutoSigned = obieg?.status === 'PODPISANY_AUTOMATYCZNIE';
   const isSignedFromWorkflow =
     obieg?.status === 'PODPISANY_AUTOMATYCZNIE' || obieg?.status === 'PODPISANY_RECZNIE';

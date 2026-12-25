@@ -656,6 +656,12 @@ export async function POST(req: Request) {
         const wasSigned =
           existingRec.obiegPodpisow?.status === 'PODPISANY_RECZNIE' ||
           existingRec.obiegPodpisow?.status === 'PODPISANY_AUTOMATYCZNIE';
+        const preserveNotRequired =
+          existingRec.obiegPodpisow?.status === 'NIE_WYMAGA_PODPISU' &&
+          hasSameDocumentContent(existingRec, body.document);
+        if (preserveNotRequired) {
+          docPayload.obiegPodpisow = existingRec.obiegPodpisow;
+        }
         if (wasSigned && !hasSameDocumentContent(existingRec, body.document)) {
           docPayload.obiegPodpisow = {
             ...(body.document.obiegPodpisow ?? existingRec.obiegPodpisow ?? {}),

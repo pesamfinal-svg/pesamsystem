@@ -115,6 +115,10 @@ import {
   upsertSharedOsFunction,
 } from '@/lib/fintable/osDesktopStore';
 import { DEFAULT_WORKSPACE_FUNCTIONS } from '@/lib/fintable/workspaceFunctions';
+import {
+  SignatureDecisionDialog,
+  type SignatureDecisionPayload,
+} from './SignatureDecisionDialog';
 import type {
   AgentAnalysisResult,
   AgentStreamEvent,
@@ -419,6 +423,8 @@ function FinTableWorkspace() {
   const [openOsAppRequest, setOpenOsAppRequest] = useState<OsDesktopWidgetKind | null>(null);
   const [resetPersonalOnSave, setResetPersonalOnSave] = useState<boolean>(true);
   const [showAndroidApkModal, setShowAndroidApkModal] = useState(false);
+  const [signatureDecisionQueue, setSignatureDecisionQueue] = useState<IncomingDocumentRecord[]>([]);
+  const [savingSignatureDecision, setSavingSignatureDecision] = useState(false);
   const [duplicateConflict, setDuplicateConflict] = useState<{
     incomingDoc: IncomingDocumentRecord;
     existingDocumentId: string;
@@ -2742,7 +2748,8 @@ function FinTableWorkspace() {
           const canPreserveCarryoverSignature =
             carryover?.obiegPodpisow &&
             (carryover.obiegPodpisow.status === 'PODPISANY_AUTOMATYCZNIE' ||
-              carryover.obiegPodpisow.status === 'PODPISANY_RECZNIE') &&
+              carryover.obiegPodpisow.status === 'PODPISANY_RECZNIE' ||
+              carryover.obiegPodpisow.status === 'NIE_WYMAGA_PODPISU') &&
             (!carryover.originalRecord ||
               hasSameDocumentContent(carryover.originalRecord, baseRec));
           const preservedObieg = canPreserveCarryoverSignature
@@ -2752,17 +2759,24 @@ function FinTableWorkspace() {
           const preselectedRules = chosenSite
             ? evaluateSitePurchaseRules(baseRec.tabelaPozycji, chosenSite)
             : null;
+          const matchedTplForSig = templates.find((t) => t.id === baseRec.meta.templateId);
+          const tplSigPolicy =
+            matchedTplForSig?.extractionRules?.versioning?.signaturePolicy ??
+            matchedTplForSig?.signaturePolicy ??
+            null;
           const preselectedApproval =
-            chosenSite &&
             !(
               preservedObieg &&
               (preservedObieg.status === 'PODPISANY_AUTOMATYCZNIE' ||
-                preservedObieg.status === 'PODPISANY_RECZNIE')
-            )
+                preservedObieg.status === 'PODPISANY_RECZNIE' ||
+                preservedObieg.status === 'NIE_WYMAGA_PODPISU')
+            ) && (chosenSite || (Boolean(activePermissions.canDecideManagerSignature) && !tplSigPolicy))
               ? evaluateApprovalWorkflow({
                   operator: activeOperator,
                   assignedSite: chosenSite,
                   timestampIso: baseRec.obiegPodpisow?.wprowadzil.czasIso ?? baseRec.meta.processedAtIso,
+                  templateSignaturePolicy: tplSigPolicy,
+                  canDecideManagerSignature: Boolean(activePermissions.canDecideManagerSignature),
                 })
               : preservedObieg;
 
@@ -2817,6 +2831,14 @@ function FinTableWorkspace() {
               }),
             ].slice(0, 100)
           );
+          if (
+            rec.obiegPodpisow?.status === 'DO_DECYZJI_BIURA' &&
+            activePermissions.canDecideManagerSignature
+          ) {
+            setSignatureDecisionQueue((prev) =>
+              prev.some((d) => d.meta.documentId === rec.meta.documentId) ? prev : [...prev, rec]
+            );
+          }
           // Zapisz zaktualizowany dokument również w Firestore (i wykryj 409 duplikat, żeby dać człowiekowi decyzję)
           void (async () => {
             const token = await getFintableAuthToken();
@@ -3340,6 +3362,21 @@ function FinTableWorkspace() {
       setTemplates((prev) =>
         prev.map((t) => updatedMap.get(t.id) ?? t)
       );
+      {
+        const hasPolicy = Boolean(
+          approved.extractionRules?.versioning?.signaturePolicy ?? approved.signaturePolicy
+        );
+        if (!hasPolicy && activePermissions.canDecideManagerSignature) {
+          const matchingDoc = incomingDocuments.find((d) => d.meta.templateId === approved.id);
+          if (matchingDoc) {
+            setSignatureDecisionQueue((prev) =>
+              prev.some((d) => d.meta.documentId === matchingDoc.meta.documentId)
+                ? prev
+                : [...prev, matchingDoc]
+            );
+          }
+        }
+      }
       showBanner(
         `Zatwierdzono wzorzec ${approved.contractorName} (${approved.documentType}) v${getTemplateSchemaVersion(approved)} jako ACTIVE — szybka ścieżka Flash jest odblokowana.`
       );
@@ -3431,7 +3468,11 @@ function FinTableWorkspace() {
           matchedSite &&
           rec.obiegPodpisow &&
           rec.obiegPodpisow.status !== 'PODPISANY_RECZNIE' &&
-          rec.obiegPodpisow.status !== 'ZAKWESTIONOWANY'
+          rec.obiegPodpisow.status !== 'ZAKWESTIONOWANY' &&
+          rec.obiegPodpisow.status !== 'NIE_WYMAGA_PODPISU' &&
+          rec.obiegPodpisow.status !== 'DO_DECYZJI_BIURA' &&
+          rec.obiegPodpisow.zrodloDecyzji !== 'BIURO_MANUAL' &&
+          rec.obiegPodpisow.zrodloDecyzji !== 'PAPER_CONFIRMED'
         ) {
           nextApproval = evaluateApprovalWorkflow({
             operator: {
@@ -3784,7 +3825,11 @@ function FinTableWorkspace() {
           );
           const nextApproval =
             rec.obiegPodpisow?.status === 'PODPISANY_RECZNIE' ||
-            rec.obiegPodpisow?.status === 'ZAKWESTIONOWANY'
+            rec.obiegPodpisow?.status === 'ZAKWESTIONOWANY' ||
+            rec.obiegPodpisow?.status === 'NIE_WYMAGA_PODPISU' ||
+            rec.obiegPodpisow?.status === 'DO_DECYZJI_BIURA' ||
+            rec.obiegPodpisow?.zrodloDecyzji === 'BIURO_MANUAL' ||
+            rec.obiegPodpisow?.zrodloDecyzji === 'PAPER_CONFIRMED'
               ? rec.obiegPodpisow
               : evaluateApprovalWorkflow({
                   operator: activeOperator,
@@ -5807,6 +5852,107 @@ function FinTableWorkspace() {
           </div>
         </div>
       )}
+      <SignatureDecisionDialog
+        open={signatureDecisionQueue.length > 0}
+        documents={signatureDecisionQueue}
+        saving={savingSignatureDecision}
+        onClose={() => setSignatureDecisionQueue([])}
+        onSubmit={async (payload: SignatureDecisionPayload) => {
+          setSavingSignatureDecision(true);
+          try {
+            const token = await getFintableAuthToken();
+            const res = await fetch('/api/fintable/os/signature-decision', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+              },
+              body: JSON.stringify({
+                action: 'SET_DOCUMENT_SIGNATURE_DECISION',
+                ...payload,
+              }),
+            });
+            const json = (await res.json().catch(() => null)) as {
+              success?: boolean;
+              templatePolicySaved?: boolean;
+              error?: string;
+            } | null;
+            if (!res.ok || !json?.success) {
+              setAgentError(json?.error || 'Nie udało się zapisać decyzji o podpisie.');
+              return;
+            }
+            const idSet = new Set(payload.documentIds);
+            const nowIso = new Date().toISOString();
+            setIncomingDocuments((prev) =>
+              prev.map((doc) => {
+                if (!idSet.has(doc.meta.documentId)) return doc;
+                const prevObieg = doc.obiegPodpisow;
+                const nextObieg = evaluateApprovalWorkflow({
+                  operator: {
+                    id: activeOperator.id,
+                    name: prevObieg?.wprowadzil.osoba || activeOperator.name,
+                    role: (prevObieg?.wprowadzil.rola as OperatorProfile['role']) || activeOperator.role,
+                  },
+                  assignedSite: constructionSites.find(
+                    (s) => s.id === doc.polaDodatkowe?.budowaId || s.name === doc.polaDodatkowe?.przypisanaBudowa
+                  ) ?? null,
+                  timestampIso: nowIso,
+                  explicitDecision: {
+                    mode: payload.decision,
+                    reason: payload.reason,
+                    actorUid: activeOperator.id,
+                    actorName: activeOperator.name,
+                    actorRole: activeOperator.role,
+                    paperSignerName: payload.paperSignerName,
+                  },
+                });
+                return { ...doc, obiegPodpisow: nextObieg };
+              })
+            );
+            if (json.templatePolicySaved && payload.saveToTemplateId && payload.decision !== 'PAPER_SIGNED') {
+              const savedPolicy = {
+                managerSignature: (payload.decision === 'NOT_REQUIRED' ? 'NOT_REQUIRED' : 'REQUIRED') as 'REQUIRED' | 'NOT_REQUIRED',
+                ...(payload.decision === 'NOT_REQUIRED' && payload.reason ? { reason: payload.reason } : {}),
+                decidedByName: activeOperator.name,
+                decidedByUid: activeOperator.id,
+                decidedAtIso: nowIso,
+                decidedOnVersion: 1,
+              };
+              setTemplates((prev) =>
+                prev.map((t) =>
+                  t.id === payload.saveToTemplateId
+                    ? {
+                        ...t,
+                        signaturePolicy: savedPolicy,
+                        extractionRules: {
+                          ...t.extractionRules,
+                          ...(t.extractionRules.versioning
+                            ? {
+                                versioning: {
+                                  ...t.extractionRules.versioning,
+                                  signaturePolicy: savedPolicy,
+                                },
+                              }
+                            : {}),
+                        },
+                      }
+                    : t
+                )
+              );
+            }
+            setSignatureDecisionQueue((prev) => prev.filter((d) => !idSet.has(d.meta.documentId)));
+            showBanner(
+              payload.decision === 'NOT_REQUIRED'
+                ? 'Oznaczono jako niewymagające podpisu kierownika.'
+                : payload.decision === 'PAPER_SIGNED'
+                  ? 'Potwierdzono podpis kierownika na papierze.'
+                  : 'Wysłano dokument do podpisu kierownika.'
+            );
+          } finally {
+            setSavingSignatureDecision(false);
+          }
+        }}
+      />
     </div>
   );
 }

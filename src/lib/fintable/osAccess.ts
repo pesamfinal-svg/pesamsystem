@@ -184,6 +184,7 @@ export function computePermissionsFromOsRoles(
     canManageTemplates: false,
     canDeleteDocuments: false,
     canManagePermissions: false,
+    canDecideManagerSignature: false,
   };
 
   for (const r of roles) {
@@ -198,6 +199,7 @@ export function computePermissionsFromOsRoles(
         result.canManageTemplates = true;
         result.canDeleteDocuments = true;
         result.canManagePermissions = true;
+        result.canDecideManagerSignature = true;
         break;
       case 'SZEF':
       case 'DYREKTOR':
@@ -218,6 +220,7 @@ export function computePermissionsFromOsRoles(
         result.canSendToAccountingReview = true;
         result.canManageTemplates = true;
         result.canDeleteDocuments = true;
+        result.canDecideManagerSignature = true;
         break;
       case 'KIEROWNIK':
         result.canUploadDocuments = true;

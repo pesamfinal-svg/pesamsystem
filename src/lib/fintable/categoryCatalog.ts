@@ -8,6 +8,7 @@ import type {
   ProductCategoryMemoryEntry,
   SiteRuleAuditSummary,
   SiteRuleViolation,
+  TemplateSignaturePolicy,
 } from './types';
 
 export interface ConstructionDepartmentDef {
@@ -471,10 +472,23 @@ export function isOperatorSiteManager(
  *  - Otherwise (another manager, office, procurement, boss, or no manager assigned yet)
  *    -> status = OCZEKUJE_NA_PODPIS.
  */
+export interface ExplicitSignatureDecisionInput {
+  mode: 'SEND_TO_MANAGER' | 'NOT_REQUIRED' | 'PAPER_SIGNED';
+  reason?: string;
+  actorUid?: string;
+  actorName: string;
+  actorRole?: string;
+  paperSignerName?: string;
+}
+
 export function evaluateApprovalWorkflow(input: {
   operator?: OperatorProfile | null;
   assignedSite?: ConstructionSite | null;
   timestampIso?: string;
+  templateSignaturePolicy?: TemplateSignaturePolicy | null;
+  canDecideManagerSignature?: boolean;
+  explicitDecision?: ExplicitSignatureDecisionInput | null;
+  isDriverUpload?: boolean;
 }): DocumentApprovalWorkflow {
   const czasIso = input.timestampIso ?? new Date().toISOString();
   const operator: OperatorProfile = input.operator ?? {
@@ -491,6 +505,125 @@ export function evaluateApprovalWorkflow(input: {
     czasIso,
   };
 
+  // 1. Site manager uploading for their own site -> auto-signed (unchanged)
+  if (site && (site.managerName || site.managerEmail) && isOperatorSiteManager(operator, site)) {
+    return {
+      status: 'PODPISANY_AUTOMATYCZNIE',
+      wprowadzil,
+      przypisanyKierownikBudowy: site.managerName || site.managerEmail,
+      podpisal: operator.name,
+      podpisanoIso: czasIso,
+      powodStatusu: `Wprowadzone bezpośrednio przez kierownika budowy (${site.managerName || operator.name}) — podpisano automatycznie.`,
+    };
+  }
+
+  const assignedManagerLabel = site?.managerName || site?.managerEmail || undefined;
+
+  // 2. Driver / non-manager field upload ALWAYS requires manager signature (template policy never bypasses)
+  if (input.isDriverUpload || operator.role === 'PRACOWNIK' || operator.role === 'KIEROWNIK') {
+    return {
+      status: 'OCZEKUJE_NA_PODPIS',
+      wprowadzil,
+      ...(assignedManagerLabel ? { przypisanyKierownikBudowy: assignedManagerLabel } : {}),
+      powodStatusu: !site
+        ? 'Dokument nie jest jeszcze przypisany do budowy — wymaga podpisu kierownika.'
+        : !assignedManagerLabel
+          ? `Budowa „${site.name}” nie ma przypisanego kierownika — dokument oczekuje na podpis.`
+          : `Wprowadził(a) ${operator.name} (${operator.role}) — oczekuje na podpis kierownika budowy: ${assignedManagerLabel}.`,
+    };
+  }
+
+  // 3. Explicit manual decision by authorized Biuro / Zaopatrzenie operator
+  if (input.explicitDecision) {
+    const dec = input.explicitDecision;
+    const decyzjaPrzez = {
+      ...(dec.actorUid ? { uid: dec.actorUid } : {}),
+      osoba: dec.actorName,
+      ...(dec.actorRole ? { rola: dec.actorRole } : {}),
+      czasIso,
+    };
+    if (dec.mode === 'NOT_REQUIRED') {
+      const reason = dec.reason?.trim() || 'Decyzja Biura — nie wymaga podpisu kierownika';
+      return {
+        status: 'NIE_WYMAGA_PODPISU',
+        wprowadzil,
+        ...(assignedManagerLabel ? { przypisanyKierownikBudowy: assignedManagerLabel } : {}),
+        zrodloDecyzji: 'BIURO_MANUAL',
+        powodBrakuWymogu: reason,
+        decyzjaPrzez,
+        powodStatusu: `Nie wymaga podpisu kierownika — ${reason} (${dec.actorName}).`,
+      };
+    }
+    if (dec.mode === 'PAPER_SIGNED') {
+      const signer = dec.paperSignerName?.trim() || assignedManagerLabel || dec.actorName;
+      return {
+        status: 'PODPISANY_RECZNIE',
+        wprowadzil,
+        ...(assignedManagerLabel ? { przypisanyKierownikBudowy: assignedManagerLabel } : {}),
+        podpisal: signer,
+        podpisanoIso: czasIso,
+        podpisNaPapierzePotwierdzony: true,
+        zrodloDecyzji: 'PAPER_CONFIRMED',
+        decyzjaPrzez,
+        powodStatusu: `Podpis kierownika na papierze potwierdzony przez ${dec.actorName}.`,
+      };
+    }
+    return {
+      status: 'OCZEKUJE_NA_PODPIS',
+      wprowadzil,
+      ...(assignedManagerLabel ? { przypisanyKierownikBudowy: assignedManagerLabel } : {}),
+      zrodloDecyzji: 'BIURO_MANUAL',
+      decyzjaPrzez,
+      powodStatusu: assignedManagerLabel
+        ? `Wysłano do podpisu kierownika budowy (${assignedManagerLabel}) przez ${dec.actorName}.`
+        : `Wysłano do podpisu kierownika przez ${dec.actorName}.`,
+    };
+  }
+
+  // 4. Template policy (applies to non-driver uploads)
+  const tplPolicy = input.templateSignaturePolicy;
+  if (tplPolicy) {
+    const decyzjaPrzez = {
+      uid: tplPolicy.decidedByUid,
+      osoba: tplPolicy.decidedByName,
+      czasIso: tplPolicy.decidedAtIso,
+    };
+    if (tplPolicy.managerSignature === 'NOT_REQUIRED') {
+      const reason = tplPolicy.reason?.trim() || 'Reguła z szablonu dostawcy';
+      return {
+        status: 'NIE_WYMAGA_PODPISU',
+        wprowadzil,
+        ...(assignedManagerLabel ? { przypisanyKierownikBudowy: assignedManagerLabel } : {}),
+        zrodloDecyzji: 'TEMPLATE_POLICY',
+        powodBrakuWymogu: reason,
+        decyzjaPrzez,
+        powodStatusu: `Nie wymaga podpisu kierownika (z szablonu: ${tplPolicy.decidedByName}) — ${reason}.`,
+      };
+    }
+    return {
+      status: 'OCZEKUJE_NA_PODPIS',
+      wprowadzil,
+      ...(assignedManagerLabel ? { przypisanyKierownikBudowy: assignedManagerLabel } : {}),
+      zrodloDecyzji: 'TEMPLATE_POLICY',
+      decyzjaPrzez,
+      powodStatusu: assignedManagerLabel
+        ? `Wymaga podpisu kierownika (z szablonu: ${tplPolicy.decidedByName}) — oczekuje na: ${assignedManagerLabel}.`
+        : `Wymaga podpisu kierownika (z szablonu: ${tplPolicy.decidedByName}).`,
+    };
+  }
+
+  // 5. Authorized Biuro/Zaopatrzenie uploading a document whose template has no policy yet
+  if (input.canDecideManagerSignature === true) {
+    return {
+      status: 'DO_DECYZJI_BIURA',
+      wprowadzil,
+      ...(assignedManagerLabel ? { przypisanyKierownikBudowy: assignedManagerLabel } : {}),
+      powodStatusu:
+        'Oczekuje na decyzję Biura: wyślij do podpisu kierownika, podpis na papierze lub nie wymaga podpisu.',
+    };
+  }
+
+  // 6. Default backward-compatible fallback
   if (!site) {
     return {
       status: 'OCZEKUJE_NA_PODPIS',
@@ -504,17 +637,6 @@ export function evaluateApprovalWorkflow(input: {
       status: 'OCZEKUJE_NA_PODPIS',
       wprowadzil,
       powodStatusu: `Budowa „${site.name}” nie ma przypisanego kierownika — dokument oczekuje na podpis.`,
-    };
-  }
-
-  if (isOperatorSiteManager(operator, site)) {
-    return {
-      status: 'PODPISANY_AUTOMATYCZNIE',
-      wprowadzil,
-      przypisanyKierownikBudowy: site.managerName || site.managerEmail,
-      podpisal: operator.name,
-      podpisanoIso: czasIso,
-      powodStatusu: `Wprowadzone bezpośrednio przez kierownika budowy (${site.managerName || operator.name}) — podpisano automatycznie.`,
     };
   }
 

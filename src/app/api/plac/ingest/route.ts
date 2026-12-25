@@ -1096,7 +1096,16 @@ export async function POST(req: Request) {
                 fullRecord.meta.originalFileName = storageInfo.fileName;
                 fullRecord.meta.originalMimeType = storageInfo.mimeType;
               }
-              if (existingObieg) {
+              if (
+                existingObieg &&
+                (existingPola?.zrodloTerenowe === 'DRIVER_APP' ||
+                  existingObieg.status === 'PODPISANY_AUTOMATYCZNIE' ||
+                  existingObieg.status === 'PODPISANY_RECZNIE' ||
+                  existingObieg.status === 'NIE_WYMAGA_PODPISU' ||
+                  existingObieg.status === 'ZAKWESTIONOWANY')
+              ) {
+                fullRecord.obiegPodpisow = existingObieg;
+              } else if (existingObieg) {
                 fullRecord.obiegPodpisow = existingObieg;
               }
               fullRecord.polaDodatkowe = {

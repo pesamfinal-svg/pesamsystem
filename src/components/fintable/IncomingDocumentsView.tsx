@@ -61,6 +61,10 @@ function approvalStatusLabel(status?: DocumentApprovalStatus): { text: string; c
       return { text: 'Podpisany (auto · kierownik)', className: 'text-emerald-700 font-semibold' };
     case 'PODPISANY_RECZNIE':
       return { text: 'Podpisany ręcznie', className: 'text-emerald-700 font-semibold' };
+    case 'NIE_WYMAGA_PODPISU':
+      return { text: 'Nie wymaga podpisu kierownika', className: 'text-slate-600 font-semibold' };
+    case 'DO_DECYZJI_BIURA':
+      return { text: 'Do decyzji Biura', className: 'text-indigo-700 font-semibold' };
     case 'ZAKWESTIONOWANY':
       return { text: 'Zakwestionowany', className: 'text-red-700 font-semibold' };
     default:
@@ -641,7 +645,8 @@ export function IncomingDocumentsView({
                                 </span>
                                 {onUpdateApproval &&
                                   activeRecord.obiegPodpisow?.status !== 'PODPISANY_AUTOMATYCZNIE' &&
-                                  activeRecord.obiegPodpisow?.status !== 'PODPISANY_RECZNIE' && (
+                                  activeRecord.obiegPodpisow?.status !== 'PODPISANY_RECZNIE' &&
+                                  activeRecord.obiegPodpisow?.status !== 'NIE_WYMAGA_PODPISU' && (
                                     <div className="flex items-center gap-1.5">
                                       <button
                                         type="button"

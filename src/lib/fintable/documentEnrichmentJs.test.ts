@@ -227,15 +227,16 @@ test('getDocumentOriginStatus distinguishes auto-signed manager, driver waiting,
 
 test('Multi-screen OS pages and permission-based catalog filtering', () => {
   const bossPages = getDefaultOsPagesForRole('SZEF');
-  assert.equal(bossPages.length, 8);
+  assert.equal(bossPages.length, 9);
   assert.equal(bossPages[0].name, 'Wgrywanie i Potok');
   assert.equal(bossPages[1].name, 'Dokumenty i Obieg');
   assert.equal(bossPages[2].name, 'Budowy i Zasady');
   assert.equal(bossPages[3].name, 'Rozliczenia');
-  assert.equal(bossPages[4].name, 'Koszty i Raporty');
-  assert.equal(bossPages[5].name, 'Kartoteki i OCR');
-  assert.equal(bossPages[6].id, 'page_messenger');
-  assert.equal(bossPages[7].id, 'page_staff_settings');
+  assert.equal(bossPages[4].id, 'page_director');
+  assert.equal(bossPages[5].name, 'Koszty i Raporty');
+  assert.equal(bossPages[6].name, 'Kartoteki i OCR');
+  assert.equal(bossPages[7].id, 'page_messenger');
+  assert.equal(bossPages[8].id, 'page_staff_settings');
   assert.equal(
     bossPages.some((p) => p.widgets.some((w) => w.kind === 'APP_ANDROID_APK')),
     true

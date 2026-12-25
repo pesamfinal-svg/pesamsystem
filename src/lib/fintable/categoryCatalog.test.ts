@@ -91,6 +91,86 @@ test('Approval workflow auto-signs when uploaded by assigned site manager, other
   assert.equal(otherResult.status, 'OCZEKUJE_NA_PODPIS');
   assert.equal(otherResult.podpisal, undefined);
   assert.equal(otherResult.przypisanyKierownikBudowy, 'Jan Kowalski');
+
+  // Biuro with canDecideManagerSignature and no template policy -> DO_DECYZJI_BIURA
+  const needsDecision = evaluateApprovalWorkflow({
+    operator: { id: 'op_2', name: 'Anna Nowak', role: 'BIURO' },
+    assignedSite: site,
+    canDecideManagerSignature: true,
+    timestampIso: '2026-12-12T12:00:00.000Z',
+  });
+  assert.equal(needsDecision.status, 'DO_DECYZJI_BIURA');
+
+  // Explicit NOT_REQUIRED decision by Biuro
+  const notReq = evaluateApprovalWorkflow({
+    operator: { id: 'op_2', name: 'Anna Nowak', role: 'BIURO' },
+    assignedSite: site,
+    canDecideManagerSignature: true,
+    explicitDecision: {
+      mode: 'NOT_REQUIRED',
+      reason: 'Media / abonament',
+      actorUid: 'u_biuro',
+      actorName: 'Anna Nowak',
+      actorRole: 'BIURO',
+    },
+    timestampIso: '2026-12-12T12:00:00.000Z',
+  });
+  assert.equal(notReq.status, 'NIE_WYMAGA_PODPISU');
+  assert.equal(notReq.powodBrakuWymogu, 'Media / abonament');
+  assert.equal(notReq.zrodloDecyzji, 'BIURO_MANUAL');
+
+  // Explicit PAPER_SIGNED decision by Biuro
+  const paperSigned = evaluateApprovalWorkflow({
+    operator: { id: 'op_2', name: 'Anna Nowak', role: 'BIURO' },
+    assignedSite: site,
+    canDecideManagerSignature: true,
+    explicitDecision: {
+      mode: 'PAPER_SIGNED',
+      actorUid: 'u_biuro',
+      actorName: 'Anna Nowak',
+      actorRole: 'BIURO',
+      paperSignerName: 'Jan Kowalski',
+    },
+    timestampIso: '2026-12-12T12:00:00.000Z',
+  });
+  assert.equal(paperSigned.status, 'PODPISANY_RECZNIE');
+  assert.equal(paperSigned.podpisNaPapierzePotwierdzony, true);
+  assert.equal(paperSigned.podpisal, 'Jan Kowalski');
+
+  // Template policy NOT_REQUIRED auto-applies for Biuro...
+  const fromTpl = evaluateApprovalWorkflow({
+    operator: { id: 'op_2', name: 'Anna Nowak', role: 'BIURO' },
+    assignedSite: site,
+    canDecideManagerSignature: true,
+    templateSignaturePolicy: {
+      managerSignature: 'NOT_REQUIRED',
+      reason: 'Faktura KSeF do podpisanych WZ',
+      decidedByName: 'Anna Nowak',
+      decidedByUid: 'u_biuro',
+      decidedAtIso: '2026-12-01T10:00:00.000Z',
+      decidedOnVersion: 1,
+    },
+    timestampIso: '2026-12-12T12:00:00.000Z',
+  });
+  assert.equal(fromTpl.status, 'NIE_WYMAGA_PODPISU');
+  assert.equal(fromTpl.zrodloDecyzji, 'TEMPLATE_POLICY');
+
+  // ...but NEVER bypasses driver uploads!
+  const driverUpload = evaluateApprovalWorkflow({
+    operator: { id: 'op_3', name: 'Piotr Kierowca', role: 'PRACOWNIK' },
+    assignedSite: site,
+    isDriverUpload: true,
+    templateSignaturePolicy: {
+      managerSignature: 'NOT_REQUIRED',
+      reason: 'Media',
+      decidedByName: 'Anna Nowak',
+      decidedByUid: 'u_biuro',
+      decidedAtIso: '2026-12-01T10:00:00.000Z',
+      decidedOnVersion: 1,
+    },
+    timestampIso: '2026-12-12T12:00:00.000Z',
+  });
+  assert.equal(driverUpload.status, 'OCZEKUJE_NA_PODPIS');
 });
 
 test('Boss site purchase rule flags worki na smieci but does NOT falsely flag folia stretch in same 90.05 category', () => {

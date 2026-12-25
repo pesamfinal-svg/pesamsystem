@@ -158,6 +158,7 @@ test('deriveInitialOsRolesFromPesam and computePermissionsFromOsRoles support mu
   assert.equal(unionPerms.canManagePermissions, true);
   assert.equal(unionPerms.canDeleteDocuments, true);
   assert.equal(unionPerms.canApproveCorrections, true);
+  assert.equal(unionPerms.canDecideManagerSignature, true);
 
   // Driver only has upload + send to accounting review
   const driverPerms = computePermissionsFromOsRoles(['KIEROWCA']);
@@ -165,6 +166,13 @@ test('deriveInitialOsRolesFromPesam and computePermissionsFromOsRoles support mu
   assert.equal(driverPerms.canSendToAccountingReview, true);
   assert.equal(driverPerms.canManagePermissions, false);
   assert.equal(driverPerms.canDeleteDocuments, false);
+  assert.equal(driverPerms.canDecideManagerSignature, false);
+
+  // Biuro can decide manager signature; Szef/Dyrektor and Kierownik cannot by default
+  assert.equal(computePermissionsFromOsRoles(['BIURO']).canDecideManagerSignature, true);
+  assert.equal(computePermissionsFromOsRoles(['DYREKTOR']).canDecideManagerSignature, false);
+  assert.equal(computePermissionsFromOsRoles(['SZEF']).canDecideManagerSignature, false);
+  assert.equal(computePermissionsFromOsRoles(['KIEROWNIK']).canDecideManagerSignature, false);
 });
 
 test('resolveDefaultUploadSiteId auto-selects Kierownik managed site and leaves Admin on auto', () => {

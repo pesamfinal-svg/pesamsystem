@@ -94,6 +94,12 @@ export const PERMISSION_DESCRIPTORS: PermissionMeta[] = [
     label: 'Zmiana uprawnień użytkowników',
     description: 'Konfiguracja ról i dostępów dla pozostałych pracowników w QDŁATY OS.',
   },
+  {
+    key: 'canDecideManagerSignature',
+    label: 'Decyzja o podpisie kierownika',
+    description:
+      'Wybór przy wgrywaniu i weryfikacji: wyślij do podpisu kierownika, podpis na papierze lub nie wymaga podpisu (z zapisem reguły w szablonie).',
+  },
 ];
 
 export function isSystemAppKind(kind: OsDesktopWidgetKind): boolean {
@@ -651,6 +657,7 @@ export function getDefaultPermissionsForRole(role: OperatorRole): OperatorPermis
         canManageTemplates: true,
         canDeleteDocuments: true,
         canManagePermissions: false,
+        canDecideManagerSignature: true,
       };
     case 'SZEF':
       return {
@@ -663,6 +670,7 @@ export function getDefaultPermissionsForRole(role: OperatorRole): OperatorPermis
         canManageTemplates: true,
         canDeleteDocuments: true,
         canManagePermissions: true,
+        canDecideManagerSignature: false,
       };
     case 'KIEROWNIK':
       return {
@@ -675,8 +683,21 @@ export function getDefaultPermissionsForRole(role: OperatorRole): OperatorPermis
         canManageTemplates: false,
         canDeleteDocuments: false,
         canManagePermissions: false,
+        canDecideManagerSignature: false,
       };
     case 'ZAOPATRZENIE':
+      return {
+        canUploadDocuments: true,
+        canSignDocuments: false,
+        canApproveSignatures: false,
+        canEditAmounts: false,
+        canApproveCorrections: false,
+        canSendToAccountingReview: true,
+        canManageTemplates: false,
+        canDeleteDocuments: false,
+        canManagePermissions: false,
+        canDecideManagerSignature: true,
+      };
     default:
       return {
         canUploadDocuments: true,
@@ -688,6 +709,7 @@ export function getDefaultPermissionsForRole(role: OperatorRole): OperatorPermis
         canManageTemplates: false,
         canDeleteDocuments: false,
         canManagePermissions: false,
+        canDecideManagerSignature: false,
       };
   }
 }

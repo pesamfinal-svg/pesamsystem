@@ -38,10 +38,33 @@ export interface DocSignatureStatus {
   signed: boolean;
   method: 'DIGITAL' | 'PHYSICAL_VERIFIED' | 'PHYSICAL_DETECTED' | 'NONE';
   signedBy: string | null;
+  notRequired?: boolean;
+  pendingDecision?: boolean;
+  pendingPhysicalReview?: boolean;
+  reason?: string;
 }
 
 export function extractDocSignatureStatus(doc: IncomingDocumentRecord): DocSignatureStatus {
   const digital = doc.obiegPodpisow?.status;
+  if (digital === 'NIE_WYMAGA_PODPISU') {
+    return {
+      signed: true,
+      notRequired: true,
+      method: 'DIGITAL',
+      signedBy: doc.obiegPodpisow?.decyzjaPrzez?.osoba
+        ? `Nie wymaga (${doc.obiegPodpisow.decyzjaPrzez.osoba})`
+        : 'Nie wymaga podpisu',
+      reason: doc.obiegPodpisow?.powodBrakuWymogu,
+    };
+  }
+  if (digital === 'DO_DECYZJI_BIURA') {
+    return {
+      signed: false,
+      pendingDecision: true,
+      method: 'NONE',
+      signedBy: null,
+    };
+  }
   if (digital === 'PODPISANY_AUTOMATYCZNIE' || digital === 'PODPISANY_RECZNIE') {
     return {
       signed: true,
@@ -69,6 +92,11 @@ export function extractDocSignatureStatus(doc: IncomingDocumentRecord): DocSigna
     };
   }
 
+  const pendingPhysicalReview =
+    doc.weryfikacjaPodpisuFizycznego?.status === 'OCZEKUJE_NA_ZATWIERDZENIE' ||
+    (Array.isArray(doc.fizycznePodpisy) &&
+      doc.fizycznePodpisy.some((p) => p.status === 'OCZEKUJE_NA_ZATWIERDZENIE'));
+
   const anyPhysical =
     (doc.weryfikacjaPodpisuFizycznego &&
       doc.weryfikacjaPodpisuFizycznego.status !== 'ODRZUCONO_PODPIS') ||
@@ -80,6 +108,7 @@ export function extractDocSignatureStatus(doc: IncomingDocumentRecord): DocSigna
       signed: false,
       method: 'PHYSICAL_DETECTED',
       signedBy: null,
+      ...(pendingPhysicalReview ? { pendingPhysicalReview: true } : {}),
     };
   }
 

@@ -17,6 +17,8 @@ import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import {
   extractDocSignatureStatus,
 } from '@/lib/fintable/reportToolsEngine';
+import { resolvePackageSignatureState } from '@/lib/fintable/signatureState';
+import type { StoredDocumentLinksRecord } from '../signature-decision/route';
 import {
   resolveDocumentDateKey,
   resolveDocumentMonthKey,
@@ -263,50 +265,154 @@ export async function GET(req: Request) {
         )
       );
 
-    let standaloneInvoices: DirectorStandaloneInvoiceRecord[] = [];
-    if (includeStandalone) {
+    // Load fintable_documents & document_links for read-time package signature summaries
+    // (does NOT alter stored settlement_reports JSON schema or settlementEngine.ts)
+    const [docsSnap, linksSnap] = await Promise.all([
+      adminDb.collection('fintable_documents').limit(300).get().catch(() => null),
+      adminDb.collection('document_links').limit(300).get().catch(() => null),
+    ]);
+
+    const docById = new Map<string, IncomingDocumentRecord & { korektyDyrektora?: Record<string, DirectorLineOverride>; _firestoreId?: string }>();
+    if (docsSnap) {
+      for (const d of docsSnap.docs) {
+        const data = d.data() as IncomingDocumentRecord & {
+          korektyDyrektora?: Record<string, DirectorLineOverride>;
+        };
+        const docId = data.meta?.documentId || d.id;
+        docById.set(docId, { ...data, _firestoreId: d.id });
+        if (d.id !== docId) {
+          docById.set(d.id, { ...data, _firestoreId: d.id });
+        }
+      }
+    }
+
+    const linksByInvoiceId = new Map<string, StoredDocumentLinksRecord>();
+    if (linksSnap) {
+      for (const lDoc of linksSnap.docs) {
+        const lData = lDoc.data() as StoredDocumentLinksRecord;
+        if (lData?.invoiceDocumentId) {
+          linksByInvoiceId.set(lData.invoiceDocumentId, lData);
+        }
+        if (lDoc.id !== lData?.invoiceDocumentId) {
+          linksByInvoiceId.set(lDoc.id, lData);
+        }
+      }
+    }
+
+    const resolveLinkedEntries = (invoiceIds: string[]) => {
+      const seen = new Set<string>();
+      const out: Array<{
+        doc: IncomingDocumentRecord;
+        linkedByName: string;
+        linkedAtIso: string;
+        note?: string;
+        siteName?: string;
+      }> = [];
+      for (const invId of invoiceIds) {
+        const linkRec = linksByInvoiceId.get(invId) ?? linksByInvoiceId.get(sanitizeId(invId));
+        if (!linkRec?.linkedDocs) continue;
+        for (const entry of linkRec.linkedDocs) {
+          if (seen.has(entry.documentId)) continue;
+          const found = docById.get(entry.documentId) ?? docById.get(sanitizeId(entry.documentId));
+          if (!found) continue;
+          seen.add(entry.documentId);
+          out.push({
+            doc: found,
+            linkedByName: entry.linkedByName,
+            linkedAtIso: entry.linkedAtIso,
+            ...(entry.note ? { note: entry.note } : {}),
+            siteName: extractSiteLabel(found) || 'Nieprzypisana',
+          });
+        }
+      }
+      return out;
+    };
+
+    const enrichedReports: SettlementReportRecord[] = reports.map((r) => {
+      const invIds = r.meta?.invoiceIds ?? [];
+      const wzIds = r.meta?.wzIdsMatched ?? [];
+      const invDocs = invIds
+        .map((id) => docById.get(id) ?? docById.get(sanitizeId(id)))
+        .filter((d): d is IncomingDocumentRecord => Boolean(d));
+      const wzDocs = wzIds
+        .map((id) => docById.get(id) ?? docById.get(sanitizeId(id)))
+        .filter((d): d is IncomingDocumentRecord => Boolean(d));
+      const linkedDocs = resolveLinkedEntries(invIds);
+
+      const podpisy = resolvePackageSignatureState({
+        invoices: invDocs,
+        wzDocs,
+        linkedDocs,
+      });
+
+      const biuroStamp = [...(r.obiegAkceptacji?.pieczatki ?? [])]
+        .reverse()
+        .find((p) => p.rola === 'BIURO');
+
+      return {
+        ...r,
+        podpisy,
+        biuroPrzekazalo: biuroStamp
+          ? {
+              osoba: biuroStamp.osoba,
+              czasIso: biuroStamp.czasIso,
+              ...(biuroStamp.komentarz ? { komentarz: biuroStamp.komentarz } : {}),
+            }
+          : null,
+      };
+    });
+
+    const standaloneInvoices: DirectorStandaloneInvoiceRecord[] = [];
+    if (includeStandalone && docsSnap) {
       const settledDocIds = new Set<string>();
       for (const r of reports) {
         for (const id of r.meta?.invoiceIds ?? []) settledDocIds.add(id);
       }
-      const docsSnap = await adminDb.collection('fintable_documents').limit(250).get().catch(() => null);
-      if (docsSnap) {
-        for (const d of docsSnap.docs) {
-          const data = d.data() as IncomingDocumentRecord & {
-            korektyDyrektora?: Record<string, DirectorLineOverride>;
-          };
-          const docType = data.dokument?.typ;
-          if (docType !== 'FAKTURA_VAT' && docType !== 'FAKTURA_ZALICZKOWA') continue;
-          const docId = data.meta?.documentId || d.id;
-          if (settledDocIds.has(docId) || settledDocIds.has(d.id)) continue;
-          const hasWzLinked =
-            Array.isArray(data.stanRozliczenia?.powiazaneDokumenty) &&
-            data.stanRozliczenia!.powiazaneDokumenty.some((n) => /wz/i.test(String(n)));
-          if (hasWzLinked) continue;
-          const sig = extractDocSignatureStatus(data);
-          const issueDate = resolveDocumentDateKey(data.dokument?.dataWystawienia) || String(data.meta?.processedAtIso || '').slice(0, 10);
-          const monthKey = resolveDocumentMonthKey(data.dokument?.dataWystawienia) || issueDate.slice(0, 7);
-          const lines = extractStandaloneInvoiceLines(data);
-          standaloneInvoices.push({
-            id: d.id,
-            documentId: docId,
-            invoiceNumber: data.dokument?.numer || d.id,
-            issueDate,
-            monthKey,
-            siteName: extractSiteLabel(data) || 'Nieprzypisana',
-            supplierName: data.dostawca?.nazwa || 'Nieznany dostawca',
-            supplierNip: data.dostawca?.nip || '',
-            totalNet: round2(Number(data.podsumowanie?.razemNetto ?? 0)),
-            totalGross: round2(Number(data.podsumowanie?.razemBrutto ?? 0)),
-            signed: sig.signed,
-            signedBy: sig.signedBy,
-            docType,
-            lines,
-            ...(data.korektyDyrektora ? { korektyDyrektora: data.korektyDyrektora } : {}),
-          });
-        }
-        standaloneInvoices.sort((a, b) => b.issueDate.localeCompare(a.issueDate));
+      for (const d of docsSnap.docs) {
+        const data = d.data() as IncomingDocumentRecord & {
+          korektyDyrektora?: Record<string, DirectorLineOverride>;
+        };
+        const docType = data.dokument?.typ;
+        if (docType !== 'FAKTURA_VAT' && docType !== 'FAKTURA_ZALICZKOWA') continue;
+        const docId = data.meta?.documentId || d.id;
+        if (settledDocIds.has(docId) || settledDocIds.has(d.id)) continue;
+        const hasWzLinked =
+          Array.isArray(data.stanRozliczenia?.powiazaneDokumenty) &&
+          data.stanRozliczenia!.powiazaneDokumenty.some((n) => /wz/i.test(String(n)));
+        if (hasWzLinked) continue;
+        const sig = extractDocSignatureStatus(data);
+        const linkedDocs = resolveLinkedEntries([docId, d.id]);
+        const podpisy = resolvePackageSignatureState({
+          invoices: [data],
+          linkedDocs,
+        });
+        const issueDate =
+          resolveDocumentDateKey(data.dokument?.dataWystawienia) ||
+          String(data.meta?.processedAtIso || '').slice(0, 10);
+        const monthKey =
+          resolveDocumentMonthKey(data.dokument?.dataWystawienia) || issueDate.slice(0, 7);
+        const lines = extractStandaloneInvoiceLines(data);
+        standaloneInvoices.push({
+          id: d.id,
+          documentId: docId,
+          invoiceNumber: data.dokument?.numer || d.id,
+          issueDate,
+          monthKey,
+          siteName: extractSiteLabel(data) || 'Nieprzypisana',
+          supplierName: data.dostawca?.nazwa || 'Nieznany dostawca',
+          supplierNip: data.dostawca?.nip || '',
+          totalNet: round2(Number(data.podsumowanie?.razemNetto ?? 0)),
+          totalGross: round2(Number(data.podsumowanie?.razemBrutto ?? 0)),
+          signed: sig.signed && !sig.notRequired,
+          signedBy: sig.signedBy,
+          docType,
+          lines,
+          ...(data.korektyDyrektora ? { korektyDyrektora: data.korektyDyrektora } : {}),
+          ...(data.obiegPodpisow ? { obiegPodpisow: data.obiegPodpisow } : {}),
+          podpisy,
+        });
       }
+      standaloneInvoices.sort((a, b) => b.issueDate.localeCompare(a.issueDate));
     }
 
     const availableMonths = Array.from(
@@ -321,7 +427,7 @@ export async function GET(req: Request) {
     return NextResponse.json(
       {
         success: true,
-        reports,
+        reports: enrichedReports,
         ...(includeStandalone ? { standaloneInvoices } : {}),
         currentUserUid: auth.actor.uid || '',
         availableMonths,

@@ -103,6 +103,10 @@ function approvalBadgeInfo(status: DocumentApprovalStatus): {
       return { label: 'Podpisany (auto)', className: 'text-emerald-700' };
     case 'PODPISANY_RECZNIE':
       return { label: 'Podpisany', className: 'text-emerald-700' };
+    case 'NIE_WYMAGA_PODPISU':
+      return { label: 'Nie wymaga podpisu', className: 'text-slate-600' };
+    case 'DO_DECYZJI_BIURA':
+      return { label: 'Do decyzji Biura', className: 'text-indigo-700' };
     case 'ZAKWESTIONOWANY':
       return { label: 'Zakwestionowany', className: 'text-red-700' };
     default:

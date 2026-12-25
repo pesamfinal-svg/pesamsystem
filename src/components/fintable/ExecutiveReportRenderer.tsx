@@ -18,8 +18,6 @@ import {
   AlertTriangle,
   Bot,
   CheckCircle2,
-  ChevronDown,
-  ChevronRight,
   Download,
   Info,
   Loader2,
@@ -384,14 +382,27 @@ function renderBlock(block: ExecutiveReportBlock) {
   return null;
 }
 
+export type ReportViewTab = 'SUMMARY' | 'RULES' | 'DATA' | 'TRACE' | 'ALL';
+
 export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = ({
   report,
   getAuthToken,
   onClose,
 }) => {
-  const [showTrace, setShowTrace] = useState(false);
+  const [activeTab, setActiveTab] = useState<ReportViewTab>('SUMMARY');
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
+
+  const summaryBlocks = report.blocks.filter(
+    (b) => b.type === 'KPI_GRID' || b.type === 'CALLOUT_ALERT' || b.type === 'NARRATIVE'
+  );
+  const rulesBlocks = report.blocks.filter(
+    (b) => b.type === 'CHECKLIST_AUDIT' || b.type === 'CALLOUT_ALERT'
+  );
+  const dataBlocks = report.blocks.filter(
+    (b) => b.type === 'DATA_TABLE' || b.type === 'BAR_CHART' || b.type === 'PIE_CHART'
+  );
+  const traceSteps = report.agentTrace ?? [];
 
   const handleDownloadPdf = async () => {
     setDownloadingPdf(true);
@@ -472,9 +483,14 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
             {report.schemaName ? ` · Schemat: ${report.schemaName}` : ''}
           </p>
           {report.adHocPrompt && (
-            <div className="mt-1.5 inline-block rounded-lg bg-white/10 border border-white/15 px-2.5 py-1 text-[11px] text-amber-200">
-              Pytanie ad-hoc: „{report.adHocPrompt}”
-            </div>
+            <details className="mt-2 rounded-lg bg-white/10 border border-white/15 px-2.5 py-1 text-[11px] text-amber-100 max-w-2xl">
+              <summary className="cursor-pointer font-semibold select-none">
+                Polecenie i zakres analizy AI
+              </summary>
+              <div className="mt-1 text-amber-200/95 leading-relaxed">
+                „{report.adHocPrompt}”
+              </div>
+            </details>
           )}
         </div>
         <div className="flex flex-wrap items-center gap-2 print:hidden">
@@ -517,28 +533,84 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
         </div>
       )}
 
-      {/* Bloki wizualne */}
-      <div className="p-4 space-y-4">
-        {report.blocks.map((block) => renderBlock(block))}
-
-        {/* Ślad narzędzi i Pobieracza */}
-        {report.agentTrace && report.agentTrace.length > 0 && (
-          <div className="rounded-xl border border-slate-200 bg-white overflow-hidden print:hidden">
+      {/* Section tabs (print always renders full report via PDF/print HTML) */}
+      <div className="px-4 pt-3 pb-2 bg-white border-b border-slate-200 flex flex-wrap items-center gap-1 print:hidden">
+        {(
+          [
+            { id: 'SUMMARY', label: 'Podsumowanie', count: summaryBlocks.length },
+            { id: 'RULES', label: 'Reguły i Audyt', count: rulesBlocks.length },
+            { id: 'DATA', label: 'Dane i Wykresy', count: dataBlocks.length },
+            { id: 'TRACE', label: 'Ślad audytu', count: traceSteps.length },
+            { id: 'ALL', label: 'Pełny widok', count: report.blocks.length },
+          ] as const
+        ).map((tab) => {
+          const active = activeTab === tab.id;
+          return (
             <button
+              key={tab.id}
               type="button"
-              onClick={() => setShowTrace((v) => !v)}
-              className="w-full px-4 py-2.5 flex items-center justify-between text-xs font-bold text-slate-700 hover:bg-slate-50 cursor-pointer"
+              onClick={() => setActiveTab(tab.id)}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                active
+                  ? 'bg-indigo-700 text-white shadow-2xs'
+                  : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+              }`}
             >
-              <span className="inline-flex items-center gap-1.5">
-                <SearchCheck className="h-4 w-4 text-indigo-600" />
-                Ślad narzędzi i Pobieracza ({report.agentTrace.length} kroków)
+              <span>{tab.label}</span>
+              <span
+                className={`px-1.5 rounded-full text-[10px] font-mono ${
+                  active ? 'bg-white/20 text-white' : 'bg-white text-slate-600'
+                }`}
+              >
+                {tab.count}
               </span>
-              {showTrace ? <ChevronDown className="h-4 w-4" /> : <ChevronRight className="h-4 w-4" />}
             </button>
-            {showTrace && (
-              <div className="border-t border-slate-100 divide-y divide-slate-100">
-                {report.agentTrace.map((step, i) => (
-                  <div key={i} className="px-4 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2">
+          );
+        })}
+      </div>
+
+      {/* Bloki wizualne wg zakładki */}
+      <div className="p-4 space-y-4">
+        {activeTab === 'SUMMARY' &&
+          (summaryBlocks.length > 0 ? (
+            summaryBlocks.map((block) => renderBlock(block))
+          ) : (
+            report.blocks.map((block) => renderBlock(block))
+          ))}
+
+        {activeTab === 'RULES' &&
+          (rulesBlocks.length > 0 ? (
+            rulesBlocks.map((block) => renderBlock(block))
+          ) : (
+            <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center text-xs text-slate-500">
+              Brak alertów i list kontrolnych reguł w tym raporcie.
+            </div>
+          ))}
+
+        {activeTab === 'DATA' &&
+          (dataBlocks.length > 0 ? (
+            dataBlocks.map((block) => renderBlock(block))
+          ) : (
+            <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center text-xs text-slate-500">
+              Brak tabel i wykresów w tym raporcie.
+            </div>
+          ))}
+
+        {activeTab === 'ALL' && report.blocks.map((block) => renderBlock(block))}
+
+        {(activeTab === 'TRACE' || activeTab === 'ALL') &&
+          (traceSteps.length > 0 ? (
+            <div className="rounded-xl border border-slate-200 bg-white overflow-hidden print:hidden">
+              <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center gap-1.5 text-xs font-bold text-slate-800">
+                <SearchCheck className="h-4 w-4 text-indigo-600" />
+                Ślad audytu narzędzi i Pobieracza ({traceSteps.length} kroków)
+              </div>
+              <div className="divide-y divide-slate-100">
+                {traceSteps.map((step, i) => (
+                  <div
+                    key={i}
+                    className="px-4 py-2 text-[11px] flex flex-wrap items-center justify-between gap-2"
+                  >
                     <div>
                       <span className="font-mono font-bold text-indigo-700 mr-1.5">
                         [{step.tool}]
@@ -552,9 +624,12 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
                   </div>
                 ))}
               </div>
-            )}
-          </div>
-        )}
+            </div>
+          ) : activeTab === 'TRACE' ? (
+            <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center text-xs text-slate-500">
+              Brak zapisanego śladu audytu dla tego raportu.
+            </div>
+          ) : null)}
       </div>
     </div>
   );

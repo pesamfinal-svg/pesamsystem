@@ -291,10 +291,14 @@ function buildUnifiedTableRows(result: WorkspaceFunctionExecutionResult): {
       statusText:
         doc.weryfikacjaPodpisuFizycznego?.pracownikNazwa
           ? `Podpis: ${doc.weryfikacjaPodpisuFizycznego.pracownikNazwa}`
-          : doc.obiegPodpisow?.status === 'PODPISANY_AUTOMATYCZNIE' ||
-              doc.obiegPodpisow?.status === 'PODPISANY_RECZNIE'
-            ? 'Podpisany'
-            : 'Oczekuje',
+          : doc.obiegPodpisow?.status === 'NIE_WYMAGA_PODPISU'
+            ? 'Nie wymaga'
+            : doc.obiegPodpisow?.status === 'DO_DECYZJI_BIURA'
+              ? 'Do decyzji Biura'
+              : doc.obiegPodpisow?.status === 'PODPISANY_AUTOMATYCZNIE' ||
+                  doc.obiegPodpisow?.status === 'PODPISANY_RECZNIE'
+                ? 'Podpisany'
+                : 'Oczekuje',
       documentId: doc.meta.documentId,
     })),
   };
@@ -1646,7 +1650,8 @@ export const OsUiBlockRenderer: React.FC<OsUiBlockRendererProps> = ({
             const finding = batchFindingsByDocId[doc.meta.documentId];
             const isSigned =
               doc.obiegPodpisow?.status === 'PODPISANY_AUTOMATYCZNIE' ||
-              doc.obiegPodpisow?.status === 'PODPISANY_RECZNIE';
+              doc.obiegPodpisow?.status === 'PODPISANY_RECZNIE' ||
+              doc.obiegPodpisow?.status === 'NIE_WYMAGA_PODPISU';
             return (
               <div
                 key={doc.meta.documentId}

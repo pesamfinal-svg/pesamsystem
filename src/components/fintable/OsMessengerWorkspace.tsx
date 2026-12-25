@@ -776,7 +776,9 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
           const signed =
             Boolean(mgr?.is_signed) ||
             obieg?.status === 'PODPISANY' ||
-            obieg?.status === 'PODPISANY_AUTOMATYCZNIE';
+            obieg?.status === 'PODPISANY_AUTOMATYCZNIE' ||
+            obieg?.status === 'PODPISANY_RECZNIE' ||
+            obieg?.status === 'NIE_WYMAGA_PODPISU';
           status = signed ? 'APPROVED' : 'PENDING_SIGNATURE';
         } else {
           status = inferStatusFromMessages(false, sorted);
@@ -914,7 +916,9 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
     const isSigned =
       Boolean(mgr?.is_signed) ||
       obieg?.status === 'PODPISANY' ||
-      obieg?.status === 'PODPISANY_AUTOMATYCZNIE';
+      obieg?.status === 'PODPISANY_AUTOMATYCZNIE' ||
+      obieg?.status === 'PODPISANY_RECZNIE' ||
+      obieg?.status === 'NIE_WYMAGA_PODPISU';
     if (!isSigned) {
       setDraftKind('SIGN_REMINDER');
       setSelectedCategories(['MISSING_SIGNATURE']);
@@ -1772,7 +1776,9 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                     : Boolean(docSignedOverrides[pinnedDocId]) ||
                       Boolean(pinnedMgr?.is_signed) ||
                       pinnedObieg?.status === 'PODPISANY' ||
-                      pinnedObieg?.status === 'PODPISANY_AUTOMATYCZNIE';
+                      pinnedObieg?.status === 'PODPISANY_AUTOMATYCZNIE' ||
+                      pinnedObieg?.status === 'PODPISANY_RECZNIE' ||
+                      pinnedObieg?.status === 'NIE_WYMAGA_PODPISU';
                 const hasQuestion = Boolean(activeCaseThread?.hasOpenQuestion);
 
                 return (

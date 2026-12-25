@@ -118,8 +118,12 @@ export async function GET(req: Request) {
   if (!auth.ok) return auth.response;
 
   try {
-    const snap = await adminDb.collection(HISTORY_COLLECTION).limit(40).get().catch(() => null);
-    const reports: GeneratedExecutiveReport[] = [];
+    const { searchParams } = new URL(req.url);
+    const siteFilter = (searchParams.get('site') || '').trim();
+    const monthFilter = (searchParams.get('month') || '').trim();
+
+    const snap = await adminDb.collection(HISTORY_COLLECTION).limit(120).get().catch(() => null);
+    let reports: GeneratedExecutiveReport[] = [];
     if (snap) {
       for (const d of snap.docs) {
         reports.push({ ...(d.data() as GeneratedExecutiveReport), id: d.id });
@@ -129,8 +133,17 @@ export async function GET(req: Request) {
       String(b.generatedAtIso || '').localeCompare(String(a.generatedAtIso || ''))
     );
 
+    if (siteFilter && siteFilter !== 'ALL') {
+      reports = reports.filter((r) =>
+        (r.siteNames ?? []).some((s) => s.trim().toLowerCase() === siteFilter.toLowerCase())
+      );
+    }
+    if (monthFilter && monthFilter !== 'ALL') {
+      reports = reports.filter((r) => r.monthKey === monthFilter);
+    }
+
     return NextResponse.json(
-      { success: true, reports: reports.slice(0, 25) },
+      { success: true, reports: reports.slice(0, 100) },
       { headers: NO_STORE_HEADERS }
     );
   } catch (err) {
@@ -590,6 +603,8 @@ Zwróć wyłącznie poprawny JSON:
       polecenieAdHoc: adHocPrompt || null,
       koszty: costs,
       podpisy: {
+        zasadaOcenyPodpisow:
+          'Dla pakietów FV + WZ / dokumenty wspierające liczą się podpisy na WZ/dokumentach (faktura z KSeF nie musi mieć podpisu kierownika). Dokument oznaczony jako NIE_WYMAGA_PODPISU nie jest brakiem podpisu.',
         totalInvoices: signatures.totalInvoices,
         signedInvoices: signatures.signedInvoices,
         unsignedInvoices: signatures.unsignedInvoices,

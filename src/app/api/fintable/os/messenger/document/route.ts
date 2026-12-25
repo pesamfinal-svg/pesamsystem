@@ -132,7 +132,9 @@ export async function GET(req: Request) {
     const isSigned =
       Boolean(managerSig.is_signed) ||
       obiegPodpisow.status === 'PODPISANY' ||
-      obiegPodpisow.status === 'PODPISANY_AUTOMATYCZNIE';
+      obiegPodpisow.status === 'PODPISANY_AUTOMATYCZNIE' ||
+      obiegPodpisow.status === 'PODPISANY_RECZNIE' ||
+      obiegPodpisow.status === 'NIE_WYMAGA_PODPISU';
 
     const driveFileId = String(
       meta.driveFileId || polaDodatkowe.driveFileId || ''

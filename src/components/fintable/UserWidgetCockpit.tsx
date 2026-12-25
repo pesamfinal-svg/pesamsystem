@@ -217,7 +217,9 @@ export const UserWidgetCockpit: React.FC<UserWidgetCockpitProps> = ({
                     result.documents.slice(0, 4).map((doc) => {
                       const st = doc.obiegPodpisow?.status;
                       const isSigned =
-                        st === 'PODPISANY_AUTOMATYCZNIE' || st === 'PODPISANY_RECZNIE';
+                        st === 'PODPISANY_AUTOMATYCZNIE' ||
+                        st === 'PODPISANY_RECZNIE' ||
+                        st === 'NIE_WYMAGA_PODPISU';
                       return (
                         <div
                           key={doc.meta.documentId}

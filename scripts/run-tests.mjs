@@ -14,6 +14,7 @@ const testEntries = [
   'src/lib/shared/date-utils.test.ts',
   'src/lib/plac/ksef-no-paper.test.ts',
   'src/lib/fintable/incomingRouter.test.ts',
+  'src/lib/fintable/categoryCatalog.test.ts',
   'src/lib/fintable/siteMatcher.test.ts',
   'src/lib/fintable/incomingDocumentBuilder.test.ts',
   'src/lib/fintable/documentDeduplication.test.ts',
@@ -33,6 +34,7 @@ const testEntries = [
   'src/lib/fintable/messengerHelpers.test.ts',
   'src/lib/fintable/safeExpressionEvaluator.test.ts',
   'src/lib/fintable/directorMacroEngine.test.ts',
+  'src/lib/fintable/signatureState.test.ts',
   'src/types/shared/ingestTask.test.ts',
 ];
 

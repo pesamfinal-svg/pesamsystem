@@ -2,6 +2,7 @@ import {
   evaluateApprovalWorkflow,
   evaluateSitePurchaseRules,
   tryDeterministicConstructionCategory,
+  type ExplicitSignatureDecisionInput,
 } from './categoryCatalog';
 import {
   buildDeterministicDocumentSummary,
@@ -113,6 +114,9 @@ export function buildIncomingDocumentRecord(input: {
   processedAtIso?: string;
   uploadedBy?: OperatorProfile | null;
   assignedSite?: ConstructionSite | null;
+  canDecideManagerSignature?: boolean;
+  explicitSignatureDecision?: ExplicitSignatureDecisionInput | null;
+  isDriverUpload?: boolean;
 }): IncomingDocumentRecord {
   const { document, mathReport, template, routingPath, modelStrategy, routerDiagnostics } = input;
   const processedAtIso = input.processedAtIso ?? new Date().toISOString();
@@ -167,6 +171,11 @@ export function buildIncomingDocumentRecord(input: {
     operator: input.uploadedBy ?? null,
     assignedSite: input.assignedSite ?? null,
     timestampIso: processedAtIso,
+    templateSignaturePolicy:
+      template.extractionRules?.versioning?.signaturePolicy ?? template.signaturePolicy ?? null,
+    canDecideManagerSignature: input.canDecideManagerSignature,
+    explicitDecision: input.explicitSignatureDecision ?? null,
+    isDriverUpload: input.isDriverUpload,
   });
 
   const polaDodatkowe: Record<string, string | number | boolean | null> = {
