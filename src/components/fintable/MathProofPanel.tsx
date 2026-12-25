@@ -33,7 +33,8 @@ export function MathProofPanel({
     report.checks.some(
       (c) =>
         (!c.passed || c.severity === 'ERROR') &&
-        c.targetField === 'lineItems[].vatValue' &&
+        (c.targetField === 'lineItems[].vatValue' ||
+          c.targetField === 'summary.vatBuckets[].vatTotal') &&
         Math.abs(c.delta) <= 0.05
     );
 

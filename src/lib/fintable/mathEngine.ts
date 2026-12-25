@@ -1293,10 +1293,16 @@ export function verifyDocumentMath(
         const lineVatSumMatchesBucket =
           bucketLineInfo !== undefined &&
           bigRound2(bucketLineInfo.lineVat).minus(actualBucketVat).abs().eq(ZERO);
+        const perLineSumBound = new Big(
+          Math.max(0.01, Math.round(doc.lineItems.length * 0.005 * 100) / 100)
+        );
+        const perLineRoundingMatches =
+          (vatMode === 'PER_LINE' || mode === 'BRUTTO_DRIVEN') &&
+          deltaVatBucket.lte(perLineSumBound);
         const explainedByLineRounding =
           allHardInvariantsPassed &&
           lineVatSumMatchesBucket &&
-          bucketLineInfo.hasRoundingInfo &&
+          (bucketLineInfo.hasRoundingInfo || perLineRoundingMatches) &&
           !bucketLineInfo.hasLineError;
 
         const bucketCheck: MathCheckDetail = {
