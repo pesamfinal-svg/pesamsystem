@@ -2279,6 +2279,7 @@ export interface DocumentMessengerNote {
   to: string;
   kind: OsMessengerMessageKind;
   category?: OsMessengerCategory;
+  categories?: OsMessengerCategory[];
   text: string;
   transcribedFromVoice?: boolean;
 }
@@ -2309,6 +2310,7 @@ export interface OsMessengerMessage {
   recipientRole: string;
   kind: OsMessengerMessageKind;
   category?: OsMessengerCategory;
+  categories?: OsMessengerCategory[];
   text: string;
   transcribedFromVoice?: boolean;
   context?: {
@@ -2337,6 +2339,10 @@ export interface OsMessengerMessage {
     blockSeq?: number;
   };
   readAtIso?: string | null;
+  resolvedByUid?: string;
+  resolvedByName?: string;
+  resolvedAction?: 'SIGNED' | 'DISPUTED' | 'REPLIED';
+  resolvedAtIso?: string;
   createdAtIso: string;
 }
 

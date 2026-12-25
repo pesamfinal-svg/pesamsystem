@@ -450,15 +450,35 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
     [rawPages, perms, isAdmin, activeVisibleTabs, isEditingDesktop]
   );
   const [activePageId, setActivePageId] = useState<string>(pages[0]?.id ?? 'page_ingest');
+  const appliedUrlTabRef = useRef(false);
+  const [messengerUnreadCount, setMessengerUnreadCount] = useState<number>(0);
+  const [pendingMessengerDraft, setPendingMessengerDraft] = useState<{
+    documentId: string;
+    siteId?: string;
+    siteName?: string;
+    nonce: number;
+  } | null>(null);
+
   useEffect(() => {
-    if (typeof window !== 'undefined') {
+    if (typeof window !== 'undefined' && !appliedUrlTabRef.current) {
       const tabParam = new URLSearchParams(window.location.search).get('tab');
       if (tabParam === 'messenger') {
         const msgPage = pages.find(
           (p) => p.id === 'page_messenger' || /messenger/i.test(p.name)
         );
-        if (msgPage && activePageId !== msgPage.id) {
-          setActivePageId(msgPage.id);
+        if (msgPage) {
+          appliedUrlTabRef.current = true;
+          if (activePageId !== msgPage.id) {
+            setActivePageId(msgPage.id);
+          }
+          // Usuń ?tab=messenger z adresu, aby później można było swobodnie zmieniać zakładki w Biurze
+          try {
+            const url = new URL(window.location.href);
+            url.searchParams.delete('tab');
+            window.history.replaceState({}, '', `${url.pathname}${url.search}${url.hash}`);
+          } catch {
+            // ignoruj
+          }
           return;
         }
       }
@@ -467,6 +487,80 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       setActivePageId(pages[0].id);
     }
   }, [pages, activePageId]);
+
+  useEffect(() => {
+    const handleOpenMessenger = (ev: Event) => {
+      const customEv = ev as CustomEvent<{
+        documentId?: string;
+        siteId?: string;
+        siteName?: string;
+      }>;
+      const msgPage = pages.find(
+        (p) => p.id === 'page_messenger' || /messenger/i.test(p.name)
+      );
+      if (msgPage) {
+        setActivePageId(msgPage.id);
+        setOpenAppKind(null);
+        setStageView('desktop');
+      }
+      if (customEv?.detail?.documentId) {
+        setPendingMessengerDraft({
+          documentId: customEv.detail.documentId,
+          siteId: customEv.detail.siteId,
+          siteName: customEv.detail.siteName,
+          nonce: Date.now(),
+        });
+      }
+    };
+    window.addEventListener('pesam-open-messenger', handleOpenMessenger);
+    return () => window.removeEventListener('pesam-open-messenger', handleOpenMessenger);
+  }, [pages]);
+
+  useEffect(() => {
+    if (!getAuthToken) return;
+    let cancelled = false;
+    const fetchUnread = async () => {
+      try {
+        const token = await getAuthToken();
+        if (!token || cancelled) return;
+        const res = await fetch('/api/fintable/os/messenger', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        if (!res.ok || cancelled) return;
+        const json = (await res.json().catch(() => null)) as {
+          success?: boolean;
+          totalUnreadCount?: number;
+          contacts?: Array<{ unreadCount?: number }>;
+        } | null;
+        if (json?.success && !cancelled) {
+          const total =
+            typeof json.totalUnreadCount === 'number'
+              ? json.totalUnreadCount
+              : Array.isArray(json.contacts)
+                ? json.contacts.reduce(
+                    (sum, c) => sum + (typeof c.unreadCount === 'number' ? c.unreadCount : 0),
+                    0
+                  )
+                : 0;
+          setMessengerUnreadCount(total);
+        }
+      } catch {
+        // cichy fallback licznika
+      }
+    };
+    void fetchUnread();
+    const interval = window.setInterval(() => void fetchUnread(), 30000);
+    const onRefresh = () => void fetchUnread();
+    window.addEventListener('pesam-acceptances-updated', onRefresh);
+    window.addEventListener('pesam-messenger-updated', onRefresh);
+    return () => {
+      cancelled = true;
+      window.clearInterval(interval);
+      window.removeEventListener('pesam-acceptances-updated', onRefresh);
+      window.removeEventListener('pesam-messenger-updated', onRefresh);
+    };
+  }, [getAuthToken, activePageId]);
 
   const activePage = useMemo(
     () => pages.find((p) => p.id === activePageId) ?? pages[0],
@@ -1610,6 +1704,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           constructionSites={constructionSites}
           records={records}
           getAuthToken={getAuthToken}
+          pendingDraft={pendingMessengerDraft}
+          onConsumePendingDraft={() => setPendingMessengerDraft(null)}
         />
       );
     }
@@ -2508,7 +2604,9 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           }}
           pages={pages}
           activePageId={activePage?.id ?? 'page_daily'}
+          messengerUnreadCount={messengerUnreadCount}
           onSelectPage={(pid) => {
+            appliedUrlTabRef.current = true;
             setActivePageId(pid);
             setOpenAppKind(null);
             setStageView('desktop');

@@ -240,6 +240,11 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                     <div className="flex items-center gap-2.5">
                         <Link
                             href="/dashboard/biuro?tab=messenger"
+                            onClick={() => {
+                                if (typeof window !== "undefined") {
+                                    window.dispatchEvent(new CustomEvent("pesam-open-messenger"));
+                                }
+                            }}
                             className={`relative inline-flex items-center gap-2.5 px-5 py-2.5 rounded-xl text-sm font-extrabold tracking-tight transition-all shadow-md border-2 whitespace-nowrap ${
                                 acceptanceBadgeCount > 0
                                     ? "bg-rose-600 hover:bg-rose-700 text-white border-rose-500 ring-4 ring-rose-500/25 animate-pulse"

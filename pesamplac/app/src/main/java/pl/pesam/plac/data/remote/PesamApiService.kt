@@ -231,15 +231,21 @@ data class OsMessengerMessageDto(
     val recipientName: String = "",
     val kind: String = "TEXT",
     val category: String? = null,
+    val categories: List<String>? = null,
     val text: String = "",
     val createdAtIso: String = "",
     val readAtIso: String? = null,
+    val resolvedByUid: String? = null,
+    val resolvedByName: String? = null,
+    val resolvedAction: String? = null,
+    val resolvedAtIso: String? = null,
     val context: OsMessengerContextDto? = null
 )
 
 data class OsMessengerResponse(
     val success: Boolean = false,
     val currentUserUid: String = "",
+    val totalUnreadCount: Int = 0,
     val contacts: List<OsMessengerContactDto> = emptyList(),
     val messages: List<OsMessengerMessageDto> = emptyList(),
     val error: String? = null
@@ -252,6 +258,7 @@ data class OsMessengerSendRequest(
     val recipientRole: String = "Pracownik",
     val kind: String = "TEXT",
     val category: String? = null,
+    val categories: List<String>? = null,
     val text: String,
     val sendPush: Boolean = true,
     val linkToKnowledge: Boolean = false,

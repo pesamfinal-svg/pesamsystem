@@ -105,12 +105,28 @@ async function linkMessageToDocumentAndSite(
     }
   }
 
-  // 2. Dopisanie do Żywej Teczki JSON Budowy i Łańcucha Wiedzy SHA-256
+  // 2. Dopisanie do Żywej Teczki JSON Budowy i Łańcucha Wiedzy SHA-256 (dla każdej wybranej kategorii!)
   if (msg.context?.siteName && msg.context.siteName !== 'Nieprzypisana') {
-    taxonomyKey = resolveMessengerTaxonomyKey(msg.kind, msg.category);
+    const allCats: OsMessengerCategory[] =
+      Array.isArray(msg.categories) && msg.categories.length > 0
+        ? Array.from(new Set(msg.categories))
+        : msg.category
+          ? [msg.category]
+          : [];
+    const taxonomyKeys = Array.from(
+      new Set(
+        allCats.length > 0
+          ? allCats.map((cat) => resolveMessengerTaxonomyKey(msg.kind, cat))
+          : [resolveMessengerTaxonomyKey(msg.kind, msg.category)]
+      )
+    );
+    taxonomyKey = taxonomyKeys[0];
     const kindLabel = formatMessengerKindLabel(msg.kind);
-    const categoryLabel = formatMessengerCategoryLabel(msg.category);
-    const categoryPrefix = categoryLabel ? ` [${categoryLabel}]` : '';
+    const categoryLabels = allCats
+      .map((cat) => formatMessengerCategoryLabel(cat))
+      .filter(Boolean);
+    const categoryPrefix =
+      categoryLabels.length > 0 ? ` [${categoryLabels.join(', ')}]` : '';
     const docRefLabel = msg.context.documentNumber ? ` (${msg.context.documentNumber})` : '';
 
     const block = await appendSiteKnowledgeBlockInFirestore(msg.context.siteName, {
@@ -128,6 +144,7 @@ async function linkMessageToDocumentAndSite(
         messengerMessageId: msg.id,
         kind: msg.kind,
         ...(msg.category ? { category: msg.category } : {}),
+        ...(allCats.length > 0 ? { categories: allCats } : {}),
         senderUid: msg.senderUid,
         recipientUid: msg.recipientUid,
         transcribedFromVoice: Boolean(msg.transcribedFromVoice),
@@ -139,20 +156,22 @@ async function linkMessageToDocumentAndSite(
       blockSeq = block.seq;
     }
 
-    await refreshSiteDossierInFirestore(msg.context.siteName, {
-      customEntry: {
-        sectionKeyOrLabel: taxonomyKey,
-        allowCreateNewSection: false,
-        entry: {
-          source: 'USER_MANUAL',
-          title: `Messenger: ${kindLabel}${categoryPrefix}${docRefLabel}`,
-          summary: `${msg.senderName} → ${msg.recipientName}: ${msg.text.slice(0, 500)}`,
-          monthKey: msg.createdAtIso.slice(0, 7),
-          evidenceDocs: msg.context.documentNumber ? [msg.context.documentNumber] : undefined,
-          createdBy: msg.senderName,
+    for (const tKey of taxonomyKeys) {
+      await refreshSiteDossierInFirestore(msg.context.siteName, {
+        customEntry: {
+          sectionKeyOrLabel: tKey,
+          allowCreateNewSection: false,
+          entry: {
+            source: 'USER_MANUAL',
+            title: `Messenger: ${kindLabel}${categoryPrefix}${docRefLabel}`,
+            summary: `${msg.senderName} → ${msg.recipientName}: ${msg.text.slice(0, 500)}`,
+            monthKey: msg.createdAtIso.slice(0, 7),
+            evidenceDocs: msg.context.documentNumber ? [msg.context.documentNumber] : undefined,
+            createdBy: msg.senderName,
+          },
         },
-      },
-    }).catch(() => {});
+      }).catch(() => {});
+    }
   }
 
   return {
@@ -303,8 +322,10 @@ export async function GET(req: Request) {
         return a.displayName.localeCompare(b.displayName, 'pl');
       });
 
+    const totalUnreadCount = Array.from(unreadByPeer.values()).reduce((sum, n) => sum + n, 0);
+
     return NextResponse.json(
-      { success: true, currentUserUid, contacts, messages: myMessages },
+      { success: true, currentUserUid, totalUnreadCount, contacts, messages: myMessages },
       { headers: NO_STORE_HEADERS }
     );
   } catch (err) {
@@ -337,6 +358,7 @@ export async function POST(req: Request) {
       recipientRole?: string;
       kind?: OsMessengerMessageKind;
       category?: OsMessengerCategory;
+      categories?: OsMessengerCategory[];
       text?: string;
       transcribedFromVoice?: boolean;
       context?: OsMessengerMessage['context'];
@@ -386,8 +408,13 @@ export async function POST(req: Request) {
     const validCategories = new Set<OsMessengerCategory>(
       MESSENGER_CASE_CATEGORIES.map((c) => c.id)
     );
+    const categories: OsMessengerCategory[] = Array.isArray(body.categories)
+      ? Array.from(new Set(body.categories.filter((c): c is OsMessengerCategory => validCategories.has(c))))
+      : [];
     const category: OsMessengerCategory | undefined =
-      body.category && validCategories.has(body.category) ? body.category : undefined;
+      body.category && validCategories.has(body.category)
+        ? body.category
+        : categories[0];
 
     const nowIso = new Date().toISOString();
     const msgId = `msg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -443,6 +470,7 @@ export async function POST(req: Request) {
       recipientRole: String(body.recipientRole || 'Pracownik').trim(),
       kind,
       ...(category ? { category } : {}),
+      ...(categories.length > 0 ? { categories } : {}),
       text,
       ...(body.transcribedFromVoice ? { transcribedFromVoice: true } : {}),
       ...(replyToMessageId ? { replyToMessageId } : {}),
@@ -529,6 +557,50 @@ export async function POST(req: Request) {
     }
 
     await adminDb.collection(MESSAGES_COL).doc(msgId).set(message);
+
+    // Jeśli jeden z kierowników odpowiedział (`TEXT`) na prośbę/pytanie dotyczące dokumentu,
+    // zamknij tę otwartą prośbę również u pozostałych kierowników, którzy dostali ten sam dokument.
+    if (
+      kind === 'TEXT' &&
+      message.context?.documentId &&
+      message.senderUid
+    ) {
+      try {
+        const siblingSnap = await adminDb
+          .collection(MESSAGES_COL)
+          .where('context.documentId', '==', message.context.documentId)
+          .limit(50)
+          .get();
+        if (!siblingSnap.empty) {
+          const batch = adminDb.batch();
+          let touched = 0;
+          for (const sDoc of siblingSnap.docs) {
+            if (sDoc.id === msgId) continue;
+            const sData = sDoc.data() as OsMessengerMessage;
+            if (
+              (sData.kind === 'SIGN_REMINDER' || sData.kind === 'DOC_QUESTION') &&
+              !sData.resolvedAtIso
+            ) {
+              batch.set(
+                sDoc.ref,
+                {
+                  readAtIso: sData.readAtIso || nowIso,
+                  resolvedByUid: currentUserUid,
+                  resolvedByName: message.senderName,
+                  resolvedAction: 'REPLIED',
+                  resolvedAtIso: nowIso,
+                },
+                { merge: true }
+              );
+              touched += 1;
+            }
+          }
+          if (touched > 0) await batch.commit();
+        }
+      } catch (resolveErr) {
+        console.warn('[API /api/fintable/os/messenger POST] sibling auto-resolve warning:', resolveErr);
+      }
+    }
 
     return NextResponse.json({ success: true, message }, { headers: NO_STORE_HEADERS });
   } catch (err) {

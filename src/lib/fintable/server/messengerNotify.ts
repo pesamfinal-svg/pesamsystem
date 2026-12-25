@@ -5,10 +5,22 @@
 
 import { adminDb, adminMessaging } from '@/lib/firebase/admin';
 import {
+  buildDocumentNoteAppendPayload,
   buildMessengerThreadId,
+  formatMessengerCategoryLabel,
   formatMessengerKindLabel,
+  resolveMessengerTaxonomyKey,
 } from '@/lib/fintable/messengerHelpers';
-import type { OsMessengerMessage } from '@/lib/fintable/types';
+import {
+  appendSiteKnowledgeBlockInFirestore,
+  refreshSiteDossierInFirestore,
+} from '@/lib/fintable/server/siteDossierServer';
+import type {
+  DocumentMessengerNote,
+  OsMessengerCategory,
+  OsMessengerMessage,
+  OsMessengerMessageKind,
+} from '@/lib/fintable/types';
 
 function extractFcmTokens(raw: unknown): Array<{ token: string; deviceId?: string }> {
   if (!Array.isArray(raw)) return [];
@@ -45,6 +57,10 @@ export interface NotifySiteManagersParams {
   targetRecipientUids?: string[];
   /** Opcjonalna dodatkowa wiadomość / prośba o wyjaśnienie pozycji wysłana w tej samej wiadomości. */
   customNote?: string;
+  /** Opcjonalny typ wiadomości Messengera (domyślnie SIGN_REMINDER). */
+  kind?: OsMessengerMessageKind;
+  /** Opcjonalna kategoria sprawy (domyślnie MISSING_SIGNATURE). */
+  category?: OsMessengerCategory;
   /** Czy powiadomić także nadawcę, jeśli jest kierownikiem / wybranym odbiorcą (domyślnie true). */
   includeSelf?: boolean;
 }
@@ -104,10 +120,18 @@ export async function notifySiteManagersViaMessenger(
     const docType = String(params.documentType || 'WZ').trim();
     const supplierSuffix = params.supplierName ? ` (${params.supplierName})` : '';
     const customNote = String(params.customNote || '').trim();
-    const text = customNote
-      ? `Nowy dokument ${docType} ${docNum}${supplierSuffix} dla budowy ${effectiveSiteName} wgrany przez ${params.senderName} — proszę o sprawdzenie, podpis oraz wyjaśnienie: ${customNote}`
-      : `Nowy dokument ${docType} ${docNum}${supplierSuffix} dla budowy ${effectiveSiteName} wgrany przez ${params.senderName} — proszę o sprawdzenie i podpis.`;
+    const effectiveKind: OsMessengerMessageKind = params.kind || 'SIGN_REMINDER';
+    const effectiveCategory: OsMessengerCategory = params.category || 'MISSING_SIGNATURE';
+    const text =
+      effectiveKind === 'DOC_QUESTION' && customNote
+        ? `Pytanie do dokumentu ${docType} ${docNum}${supplierSuffix} (budowa ${effectiveSiteName}) od ${params.senderName}: ${customNote}`
+        : customNote
+          ? `Dokument ${docType} ${docNum}${supplierSuffix} dla budowy ${effectiveSiteName} (${params.senderName}) — proszę o sprawdzenie, podpis oraz wyjaśnienie: ${customNote}`
+          : `Nowy dokument ${docType} ${docNum}${supplierSuffix} dla budowy ${effectiveSiteName} wgrany przez ${params.senderName} — proszę o sprawdzenie i podpis.`;
     const nowIso = new Date().toISOString();
+
+    const sentRecipients: string[] = [];
+    let firstMsgForAudit: OsMessengerMessage | null = null;
 
     for (const mDoc of recipientDocs) {
       const recipientUid = mDoc.id;
@@ -132,8 +156,8 @@ export async function notifySiteManagersViaMessenger(
         recipientUid,
         recipientName,
         recipientRole: 'Kierownik',
-        kind: 'SIGN_REMINDER',
-        category: 'MISSING_SIGNATURE',
+        kind: effectiveKind,
+        category: effectiveCategory,
         text,
         context: {
           siteName: effectiveSiteName,
@@ -151,17 +175,17 @@ export async function notifySiteManagersViaMessenger(
           const pushRes = await adminMessaging.sendEachForMulticast({
             tokens: uniqueTokens,
             notification: {
-              title: `${params.senderName} · ${formatMessengerKindLabel('SIGN_REMINDER')}`,
+              title: `${params.senderName} · ${formatMessengerKindLabel(effectiveKind)}`,
               body: text.slice(0, 180),
             },
             data: {
               type: 'OS_MESSENGER',
               threadId,
               messageId: msgId,
-              kind: 'SIGN_REMINDER',
-              category: 'MISSING_SIGNATURE',
+              kind: effectiveKind,
+              category: effectiveCategory,
               senderName: params.senderName,
-              title: `${params.senderName} · ${formatMessengerKindLabel('SIGN_REMINDER')}`,
+              title: `${params.senderName} · ${formatMessengerKindLabel(effectiveKind)}`,
               body: text.slice(0, 180),
               documentId: params.documentId,
               documentNumber: docNum,
@@ -188,8 +212,93 @@ export async function notifySiteManagersViaMessenger(
       }
 
       await adminDb.collection('os_messenger_messages').doc(msgId).set(message);
+      sentRecipients.push(recipientName);
+      if (!firstMsgForAudit) firstMsgForAudit = message;
       result.notifiedManagers += 1;
       result.notifiedCount += 1;
+    }
+
+    // Dopisanie notatki do JSON-a dokumentu (`notatkiKomunikatora`) oraz do Żywej Teczki / Księgi Budowy
+    if (firstMsgForAudit && sentRecipients.length > 0) {
+      const recipientsLabel = sentRecipients.join(', ');
+      const auditMsg: OsMessengerMessage = {
+        ...firstMsgForAudit,
+        recipientName: recipientsLabel,
+      };
+
+      // 1. JSON dokumentu WZ / FV (`fintable_documents/{documentId}`)
+      const safeDocId = String(params.documentId || '').replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 120);
+      if (safeDocId) {
+        try {
+          const docRef = adminDb.collection('fintable_documents').doc(safeDocId);
+          const snap = await docRef.get().catch(() => null);
+          if (snap?.exists) {
+            const data = snap.data() as {
+              notatkiKomunikatora?: DocumentMessengerNote[];
+              polaDodatkowe?: Record<string, string | number | boolean | null>;
+            };
+            const prevNotes = Array.isArray(data.notatkiKomunikatora) ? data.notatkiKomunikatora : [];
+            const newNote = buildDocumentNoteAppendPayload(auditMsg);
+            const nextNotes = [newNote, ...prevNotes.filter((n) => n.id !== newNote.id)].slice(0, 50);
+            await docRef.set(
+              {
+                notatkiKomunikatora: nextNotes,
+                polaDodatkowe: {
+                  ...(data.polaDodatkowe ?? {}),
+                  ostatniaNotatkaKomunikatora: `[${auditMsg.senderName}] ${auditMsg.text.slice(0, 140)}`,
+                },
+              },
+              { merge: true }
+            );
+          }
+        } catch (docErr) {
+          console.warn('[messengerNotify] Document JSON note append warning:', docErr);
+        }
+      }
+
+      // 2. Księga Budowy (Żywa Teczka JSON `site_dossiers` + Łańcuch Wiedzy SHA-256)
+      if (effectiveSiteName && effectiveSiteName !== 'Nieprzypisana' && effectiveSiteName !== 'Budowa') {
+        const taxonomyKey = resolveMessengerTaxonomyKey(effectiveKind, effectiveCategory);
+        const kindLabel = formatMessengerKindLabel(effectiveKind);
+        const categoryLabel = formatMessengerCategoryLabel(effectiveCategory);
+        const categoryPrefix = categoryLabel ? ` [${categoryLabel}]` : '';
+        const docRefLabel = docNum ? ` (${docNum})` : '';
+
+        await appendSiteKnowledgeBlockInFirestore(effectiveSiteName, {
+          timestampIso: nowIso,
+          monthKey: nowIso.slice(0, 7),
+          eventType: 'CUSTOM_ENTRY_ADDED',
+          actor: params.senderName,
+          summaryPl: `Messenger · ${kindLabel}${categoryPrefix}${docRefLabel} → ${recipientsLabel}: ${text.slice(0, 200)}`,
+          refs: {
+            taxonomyKey,
+            ...(params.documentId ? { documentIds: [params.documentId] } : {}),
+            ...(docNum ? { documentNumbers: [docNum] } : {}),
+          },
+          payload: {
+            messengerMessageId: auditMsg.id,
+            kind: effectiveKind,
+            category: effectiveCategory,
+            senderUid,
+            recipients: sentRecipients,
+          },
+        }).catch(() => null);
+
+        await refreshSiteDossierInFirestore(effectiveSiteName, {
+          customEntry: {
+            sectionKeyOrLabel: taxonomyKey,
+            allowCreateNewSection: false,
+            entry: {
+              source: 'USER_MANUAL',
+              title: `Messenger: ${kindLabel}${categoryPrefix}${docRefLabel}`,
+              summary: `${params.senderName} → ${recipientsLabel}: ${text.slice(0, 500)}`,
+              monthKey: nowIso.slice(0, 7),
+              evidenceDocs: docNum ? [docNum] : undefined,
+              createdBy: params.senderName,
+            },
+          },
+        }).catch(() => {});
+      }
     }
   } catch (err) {
     console.warn('[messengerNotify] notifySiteManagers fail-soft warning:', err);

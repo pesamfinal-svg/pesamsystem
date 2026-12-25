@@ -44,6 +44,7 @@ interface OsControlStripProps {
   onBackToDesktop?: () => void;
   pages: OsDesktopPage[];
   activePageId: string;
+  messengerUnreadCount?: number;
   onSelectPage: (pageId: string) => void;
   onAddPage: () => void;
   onRenamePage: (pageId: string, nextName: string) => void;
@@ -85,6 +86,7 @@ export function OsControlStrip({
   onBackToDesktop,
   pages,
   activePageId,
+  messengerUnreadCount = 0,
   onSelectPage,
   onAddPage,
   onRenamePage,
@@ -250,6 +252,7 @@ export function OsControlStrip({
 
                 const isMessengerTab =
                   page.id === 'page_messenger' || /messenger/i.test(page.name);
+                const hasUnreadMessenger = isMessengerTab && messengerUnreadCount > 0;
 
                 return (
                   <div key={page.id} className="inline-flex items-center group">
@@ -263,17 +266,32 @@ export function OsControlStrip({
                         }
                       }}
                       className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all whitespace-nowrap cursor-pointer border ${
-                        isMessengerTab
+                        hasUnreadMessenger
                           ? isActive
-                            ? 'bg-indigo-600 text-white border-indigo-700 shadow-xs'
-                            : 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
-                          : isActive
-                            ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
-                            : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-white/70'
+                            ? 'bg-rose-600 text-white border-rose-500 ring-2 ring-rose-500/30 animate-pulse shadow-xs'
+                            : 'bg-rose-600 hover:bg-rose-700 text-white border-rose-500 ring-2 ring-rose-500/30 animate-pulse shadow-xs'
+                          : isMessengerTab
+                            ? isActive
+                              ? 'bg-indigo-600 text-white border-indigo-700 shadow-xs'
+                              : 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                            : isActive
+                              ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                              : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-white/70'
                       }`}
                     >
+                      {hasUnreadMessenger && (
+                        <span className="relative flex h-2 w-2 shrink-0" aria-hidden="true">
+                          <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-300 opacity-90" />
+                          <span className="relative inline-flex rounded-full h-2 w-2 bg-amber-400" />
+                        </span>
+                      )}
                       {isMessengerTab && <MessageSquare className="w-3.5 h-3.5 shrink-0" />}
                       {page.name}
+                      {hasUnreadMessenger && (
+                        <span className="inline-flex items-center justify-center min-w-[18px] h-[18px] px-1 rounded-full bg-white text-rose-700 text-[10px] font-black leading-none shadow-xs">
+                          {messengerUnreadCount}
+                        </span>
+                      )}
                     </button>
                   </div>
                 );

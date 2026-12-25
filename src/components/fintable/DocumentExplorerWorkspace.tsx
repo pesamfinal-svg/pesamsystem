@@ -110,6 +110,7 @@ interface DocumentExplorerWorkspaceProps {
     documentType: DocumentType;
     rule: ColumnInterpretationRule;
   }) => Promise<void> | void;
+  onOpenDocumentInMessenger?: (rec: IncomingDocumentRecord) => void;
 }
 
 const CONTRACTOR_ROLE_STORAGE_KEY = 'pesam_contractor_roles_v1';
@@ -160,6 +161,7 @@ export function DocumentExplorerWorkspace({
   onDeleteDocument,
   onReassignDocumentSite,
   onSaveColumnInterpretation,
+  onOpenDocumentInMessenger,
 }: DocumentExplorerWorkspaceProps) {
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<'folders' | 'sites' | 'contractors'>('folders');
@@ -213,6 +215,28 @@ export function DocumentExplorerWorkspace({
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2600);
   }, []);
+
+  const openSendToManagerModal = useCallback(
+    (rec: IncomingDocumentRecord) => {
+      if (onOpenDocumentInMessenger) {
+        onOpenDocumentInMessenger(rec);
+        return;
+      }
+      const siteId =
+        typeof rec.polaDodatkowe?.budowaId === 'string' ? rec.polaDodatkowe.budowaId : undefined;
+      const siteName = extractSiteLabel(rec) || undefined;
+      window.dispatchEvent(
+        new CustomEvent('pesam-open-messenger', {
+          detail: {
+            documentId: rec.meta.documentId,
+            siteId,
+            siteName,
+          },
+        })
+      );
+    },
+    [onOpenDocumentInMessenger]
+  );
 
   useEffect(() => {
     setActiveFolder(initialFolder);
@@ -2015,41 +2039,7 @@ export function DocumentExplorerWorkspace({
             setDrawerDocId(rec.meta.documentId);
           }}
           onSign={(rec) => handleBatchSign(resolveTargetIds(rec.meta.documentId))}
-          onSendToSiteManager={(rec) => {
-            void (async () => {
-              try {
-                const token = getAuthToken ? await getAuthToken() : null;
-                const res = await fetch('/api/fintable/os/sync-documents', {
-                  method: 'POST',
-                  headers: {
-                    'Content-Type': 'application/json',
-                    ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                  },
-                  body: JSON.stringify({
-                    action: 'REQUEST_SITE_MANAGER_SIGNATURE',
-                    documentId: rec.meta.documentId,
-                  }),
-                });
-                const json = (await res.json().catch(() => null)) as {
-                  success?: boolean;
-                  notifiedCount?: number;
-                  siteName?: string;
-                } | null;
-                if (res.ok && json?.success) {
-                  const cnt = json.notifiedCount ?? 0;
-                  showToast(
-                    cnt > 0
-                      ? `Wysłano prośbę o podpis do ${cnt} kierownika(ów) budowy „${json.siteName || ''}”.`
-                      : `Brak przypisanych kierowników dla budowy „${json.siteName || ''}”.`
-                  );
-                } else {
-                  showToast('Nie udało się wysłać prośby o podpis do kierownika.');
-                }
-              } catch {
-                showToast('Błąd połączenia podczas wysyłki do kierownika.');
-              }
-            })();
-          }}
+          onSendToSiteManager={(rec) => openSendToManagerModal(rec)}
           onSendToAccounting={(rec) =>
             handleBatchSendToAccounting(resolveTargetIds(rec.meta.documentId))
           }

@@ -362,6 +362,14 @@ export async function POST(req: Request) {
       documentIds?: string[];
       targetRecipientUids?: string[];
       customNote?: string;
+      kind?: 'SIGN_REMINDER' | 'DOC_QUESTION' | 'TEXT';
+      category?:
+        | 'MISSING_SIGNATURE'
+        | 'MISSING_SCAN'
+        | 'QTY_ITEMS_CHECK'
+        | 'PRICE_DISCOUNT_CHECK'
+        | 'SITE_ASSIGNMENT'
+        | 'GENERAL_NOTE';
       originalFileBase64?: string;
       originalFileMimeType?: string;
       originalFileName?: string;
@@ -548,6 +556,8 @@ export async function POST(req: Request) {
         senderRole: auth.actor.role || 'Biuro',
         targetRecipientUids: body.targetRecipientUids,
         customNote: body.customNote,
+        kind: body.kind,
+        category: body.category,
         includeSelf: true,
       });
       return NextResponse.json(

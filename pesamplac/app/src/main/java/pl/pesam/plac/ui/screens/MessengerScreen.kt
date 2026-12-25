@@ -34,6 +34,7 @@ import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Engineering
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Storefront
@@ -142,9 +143,12 @@ private enum class ThreadDocStatus {
 }
 
 private enum class ContactDepartment(val title: String, val sortOrder: Int) {
-    OFFICE_AND_WAREHOUSE("🏢 BIURO & MAGAZYN", 0),
-    MANAGEMENT("👑 ZARZĄD & PRZEŁOŻENI", 1),
-    SITE_MANAGERS("👷 KIEROWNICY BUDÓW", 2)
+    MANAGEMENT("👑 ZARZĄD & DYREKCJA", 0),
+    OFFICE("🏢 BIURO & KSIĘGOWOŚĆ", 1),
+    WAREHOUSE("📦 MAGAZYN & SPRZĘT", 2),
+    SITE_MANAGERS("👷 KIEROWNICY BUDÓW", 3),
+    DRIVERS("🚚 KIEROWCY & ZAOPATRZENIE", 4),
+    OTHER("👤 POZOSTALI", 5)
 }
 
 private data class MessengerCaseThread(
@@ -153,6 +157,10 @@ private data class MessengerCaseThread(
     val title: String,
     val subtitle: String,
     val status: ThreadDocStatus,
+    val resolvedByName: String?,
+    val resolvedAction: String?,
+    val latestCategory: String?,
+    val latestCategories: List<String>?,
     val categoryLabel: String,
     val lastMessageSenderLabel: String,
     val lastMessageText: String,
@@ -227,16 +235,20 @@ private fun classifyDepartment(displayName: String, roleName: String): Pair<Cont
     val haystack = "$displayName $roleName".lowercase(PolishLocale)
     val isWarehouse = haystack.contains("magazyn") || haystack.contains("sprzęt") || haystack.contains("sprzet") || haystack.contains("logist")
     val isOffice = haystack.contains("biur") || haystack.contains("księg") || haystack.contains("ksieg") || haystack.contains("faktur") || haystack.contains("sekretar")
+    val isManager = haystack.contains("kierownik") || haystack.contains("manager") || haystack.contains("majster")
+    val isDriver = haystack.contains("kierowc") || haystack.contains("zaopatrzen") || haystack.contains("dostaw") || haystack.contains("plac")
     val isManagement = haystack.contains("szef") || haystack.contains("zarząd") || haystack.contains("zarzad") ||
         haystack.contains("prezes") || haystack.contains("dyrektor") || haystack.contains("właściciel") ||
         haystack.contains("wlasciciel") || haystack.contains("przełożon") || haystack.contains("przelozon") ||
         haystack.contains("owner") || haystack.contains("ceo") || haystack.contains("admin")
 
     return when {
-        isManagement && !isOffice && !isWarehouse -> ContactDepartment.MANAGEMENT to false
-        isWarehouse -> ContactDepartment.OFFICE_AND_WAREHOUSE to true
-        isOffice -> ContactDepartment.OFFICE_AND_WAREHOUSE to false
-        else -> ContactDepartment.SITE_MANAGERS to false
+        isWarehouse -> ContactDepartment.WAREHOUSE to true
+        isOffice -> ContactDepartment.OFFICE to false
+        isManager -> ContactDepartment.SITE_MANAGERS to false
+        isDriver -> ContactDepartment.DRIVERS to false
+        isManagement -> ContactDepartment.MANAGEMENT to false
+        else -> ContactDepartment.OTHER to false
     }
 }
 
@@ -347,11 +359,24 @@ private fun buildCaseThreads(
             else -> inferStatusFromMessages(isGeneral = false, threadMessages = sortedMsgs)
         }
 
+        val latestResolved = sortedMsgs
+            .asReversed()
+            .firstOrNull { !it.resolvedAtIso.isNullOrBlank() && !it.resolvedByName.isNullOrBlank() }
+
+        val latestTagged = sortedMsgs
+            .asReversed()
+            .firstOrNull { !it.categories.isNullOrEmpty() || !it.category.isNullOrBlank() }
+
         val categoryLabel = sortedMsgs
             .asReversed()
             .firstNotNullOfOrNull { m ->
-                categoryLabelPl(m.category).takeIf { it.isNotBlank() }
-                    ?: if (m.kind == "SIGN_REMINDER") "Brakujący podpis WZ" else null
+                val multi = m.categories?.mapNotNull { categoryLabelPl(it).takeIf { lbl -> lbl.isNotBlank() } }
+                if (!multi.isNullOrEmpty()) {
+                    multi.joinToString(" · ")
+                } else {
+                    categoryLabelPl(m.category).takeIf { it.isNotBlank() }
+                        ?: if (m.kind == "SIGN_REMINDER") "Brakujący podpis WZ" else null
+                }
             }
             .orEmpty()
 
@@ -364,7 +389,17 @@ private fun buildCaseThreads(
         val unreadCount = if (readThreadKeys.contains(groupKey)) {
             0
         } else {
-            sortedMsgs.count { it.recipientUid == currentUserUid && it.readAtIso.isNullOrBlank() }
+            sortedMsgs.count {
+                it.recipientUid == currentUserUid &&
+                    it.readAtIso.isNullOrBlank() &&
+                    it.resolvedAtIso.isNullOrBlank()
+            }
+        }
+
+        val resolvedStatus = when {
+            isGeneral -> ThreadDocStatus.GENERAL
+            latestResolved?.resolvedAction == "SIGNED" -> ThreadDocStatus.APPROVED
+            else -> status
         }
 
         MessengerCaseThread(
@@ -372,7 +407,11 @@ private fun buildCaseThreads(
             isGeneral = isGeneral,
             title = title,
             subtitle = subtitle,
-            status = status,
+            status = resolvedStatus,
+            resolvedByName = latestResolved?.resolvedByName,
+            resolvedAction = latestResolved?.resolvedAction,
+            latestCategory = latestTagged?.category,
+            latestCategories = latestTagged?.categories,
             categoryLabel = categoryLabel,
             lastMessageSenderLabel = lastSenderLabel,
             lastMessageText = lastMsg.text.replace("\n", " ").trim(),
@@ -439,7 +478,11 @@ private fun buildDirectContactRows(
         val unreadCount = if (readDirectPeerUids.contains(contact.uid)) {
             0
         } else if (peerMsgs.isNotEmpty()) {
-            peerMsgs.count { it.recipientUid == currentUserUid && it.readAtIso.isNullOrBlank() }
+            peerMsgs.count {
+                it.recipientUid == currentUserUid &&
+                    it.readAtIso.isNullOrBlank() &&
+                    it.resolvedAtIso.isNullOrBlank()
+            }
         } else {
             contact.unreadCount
         }
@@ -447,8 +490,8 @@ private fun buildDirectContactRows(
         val senderLabel = when {
             lastMsg == null -> ""
             lastMsg.senderUid == currentUserUid -> "Ty"
-            isWarehouse -> "Magazyn"
-            department == ContactDepartment.OFFICE_AND_WAREHOUSE -> "Biuro"
+            isWarehouse || department == ContactDepartment.WAREHOUSE -> "Magazyn"
+            department == ContactDepartment.OFFICE -> "Biuro"
             else -> lastMsg.senderName.substringBefore(" ").ifBlank { contact.displayName.substringBefore(" ") }
         }
 
@@ -477,10 +520,12 @@ private fun buildDirectContactRows(
 @Composable
 private fun DepartmentAvatar(row: DirectContactRow) {
     val (icon: ImageVector, tint: Color) = when {
-        row.isWarehouse -> Icons.Default.Storefront to AccentZamowienia
-        row.department == ContactDepartment.OFFICE_AND_WAREHOUSE -> Icons.Default.Business to AccentMeldunek
+        row.isWarehouse || row.department == ContactDepartment.WAREHOUSE -> Icons.Default.Storefront to AccentZamowienia
+        row.department == ContactDepartment.OFFICE -> Icons.Default.Business to AccentMeldunek
         row.department == ContactDepartment.MANAGEMENT -> Icons.Default.SupervisorAccount to AccentResztki
-        else -> Icons.Default.Engineering to AccentProtokol
+        row.department == ContactDepartment.DRIVERS -> Icons.Default.Description to AccentMeldunek
+        row.department == ContactDepartment.SITE_MANAGERS -> Icons.Default.Engineering to AccentProtokol
+        else -> Icons.Default.Person to Slate400
     }
 
     Box(
@@ -1208,6 +1253,10 @@ fun MessengerScreen(
     fun sendReply() {
         val text = draftText.trim()
         if (text.isBlank() || sending) return
+        if (activeThread != null && !activeThread.isGeneral && activeThread.status == ThreadDocStatus.PENDING_SIGNATURE) {
+            errorMsg = "Najpierw podpisz dokument lub odrzuć podpisanie, zanim wyślesz odpowiedź."
+            return
+        }
 
         val req = when {
             activeThread != null -> OsMessengerSendRequest(
@@ -1215,9 +1264,11 @@ fun MessengerScreen(
                 recipientName = activeThread.peerName,
                 recipientRole = activeThread.peerRole,
                 kind = "TEXT",
+                category = activeThread.latestCategory,
+                categories = activeThread.latestCategories,
                 text = text,
                 sendPush = true,
-                linkToKnowledge = false,
+                linkToKnowledge = !activeThread.isGeneral && activeThread.context != null,
                 context = activeThread.context
             )
             activeDirectPeer != null -> OsMessengerSendRequest(
@@ -1629,7 +1680,10 @@ fun MessengerScreen(
                     ) {
                         items(chatMessages, key = { it.id }) { msg ->
                             val isMine = msg.senderUid == currentUserUid
-                            val cat = categoryLabelPl(msg.category)
+                            val multiCats = msg.categories
+                                ?.mapNotNull { categoryLabelPl(it).takeIf { lbl -> lbl.isNotBlank() } }
+                                ?.joinToString(" · ")
+                            val cat = multiCats?.takeIf { it.isNotBlank() } ?: categoryLabelPl(msg.category)
                             val kind = kindLabelPl(msg.kind)
                             val tag = listOf(kind, cat).filter { it.isNotBlank() }.joinToString(" • ")
                             val msgDocId = if (activeDirectPeer != null) {
@@ -1708,6 +1762,20 @@ fun MessengerScreen(
                                             style = MaterialTheme.typography.labelSmall,
                                             color = if (isMine) Slate100.copy(alpha = 0.75f) else Slate400
                                         )
+                                        if (!msg.resolvedByName.isNullOrBlank()) {
+                                            Spacer(Modifier.height(2.dp))
+                                            val resolvedLabel = when (msg.resolvedAction) {
+                                                "SIGNED" -> "✓ Podpisane przez ${msg.resolvedByName}"
+                                                "DISPUTED" -> "✓ Uwaga / odrzucenie: ${msg.resolvedByName}"
+                                                else -> "✓ Odpowiedziane przez ${msg.resolvedByName}"
+                                            }
+                                            Text(
+                                                text = resolvedLabel,
+                                                style = MaterialTheme.typography.labelSmall,
+                                                fontWeight = FontWeight.SemiBold,
+                                                color = if (isMine) Slate100 else StatusOnline
+                                            )
+                                        }
                                     }
                                 }
                             }
@@ -1716,68 +1784,86 @@ fun MessengerScreen(
                 }
 
                 // Pole odpowiedzi w stylu WhatsApp — zawsze nad klawiaturą
+                val signatureRequiredBeforeReply =
+                    activeThread != null &&
+                        !activeThread.isGeneral &&
+                        activeThread.status == ThreadDocStatus.PENDING_SIGNATURE
+
                 Surface(
                     color = Slate900,
                     tonalElevation = 4.dp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.Bottom,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        OutlinedTextField(
-                            value = draftText,
-                            onValueChange = { draftText = it },
-                            modifier = Modifier.weight(1f),
-                            placeholder = {
-                                val hint = when {
-                                    activeThread != null && !activeThread.isGeneral ->
-                                        "Odpisz w sprawie ${activeThread.title}..."
-                                    activeDirectPeer != null ->
-                                        "Napisz do ${activeDirectPeer.displayName.substringBefore(" ")}..."
-                                    else -> "Napisz wiadomość..."
-                                }
-                                Text(hint, color = Slate400, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                            },
-                            shape = RoundedCornerShape(24.dp),
-                            maxLines = 4,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
-                            keyboardActions = KeyboardActions(onSend = { sendReply() }),
-                            colors = OutlinedTextFieldDefaults.colors(
-                                focusedTextColor = Slate50,
-                                unfocusedTextColor = Slate50,
-                                focusedContainerColor = Slate950,
-                                unfocusedContainerColor = Slate950,
-                                focusedBorderColor = AccentMeldunek,
-                                unfocusedBorderColor = Slate700
+                    Column(modifier = Modifier.fillMaxWidth()) {
+                        if (signatureRequiredBeforeReply) {
+                            Text(
+                                text = "Najpierw podpisz dokument lub go odrzuć (np. jeśli to nie na Twoją budowę) — dopiero wtedy wyślesz odpowiedź.",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = AccentZwrotBez,
+                                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp)
                             )
-                        )
-                        val canSend = !sending && draftText.trim().isNotBlank() && isOnline
-                        Box(
+                        }
+                        Row(
                             modifier = Modifier
-                                .padding(bottom = 4.dp)
-                                .size(48.dp)
-                                .clip(CircleShape)
-                                .background(if (canSend) AccentMeldunek else Slate800)
-                                .clickable(enabled = canSend) { sendReply() },
-                            contentAlignment = Alignment.Center
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.Bottom,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
-                            if (sending) {
-                                CircularProgressIndicator(
-                                    modifier = Modifier.size(20.dp),
-                                    color = Slate950,
-                                    strokeWidth = 2.dp
+                            OutlinedTextField(
+                                value = draftText,
+                                onValueChange = { draftText = it },
+                                modifier = Modifier.weight(1f),
+                                placeholder = {
+                                    val hint = when {
+                                        signatureRequiredBeforeReply ->
+                                            "Najpierw podpisz lub odrzuć dokument..."
+                                        activeThread != null && !activeThread.isGeneral ->
+                                            "Odpisz w sprawie ${activeThread.title}..."
+                                        activeDirectPeer != null ->
+                                            "Napisz do ${activeDirectPeer.displayName.substringBefore(" ")}..."
+                                        else -> "Napisz wiadomość..."
+                                    }
+                                    Text(hint, color = Slate400, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                                },
+                                shape = RoundedCornerShape(24.dp),
+                                maxLines = 4,
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
+                                keyboardActions = KeyboardActions(onSend = { sendReply() }),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedTextColor = Slate50,
+                                    unfocusedTextColor = Slate50,
+                                    focusedContainerColor = Slate950,
+                                    unfocusedContainerColor = Slate950,
+                                    focusedBorderColor = AccentMeldunek,
+                                    unfocusedBorderColor = Slate700
                                 )
-                            } else {
-                                Icon(
-                                    Icons.AutoMirrored.Filled.Send,
-                                    contentDescription = "Wyślij",
-                                    tint = if (canSend) Slate950 else Slate400,
-                                    modifier = Modifier.size(22.dp)
-                                )
+                            )
+                            val canSend = !sending && draftText.trim().isNotBlank() && isOnline && !signatureRequiredBeforeReply
+                            Box(
+                                modifier = Modifier
+                                    .padding(bottom = 4.dp)
+                                    .size(48.dp)
+                                    .clip(CircleShape)
+                                    .background(if (canSend) AccentMeldunek else Slate800)
+                                    .clickable(enabled = canSend) { sendReply() },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                if (sending) {
+                                    CircularProgressIndicator(
+                                        modifier = Modifier.size(20.dp),
+                                        color = Slate950,
+                                        strokeWidth = 2.dp
+                                    )
+                                } else {
+                                    Icon(
+                                        Icons.AutoMirrored.Filled.Send,
+                                        contentDescription = "Wyślij",
+                                        tint = if (canSend) Slate950 else Slate400,
+                                        modifier = Modifier.size(22.dp)
+                                    )
+                                }
                             }
                         }
                     }

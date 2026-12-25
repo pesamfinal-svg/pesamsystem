@@ -99,7 +99,7 @@ export function buildMessengerThreadId(uidA: string, uidB: string): string {
 export function buildDocumentNoteAppendPayload(
   msg: Pick<
     OsMessengerMessage,
-    'id' | 'createdAtIso' | 'senderName' | 'recipientName' | 'kind' | 'category' | 'text' | 'transcribedFromVoice'
+    'id' | 'createdAtIso' | 'senderName' | 'recipientName' | 'kind' | 'category' | 'categories' | 'text' | 'transcribedFromVoice'
   >
 ): DocumentMessengerNote {
   return {
@@ -109,6 +109,9 @@ export function buildDocumentNoteAppendPayload(
     to: msg.recipientName,
     kind: msg.kind,
     ...(msg.category ? { category: msg.category } : {}),
+    ...(Array.isArray(msg.categories) && msg.categories.length > 0
+      ? { categories: msg.categories }
+      : {}),
     text: String(msg.text || '').trim().slice(0, 1200),
     ...(msg.transcribedFromVoice ? { transcribedFromVoice: true } : {}),
   };
