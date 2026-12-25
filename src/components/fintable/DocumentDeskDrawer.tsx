@@ -28,6 +28,7 @@ import {
 import { getDocumentOriginalFile } from '@/lib/fintable/documentImageStore';
 import type { UnresolvedAmbiguousColumn } from '@/lib/fintable/documentEnrichmentJs';
 import { fmtMoney } from '@/lib/fintable/mathEngine';
+import { DocumentNotesSection } from './DocumentNotesSection';
 import type {
   ColumnInterpretationKind,
   ColumnInterpretationRule,
@@ -192,6 +193,12 @@ export function DocumentDeskDrawer({
   const [isReassigningSite, setIsReassigningSite] = useState(false);
   const [sendingToManager, setSendingToManager] = useState(false);
   const [managerSendMsg, setManagerSendMsg] = useState<string | null>(null);
+  const [showManagerPicker, setShowManagerPicker] = useState(false);
+  const [managerCandidates, setManagerCandidates] = useState<
+    Array<{ uid: string; displayName: string; roleName?: string; managedSiteIds?: string[] }>
+  >([]);
+  const [selectedManagerUids, setSelectedManagerUids] = useState<string[]>([]);
+  const [managerCustomNote, setManagerCustomNote] = useState('');
   const [copiedJson, setCopiedJson] = useState(false);
   const [showRawJson, setShowRawJson] = useState(false);
 
@@ -343,10 +350,21 @@ export function DocumentDeskDrawer({
               <button
                 type="button"
                 onClick={() => onSignDocument(record.meta.documentId, activeOperator.name)}
-                className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold cursor-pointer"
+                title={
+                  activeOperator.role === 'KIEROWNIK'
+                    ? 'Cyfrowo potwierdź odbiór towaru na budowie'
+                    : 'Potwierdź podpis ręcznie (np. gdy na skanie widoczny jest fizyczny podpis kierownika)'
+                }
+                className={
+                  activeOperator.role === 'KIEROWNIK'
+                    ? 'inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-700 hover:bg-emerald-800 text-white text-xs font-semibold cursor-pointer'
+                    : 'inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-xs font-semibold cursor-pointer'
+                }
               >
                 <Check className="w-3.5 h-3.5" />
-                Podpisz odbiór
+                {activeOperator.role === 'KIEROWNIK'
+                  ? 'Podpisz odbiór towaru'
+                  : 'Potwierdź podpis ze skanu'}
               </button>
             )}
 
@@ -547,9 +565,9 @@ export function DocumentDeskDrawer({
                         Brak podpisu cyfrowego
                       </div>
                       <div className="text-[11px] text-rose-800 leading-snug mt-0.5">
-                        Dokument nie został jeszcze potwierdzony ani podpisany przez kierownika
-                        budowy. Możesz podpisać go ręcznie lub wysłać na Messenger do kierownika(ów)
-                        budowy.
+                        Dokument nie ma jeszcze cyfrowego podpisu kierownika budowy. Wyślij go na
+                        Messenger do kierownika(ów) budowy — albo kliknij „Potwierdź podpis ze
+                        skanu”, jeśli na papierowym dokumencie widnieje już odręczny podpis.
                       </div>
                     </div>
                   </div>
@@ -558,6 +576,116 @@ export function DocumentDeskDrawer({
                 {managerSendMsg && (
                   <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-[11px] font-semibold text-indigo-900">
                     {managerSendMsg}
+                  </div>
+                )}
+
+                {showManagerPicker && (
+                  <div className="rounded-xl border border-indigo-300 bg-indigo-50/70 p-3 space-y-2 text-[11px]">
+                    <div className="font-bold text-indigo-950">
+                      Wybierz kierownika / osobę, do której wysłać prośbę o podpis:
+                    </div>
+                    {managerCandidates.length === 0 ? (
+                      <div className="text-slate-500">Ładuję listę użytkowników…</div>
+                    ) : (
+                      <div className="max-h-36 overflow-y-auto space-y-1 bg-white border border-indigo-200 rounded-lg p-2">
+                        {managerCandidates.map((u) => {
+                          const checked = selectedManagerUids.includes(u.uid);
+                          return (
+                            <label
+                              key={u.uid}
+                              className="flex items-center gap-2 px-1.5 py-1 rounded hover:bg-indigo-50 cursor-pointer"
+                            >
+                              <input
+                                type="checkbox"
+                                checked={checked}
+                                onChange={() =>
+                                  setSelectedManagerUids((prev) =>
+                                    checked ? prev.filter((id) => id !== u.uid) : [...prev, u.uid]
+                                  )
+                                }
+                              />
+                              <span className="font-semibold text-slate-900">{u.displayName}</span>
+                              {u.roleName && (
+                                <span className="text-[10px] text-slate-500">({u.roleName})</span>
+                              )}
+                            </label>
+                          );
+                        })}
+                      </div>
+                    )}
+                    <div>
+                      <label className="block text-[10px] font-bold uppercase text-indigo-900 mb-1">
+                        Dodatkowa uwaga / prośba o wyjaśnienie pozycji (opcjonalnie)
+                      </label>
+                      <textarea
+                        rows={2}
+                        value={managerCustomNote}
+                        onChange={(e) => setManagerCustomNote(e.target.value)}
+                        placeholder="np. Proszę sprawdzić poz. 2 (ilość / budowa) i potwierdzić podpisem…"
+                        className="w-full rounded-lg border border-indigo-200 bg-white px-2.5 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500/30"
+                      />
+                    </div>
+                    <div className="flex items-center justify-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowManagerPicker(false);
+                          setSelectedManagerUids([]);
+                          setManagerCustomNote('');
+                        }}
+                        className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold cursor-pointer"
+                      >
+                        Anuluj
+                      </button>
+                      <button
+                        type="button"
+                        disabled={sendingToManager || selectedManagerUids.length === 0 || !getAuthToken}
+                        onClick={() => {
+                          if (!getAuthToken || selectedManagerUids.length === 0) return;
+                          setSendingToManager(true);
+                          void (async () => {
+                            try {
+                              const token = await getAuthToken();
+                              const res = await fetch('/api/fintable/os/sync-documents', {
+                                method: 'POST',
+                                headers: {
+                                  'Content-Type': 'application/json',
+                                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                                },
+                                body: JSON.stringify({
+                                  action: 'REQUEST_SITE_MANAGER_SIGNATURE',
+                                  documentId: record.meta.documentId,
+                                  targetRecipientUids: selectedManagerUids,
+                                  customNote: managerCustomNote.trim() || undefined,
+                                }),
+                              });
+                              const json = (await res.json().catch(() => null)) as {
+                                success?: boolean;
+                                notifiedManagers?: number;
+                                notifiedCount?: number;
+                                error?: string;
+                              } | null;
+                              if (res.ok && json?.success) {
+                                const cnt = json.notifiedManagers ?? json.notifiedCount ?? 0;
+                                setManagerSendMsg(
+                                  `Wysłano prośbę o podpis na Messenger do ${cnt} wybranej(ych) osoby(ób).`
+                                );
+                                setShowManagerPicker(false);
+                                setSelectedManagerUids([]);
+                                setManagerCustomNote('');
+                              } else {
+                                setManagerSendMsg(json?.error || 'Nie udało się wysłać wiadomości.');
+                              }
+                            } finally {
+                              setSendingToManager(false);
+                            }
+                          })();
+                        }}
+                        className="px-3 py-1 rounded-lg bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white font-bold cursor-pointer"
+                      >
+                        {sendingToManager ? 'Wysyłam…' : `Wyślij do wybranych (${selectedManagerUids.length})`}
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -641,6 +769,8 @@ export function DocumentDeskDrawer({
                       </div>
                     </div>
                   )}
+
+                  <DocumentNotesSection record={record} />
 
                   {unresolvedColumns.length > 0 && onSaveColumnInterpretation && (
                     <div className="space-y-2">
@@ -790,44 +920,46 @@ export function DocumentDeskDrawer({
                         type="button"
                         disabled={sendingToManager}
                         onClick={() => {
-                          setSendingToManager(true);
                           setManagerSendMsg(null);
+                          setShowManagerPicker(true);
                           void (async () => {
                             try {
                               const token = await getAuthToken();
-                              const res = await fetch('/api/fintable/os/sync-documents', {
-                                method: 'POST',
-                                headers: {
-                                  'Content-Type': 'application/json',
-                                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                                },
-                                body: JSON.stringify({
-                                  action: 'REQUEST_SITE_MANAGER_SIGNATURE',
-                                  documentId: record.meta.documentId,
-                                }),
-                              });
-                              const json = (await res.json().catch(() => null)) as {
-                                success?: boolean;
-                                notifiedCount?: number;
-                                siteName?: string;
-                                error?: string;
-                              } | null;
-                              if (res.ok && json?.success) {
-                                const cnt = json.notifiedCount ?? 0;
-                                setManagerSendMsg(
-                                  cnt > 0
-                                    ? `Wysłano prośbę o podpis do ${cnt} kierownika(ów) budowy „${json.siteName || siteLabel}”.`
-                                    : `Brak przypisanych kierowników dla budowy „${json.siteName || siteLabel}”.`
-                                );
-                              } else {
-                                setManagerSendMsg(
-                                  json?.error || 'Nie udało się wysłać powiadomienia do kierownika.'
-                                );
+                              let list = managerCandidates;
+                              if (list.length === 0) {
+                                const uRes = await fetch('/api/fintable/os/users?mode=recipients', {
+                                  headers: token ? { Authorization: `Bearer ${token}` } : {},
+                                  cache: 'no-store',
+                                });
+                                if (uRes.ok) {
+                                  const uJson = (await uRes.json().catch(() => null)) as {
+                                    users?: Array<{
+                                      uid: string;
+                                      displayName: string;
+                                      roleName?: string;
+                                      managedSiteIds?: string[];
+                                    }>;
+                                  } | null;
+                                  if (Array.isArray(uJson?.users)) {
+                                    list = uJson.users;
+                                    setManagerCandidates(list);
+                                  }
+                                }
                               }
+                              const siteId =
+                                typeof record.polaDodatkowe?.budowaId === 'string'
+                                  ? record.polaDodatkowe.budowaId
+                                  : '';
+                              const autoSelected = siteId
+                                ? list
+                                    .filter((u) => (u.managedSiteIds ?? []).includes(siteId))
+                                    .map((u) => u.uid)
+                                : [];
+                              setSelectedManagerUids((prev) =>
+                                prev.length > 0 ? prev : autoSelected
+                              );
                             } catch {
-                              setManagerSendMsg('Błąd połączenia podczas wysyłki do kierownika.');
-                            } finally {
-                              setSendingToManager(false);
+                              setManagerSendMsg('Nie udało się pobrać listy użytkowników.');
                             }
                           })();
                         }}
@@ -1047,12 +1179,28 @@ export function DocumentDeskDrawer({
                             findByKey(calc, /^j\.?m\.?$|jednostk|^unit$/i) ??
                             '';
                           const nettoVal =
-                            findByKey(raw, /wart.*netto|^netto$|wartoscNetto/i, /cena/i) ??
-                            findByKey(calc, /wart.*netto|^netto$|wartoscNetto/i, /cena/i) ??
+                            findByKey(
+                              raw,
+                              /wart.*netto|^netto$|wartoscNetto|^netValue$/i,
+                              /^cena\b|cena\s+jedn/i
+                            ) ??
+                            findByKey(
+                              calc,
+                              /wart.*netto|^netto$|wartoscNetto|^netValue$/i,
+                              /^cena\b|cena\s+jedn/i
+                            ) ??
                             null;
                           const bruttoVal =
-                            findByKey(raw, /wart.*brutto|^brutto$|wartoscBrutto/i, /cena/i) ??
-                            findByKey(calc, /wart.*brutto|^brutto$|wartoscBrutto/i, /cena/i) ??
+                            findByKey(
+                              raw,
+                              /wart.*brutto|^brutto$|wartoscBrutto|^grossValue$/i,
+                              /^cena\b|cena\s+jedn/i
+                            ) ??
+                            findByKey(
+                              calc,
+                              /wart.*brutto|^brutto$|wartoscBrutto|^grossValue$/i,
+                              /^cena\b|cena\s+jedn/i
+                            ) ??
                             null;
                           return (
                             <tr
@@ -1093,6 +1241,25 @@ export function DocumentDeskDrawer({
                           );
                         })}
                       </tbody>
+                      <tfoot className="bg-slate-50 border-t-2 border-slate-200 font-mono font-extrabold text-slate-900 text-xs">
+                        <tr>
+                          <td colSpan={3} className="px-2.5 py-2 font-sans text-right text-[11px] text-slate-600">
+                            Razem dokument ({record.tabelaPozycji.length} poz.):
+                          </td>
+                          <td className="px-2.5 py-2 text-right tabular-nums whitespace-nowrap">
+                            {record.podsumowanie.razemNetto !== null &&
+                            record.podsumowanie.razemNetto !== undefined
+                              ? `${fmtMoney(record.podsumowanie.razemNetto)} zł`
+                              : '—'}
+                          </td>
+                          <td className="px-2.5 py-2 text-right tabular-nums whitespace-nowrap">
+                            {record.podsumowanie.razemBrutto !== null &&
+                            record.podsumowanie.razemBrutto !== undefined
+                              ? `${fmtMoney(record.podsumowanie.razemBrutto)} zł`
+                              : '—'}
+                          </td>
+                        </tr>
+                      </tfoot>
                     </table>
                   </div>
                 )}

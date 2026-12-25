@@ -1,8 +1,7 @@
-﻿// src/lib/fintable/server/messengerNotify.ts
+// src/lib/fintable/server/messengerNotify.ts
 //
-// WspÄ‚Ĺ‚lny helper serwerowy (fail-soft) do automatycznego powiadamiania przypisanego
-// Kierownika Budowy przez Messenger (`os_messenger_messages`) + Push FCM (`type: 'OS_MESSENGER'`),
-// gdy kierowca lub Biuro wgra dokument wymagajĂ„â€¦cy podpisu cyfrowego.
+// Wspólny helper serwerowy (fail-soft) do automatycznego powiadamiania przypisanego
+// Kierownika Budowy / Księgowości przez OS Messenger oraz natywny push FCM (Android + Web).
 
 import { adminDb, adminMessaging } from '@/lib/firebase/admin';
 import {
@@ -11,22 +10,25 @@ import {
 } from '@/lib/fintable/messengerHelpers';
 import type { OsMessengerMessage } from '@/lib/fintable/types';
 
-interface StoredFcmToken {
-  token: string;
-  deviceModel?: string;
-}
-
-function extractFcmTokens(raw: unknown): StoredFcmToken[] {
+function extractFcmTokens(raw: unknown): Array<{ token: string; deviceId?: string }> {
   if (!Array.isArray(raw)) return [];
-  return raw.filter(
-    (t): t is StoredFcmToken =>
-      Boolean(
-        t &&
-          typeof t === 'object' &&
-          typeof (t as StoredFcmToken).token === 'string' &&
-          (t as StoredFcmToken).token.trim().length >= 20
-      )
-  );
+  const out: Array<{ token: string; deviceId?: string }> = [];
+  for (const item of raw) {
+    if (typeof item === 'string' && item.trim()) {
+      out.push({ token: item.trim() });
+    } else if (item && typeof item === 'object') {
+      const obj = item as { token?: unknown; deviceId?: unknown };
+      if (typeof obj.token === 'string' && obj.token.trim()) {
+        out.push({
+          token: obj.token.trim(),
+          ...(typeof obj.deviceId === 'string' && obj.deviceId.trim()
+            ? { deviceId: obj.deviceId.trim() }
+            : {}),
+        });
+      }
+    }
+  }
+  return out;
 }
 
 export interface NotifySiteManagersParams {
@@ -39,54 +41,79 @@ export interface NotifySiteManagersParams {
   senderUid?: string;
   senderName: string;
   senderRole: string;
+  /** Opcjonalna lista UID ręcznie wybranych odbiorców (gdy budowa nie ma przypisanego kierownika). */
+  targetRecipientUids?: string[];
+  /** Opcjonalna dodatkowa wiadomość / prośba o wyjaśnienie pozycji wysłana w tej samej wiadomości. */
+  customNote?: string;
+  /** Czy powiadomić także nadawcę, jeśli jest kierownikiem / wybranym odbiorcą (domyślnie true). */
+  includeSelf?: boolean;
 }
 
 export async function notifySiteManagersViaMessenger(
   params: NotifySiteManagersParams
-): Promise<{ notifiedManagers: number; pushSent: number }> {
-  const result = { notifiedManagers: 0, pushSent: 0 };
+): Promise<{ notifiedManagers: number; notifiedCount: number; pushSent: number }> {
+  const result = { notifiedManagers: 0, notifiedCount: 0, pushSent: 0 };
 
   try {
-    let targetSiteId = String(params.siteId || '').trim();
-    const targetSiteName = String(params.siteName || '').trim();
+    const manualUids = Array.isArray(params.targetRecipientUids)
+      ? Array.from(new Set(params.targetRecipientUids.map((u) => String(u).trim()).filter(Boolean)))
+      : [];
 
-    if (!targetSiteId && targetSiteName && targetSiteName !== 'Nieprzypisana') {
-      const siteSnap = await adminDb
-        .collection('sites')
-        .where('name', '==', targetSiteName)
-        .limit(1)
+    let recipientDocs: FirebaseFirestore.DocumentSnapshot[] = [];
+    const targetSiteName = String(params.siteName || '').trim();
+    let targetSiteId = String(params.siteId || '').trim();
+
+    if (manualUids.length > 0) {
+      const snaps = await Promise.all(
+        manualUids.slice(0, 10).map((uid) => adminDb.collection('users').doc(uid).get().catch(() => null))
+      );
+      recipientDocs = snaps.filter((s): s is FirebaseFirestore.DocumentSnapshot => Boolean(s?.exists));
+    } else {
+      if (!targetSiteId && targetSiteName && targetSiteName !== 'Nieprzypisana') {
+        const siteSnap = await adminDb
+          .collection('sites')
+          .where('name', '==', targetSiteName)
+          .limit(1)
+          .get()
+          .catch(() => null);
+        if (siteSnap && !siteSnap.empty) {
+          targetSiteId = siteSnap.docs[0].id;
+        }
+      }
+
+      if (!targetSiteId) return result;
+
+      const mgrSnap = await adminDb
+        .collection('users')
+        .where('managedSiteIds', 'array-contains', targetSiteId)
+        .limit(8)
         .get()
         .catch(() => null);
-      if (siteSnap && !siteSnap.empty) {
-        targetSiteId = siteSnap.docs[0].id;
-      }
+
+      if (!mgrSnap || mgrSnap.empty) return result;
+      recipientDocs = mgrSnap.docs;
     }
 
-    if (!targetSiteId) return result;
-
-    const mgrSnap = await adminDb
-      .collection('users')
-      .where('managedSiteIds', 'array-contains', targetSiteId)
-      .limit(5)
-      .get()
-      .catch(() => null);
-
-    if (!mgrSnap || mgrSnap.empty) return result;
+    if (recipientDocs.length === 0) return result;
 
     const effectiveSiteName =
-      targetSiteName && targetSiteName !== 'Nieprzypisana' ? targetSiteName : targetSiteId;
+      targetSiteName && targetSiteName !== 'Nieprzypisana' ? targetSiteName : targetSiteId || 'Budowa';
     const senderUid = String(params.senderUid || 'system').trim() || 'system';
+    const includeSelf = params.includeSelf !== false;
     const docNum = String(params.documentNumber || params.documentId).trim();
     const docType = String(params.documentType || 'WZ').trim();
     const supplierSuffix = params.supplierName ? ` (${params.supplierName})` : '';
-    const text = `Nowy dokument ${docType} ${docNum}${supplierSuffix} dla budowy ${effectiveSiteName} wgrany przez ${params.senderName} Ă˘â‚¬â€ť proszĂ„â„˘ o sprawdzenie i podpis.`;
+    const customNote = String(params.customNote || '').trim();
+    const text = customNote
+      ? `Nowy dokument ${docType} ${docNum}${supplierSuffix} dla budowy ${effectiveSiteName} wgrany przez ${params.senderName} — proszę o sprawdzenie, podpis oraz wyjaśnienie: ${customNote}`
+      : `Nowy dokument ${docType} ${docNum}${supplierSuffix} dla budowy ${effectiveSiteName} wgrany przez ${params.senderName} — proszę o sprawdzenie i podpis.`;
     const nowIso = new Date().toISOString();
 
-    for (const mDoc of mgrSnap.docs) {
+    for (const mDoc of recipientDocs) {
       const recipientUid = mDoc.id;
-      if (senderUid && recipientUid === senderUid) continue;
+      if (!includeSelf && senderUid && recipientUid === senderUid) continue;
 
-      const m = mDoc.data() as Record<string, unknown>;
+      const m = (mDoc.data() || {}) as Record<string, unknown>;
       const mFn = typeof m.firstName === 'string' ? m.firstName.trim() : '';
       const mLn = typeof m.lastName === 'string' ? m.lastName.trim() : '';
       const recipientName =
@@ -124,7 +151,7 @@ export async function notifySiteManagersViaMessenger(
           const pushRes = await adminMessaging.sendEachForMulticast({
             tokens: uniqueTokens,
             notification: {
-              title: `${params.senderName} Ă‚Â· ${formatMessengerKindLabel('SIGN_REMINDER')}`,
+              title: `${params.senderName} · ${formatMessengerKindLabel('SIGN_REMINDER')}`,
               body: text.slice(0, 180),
             },
             data: {
@@ -134,7 +161,7 @@ export async function notifySiteManagersViaMessenger(
               kind: 'SIGN_REMINDER',
               category: 'MISSING_SIGNATURE',
               senderName: params.senderName,
-              title: `${params.senderName} Ă‚Â· ${formatMessengerKindLabel('SIGN_REMINDER')}`,
+              title: `${params.senderName} · ${formatMessengerKindLabel('SIGN_REMINDER')}`,
               body: text.slice(0, 180),
               documentId: params.documentId,
               documentNumber: docNum,
@@ -155,28 +182,22 @@ export async function notifySiteManagersViaMessenger(
             attemptedTokens: uniqueTokens.length,
             sentCount: 0,
             failedCount: uniqueTokens.length,
-            error: pushErr instanceof Error ? pushErr.message : 'BÄąâ€šĂ„â€¦d wysyÄąâ€ški FCM',
+            error: pushErr instanceof Error ? pushErr.message : 'Błąd wysyłki FCM',
           };
         }
-      } else {
-        message.pushDelivery = {
-          requested: true,
-          attemptedTokens: 0,
-          sentCount: 0,
-          failedCount: 0,
-          error: 'Odbiorca nie ma aktywnego tokenu aplikacji mobilnej.',
-        };
       }
 
       await adminDb.collection('os_messenger_messages').doc(msgId).set(message);
       result.notifiedManagers += 1;
+      result.notifiedCount += 1;
     }
   } catch (err) {
-    console.warn('[messengerNotify] fail-soft warning:', err);
+    console.warn('[messengerNotify] notifySiteManagers fail-soft warning:', err);
   }
 
   return result;
 }
+
 export interface NotifyDraftTemplateParams {
   templateId: string;
   templateName: string;
@@ -189,6 +210,7 @@ export interface NotifyDraftTemplateParams {
   senderUid?: string;
   senderName: string;
   senderRole: string;
+  includeSelf?: boolean;
 }
 
 export async function notifyAccountantsNewDraftTemplateViaMessenger(
@@ -201,24 +223,25 @@ export async function notifyAccountantsNewDraftTemplateViaMessenger(
     if (!usersSnap || usersSnap.empty) return result;
 
     const senderUid = String(params.senderUid || 'system').trim() || 'system';
-    const roleMatchRe = /biuro|ksi[eĂ„â„˘]gow|admin|szef/i;
+    const includeSelf = params.includeSelf !== false;
+    const roleMatchRe = /biuro|ksi[eę]gow|admin|szef|dyrektor/i;
     const recipients = usersSnap.docs
       .filter((d) => {
-        if (d.id === senderUid) return false;
+        if (!includeSelf && d.id === senderUid) return false;
         const data = d.data() as Record<string, unknown>;
         const roleCombined = [data.role, data.roleId, data.roleName]
           .filter((v): v is string => typeof v === 'string')
           .join(' ');
         return roleMatchRe.test(roleCombined);
       })
-      .slice(0, 5);
+      .slice(0, 12);
 
     if (recipients.length === 0) return result;
 
     const nowIso = new Date().toISOString();
-    const reasonSuffix = params.reason ? ` PowÄ‚Ĺ‚d: ${params.reason}.` : '';
+    const reasonSuffix = params.reason ? ` Powód: ${params.reason}.` : '';
     const docSuffix = params.documentNumber ? ` (dok. ${params.documentNumber})` : '';
-    const text = `Nowy wzorzec DRAFT Ă˘â‚¬Ĺľ${params.templateName}Ă˘â‚¬ĹĄ v${params.schemaVersion} dla ${params.supplierName} (${params.documentType})${docSuffix} wymaga zatwierdzenia w zakÄąâ€šadce Wzorce.${reasonSuffix}`;
+    const text = `Nowy wzorzec DRAFT „${params.templateName}” v${params.schemaVersion} dla ${params.supplierName} (${params.documentType})${docSuffix} wymaga zatwierdzenia w zakładce Wzorce.${reasonSuffix}`;
 
     for (const uDoc of recipients) {
       const recipientUid = uDoc.id;
@@ -227,7 +250,7 @@ export async function notifyAccountantsNewDraftTemplateViaMessenger(
       const uLn = typeof u.lastName === 'string' ? u.lastName.trim() : '';
       const recipientName =
         [uFn, uLn].filter(Boolean).join(' ').trim() ||
-        (typeof u.email === 'string' ? u.email.trim() : 'KsiĂ„â„˘gowoÄąâ€şĂ„â€ˇ / Biuro');
+        (typeof u.email === 'string' ? u.email.trim() : 'Księgowość / Biuro');
       const recipientTokens = extractFcmTokens(u.fcmTokens);
       const threadId = buildMessengerThreadId(senderUid, recipientUid);
       const msgId = `msg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -259,7 +282,7 @@ export async function notifyAccountantsNewDraftTemplateViaMessenger(
           const pushRes = await adminMessaging.sendEachForMulticast({
             tokens: uniqueTokens,
             notification: {
-              title: `${params.senderName} Ă‚Â· Nowy wzorzec DRAFT`,
+              title: `${params.senderName} · Nowy wzorzec DRAFT`,
               body: text.slice(0, 180),
             },
             data: {
@@ -269,7 +292,7 @@ export async function notifyAccountantsNewDraftTemplateViaMessenger(
               kind: 'DOC_QUESTION',
               category: 'GENERAL_NOTE',
               senderName: params.senderName,
-              title: `${params.senderName} Ă‚Â· Nowy wzorzec DRAFT`,
+              title: `${params.senderName} · Nowy wzorzec DRAFT`,
               body: text.slice(0, 180),
               ...(params.documentId ? { documentId: params.documentId } : {}),
               ...(params.documentNumber ? { documentNumber: params.documentNumber } : {}),
@@ -289,7 +312,7 @@ export async function notifyAccountantsNewDraftTemplateViaMessenger(
             attemptedTokens: uniqueTokens.length,
             sentCount: 0,
             failedCount: uniqueTokens.length,
-            error: pushErr instanceof Error ? pushErr.message : 'BÄąâ€šĂ„â€¦d wysyÄąâ€ški FCM',
+            error: pushErr instanceof Error ? pushErr.message : 'Błąd wysyłki FCM',
           };
         }
       }
@@ -315,12 +338,13 @@ export interface NotifyDuplicateDocumentParams {
   senderName: string;
   senderRole: string;
   sourceChannel?: string; // e.g. 'Android' | 'WWW'
+  includeSelf?: boolean;
 }
 
 /**
- * Powiadamia WSZYSTKIE ksiĂ„â„˘gowe / osoby z rolĂ„â€¦ Biuro / Admin / Szef o wykrytym duplikacie dokumentu.
- * KaÄąÄ˝da wiadomoÄąâ€şĂ„â€ˇ otrzymuje wspÄ‚Ĺ‚lny klucz `context.duplicateConflictKey`, dziĂ„â„˘ki czemu po rozwiĂ„â€¦zaniu
- * sprawy przez dowolnĂ„â€¦ z nich, `resolveDuplicateAlertsViaMessenger()` usuwa wiadomoÄąâ€şĂ„â€ˇ u pozostaÄąâ€šych.
+ * Powiadamia WSZYSTKIE księgowe / osoby z rolą Biuro / Admin / Szef / Dyrektor o wykrytym duplikacie dokumentu.
+ * Każda wiadomość otrzymuje wspólny klucz `context.duplicateConflictKey`, dzięki czemu po rozwiązaniu
+ * sprawy przez dowolną z nich, `resolveDuplicateAlertsViaMessenger()` usuwa wiadomość u pozostałych.
  */
 export async function notifyAccountantsDuplicateViaMessenger(
   params: NotifyDuplicateDocumentParams
@@ -333,10 +357,11 @@ export async function notifyAccountantsDuplicateViaMessenger(
     if (!usersSnap || usersSnap.empty) return result;
 
     const senderUid = String(params.senderUid || 'system').trim() || 'system';
-    const roleMatchRe = /biuro|ksi[eĂ„â„˘]gow|admin|szef/i;
+    const includeSelf = params.includeSelf !== false;
+    const roleMatchRe = /biuro|ksi[eę]gow|admin|szef|dyrektor/i;
     const recipients = usersSnap.docs
       .filter((d) => {
-        if (d.id === senderUid) return false;
+        if (!includeSelf && d.id === senderUid) return false;
         const data = d.data() as Record<string, unknown>;
         const roleCombined = [data.role, data.roleId, data.roleName]
           .filter((v): v is string => typeof v === 'string')
@@ -349,15 +374,15 @@ export async function notifyAccountantsDuplicateViaMessenger(
 
     const nowIso = new Date().toISOString();
     const channelLabel = params.sourceChannel ? ` (${params.sourceChannel})` : '';
-    const siteLabel = params.siteName ? ` Ă‚Â· Budowa: ${params.siteName}` : '';
+    const siteLabel = params.siteName ? ` · Budowa: ${params.siteName}` : '';
     const grossLabel =
       typeof params.totalGross === 'number' && Number.isFinite(params.totalGross)
-        ? ` Ă‚Â· ${params.totalGross.toLocaleString('pl-PL', {
+        ? ` · ${params.totalGross.toLocaleString('pl-PL', {
             minimumFractionDigits: 2,
             maximumFractionDigits: 2,
-          })} zÄąâ€š brutto`
+          })} zł brutto`
         : '';
-    const text = `Duplikat dokumentu ${params.documentNumber} (${params.documentType}) od ${params.supplierName}${siteLabel}${grossLabel}. Wgrane przez: ${params.senderName}${channelLabel}. OtwÄ‚Ĺ‚rz, aby porÄ‚Ĺ‚wnaĂ„â€ˇ z oryginaÄąâ€šem i zdecydowaĂ„â€ˇ (OdrzuĂ„â€ˇ / Nadpisz).`;
+    const text = `Duplikat dokumentu ${params.documentNumber} (${params.documentType}) od ${params.supplierName}${siteLabel}${grossLabel}. Wgrane przez: ${params.senderName}${channelLabel}. Otwórz, aby porównać z oryginałem i zdecydować (Odrzuć / Nadpisz).`;
 
     for (const uDoc of recipients) {
       const recipientUid = uDoc.id;
@@ -366,7 +391,7 @@ export async function notifyAccountantsDuplicateViaMessenger(
       const uLn = typeof u.lastName === 'string' ? u.lastName.trim() : '';
       const recipientName =
         [uFn, uLn].filter(Boolean).join(' ').trim() ||
-        (typeof u.email === 'string' ? u.email.trim() : 'KsiĂ„â„˘gowoÄąâ€şĂ„â€ˇ / Biuro');
+        (typeof u.email === 'string' ? u.email.trim() : 'Księgowość / Biuro');
       const recipientTokens = extractFcmTokens(u.fcmTokens);
       const threadId = buildMessengerThreadId(senderUid, recipientUid);
       const msgId = `msg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
@@ -439,7 +464,7 @@ export async function notifyAccountantsDuplicateViaMessenger(
 }
 
 /**
- * Usuwa wszystkie powiadomienia o duplikacie dla danego dokumentu u wszystkich ksiĂ„â„˘gowych
+ * Usuwa wszystkie powiadomienia o duplikacie dla danego dokumentu u wszystkich księgowych
  * w momencie, gdy dowolna z nich zamknie temat (odrzuci lub nadpisze duplikat).
  */
 export async function resolveDuplicateAlertsViaMessenger(
@@ -466,4 +491,3 @@ export async function resolveDuplicateAlertsViaMessenger(
     return { deletedCount: 0 };
   }
 }
-

@@ -360,6 +360,8 @@ export async function POST(req: Request) {
       document?: IncomingDocumentRecord;
       documentId?: string;
       documentIds?: string[];
+      targetRecipientUids?: string[];
+      customNote?: string;
       originalFileBase64?: string;
       originalFileMimeType?: string;
       originalFileName?: string;
@@ -544,6 +546,9 @@ export async function POST(req: Request) {
         senderUid: auth.actor.uid || 'biuro',
         senderName: auth.actor.name || auth.actor.email || 'Biuro',
         senderRole: auth.actor.role || 'Biuro',
+        targetRecipientUids: body.targetRecipientUids,
+        customNote: body.customNote,
+        includeSelf: true,
       });
       return NextResponse.json(
         { success: true, ...notifyRes, siteName: docSite },

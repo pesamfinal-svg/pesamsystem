@@ -451,6 +451,18 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   );
   const [activePageId, setActivePageId] = useState<string>(pages[0]?.id ?? 'page_ingest');
   useEffect(() => {
+    if (typeof window !== 'undefined') {
+      const tabParam = new URLSearchParams(window.location.search).get('tab');
+      if (tabParam === 'messenger') {
+        const msgPage = pages.find(
+          (p) => p.id === 'page_messenger' || /messenger/i.test(p.name)
+        );
+        if (msgPage && activePageId !== msgPage.id) {
+          setActivePageId(msgPage.id);
+          return;
+        }
+      }
+    }
     if (pages.length > 0 && !pages.some((p) => p.id === activePageId)) {
       setActivePageId(pages[0].id);
     }
@@ -1725,7 +1737,10 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           )}
           getAuthToken={getAuthToken}
           onOpenOriginalModal={onOpenOriginalModal}
-          onOpenDocumentInWorkspace={onOpenDocumentInWorkspace}
+          onOpenDocumentInWorkspace={(docId, lineNo) => {
+            setExplorerInitialDocId(docId);
+            onOpenDocumentInWorkspace(docId, lineNo);
+          }}
           onSignDocument={onSignDocument}
           onSendToAccountingReview={onSendToAccountingReview}
           onApproveCorrection={onApproveCorrection}
@@ -2498,6 +2513,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
             setOpenAppKind(null);
             setStageView('desktop');
             setActiveResult(null);
+            setExplorerInitialDocId(null);
           }}
           onAddPage={handleAddPage}
           onRenamePage={handleRenamePage}
@@ -2607,7 +2623,10 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                   )}
                   getAuthToken={getAuthToken}
                   onOpenOriginalModal={onOpenOriginalModal}
-                  onOpenDocumentInWorkspace={onOpenDocumentInWorkspace}
+                  onOpenDocumentInWorkspace={(docId, lineNo) => {
+                    setExplorerInitialDocId(docId);
+                    onOpenDocumentInWorkspace(docId, lineNo);
+                  }}
                   onSignDocument={onSignDocument}
                   onSendToAccountingReview={onSendToAccountingReview}
                   onApproveCorrection={onApproveCorrection}

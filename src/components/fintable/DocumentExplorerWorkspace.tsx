@@ -57,6 +57,7 @@ import type {
 } from '@/lib/fintable/types';
 import { DocumentContextMenu, type DocumentContextMenuState } from './DocumentContextMenu';
 import { DocumentDeskDrawer, type DeskDrawerTab } from './DocumentDeskDrawer';
+import { DocumentNotesBadge } from './DocumentNotesSection';
 import { DocumentQuickLookModal } from './DocumentQuickLookModal';
 
 export type ExplorerFolderFilter =
@@ -1837,6 +1838,7 @@ export function DocumentExplorerWorkspace({
                               )}
                               {item.mathVerified ? '100%' : 'OCR'}
                             </span>
+                            <DocumentNotesBadge record={item.rec} />
                             {item.shortage.hasShortage && (
                               <span className="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-800 text-[10px] font-bold">
                                 Brak

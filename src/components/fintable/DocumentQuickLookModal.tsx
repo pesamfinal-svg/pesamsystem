@@ -14,6 +14,7 @@ import {
 } from 'lucide-react';
 import { getDocumentOriginalFile } from '@/lib/fintable/documentImageStore';
 import { fmtMoney } from '@/lib/fintable/mathEngine';
+import { DocumentNotesSection } from './DocumentNotesSection';
 import type { IncomingDocumentRecord, OperatorPermissions } from '@/lib/fintable/types';
 
 interface DocumentQuickLookModalProps {
@@ -259,6 +260,13 @@ export function DocumentQuickLookModal({
             </div>
           )}
         </div>
+
+        {/* Compact conversation/notes strip if any exist on this document */}
+        {Array.isArray(record.notatkiKomunikatora) && record.notatkiKomunikatora.length > 0 && (
+          <div className="shrink-0 px-4 py-2 border-t border-slate-200 bg-slate-50/70">
+            <DocumentNotesSection record={record} compact />
+          </div>
+        )}
 
         {/* Bottom quick action bar */}
         <div className="shrink-0 px-4 py-2.5 border-t border-slate-200 bg-white flex flex-wrap items-center justify-between gap-2 text-xs">

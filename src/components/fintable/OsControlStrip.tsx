@@ -9,6 +9,7 @@ import {
   ClipboardList,
   Lock,
   Maximize2,
+  MessageSquare,
   Minimize2,
   Pencil,
   Plus,
@@ -247,6 +248,9 @@ export function OsControlStrip({
                   );
                 }
 
+                const isMessengerTab =
+                  page.id === 'page_messenger' || /messenger/i.test(page.name);
+
                 return (
                   <div key={page.id} className="inline-flex items-center group">
                     <button
@@ -258,12 +262,17 @@ export function OsControlStrip({
                           setRenameDraft(page.name);
                         }
                       }}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-all whitespace-nowrap cursor-pointer ${
-                        isActive
-                          ? 'bg-white text-slate-900 shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
+                      className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-bold transition-all whitespace-nowrap cursor-pointer border ${
+                        isMessengerTab
+                          ? isActive
+                            ? 'bg-indigo-600 text-white border-indigo-700 shadow-xs'
+                            : 'bg-indigo-50 text-indigo-800 border-indigo-200 hover:bg-indigo-100'
+                          : isActive
+                            ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                            : 'border-transparent text-slate-600 hover:text-slate-900 hover:bg-white/70'
                       }`}
                     >
+                      {isMessengerTab && <MessageSquare className="w-3.5 h-3.5 shrink-0" />}
                       {page.name}
                     </button>
                   </div>
