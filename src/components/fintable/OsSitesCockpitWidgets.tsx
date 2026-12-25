@@ -1326,13 +1326,21 @@ export function SiteSettlementStatusWidget({
                     const matchedAiReport = aiReports.find((ar) => ar.reportIds?.includes(sr.id)) ?? null;
                     const stage = sr.obiegAkceptacji?.etap;
                     const stageLabel =
-                      stage === 'ZATWIERDZONE_PREZES'
-                        ? 'Zatwierdzone (Prezes)'
-                        : stage === 'PODPISANE_DYREKTOR_DO_PREZESA'
-                          ? 'Podpisane przez Dyrektora'
-                          : stage === 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA'
-                            ? 'Wysłano do Dyrektora'
-                            : 'Do akceptacji Biura';
+                      stage === 'ROBOCZE'
+                        ? 'Robocze (bez raportu)'
+                        : stage === 'ZATWIERDZONE_PREZES'
+                          ? 'Zatwierdzone (Prezes)'
+                          : stage === 'PODPISANE_DYREKTOR_DO_PREZESA'
+                            ? 'Podpisane przez Dyrektora'
+                            : stage === 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA'
+                              ? 'Wysłano do Dyrektora'
+                              : 'Do akceptacji Biura';
+                    const stageBadgeCls =
+                      stage === 'ROBOCZE'
+                        ? 'bg-indigo-50 border-indigo-200 text-indigo-800'
+                        : stage === 'ZATWIERDZONE_PREZES'
+                          ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                          : 'bg-amber-50 border-amber-200 text-amber-900';
                     const routedTo = sr.obiegAkceptacji?.routing?.assignedToName;
                     const isConfirming = confirmRollback?.reportId === sr.id;
                     const isBusy = rollingBackId === sr.id;
@@ -1353,7 +1361,7 @@ export function SiteSettlementStatusWidget({
                               <span>
                                 Rozliczono: {sr.createdAtIso?.slice(0, 16).replace('T', ' ')}
                               </span>
-                              <span className="px-1.5 py-0.2 rounded-full bg-amber-50 border border-amber-200 text-amber-900 font-semibold">
+                              <span className={`px-1.5 py-0.2 rounded-full border font-semibold ${stageBadgeCls}`}>
                                 {stageLabel}
                                 {routedTo ? ` (${routedTo})` : ''}
                               </span>

@@ -26,6 +26,7 @@ import {
   Minimize2,
   RefreshCw,
   RotateCcw,
+  Save,
   Scale,
   Send,
   Settings2,
@@ -715,6 +716,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   const [isExecutingFlash, setIsExecutingFlash] = useState(false);
   const [isConsultingGemini4, setIsConsultingGemini4] = useState(false);
   const [isApproving, setIsApproving] = useState(false);
+  const [isSavingDraft, setIsSavingDraft] = useState(false);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
@@ -1118,6 +1120,41 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
       auditExplanations,
     });
   }, [runResult, activeSupplier, activeSchema, draftSchema, auditExplanations]);
+
+  const handleSaveDraft = async () => {
+    if (!liveReportRecord || !activeSupplier) return;
+    setIsSavingDraft(true);
+    setErrorMsg(null);
+    try {
+      const token = await getAuthToken();
+      const res = await fetch('/api/fintable/os/settlement-reports', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          action: 'SAVE_DRAFT',
+          draftReport: liveReportRecord,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Nie udało się zapisać rozliczenia roboczego.');
+      }
+      setStatusNotice(
+        `Zapisano roboczo (${settlementMonthKey}) w „Historia rozliczeń tej budowy” — bez wysyłki raportu i bez zamykania dokumentów.`
+      );
+      window.dispatchEvent(new Event('pesam-acceptances-updated'));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Błąd zapisu roboczego.');
+    } finally {
+      setIsSavingDraft(false);
+    }
+  };
 
   const handleApproveCurrentRun = async (reportFocusPrompt?: string) => {
     if (!runResult || !activeSupplier) return;
@@ -1750,6 +1787,21 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                   <Send className="w-3.5 h-3.5" />
                   <span>Wygeneruj raport i prześlij dalej</span>
                   <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+
+                <button
+                  type="button"
+                  disabled={isSavingDraft || isApproving}
+                  onClick={() => void handleSaveDraft()}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl border border-indigo-300 bg-white hover:bg-indigo-50 disabled:opacity-50 text-indigo-800 text-xs font-bold cursor-pointer"
+                  title="Zapisuje aktualne spięcie FV ↔ WZ jako wersję roboczą w Historii rozliczeń (bez generowania raportu i bez wysyłki dalej)"
+                >
+                  {isSavingDraft ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  <span>{isSavingDraft ? 'Zapisuję…' : 'Zapisz roboczo'}</span>
                 </button>
 
                 <div className="grid grid-cols-3 gap-1.5">

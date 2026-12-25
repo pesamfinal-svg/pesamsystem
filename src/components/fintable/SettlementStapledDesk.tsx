@@ -295,13 +295,16 @@ export function SettlementStapledDesk({
   };
 
   const directorCandidates = useMemo(() => {
-    const strictDirectors = recipientUsers.filter((u) =>
-      /DYREKTOR|DIRECTOR/i.test(String(u.roleName ?? ''))
-    );
-    if (strictDirectors.length > 0) return strictDirectors;
-    return recipientUsers.filter((u) => {
+    const matched = recipientUsers.filter((u) => {
+      if (u.isAdmin) return true;
       const roleStr = `${u.roleName ?? ''} ${u.operatorRole ?? ''}`.toUpperCase();
       return /DYREKTOR|DIRECTOR|PREZES|SZEF/.test(roleStr);
+    });
+    return matched.sort((a, b) => {
+      const aDir = /DYREKTOR|DIRECTOR/i.test(String(a.roleName ?? '')) ? 0 : 1;
+      const bDir = /DYREKTOR|DIRECTOR/i.test(String(b.roleName ?? '')) ? 0 : 1;
+      if (aDir !== bDir) return aDir - bDir;
+      return a.displayName.localeCompare(b.displayName, 'pl');
     });
   }, [recipientUsers]);
 

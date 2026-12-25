@@ -1577,6 +1577,7 @@ export interface SettlementChatMessage {
 }
 
 export type SettlementApprovalStage =
+  | 'ROBOCZE'
   | 'DO_AKCEPTACJI_BIURA'
   | 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA'
   | 'PODPISANE_DYREKTOR_DO_PREZESA'

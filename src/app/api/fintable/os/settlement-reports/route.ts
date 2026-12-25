@@ -344,12 +344,14 @@ export async function POST(req: Request) {
   try {
     const body = (await req.json()) as {
       action?:
+        | 'SAVE_DRAFT'
         | 'STAMP_APPROVAL'
         | 'ROUTE_TO_RECIPIENT'
         | 'SAVE_DIRECTOR_EDITS'
         | 'SAVE_DIRECTOR_EDITS_BATCH'
         | 'GENERATE_BOSS_AI_REPORT';
       reportId?: string;
+      draftReport?: SettlementReportRecord;
       stampRole?: 'BIURO' | 'DYREKTOR' | 'PREZES';
       operatorName?: string;
       decision?: 'ZAAKCEPTOWANO' | 'UWAGI';
@@ -368,6 +370,30 @@ export async function POST(req: Request) {
         directorEdits: Record<string, DirectorLineOverride>;
       }>;
     };
+
+    if (body.action === 'SAVE_DRAFT' && body.draftReport) {
+      const incoming = body.draftReport;
+      const nowIso = new Date().toISOString();
+      const siteSlug = sanitizeId(incoming.meta?.siteName || 'budowa').toLowerCase();
+      const supSlug = sanitizeId(incoming.meta?.supplierNip || incoming.meta?.supplierName || 'dostawca').toLowerCase();
+      const monthSlug = sanitizeId(incoming.meta?.monthKey || nowIso.slice(0, 7)).toLowerCase();
+      const draftId = `draft_${siteSlug}_${supSlug}_${monthSlug}`.slice(0, 120);
+      const savedDraft: SettlementReportRecord = {
+        ...incoming,
+        id: draftId,
+        createdAtIso: incoming.createdAtIso || nowIso,
+        updatedAtIso: nowIso,
+        obiegAkceptacji: {
+          etap: 'ROBOCZE',
+          pieczatki: incoming.obiegAkceptacji?.pieczatki ?? [],
+        },
+      };
+      await adminDb.collection('settlement_reports').doc(draftId).set(savedDraft, { merge: false });
+      return NextResponse.json(
+        { success: true, reportId: draftId, report: savedDraft },
+        { headers: NO_STORE_HEADERS }
+      );
+    }
 
     if (body.action === 'SAVE_DIRECTOR_EDITS_BATCH' && Array.isArray(body.batchItems)) {
       const nowIso = new Date().toISOString();
