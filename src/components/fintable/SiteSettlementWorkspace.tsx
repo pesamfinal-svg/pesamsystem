@@ -1145,9 +1145,10 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
       if (!res.ok || !json?.success) {
         throw new Error(json?.error || 'Nie udało się zapisać rozliczenia roboczego.');
       }
-      setStatusNotice(
+      setNoticeMsg(
         `Zapisano roboczo (${settlementMonthKey}) w „Historia rozliczeń tej budowy” — bez wysyłki raportu i bez zamykania dokumentów.`
       );
+      setTimeout(() => setNoticeMsg(null), 5000);
       window.dispatchEvent(new Event('pesam-acceptances-updated'));
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : 'Błąd zapisu roboczego.');
