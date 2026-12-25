@@ -37,6 +37,7 @@ interface DocumentContextMenuProps {
   onQuickLook: (record: IncomingDocumentRecord) => void;
   onOpenDrawer: (record: IncomingDocumentRecord, initialTab?: 'overview' | 'items' | 'ocr_json') => void;
   onSign: (record: IncomingDocumentRecord) => void;
+  onSendToSiteManager?: (record: IncomingDocumentRecord) => void;
   onSendToAccounting: (record: IncomingDocumentRecord) => void;
   onReassignSite?: (record: IncomingDocumentRecord, site: ConstructionSite) => void;
   onOpenOriginalModal: (record: IncomingDocumentRecord) => void;
@@ -54,6 +55,7 @@ export function DocumentContextMenu({
   onQuickLook,
   onOpenDrawer,
   onSign,
+  onSendToSiteManager,
   onSendToAccounting,
   onReassignSite,
   onOpenOriginalModal,
@@ -170,6 +172,20 @@ export function DocumentContextMenu({
         >
           <Check className="w-3.5 h-3.5 text-emerald-600" />
           {isMulti ? `Podpisz zaznaczone (${menu.selectedCount})` : 'Podpisz odbiór'}
+        </button>
+      )}
+
+      {!menu.isSigned && onSendToSiteManager && (
+        <button
+          type="button"
+          onClick={() => {
+            onSendToSiteManager(menu.record);
+            onClose();
+          }}
+          className="w-full px-3 py-1.5 flex items-center gap-2 hover:bg-indigo-50 text-indigo-900 font-medium text-left cursor-pointer"
+        >
+          <Send className="w-3.5 h-3.5 text-indigo-600" />
+          Wyślij do podpisu (kierownik)
         </button>
       )}
 

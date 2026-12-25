@@ -352,12 +352,17 @@ export async function POST(req: Request) {
         | 'ROLLBACK_SETTLEMENT'
         | 'REASSIGN_DOCUMENT_SITE'
         | 'NOTIFY_DRAFT_TEMPLATE'
-        | 'RESOLVE_DUPLICATE_ALERT';
+        | 'RESOLVE_DUPLICATE_ALERT'
+        | 'UPLOAD_ORIGINAL_SCAN'
+        | 'REQUEST_SITE_MANAGER_SIGNATURE';
       reportId?: string;
       resetSchemaToo?: boolean;
       document?: IncomingDocumentRecord;
       documentId?: string;
       documentIds?: string[];
+      originalFileBase64?: string;
+      originalFileMimeType?: string;
+      originalFileName?: string;
       schema?: SettlementSchema;
       schemaId?: string;
       allowUpdateExisting?: boolean;
@@ -459,6 +464,91 @@ export async function POST(req: Request) {
         if (await deleteSingleDocumentById(id)) deletedCount++;
       }
       return NextResponse.json({ success: true, deletedCount }, { headers: NO_STORE_HEADERS });
+    }
+
+    if (body.action === 'UPLOAD_ORIGINAL_SCAN' && body.documentId && body.originalFileBase64) {
+      const safeId = sanitizeId(body.documentId);
+      const rawBase64 = String(body.originalFileBase64).trim();
+      const commaIdx = rawBase64.indexOf(',');
+      const pureBase64 = commaIdx >= 0 ? rawBase64.slice(commaIdx + 1) : rawBase64;
+      const mimeMatch =
+        commaIdx >= 0 ? /^data:([^;]+);base64,/i.exec(rawBase64.slice(0, commaIdx + 1)) : null;
+      const mimeType = String(body.originalFileMimeType || mimeMatch?.[1] || 'image/jpeg').trim();
+      const ext = mimeType.includes('pdf')
+        ? 'pdf'
+        : mimeType.includes('png')
+          ? 'png'
+          : mimeType.includes('webp')
+            ? 'webp'
+            : 'jpg';
+      const storagePath = `biuro_originals/${safeId}.${ext}`;
+      const bucketName = process.env.STORAGE_BUCKET || 'pesam-system-81165.firebasestorage.app';
+      const buffer = Buffer.from(pureBase64, 'base64');
+      if (buffer.length > 0 && buffer.length <= 20 * 1024 * 1024) {
+        await adminStorage.bucket(bucketName).file(storagePath).save(buffer, {
+          contentType: mimeType,
+          metadata: {
+            originalFileName: String(body.originalFileName || `${safeId}.${ext}`).slice(0, 180),
+          },
+        });
+        await adminDb
+          .collection('fintable_documents')
+          .doc(safeId)
+          .set(
+            {
+              polaDodatkowe: {
+                storagePath,
+              },
+              meta: {
+                originalMimeType: mimeType,
+                ...(body.originalFileName
+                  ? { originalFileName: String(body.originalFileName).slice(0, 180) }
+                  : {}),
+              },
+            },
+            { merge: true }
+          );
+        return NextResponse.json(
+          { success: true, storagePath, sizeBytes: buffer.length },
+          { headers: NO_STORE_HEADERS }
+        );
+      }
+      return NextResponse.json(
+        { success: false, error: 'Nieprawidłowy lub zbyt duży plik skanu (max 20 MB).' },
+        { status: 400, headers: NO_STORE_HEADERS }
+      );
+    }
+
+    if (body.action === 'REQUEST_SITE_MANAGER_SIGNATURE' && body.documentId) {
+      const safeId = sanitizeId(body.documentId);
+      const snap = await adminDb.collection('fintable_documents').doc(safeId).get().catch(() => null);
+      if (!snap?.exists) {
+        return NextResponse.json(
+          { success: false, error: 'Nie znaleziono dokumentu.' },
+          { status: 404, headers: NO_STORE_HEADERS }
+        );
+      }
+      const docData = snap.data() as IncomingDocumentRecord;
+      const docSite = extractSiteLabel(docData);
+      const docSiteId =
+        typeof docData.polaDodatkowe?.budowaId === 'string'
+          ? docData.polaDodatkowe.budowaId
+          : null;
+      const notifyRes = await notifySiteManagersViaMessenger({
+        siteId: docSiteId,
+        siteName: docSite,
+        documentId: safeId,
+        documentNumber: docData.dokument?.numer || safeId,
+        documentType: docData.dokument?.typ || 'WZ',
+        supplierName: docData.dostawca?.nazwa || undefined,
+        senderUid: auth.actor.uid || 'biuro',
+        senderName: auth.actor.name || auth.actor.email || 'Biuro',
+        senderRole: auth.actor.role || 'Biuro',
+      });
+      return NextResponse.json(
+        { success: true, ...notifyRes, siteName: docSite },
+        { headers: NO_STORE_HEADERS }
+      );
     }
 
     if (body.action === 'RESOLVE_DUPLICATE_ALERT' && body.existingDocumentId) {

@@ -2869,6 +2869,46 @@ function FinTableWorkspace() {
                   existingSummary: upsertJson.existingSummary,
                   error: upsertJson.error || 'Ten dokument już istnieje w systemie.',
                 });
+              } else if (upsertRes.ok && filePayload?.base64) {
+                // Upload original scan from WWW to Firebase Storage (biuro_originals/...) just like Android
+                try {
+                  const uploadRes = await fetch('/api/fintable/os/sync-documents', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({
+                      action: 'UPLOAD_ORIGINAL_SCAN',
+                      documentId: rec.meta.documentId,
+                      originalFileBase64: filePayload.base64,
+                      originalFileMimeType: filePayload.mimeType,
+                      originalFileName: resolvedOriginalFileName,
+                    }),
+                  });
+                  const uploadJson = (await uploadRes.json().catch(() => null)) as {
+                    success?: boolean;
+                    storagePath?: string;
+                  } | null;
+                  if (uploadRes.ok && uploadJson?.success && uploadJson.storagePath) {
+                    const savedStoragePath = uploadJson.storagePath;
+                    setIncomingDocuments((prev) =>
+                      prev.map((r) =>
+                        r.meta.documentId === rec.meta.documentId
+                          ? {
+                              ...r,
+                              polaDodatkowe: {
+                                ...(r.polaDodatkowe ?? {}),
+                                storagePath: savedStoragePath,
+                              },
+                            }
+                          : r
+                      )
+                    );
+                  }
+                } catch {
+                  // fail-soft — IndexedDB copy still works locally
+                }
               }
             } catch {
               // ignore transient network errors

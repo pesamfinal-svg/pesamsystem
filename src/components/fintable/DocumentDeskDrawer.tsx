@@ -190,6 +190,8 @@ export function DocumentDeskDrawer({
   const [reassignTargetSiteId, setReassignTargetSiteId] = useState('');
   const [reassignAddAlias, setReassignAddAlias] = useState(false);
   const [isReassigningSite, setIsReassigningSite] = useState(false);
+  const [sendingToManager, setSendingToManager] = useState(false);
+  const [managerSendMsg, setManagerSendMsg] = useState<string | null>(null);
   const [copiedJson, setCopiedJson] = useState(false);
   const [showRawJson, setShowRawJson] = useState(false);
 
@@ -537,6 +539,28 @@ export function DocumentDeskDrawer({
             {activeTab === 'overview' && (
               <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4 text-xs">
                 {/* Summary KPI strip */}
+                {!origin.isSigned && (
+                  <div className="rounded-xl border-2 border-rose-300 bg-rose-50 px-3 py-2.5 flex items-start gap-2.5 text-xs">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <div className="font-black text-rose-900 uppercase tracking-wide text-[11px]">
+                        Brak podpisu cyfrowego
+                      </div>
+                      <div className="text-[11px] text-rose-800 leading-snug mt-0.5">
+                        Dokument nie został jeszcze potwierdzony ani podpisany przez kierownika
+                        budowy. Możesz podpisać go ręcznie lub wysłać na Messenger do kierownika(ów)
+                        budowy.
+                      </div>
+                    </div>
+                  </div>
+                )}
+
+                {managerSendMsg && (
+                  <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-[11px] font-semibold text-indigo-900">
+                    {managerSendMsg}
+                  </div>
+                )}
+
                 <div className="grid grid-cols-3 gap-2">
                   <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-2.5">
                     <div className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold">
@@ -761,6 +785,59 @@ export function DocumentDeskDrawer({
                 {/* Action buttons */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200">
                   <div className="flex flex-wrap items-center gap-1.5">
+                    {!origin.isSigned && getAuthToken && (
+                      <button
+                        type="button"
+                        disabled={sendingToManager}
+                        onClick={() => {
+                          setSendingToManager(true);
+                          setManagerSendMsg(null);
+                          void (async () => {
+                            try {
+                              const token = await getAuthToken();
+                              const res = await fetch('/api/fintable/os/sync-documents', {
+                                method: 'POST',
+                                headers: {
+                                  'Content-Type': 'application/json',
+                                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                                },
+                                body: JSON.stringify({
+                                  action: 'REQUEST_SITE_MANAGER_SIGNATURE',
+                                  documentId: record.meta.documentId,
+                                }),
+                              });
+                              const json = (await res.json().catch(() => null)) as {
+                                success?: boolean;
+                                notifiedCount?: number;
+                                siteName?: string;
+                                error?: string;
+                              } | null;
+                              if (res.ok && json?.success) {
+                                const cnt = json.notifiedCount ?? 0;
+                                setManagerSendMsg(
+                                  cnt > 0
+                                    ? `Wysłano prośbę o podpis do ${cnt} kierownika(ów) budowy „${json.siteName || siteLabel}”.`
+                                    : `Brak przypisanych kierowników dla budowy „${json.siteName || siteLabel}”.`
+                                );
+                              } else {
+                                setManagerSendMsg(
+                                  json?.error || 'Nie udało się wysłać powiadomienia do kierownika.'
+                                );
+                              }
+                            } catch {
+                              setManagerSendMsg('Błąd połączenia podczas wysyłki do kierownika.');
+                            } finally {
+                              setSendingToManager(false);
+                            }
+                          })();
+                        }}
+                        className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-900 font-semibold cursor-pointer"
+                      >
+                        <Users className="w-3.5 h-3.5" />
+                        {sendingToManager ? 'Wysyłam…' : 'Wyślij do podpisu (kierownik)'}
+                      </button>
+                    )}
+
                     {permissions.canSendToAccountingReview && (
                       <button
                         type="button"
