@@ -436,6 +436,7 @@ function FinTableWorkspace() {
     };
     error: string;
     overwriting?: boolean;
+    previewingOriginal?: boolean;
   } | null>(null);
   const [pendingSiteConflictHint, setPendingSiteConflictHint] = useState<{
     rawText: string;
@@ -5448,7 +5449,12 @@ function FinTableWorkspace() {
         return (
           <OriginalDocumentModal
             request={originalPreviewRequest}
-            onClose={() => setOriginalPreviewRequest(null)}
+            onClose={() => {
+              setOriginalPreviewRequest(null);
+              setDuplicateConflict((prev) =>
+                prev && prev.previewingOriginal ? { ...prev, previewingOriginal: false } : prev
+              );
+            }}
             record={previewRecord}
             template={previewTemplate}
             bookmarks={visualBookmarks}
@@ -5560,7 +5566,7 @@ function FinTableWorkspace() {
       />
 
       {/* Modal wykrytego duplikatu dokumentu (decyzja człowieka: otwórz istniejący / odrzuć / nadpisz) */}
-      {duplicateConflict && (
+      {duplicateConflict && !duplicateConflict.previewingOriginal && (
         <div
           className="fixed inset-0 z-[9999] bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-4"
           onClick={() => !duplicateConflict.overwriting && setDuplicateConflict(null)}
@@ -5639,8 +5645,10 @@ function FinTableWorkspace() {
                   const existingLocal = incomingDocuments.find(
                     (d) => d.meta.documentId === targetId
                   );
-                  setDuplicateConflict(null);
                   if (existingLocal) {
+                    setDuplicateConflict((prev) =>
+                      prev ? { ...prev, previewingOriginal: true } : null
+                    );
                     setOriginalPreviewRequest({
                       documentId: existingLocal.meta.documentId,
                       documentNumber: existingLocal.dokument.numer,
@@ -5650,6 +5658,7 @@ function FinTableWorkspace() {
                       fallbackMimeType: existingLocal.meta.originalMimeType || undefined,
                     });
                   } else {
+                    setDuplicateConflict(null);
                     showBanner(
                       `Otwórz dokument „${duplicateConflict.existingSummary?.numer || duplicateConflict.incomingDoc.dokument.numer}” z listy Spływające.`
                     );
