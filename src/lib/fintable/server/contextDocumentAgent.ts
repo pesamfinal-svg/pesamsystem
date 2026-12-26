@@ -91,24 +91,36 @@ export interface RunContextDocumentAgentInput {
   storagePath?: string;
   actorName?: string;
   constructionSites?: ConstructionSite[];
+  preselectedSite?: ConstructionSite | null;
 }
 
 export async function runContextDocumentAgent(
   input: RunContextDocumentAgentInput
 ): Promise<ContextDocumentAnalysisResult> {
-  const modelName =
-    process.env.BIURO_CONTRACT_MODEL?.trim() || AI_MODELS.PRO_ARBITER || 'gemini-4-hydrogen';
+  const configuredModel = process.env.BIURO_CONTRACT_MODEL?.trim();
+  const modelCandidates = Array.from(
+    new Set(
+      [
+        configuredModel,
+        AI_MODELS.PRO_ARBITER || 'gemini-4-hydrogen',
+        'gemini-4-hydrogen',
+        'gemini-3.1-pro-preview',
+        'gemini-3.5-flash',
+      ].filter((m): m is string => Boolean(m && m.trim()))
+    )
+  );
   const ai = createGeminiClient();
 
   const rawBase64 = input.imageBase64.includes(',')
     ? input.imageBase64.slice(input.imageBase64.indexOf(',') + 1)
     : input.imageBase64;
 
-  const prompt = `Jesteś specjalizowanym agentem do analizy dokumentów umownych i kontekstowych w firmie budowlanej PESAM (umowy, aneksy, zlecenia, protokoły odbioru, oferty/warunki handlowe).
+  const prompt = `Jesteś Głównym Specjalistą ds. Umów Budowlanych, Aneksów, Zleceń i Protokołów Odbioru w firmie PESAM (NIP PESAM: 8720004013).
+Twoim zadaniem jest dokładne przeczytanie całego dokumentu (wszystkich stron i paragrafów §) oraz uporządkowanie go w przejrzystą strukturę JSON pod przyszłe rozliczanie faktur.
 
 KROK 1 (BEZPIECZNIK ZWROTNY):
-Najpierw oceń, czy to w rzeczywistości NIE jest umowa/zlecenie/protokół, tylko dokument księgowo-magazynowy:
-FAKTURA_VAT, FAKTURA_ZALICZKOWA, KOREKTA, PARAGON, RACHUNEK, PROFORMA, WZ, CMR, KWIT_WAGOWY.
+Najpierw oceń, czy to w rzeczywistości NIE jest umowa/aneks/zlecenie/protokół/oferta, tylko zwykły dokument księgowo-magazynowy:
+FAKTURA_VAT, FAKTURA_ZALICZKOWA, KOREKTA, PARAGON, RACHUNEK, PROFORMA, WZ, CMR, KWIT_WAGOWY, REZERWACJA_TOWARU.
 Jeśli tak — zwróć WYŁĄCZNIE JSON:
 {
   "isActuallyFinancialDocument": true,
@@ -116,21 +128,27 @@ Jeśli tak — zwróć WYŁĄCZNIE JSON:
   "reason": "Krótkie uzasadnienie po polsku"
 }
 
-KROK 2 (JEŚLI TO DOKUMENT KONTEKSTOWY):
+KROK 2 (JEŚLI TO UMOWA / ANEKS / ZLECENIE / PROTOKÓŁ ODBIORU / OFERTA):
+Zasady krytyczne:
+1. STRONY UMOWY: Firma PESAM (NIP 8720004013, Zamawiający / Inwestor / Generalny Wykonawca) to ZAWSZE "nabywca" — nawet jeśli jest wymieniona jako pierwsza na górze umowy! Druga strona (Wykonawca / Podwykonawca / Dostawca wykonujący roboty lub usługi dla PESAM) to ZAWSZE "dostawca"!
+2. ROZPISANIE ETAPÓW I ZAKRESU DO "tabelaPozycjiUmownych": Nawet jeśli w umowie NIE MA narysowanej tabeli w ramkach, ale w paragrafach (§ Przedmiot umowy, § Terminy i etapy, § Wynagrodzenie, § Rozliczanie etapami) opisano etapy, obmiary lub stawki (np. 2000 m² robót murarskich podzielone na 4 etapy po 500 m² każdy), ROZPISZ JE ładnie jako osobne pozycje w "tabelaPozycjiUmownych" (np. Lp 1..4 dla Etapów I..IV z ilosc: 500, jm: "m2")! Jeśli cena/stawka jest wykropkowana ("......"), ustaw cenaJednNetto: null i wartoscNetto: null (NIE zmyślaj liczb!).
+3. WZORY DO UZUPEŁNIENIA / WYKROPKOWANIA ("......"): Jeśli w dokumencie są niewypełnione miejsca ("......", "___", brak wpisanej stawki, numeru umowy, dat etapów, dni płatności, % kar lub miesięcy gwarancji), wypisz każde brakujące pole czytelnie po polsku w tablicy "polaDoUzupelnienia"! Jeśli numer umowy jest wykropkowany ("nr ......"), wpisz w "numer": "DO UZUPEŁNIENIA (wzór)".
+4. BUDOWA / OBIEKT: Wyciągnij z treści (§ 1 itp.) dokładną nazwę obiektu lub miejscowości (np. "Ryglice") do pola "surowyTekstZBudowy".
+
 Zwróć WYŁĄCZNIE poprawny obiekt JSON o poniższej strukturze:
 {
   "isActuallyFinancialDocument": false,
   "typ": "UMOWA | ANEKS | ZLECENIE | PROTOKOL_ODBIORU | OFERTA_WARUNKI | INNY_KONTEKSTOWY",
-  "podtypKod": "np. UMOWA_PODWYKONAWCZA / UMOWA_DOSTAWY / PROTOKOL_CZESCIOWY",
-  "numer": "numer dokumentu",
+  "podtypKod": "np. UMOWA_ROBOTY_MURARSKIE / UMOWA_PODWYKONAWCZA / UMOWA_DOSTAWY / PROTOKOL_CZESCIOWY",
+  "numer": "numer dokumentu lub DO UZUPEŁNIENIA (wzór)",
   "dataWystawienia": "DD.MM.YYYY lub YYYY-MM-DD",
-  "okresOd": "opcjonalnie data początku",
-  "okresDo": "opcjonalnie data końca",
-  "nadrzednyDokumentNumer": "opcjonalnie numer umowy nadrzędnej dla aneksu/protokołu",
+  "okresOd": "opcjonalnie data rozpoczęcia albo null",
+  "okresDo": "opcjonalnie data zakończenia albo null",
+  "nadrzednyDokumentNumer": "opcjonalnie numer umowy nadrzędnej dla aneksu/protokołu albo null",
   "waluta": "PLN",
-  "dostawca": { "nazwa": "...", "nip": "10 cyfr lub BRAK", "rola": "PODWYKONAWCA/DOSTAWCA/INNE", "adres": "..." },
-  "nabywca": { "nazwa": "...", "nip": "10 cyfr lub BRAK", "adres": "..." },
-  "surowyTekstZBudowy": "nazwa/adres budowy lub obiektu z treści umowy albo null",
+  "dostawca": { "nazwa": "Nazwa Wykonawcy/Podwykonawcy (NIE PESAM!)", "nip": "10 cyfr lub BRAK", "rola": "PODWYKONAWCA/WYKONAWCA/DOSTAWCA", "adres": "..." },
+  "nabywca": { "nazwa": "PESAM ...", "nip": "8720004013", "adres": "..." },
+  "surowyTekstZBudowy": "nazwa/adres budowy lub obiektu z treści umowy (np. Ryglice) albo null",
   "warunkiFinansowe": {
     "modelRozliczenia": "RYCZALT | ETAPOWY | STAWKI_JEDNOSTKOWE | KOSZTORYS_POWYKONAWCZY | NIEOKRESLONY",
     "limitKwotyNetto": null,
@@ -143,39 +161,57 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON o poniższej strukturze:
   "tabelaPozycjiUmownych": [
     {
       "lp": 1,
-      "opis": "opis etapu / stawki jednostkowej / pozycji przerobu",
-      "ilosc": null,
-      "jm": null,
+      "opis": "np. Etap I — Roboty murarskie z bloczków z betonu komórkowego",
+      "ilosc": 500,
+      "jm": "m2",
       "cenaJednNetto": null,
       "wartoscNetto": null,
-      "etapLubUwagi": "opcjonalnie",
-      "bbox": [ymin, xmin, ymax, xmax]
+      "etapLubUwagi": "np. Etap I (wymagany protokół odbioru z obmiarem)"
     }
   ],
-  "zobowiazaniaIAlertyDlaRozliczenia": ["konkretne warunki wpływające na przyszłą weryfikację faktur"],
-  "streszczeniePl": "Krótkie 1-3 zdaniowe streszczenie po polsku"
+  "polaDoUzupelnienia": ["konkretne wykropkowane / brakujące pola w dokumencie, jeśli występują"],
+  "zobowiazaniaIAlertyDlaRozliczenia": ["konkretne warunki wpływające na przyszłą weryfikację faktur (np. faktura częściowa wyłącznie za powierzchnię potwierdzoną podpisanym protokołem odbioru etapu z obmiarem)"],
+  "streszczeniePl": "Krótkie 2-3 zdaniowe streszczenie umowy i zasad rozliczania po polsku"
 }`;
 
-  const response = await ai.models.generateContent({
-    model: modelName,
-    contents: [
-      {
-        role: 'user',
-        parts: [
-          { text: prompt },
-          { inlineData: { data: rawBase64, mimeType: input.mimeType || 'image/jpeg' } },
-        ],
-      },
-    ],
-    config: {
-      temperature: 0.1,
-      responseMimeType: 'application/json',
-    },
-  });
+  let parsed: Record<string, unknown> | null = null;
+  let modelName = modelCandidates[0] || 'gemini-4-hydrogen';
+  let lastErr: unknown = null;
 
-  const parsed = extractJsonObject(response.text || '{}');
+  for (const candidateModel of modelCandidates) {
+    try {
+      const response = await ai.models.generateContent({
+        model: candidateModel,
+        contents: [
+          {
+            role: 'user',
+            parts: [
+              { text: prompt },
+              { inlineData: { data: rawBase64, mimeType: input.mimeType || 'image/jpeg' } },
+            ],
+          },
+        ],
+        config: {
+          temperature: 0.1,
+          responseMimeType: 'application/json',
+        },
+      });
+      const obj = extractJsonObject(response.text || '{}');
+      if (obj) {
+        parsed = obj;
+        modelName = candidateModel;
+        break;
+      }
+      lastErr = new Error(`Model ${candidateModel} zwrócił niepoprawny JSON.`);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+
   if (!parsed) {
-    throw new Error('Agent dokumentów kontekstowych zwrócił niepoprawny JSON.');
+    throw lastErr instanceof Error
+      ? lastErr
+      : new Error('Specjalista ds. umów nie zwrócił poprawnego JSON.');
   }
 
   if (parsed.isActuallyFinancialDocument === true) {
@@ -222,14 +258,21 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON o poniższej strukturze:
       ? parsed.surowyTekstZBudowy.trim()
       : null;
 
-  let budowa: ContextDocumentRecord['budowa'] = {
-    przypisanaBudowa: null,
-    budowaId: null,
-    statusDopasowania: 'UNMATCHED',
-    surowyTekstZBudowy: rawSiteClue,
-  };
+  let budowa: ContextDocumentRecord['budowa'] = input.preselectedSite
+    ? {
+        przypisanaBudowa: input.preselectedSite.name,
+        budowaId: input.preselectedSite.id,
+        statusDopasowania: 'AUTO_MATCHED',
+        surowyTekstZBudowy: rawSiteClue || input.preselectedSite.name,
+      }
+    : {
+        przypisanaBudowa: null,
+        budowaId: null,
+        statusDopasowania: 'UNMATCHED',
+        surowyTekstZBudowy: rawSiteClue,
+      };
 
-  if (rawSiteClue && (input.constructionSites?.length ?? 0) > 0) {
+  if (!input.preselectedSite && rawSiteClue && (input.constructionSites?.length ?? 0) > 0) {
     const match = classifySiteMatchFromScores({
       rawText: rawSiteClue,
       sourceLabel: 'Treść umowy/protokołu',
@@ -246,17 +289,32 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON o poniższej strukturze:
       };
     } else if (match.status === 'NEEDS_CONFIRMATION') {
       budowa = {
-        przypisanaBudowa: null,
-        budowaId: null,
+        przypisanaBudowa: match.matchedSiteName ?? null,
+        budowaId: match.matchedSiteId ?? null,
         statusDopasowania: 'NEEDS_CONFIRMATION',
         surowyTekstZBudowy: rawSiteClue,
       };
     }
   }
 
-  const rawSupplier = (parsed.dostawca ?? {}) as Record<string, unknown>;
-  const rawBuyer = (parsed.nabywca ?? {}) as Record<string, unknown>;
+  let rawSupplier = (parsed.dostawca ?? {}) as Record<string, unknown>;
+  let rawBuyer = (parsed.nabywca ?? {}) as Record<string, unknown>;
+  // Safety swap: if AI accidentally placed PESAM (8720004013) into dostawca and contractor into nabywca, swap them!
+  const supNipNorm = normalizeNip(String(rawSupplier.nip || ''));
+  const buyNipNorm = normalizeNip(String(rawBuyer.nip || ''));
+  if (
+    (supNipNorm === '8720004013' || /\bpesam\b/i.test(String(rawSupplier.nazwa || ''))) &&
+    buyNipNorm !== '8720004013' &&
+    !/\bpesam\b/i.test(String(rawBuyer.nazwa || ''))
+  ) {
+    const tmp = rawSupplier;
+    rawSupplier = rawBuyer;
+    rawBuyer = tmp;
+  }
   const docNum = String(parsed.numer || 'BRAK-NR').trim();
+  const polaDoUzupelnienia = Array.isArray(parsed.polaDoUzupelnienia)
+    ? parsed.polaDoUzupelnienia.map(String).map((s) => s.trim()).filter(Boolean)
+    : [];
 
   const record: ContextDocumentRecord = {
     meta: {
@@ -328,6 +386,7 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON o poniższej strukturze:
     zobowiazaniaIAlertyDlaRozliczenia: Array.isArray(parsed.zobowiazaniaIAlertyDlaRozliczenia)
       ? parsed.zobowiazaniaIAlertyDlaRozliczenia.map(String).filter(Boolean)
       : [],
+    ...(polaDoUzupelnienia.length > 0 ? { polaDoUzupelnienia } : {}),
     streszczeniePl: String(parsed.streszczeniePl || '').trim(),
   };
 

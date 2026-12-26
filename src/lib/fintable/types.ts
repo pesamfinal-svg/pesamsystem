@@ -1,3 +1,5 @@
+import type { ContextDocumentRecord } from './contextDocumentTypes';
+
 export type DocumentType =
   | 'FAKTURA_VAT'
   | 'FAKTURA_ZALICZKOWA'
@@ -687,6 +689,12 @@ export interface PipelineProgressEvent {
 export type AgentStreamEvent =
   | PipelineProgressEvent
   | { type: 'result'; data: AgentAnalysisResult }
+  | {
+      type: 'context_document_result';
+      record: ContextDocumentRecord;
+      trace: AgentTraceStep[];
+      totalDurationMs: number;
+    }
   | { type: 'error'; error: string };
 
 export type RoutingPath =

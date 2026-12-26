@@ -666,21 +666,45 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
     for (const ctx of effectiveContextDocs) {
       const ctxSite = ctx.budowa?.przypisanaBudowa?.trim();
       if (!ctxSite) continue;
-      const bucket = map.get(ctxSite);
-      if (bucket) {
-        bucket.contractDocs.push(ctx);
-        bucket.contractsCount += 1;
+      const ctxLower = ctxSite.toLowerCase();
+      let bucket = map.get(ctxSite);
+      if (!bucket) {
+        for (const b of map.values()) {
+          if (b.siteName.trim().toLowerCase() === ctxLower) {
+            bucket = b;
+            break;
+          }
+        }
       }
+      if (!bucket) {
+        // Budowa, na której są na razie tylko umowy / protokoły (bez FV i WZ)
+        bucket = {
+          siteName: ctxSite,
+          openWzCount: 0,
+          openInvCount: 0,
+          openCommercialCount: 0,
+          contractsCount: 0,
+          settledCount: 0,
+          wzNet: 0,
+          invNet: 0,
+          docs: [],
+          contractDocs: [],
+        };
+        map.set(ctxSite, bucket);
+      }
+      bucket.contractDocs.push(ctx);
+      bucket.contractsCount += 1;
     }
 
     return Array.from(map.values())
-      .filter((b) => b.docs.length > 0)
+      .filter((b) => b.docs.length > 0 || b.contractDocs.length > 0)
       .sort(
         (a, b) =>
           b.openInvCount +
           b.openWzCount +
-          b.openCommercialCount -
-          (a.openInvCount + a.openWzCount + a.openCommercialCount)
+          b.openCommercialCount +
+          b.contractsCount -
+          (a.openInvCount + a.openWzCount + a.openCommercialCount + a.contractsCount)
       );
   }, [records, constructionSites, effectiveContextDocs]);
 
@@ -747,6 +771,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
       const ctxSite = (ctx.budowa?.przypisanaBudowa || '').trim().toLowerCase();
       const activeSiteLower = activeSiteBucket.siteName.trim().toLowerCase();
       if (ctxSite && ctxSite !== activeSiteLower) continue;
+      let attached = false;
       for (const grp of map.values()) {
         const gNip = normalizeNip(grp.supplierNip);
         const sameNip = Boolean(cNip && gNip && cNip === gNip);
@@ -755,7 +780,22 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
           (ctx.dostawca?.nazwa || '').trim().toLowerCase();
         if (sameNip || sameName) {
           grp.contractDocs.push(ctx);
+          attached = true;
         }
+      }
+      if (!attached && ctxSite) {
+        // Podwykonawca z samą umową (jeszcze bez FV/WZ) — pokaż od razu na budowie
+        const key = cNip || (ctx.dostawca?.nazwa || 'kontrahent').trim().toLowerCase();
+        map.set(key, {
+          supplierKey: key,
+          supplierNip: cNip || ctx.dostawca?.nip || 'BRAK',
+          supplierName: ctx.dostawca?.nazwa || 'Kontrahent',
+          openInvoices: [],
+          openWzDocs: [],
+          openCommercialDocs: [],
+          contractDocs: [ctx],
+          allDocs: [],
+        });
       }
     }
 
@@ -763,8 +803,9 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
       (a, b) =>
         b.openInvoices.length +
         b.openWzDocs.length +
-        b.openCommercialDocs.length -
-        (a.openInvoices.length + a.openWzDocs.length + a.openCommercialDocs.length)
+        b.openCommercialDocs.length +
+        b.contractDocs.length -
+        (a.openInvoices.length + a.openWzDocs.length + a.openCommercialDocs.length + a.contractDocs.length)
     );
   }, [activeSiteBucket, effectiveContextDocs]);
 

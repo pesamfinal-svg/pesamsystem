@@ -12,6 +12,7 @@ import {
   tryDeterministicConstructionCategory,
 } from '@/lib/fintable/categoryCatalog';
 import { materializeVirtualLineFields } from '@/lib/fintable/formulaEvaluator';
+import { shouldHandoffToContextDocumentSpecialist } from '@/lib/fintable/contextDocumentTypes';
 import { buildIncomingDocumentRecord } from '@/lib/fintable/incomingDocumentBuilder';
 import {
   checkHeaderFingerprint,
@@ -596,6 +597,22 @@ export interface AnalyzeAgentInput {
   onProgress?: (event: PipelineProgressEvent) => void;
   /** When true (mobile app /plac/ingest), stop right after Stage 1 if no ACTIVE template matched so phone doesn't wait 60s for schema synthesis. */
   fastPathOnly?: boolean;
+  /** When true (/agent/analyze-stream), automatically switch over to ContextDocumentAgent right after Stage 1 if a contract/annex/order/protocol is detected. */
+  allowContextSpecialistHandoff?: boolean;
+}
+
+export class ContextSpecialistHandoffSignal extends Error {
+  readonly reason: string;
+  readonly stage1Trace: AgentTraceStep[];
+  readonly rawTitleHeader: string;
+
+  constructor(params: { reason: string; stage1Trace: AgentTraceStep[]; rawTitleHeader: string }) {
+    super(params.reason);
+    this.name = 'ContextSpecialistHandoffSignal';
+    this.reason = params.reason;
+    this.stage1Trace = params.stage1Trace;
+    this.rawTitleHeader = params.rawTitleHeader;
+  }
 }
 
 function loadLocalAssetBase64(assetPath: string): { base64: string; mimeType: string } {
@@ -1437,7 +1454,8 @@ export async function runFinancialDocumentAgent(
     `FAKTURA_VAT (Faktura VAT / FV / FS), ` +
     `FAKTURA_ZALICZKOWA (Faktura zaliczkowa / FZ / Zaliczka), ` +
     `WZ (Wydanie zewnętrzne / WZ / WZP / "WYDANIE - PRZELEW" / dokument wydania z magazynu), ` +
-    `KOREKTA (Faktura korygująca / FK), PARAGON, RACHUNEK, PROFORMA, INNY (tylko jeśli żaden z powyższych nie pasuje).`;
+    `KOREKTA (Faktura korygująca / FK), PARAGON, RACHUNEK, PROFORMA, INNY (tylko jeśli żaden z powyższych nie pasuje, np. umowa, protokół lub rezerwacja). ` +
+    `Dodatkowo ustaw \`isContractOrProtocol: true\` WYŁĄCZNIE gdy głównym dokumentem jest dokument prawno-umowny lub odbiorowy bez tabeli faktury/WZ: UMOWA (np. „Umowa o wykonanie robót…”, paragrafy § 1, § 2…), ANEKS DO UMOWY, ZLECENIE ROBÓT/USŁUG, PROTOKÓŁ ODBIORU lub OFERTA/WARUNKI HANDLOWE. Dla każdej Faktury, WZ, Proformy, Rachunku, Paragonu i Rezerwacji towaru ustaw \`isContractOrProtocol: false\`!`;
 
   const sellerExtractionWarning =
     `KRYTYCZNE — SPRZEDAWCA / WYSTAWCA (\`seller\`): szukaj pełnej nazwy firmy i 10-cyfrowego NIP-u wystawcy ZARÓWNO w nagłówku w górnej części strony, JAK I na pieczątce firmowej u dołu dokumentu (np. w lewym dolnym rogu pod „Wystawił:”)! Jeśli góra skanu jest przycięta, odczytaj nazwę firmy z pieczątki u dołu, a NIP z górnego bloku lub pieczątki. NIGDY nie wpisuj jako sprzedawcy treści z pola „Komentarz”, „Uwagi”, „Odbiorca”, „Nabywca” ani nazwy magazynu/budowy (np. „MAGAZYN ...”)!`;
@@ -1465,6 +1483,7 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
         type: Type.OBJECT,
         properties: {
           documentType: { type: Type.STRING },
+          isContractOrProtocol: { type: Type.BOOLEAN },
           rawTitleHeader: { type: Type.STRING },
           documentNumber: { type: Type.STRING },
           issueDate: { type: Type.STRING },
@@ -1497,6 +1516,7 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
         type: Type.OBJECT,
         properties: {
           documentType: { type: Type.STRING },
+          isContractOrProtocol: { type: Type.BOOLEAN },
           rawTitleHeader: { type: Type.STRING },
           documentNumber: { type: Type.STRING },
           issueDate: { type: Type.STRING },
@@ -1571,10 +1591,23 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
   const initialHeadersMissing = !Array.isArray(rawSkeleton.rawHeaders) || rawSkeleton.rawHeaders.length === 0;
   const initialHeadersSuspiciouslyFragmented =
     Array.isArray(rawSkeleton.rawHeaders) && rawSkeleton.rawHeaders.length > 15;
+  const earlyContractCheck = input.allowContextSpecialistHandoff
+    ? shouldHandoffToContextDocumentSpecialist({
+        detectedDocType: String(rawSkeleton.documentType ?? 'INNY'),
+        rawTitleHeader: String(rawSkeleton.rawTitleHeader ?? ''),
+        documentNumber: String(rawSkeleton.documentNumber ?? ''),
+        rawHeaders: Array.isArray(rawSkeleton.rawHeaders)
+          ? rawSkeleton.rawHeaders.map(String)
+          : [],
+        isContractOrProtocolFlag: Boolean(rawSkeleton.isContractOrProtocol),
+      })
+    : { shouldHandoff: false, reason: '' };
 
   // If fast flash missed the seller's NIP (e.g. cropped header + bottom-left stamp), misread a comment as seller,
   // or split wrapped headers into >15 fragments, immediately re-identify with gemini-4-hydrogen BEFORE template lookup!
+  // (Skip redundant table-header escalation if Stage 1 already identified a narrative Contract / Protocol!)
   if (
+    !earlyContractCheck.shouldHandoff &&
     skeletonRes.modelUsed !== 'gemini-4-hydrogen' &&
     (!initialSellerNipOk || initialSellerNameSuspect || initialHeadersMissing || initialHeadersSuspiciouslyFragmented)
   ) {
@@ -1691,6 +1724,30 @@ Odczytaj wyłącznie strukturę tego dokumentu finansowego:
       : `Zapisano szkielet: ${skeleton.documentType} ${skeleton.documentNumber} · ${skeleton.expectedItemCount} pozycji · ${skeleton.rawHeaders.length} kolumn (${skeleton.rawHeaders.join(', ')})`,
     status: 'success',
   });
+
+  if (input.allowContextSpecialistHandoff) {
+    const handoffCheck = shouldHandoffToContextDocumentSpecialist({
+      detectedDocType: skeleton.documentType,
+      rawTitleHeader: String(rawSkeleton.rawTitleHeader ?? ''),
+      documentNumber: skeleton.documentNumber,
+      rawHeaders: skeleton.rawHeaders,
+      isContractOrProtocolFlag: Boolean(rawSkeleton.isContractOrProtocol),
+    });
+    if (handoffCheck.shouldHandoff) {
+      emitProgress({
+        nodeId: 'module0_router',
+        status: 'done',
+        detail: `${handoffCheck.reason} → przekazuję do Specjalisty ds. Umów i Protokołów`,
+        engine: '0 zł AI',
+        durationMs: 1,
+      });
+      throw new ContextSpecialistHandoffSignal({
+        reason: handoffCheck.reason,
+        stage1Trace: [...trace],
+        rawTitleHeader: String(rawSkeleton.rawTitleHeader ?? ''),
+      });
+    }
+  }
 
   // =========================================================================
   // MODUŁ 0: Deterministyczny Router (NIP O(1) + Levenshtein + headerFingerprint)

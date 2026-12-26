@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  shouldHandoffToContextDocumentSpecialist,
   summarizeContextDocsForSettlement,
   verifyContractTableMath,
   type ContextDocumentRecord,
@@ -96,4 +97,30 @@ test('summarizeContextDocsForSettlement enforces ksiegujJakoKoszt=false and pres
   assert.equal(summary[0].warunkiFinansowe.kaucjaGwarancyjna, '5% na 36 mies.');
   assert.deepEqual(summary[0].warunkiFinansowe.wymaganeDokumentyPrzedFaktura, ['PROTOKOL_ODBIORU']);
   assert.deepEqual(summary[0].zobowiazaniaIAlertyDlaRozliczenia, ['Wymagany protokół odbioru przed płatnością']);
+});
+
+test('shouldHandoffToContextDocumentSpecialist routes contracts/annexes/protocols to the Contract Specialist', () => {
+  const positives = [
+    { detectedDocType: 'INNY', rawTitleHeader: 'Umowa o wykonanie robót murarskich nr ......' },
+    { detectedDocType: 'INNY', rawTitleHeader: 'Aneks nr 2 do umowy' },
+    { detectedDocType: 'INNY', rawTitleHeader: 'Protokół odbioru etapu I' },
+    { detectedDocType: 'INNY', rawTitleHeader: 'Dokument', isContractOrProtocolFlag: true },
+  ];
+  for (const p of positives) {
+    assert.equal(shouldHandoffToContextDocumentSpecialist(p).shouldHandoff, true, p.rawTitleHeader);
+  }
+});
+
+test('shouldHandoffToContextDocumentSpecialist never steals financial / WZ / reservation documents', () => {
+  const negatives = [
+    { detectedDocType: 'FAKTURA_VAT', rawTitleHeader: 'Faktura VAT' },
+    { detectedDocType: 'INNY', rawTitleHeader: 'Rezerwacja towaru' },
+    { detectedDocType: 'INNY', rawTitleHeader: 'WYDANIE - PRZELEW nr WZP/1671' },
+    { detectedDocType: 'INNY', rawTitleHeader: 'Faktura VAT do umowy nr 5/2026' },
+    { detectedDocType: 'INNY', rawTitleHeader: 'WZORZEC UMOWY' },
+    { detectedDocType: 'WZ', rawTitleHeader: 'Umowa', isContractOrProtocolFlag: true },
+  ];
+  for (const n of negatives) {
+    assert.equal(shouldHandoffToContextDocumentSpecialist(n).shouldHandoff, false, n.rawTitleHeader);
+  }
 });

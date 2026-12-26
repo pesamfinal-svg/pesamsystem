@@ -91,6 +91,8 @@ export interface ContextDocumentRecord {
   tabelaPozycjiUmownych: ContractLineItem[];
   audytMatematycznyKontraktu: ContractMathAudit;
   zobowiazaniaIAlertyDlaRozliczenia: string[];
+  /** Wykryte niewypełnione / wykropkowane miejsca (np. „......” we wzorze umowy do uzupełnienia). */
+  polaDoUzupelnienia?: string[];
   streszczeniePl: string;
 }
 
@@ -220,6 +222,70 @@ export function summarizeContextDocsForSettlement(
     tabelaPozycjiUmownych: (d.tabelaPozycjiUmownych ?? []).slice(0, 12),
     audytMatematycznyStatus: d.audytMatematycznyKontraktu.status,
     zobowiazaniaIAlertyDlaRozliczenia: d.zobowiazaniaIAlertyDlaRozliczenia,
+    ...(Array.isArray(d.polaDoUzupelnienia) && d.polaDoUzupelnienia.length > 0
+      ? { polaDoUzupelnienia: d.polaDoUzupelnienia }
+      : {}),
     streszczeniePl: d.streszczeniePl,
   }));
+}
+
+/**
+ * Deterministyczna bramka po Etapie 1 OCR decydująca, czy dokument należy przekazać
+ * do izolowanego Specjalisty ds. Umów i Protokołów (`runContextDocumentAgent`).
+ * Chroni przed fałszywym przekierowaniem faktur, WZ, paragonów, proform i rezerwacji towaru.
+ */
+export function shouldHandoffToContextDocumentSpecialist(input: {
+  detectedDocType: string;
+  rawTitleHeader?: string | null;
+  documentNumber?: string | null;
+  rawHeaders?: string[] | null;
+  isContractOrProtocolFlag?: boolean;
+}): { shouldHandoff: boolean; reason: string } {
+  const docType = String(input.detectedDocType || '').trim().toUpperCase();
+  const title = String(input.rawTitleHeader || '').trim();
+  const titleNorm = title
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/ł/g, 'l');
+  const numNorm = String(input.documentNumber || '')
+    .trim()
+    .toLowerCase();
+
+  // 1. Twarda blokada dla wszystkich jawnych dokumentów księgowo-magazynowych i rezerwacyjnych
+  const explicitFinancialTypes = new Set([
+    'FAKTURA_VAT',
+    'FAKTURA_ZALICZKOWA',
+    'WZ',
+    'PARAGON',
+    'KOREKTA',
+    'RACHUNEK',
+    'PROFORMA',
+  ]);
+  if (explicitFinancialTypes.has(docType)) {
+    return { shouldHandoff: false, reason: `Typ finansowy/magazynowy (${docType})` };
+  }
+
+  const financialTitleRe =
+    /\b(faktura|rachunek|paragon|proforma|korekta|wydanie\s*zewn|wydanie\s*-\s*przelew|dokument\s*wz|\bwz\b|\bwzp\b|\bwzt\b|cmr|list\s*przewozowy|kwit\s*wagowy|rezerwacja\s*towaru|potwierdzenie\s*zamowienia)\b/;
+  if (financialTitleRe.test(titleNorm) || /^(fv|fa|fs|fz|fk|wz|wzp|wzt|par)\b/.test(numNorm)) {
+    return { shouldHandoff: false, reason: 'Tytuł lub numer wskazuje na dokument finansowy/magazynowy' };
+  }
+
+  // 2. Wyraźny sygnał z Etapu 1 AI lub z nagłówka głównego dokumentu (bez fałszywego tokenu "wzorzec umowy")
+  const cleanTitleWithoutFalsePattern = titleNorm.replace(/\bwzorzec\s+umowy\b/g, '').trim();
+  const contractTitleRe =
+    /\b(umowa\b|aneks\s+(?:nr|do\s+umowy)|protokol\s+odbioru|protokol\s+czesciowy|protokol\s+koncowy|protokol\s+obmiaru|zlecenie\s+(?:nr|wykonania|robot|uslug)|warunki\s+handlowe|oferta\s+handlowa|oferta\s+cenowa)\b/;
+
+  const matchedTitle = contractTitleRe.test(cleanTitleWithoutFalsePattern);
+  if (input.isContractOrProtocolFlag === true || matchedTitle) {
+    return {
+      shouldHandoff: true,
+      reason: matchedTitle
+        ? `Wykryto tytuł dokumentu umownego/odbiorowego: „${title}”`
+        : 'Etap 1 rozpoznał strukturę paragrafową umowy / aneksu / protokołu odbioru',
+    };
+  }
+
+  return { shouldHandoff: false, reason: 'Brak cech umowy/protokołu' };
 }

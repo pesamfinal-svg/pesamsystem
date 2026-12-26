@@ -102,6 +102,7 @@ import {
   resolveDefaultUploadSiteId,
 } from '@/lib/fintable/osAccess';
 import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
+import { ContextDocumentWorkspaceCard } from '@/components/fintable/ContextDocumentWorkspaceCard';
 import {
   deleteOsEmployee,
   deleteSharedOsFunction,
@@ -473,6 +474,7 @@ function FinTableWorkspace() {
     useState<DocumentIngestWizardSession | null>(null);
   const [savingIngestWizard, setSavingIngestWizard] = useState(false);
   const [contextDocuments, setContextDocuments] = useState<ContextDocumentRecord[]>([]);
+  const [activeContextDoc, setActiveContextDoc] = useState<ContextDocumentRecord | null>(null);
   const reanalyzeCarryoverRef = useRef<{
     replaceDocId: string;
     originalRecord?: IncomingDocumentRecord;
@@ -2162,6 +2164,7 @@ function FinTableWorkspace() {
    */
   const resetUploadWorkspaceState = useCallback(() => {
     setDocumentState(null);
+    setActiveContextDoc(null);
     setUploadedFileName(null);
     setUploadedMimeType(null);
     setUploadedPreviewUrl(null);
@@ -2668,6 +2671,7 @@ function FinTableWorkspace() {
       let resolvedSavedDocId: string | null = null;
       setIsAnalyzing(true);
       setAgentError(null);
+      setActiveContextDoc(null);
       setPipelineState(createInitialPipelineState(displayFileName));
 
       try {
@@ -2682,6 +2686,8 @@ function FinTableWorkspace() {
             strategy,
             uploadedBy: activeOperator,
             productCategoryMemory,
+            fileName: displayFileName ?? undefined,
+            preselectedSiteId: chosenSite?.id ?? undefined,
           }),
         });
 
@@ -2698,6 +2704,11 @@ function FinTableWorkspace() {
         }
 
         let streamedResult: AgentAnalysisResult | null = null;
+        let streamedContextResult: {
+          record: ContextDocumentRecord;
+          trace: AgentTraceStep[];
+          totalDurationMs: number;
+        } | null = null;
         const handleStreamLine = (line: string) => {
           const trimmed = line.trim();
           if (!trimmed) return;
@@ -2708,6 +2719,12 @@ function FinTableWorkspace() {
             );
           } else if (evt.type === 'result') {
             streamedResult = evt.data;
+          } else if (evt.type === 'context_document_result') {
+            streamedContextResult = {
+              record: evt.record,
+              trace: evt.trace,
+              totalDurationMs: evt.totalDurationMs,
+            };
           } else if (evt.type === 'error') {
             throw new Error(evt.error || 'Agent AI zwrócił błąd podczas analizy dokumentu.');
           }
@@ -2739,6 +2756,63 @@ function FinTableWorkspace() {
           for (const line of fullText.split('\n')) {
             handleStreamLine(line);
           }
+        }
+
+        const ctxResult = streamedContextResult as {
+          record: ContextDocumentRecord;
+          trace: AgentTraceStep[];
+          totalDurationMs: number;
+        } | null;
+        if (ctxResult) {
+          // Przełączono na Specjalistę ds. Umów — dokument kontekstowy (nie koszt)
+          const ctxRecord = ctxResult.record;
+          setPipelineState((prev) => (prev ? { ...prev, finishedAtMs: Date.now() } : prev));
+          setDocumentState(null);
+          setActiveContextDoc(ctxRecord);
+          setAgentTrace(ctxResult.trace);
+          setTotalDurationMs(ctxResult.totalDurationMs);
+          if (ctxRecord.meta?.modelUsed) setModelStrategyUsed(ctxRecord.meta.modelUsed);
+          setContextDocuments((prev) => [
+            ctxRecord,
+            ...prev.filter((c) => c.meta.documentId !== ctxRecord.meta.documentId),
+          ]);
+          void saveDocumentOriginalFile({
+            documentId: ctxRecord.meta.documentId,
+            dataUrl: filePayload.base64,
+            mimeType: filePayload.mimeType,
+            fileName: displayFileName || ctxRecord.dokument.numer || 'umowa',
+            savedAtIso: new Date().toISOString(),
+          });
+          if (ingestTaskId) {
+            void (async () => {
+              try {
+                const token = await getFintableAuthToken();
+                if (!token) return;
+                await fetch('/api/plac/ingest-tasks', {
+                  method: 'PATCH',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                  },
+                  body: JSON.stringify({
+                    taskId: ingestTaskId,
+                    status: 'COMPLETED',
+                    resultDocumentId: ctxRecord.meta.documentId,
+                    extractedDocNumber: ctxRecord.dokument.numer ?? null,
+                    contractorName: ctxRecord.dostawca?.nazwa ?? null,
+                    totalGross: null,
+                    durationMs: ctxResult.totalDurationMs,
+                  }),
+                });
+              } catch {
+                // nie blokuj UI
+              }
+            })();
+          }
+          showBanner(
+            `Przełączono na Specjalistę ds. Umów — ułożono ${ctxRecord.dokument.typ} (${ctxRecord.dostawca?.nazwa || 'kontrahent'}). Dokument zapisany jako kontekst budowy (nie koszt).`
+          );
+          return;
         }
 
         if (!streamedResult) {
@@ -3434,6 +3508,7 @@ function FinTableWorkspace() {
   }, [handleUploadFile, preselectedUploadSiteId]);
 
   const handleClearFile = () => {
+    setActiveContextDoc(null);
     setUploadedFileName(null);
     setUploadedMimeType(null);
     setUploadedPreviewUrl(null);
@@ -4432,13 +4507,16 @@ function FinTableWorkspace() {
                 activeIncomingDocId ||
                 (documentState?.documentNumber
                   ? `live_${documentState.documentNumber}`
-                  : 'live_preview');
+                  : activeContextDoc?.meta.documentId || 'live_preview');
               setOriginalPreviewRequest({
                 documentId: docId,
                 documentNumber:
-                  documentState?.documentNumber || uploadedFileName || 'Bieżący skan',
-                supplierName: documentState?.seller?.name,
-                supplierNip: documentState?.seller?.nip,
+                  documentState?.documentNumber ||
+                  activeContextDoc?.dokument.numer ||
+                  uploadedFileName ||
+                  'Bieżący skan',
+                supplierName: documentState?.seller?.name ?? activeContextDoc?.dostawca?.nazwa,
+                supplierNip: documentState?.seller?.nip ?? activeContextDoc?.dostawca?.nip ?? undefined,
                 templateId: matchedExistingTemplate?.id || generatedTemplate?.id,
                 fallbackDataUrl: uploadedFileData?.base64 ?? uploadedPreviewUrl ?? null,
                 fallbackMimeType: uploadedFileData?.mimeType ?? uploadedMimeType ?? undefined,
@@ -4453,6 +4531,29 @@ function FinTableWorkspace() {
             <LivePipelineFlowchart
               pipeline={pipelineState ?? createInitialPipelineState(uploadedFileName)}
               isLive
+            />
+          ) : activeContextDoc ? (
+            <ContextDocumentWorkspaceCard
+              key={activeContextDoc.meta.documentId}
+              record={activeContextDoc}
+              constructionSites={constructionSites}
+              canManageTemplates={Boolean(activePermissions.canManageTemplates)}
+              isFieldOnly={isFieldOnlyOperator(activeOperator, activePermissions)}
+              agentTrace={agentTrace}
+              totalDurationMs={totalDurationMs}
+              getAuthToken={getFintableAuthToken}
+              onRecordUpdated={(updated, addedAlias) => {
+                setActiveContextDoc(updated);
+                setContextDocuments((prev) => [
+                  updated,
+                  ...prev.filter((c) => c.meta.documentId !== updated.meta.documentId),
+                ]);
+                if (addedAlias) handleAddAliasToSite(addedAlias.siteId, addedAlias.alias);
+              }}
+              onOpenSettlementsForSite={() => {
+                setOpenOsAppRequest('APP_SETTLEMENTS');
+                setActiveWorkspace('os');
+              }}
             />
           ) : documentState && mathReport && generatedTemplate ? (
             <div className="space-y-2.5">

@@ -1,12 +1,43 @@
 import { adminDb } from '@/lib/firebase/admin';
-import { runFinancialDocumentAgent } from '@/lib/fintable/server/agentEngine';
+import {
+  CONTEXT_DOCUMENTS_COLLECTION,
+  type ContextDocumentRecord,
+} from '@/lib/fintable/contextDocumentTypes';
+import {
+  ContextSpecialistHandoffSignal,
+  runFinancialDocumentAgent,
+} from '@/lib/fintable/server/agentEngine';
 import { formatGeminiErrorMessage } from '@/lib/fintable/server/apiHelpers';
+import { runContextDocumentAgent } from '@/lib/fintable/server/contextDocumentAgent';
 import type {
+  AgentTraceStep,
   ConstructionSite,
   ContractorTemplate,
   OperatorProfile,
   ProductCategoryMemoryEntry,
 } from '@/lib/fintable/types';
+
+function sanitizeId(raw: string): string {
+  return String(raw || '')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 120);
+}
+
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
 
 async function loadFreshTemplatesFromFirestore(): Promise<ContractorTemplate[]> {
   try {
@@ -110,6 +141,8 @@ export async function POST(req: Request) {
   const body = (await req.json()) as {
     imageBase64?: string;
     mimeType?: string;
+    fileName?: string;
+    preselectedSiteId?: string;
     localAssetPath?: string;
     knownTemplates?: ContractorTemplate[];
     constructionSites?: ConstructionSite[];
@@ -122,6 +155,7 @@ export async function POST(req: Request) {
 
   const stream = new ReadableStream({
     async start(controller) {
+      const tStart = Date.now();
       const writeEvent = (payload: unknown) => {
         try {
           controller.enqueue(encoder.encode(`${JSON.stringify(payload)}\n`));
@@ -138,24 +172,137 @@ export async function POST(req: Request) {
         const clientTemplates = Array.isArray(body.knownTemplates) ? body.knownTemplates : [];
         const cloudTemplates = await loadFreshTemplatesFromFirestore();
         const freshTemplates = mergeClientAndCloudTemplates(clientTemplates, cloudTemplates);
+        const sitesList = Array.isArray(body.constructionSites) ? body.constructionSites : [];
+        const preselectedSite = body.preselectedSiteId
+          ? sitesList.find((s) => s.id === body.preselectedSiteId) ?? null
+          : null;
 
-        const result = await runFinancialDocumentAgent({
-          imageBase64: body.imageBase64,
-          mimeType: body.mimeType,
-          localAssetPath: body.localAssetPath,
-          knownTemplates: freshTemplates,
-          constructionSites: Array.isArray(body.constructionSites) ? body.constructionSites : [],
-          strategy: body.strategy,
-          uploadedBy: body.uploadedBy,
-          productCategoryMemory: Array.isArray(body.productCategoryMemory)
-            ? body.productCategoryMemory
-            : [],
-          onProgress: (progressEvent) => {
-            writeEvent(progressEvent);
-          },
-        });
+        try {
+          const result = await runFinancialDocumentAgent({
+            imageBase64: body.imageBase64,
+            mimeType: body.mimeType,
+            localAssetPath: body.localAssetPath,
+            knownTemplates: freshTemplates,
+            constructionSites: sitesList,
+            strategy: body.strategy,
+            uploadedBy: body.uploadedBy,
+            productCategoryMemory: Array.isArray(body.productCategoryMemory)
+              ? body.productCategoryMemory
+              : [],
+            allowContextSpecialistHandoff: Boolean(body.imageBase64),
+            onProgress: (progressEvent) => {
+              writeEvent(progressEvent);
+            },
+          });
 
-        writeEvent({ type: 'result', data: result });
+          writeEvent({ type: 'result', data: result });
+        } catch (innerErr) {
+          if (innerErr instanceof ContextSpecialistHandoffSignal && body.imageBase64) {
+            const tSpec = Date.now();
+            writeEvent({
+              type: 'progress',
+              nodeId: 'module1_synth',
+              status: 'active',
+              detail:
+                'Przełączono na Specjalistę ds. Umów i Protokołów — analizuję paragrafy, etapy, obmiary i warunki rozliczenia...',
+              engine: 'context-document-specialist',
+              timestampMs: Date.now() - tStart,
+            });
+
+            const ctxRes = await runContextDocumentAgent({
+              imageBase64: body.imageBase64,
+              mimeType: body.mimeType || 'image/png',
+              fileName: body.fileName,
+              actorName: body.uploadedBy?.name || 'Biuro',
+              constructionSites: sitesList,
+              preselectedSite,
+            });
+
+            if (ctxRes.rerouteToFinancialAgent) {
+              writeEvent({
+                type: 'progress',
+                nodeId: 'module1_synth',
+                status: 'active',
+                detail: `Specjalista rozpoznał dokument księgowy (${ctxRes.suggestedFinancialDocType}) — powrót do silnika finansowego...`,
+                engine: '0 zł AI',
+                timestampMs: Date.now() - tStart,
+              });
+              const finFallback = await runFinancialDocumentAgent({
+                imageBase64: body.imageBase64,
+                mimeType: body.mimeType,
+                localAssetPath: body.localAssetPath,
+                knownTemplates: freshTemplates,
+                constructionSites: sitesList,
+                strategy: body.strategy,
+                uploadedBy: body.uploadedBy,
+                productCategoryMemory: Array.isArray(body.productCategoryMemory)
+                  ? body.productCategoryMemory
+                  : [],
+                allowContextSpecialistHandoff: false,
+                onProgress: (progressEvent) => {
+                  writeEvent(progressEvent);
+                },
+              });
+              writeEvent({ type: 'result', data: finFallback });
+            } else {
+              const safeId = sanitizeId(ctxRes.record.meta.documentId);
+              const cleanRecord: ContextDocumentRecord = stripUndefinedDeep({
+                ...ctxRes.record,
+                meta: {
+                  ...ctxRes.record.meta,
+                  documentId: safeId,
+                },
+              });
+              await adminDb
+                .collection(CONTEXT_DOCUMENTS_COLLECTION)
+                .doc(safeId)
+                .set(cleanRecord, { merge: true })
+                .catch((dbErr) =>
+                  console.warn('[/api/fintable/agent/analyze-stream] context save warning:', dbErr)
+                );
+
+              const specDurationMs = Math.max(1, Date.now() - tSpec);
+              writeEvent({
+                type: 'progress',
+                nodeId: 'module1_synth',
+                status: 'done',
+                detail: `Specjalista ds. Umów ułożył dokument: ${cleanRecord.dokument.typ} (${cleanRecord.warunkiFinansowe.modelRozliczenia})`,
+                engine: cleanRecord.meta.modelUsed,
+                durationMs: specDurationMs,
+                timestampMs: Date.now() - tStart,
+              });
+              writeEvent({
+                type: 'progress',
+                nodeId: 'module2_json',
+                status: 'done',
+                detail: `Zapisano kontrakt (${cleanRecord.tabelaPozycjiUmownych.length} etapów/poz. · ksiegujJakoKoszt: false)`,
+                engine: '0 zł AI',
+                durationMs: 1,
+                timestampMs: Date.now() - tStart,
+              });
+
+              const specialistTrace: AgentTraceStep = {
+                stepNo: innerErr.stage1Trace.length + 1,
+                skillName: 'Specjalista ds. Umów, Aneksów i Protokołów Odbioru',
+                toolName: 'run_context_document_agent',
+                modelUsed: cleanRecord.meta.modelUsed,
+                durationMs: specDurationMs,
+                inputSummary: `${innerErr.reason} · ${body.fileName || body.mimeType || 'dokument'}`,
+                outputSummary: `${cleanRecord.dokument.typ} ${cleanRecord.dokument.numer} · Wykonawca: ${cleanRecord.dostawca.nazwa} · Model: ${cleanRecord.warunkiFinansowe.modelRozliczenia} · Etapy/pozycje: ${cleanRecord.tabelaPozycjiUmownych.length}${(cleanRecord.polaDoUzupelnienia?.length ?? 0) > 0 ? ` · Do uzupełnienia: ${cleanRecord.polaDoUzupelnienia!.length}` : ''}`,
+                status: 'success',
+              };
+
+              writeEvent({
+                type: 'context_document_result',
+                record: cleanRecord,
+                trace: [...innerErr.stage1Trace, specialistTrace],
+                totalDurationMs: Math.max(1, Date.now() - tStart),
+              });
+            }
+          } else {
+            throw innerErr;
+          }
+        }
       } catch (error) {
         console.error('[/api/fintable/agent/analyze-stream] Error:', error);
         writeEvent({

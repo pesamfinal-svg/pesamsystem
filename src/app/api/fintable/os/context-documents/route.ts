@@ -3,6 +3,7 @@ import { adminDb } from '@/lib/firebase/admin';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import {
   CONTEXT_DOCUMENTS_COLLECTION,
+  verifyContractTableMath,
   type ContextDocumentRecord,
 } from '@/lib/fintable/contextDocumentTypes';
 import { normalizeNip } from '@/lib/fintable/mathEngine';
@@ -19,6 +20,22 @@ function sanitizeId(raw: string): string {
   return String(raw || '')
     .replace(/[^a-zA-Z0-9_-]/g, '_')
     .slice(0, 120);
+}
+
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
 }
 
 export async function GET(req: Request) {
@@ -69,19 +86,78 @@ export async function POST(req: Request) {
 
   try {
     const body = (await req.json()) as {
-      action?: 'ANALYZE_AND_SAVE' | 'DELETE';
+      action?: 'ANALYZE_AND_SAVE' | 'UPDATE_RECORD' | 'DELETE';
       imageBase64?: string;
       mimeType?: string;
       fileName?: string;
       storagePath?: string;
       constructionSites?: ConstructionSite[];
       documentId?: string;
+      record?: ContextDocumentRecord;
+      addSiteAlias?: { siteId: string; alias: string };
     };
 
     if (body.action === 'DELETE' && body.documentId) {
       const safeId = sanitizeId(body.documentId);
       await adminDb.collection(CONTEXT_DOCUMENTS_COLLECTION).doc(safeId).delete();
       return NextResponse.json({ success: true, deletedId: safeId }, { headers: NO_STORE_HEADERS });
+    }
+
+    if (body.action === 'UPDATE_RECORD' && body.record?.meta?.documentId) {
+      const safeId = sanitizeId(body.record.meta.documentId);
+      const updatedItems = (body.record.tabelaPozycjiUmownych ?? []).map((it, idx) => {
+        const computedNet =
+          it.wartoscNetto !== null && it.wartoscNetto !== undefined
+            ? it.wartoscNetto
+            : typeof it.ilosc === 'number' &&
+                Number.isFinite(it.ilosc) &&
+                typeof it.cenaJednNetto === 'number' &&
+                Number.isFinite(it.cenaJednNetto)
+              ? Number((it.ilosc * it.cenaJednNetto).toFixed(2))
+              : null;
+        return {
+          ...it,
+          lp: it.lp || idx + 1,
+          wartoscNetto: computedNet,
+        };
+      });
+      const recomputedAudit = verifyContractTableMath(
+        updatedItems,
+        body.record.warunkiFinansowe?.limitKwotyNetto ?? null
+      );
+      const nextRecord: ContextDocumentRecord = stripUndefinedDeep({
+        ...body.record,
+        meta: {
+          ...body.record.meta,
+          documentId: safeId,
+        },
+        tabelaPozycjiUmownych: updatedItems,
+        audytMatematycznyKontraktu: recomputedAudit,
+      });
+      await adminDb
+        .collection(CONTEXT_DOCUMENTS_COLLECTION)
+        .doc(safeId)
+        .set(nextRecord, { merge: true });
+
+      let addedAlias: string | null = null;
+      if (body.addSiteAlias?.siteId && body.addSiteAlias.alias.trim()) {
+        const cleanAlias = body.addSiteAlias.alias.trim();
+        const siteRef = adminDb.collection('sites').doc(body.addSiteAlias.siteId);
+        const siteSnap = await siteRef.get().catch(() => null);
+        if (siteSnap?.exists) {
+          const siteData = siteSnap.data() as { aliases?: string[] };
+          const curAliases = Array.isArray(siteData.aliases) ? siteData.aliases.map(String) : [];
+          if (!curAliases.some((a) => a.trim().toLowerCase() === cleanAlias.toLowerCase())) {
+            await siteRef.set({ aliases: [...curAliases, cleanAlias] }, { merge: true }).catch(() => {});
+            addedAlias = cleanAlias;
+          }
+        }
+      }
+
+      return NextResponse.json(
+        { success: true, record: nextRecord, addedAlias },
+        { headers: NO_STORE_HEADERS }
+      );
     }
 
     if (body.action === 'ANALYZE_AND_SAVE' && body.imageBase64) {
@@ -107,16 +183,20 @@ export async function POST(req: Request) {
       }
 
       const safeId = sanitizeId(res.record.meta.documentId);
+      const cleanRecord = stripUndefinedDeep({
+        ...res.record,
+        meta: { ...res.record.meta, documentId: safeId },
+      });
       await adminDb
         .collection(CONTEXT_DOCUMENTS_COLLECTION)
         .doc(safeId)
-        .set(res.record, { merge: true });
+        .set(cleanRecord, { merge: true });
 
       return NextResponse.json(
         {
           success: true,
           rerouteToFinancialAgent: false,
-          record: res.record,
+          record: cleanRecord,
         },
         { headers: NO_STORE_HEADERS }
       );
