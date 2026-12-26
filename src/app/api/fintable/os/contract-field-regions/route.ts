@@ -113,6 +113,7 @@ export async function POST(req: Request) {
       .join('\n');
 
     const prompt = `Znajdź na załączonym dokumencie (skanie umowy) prostokątne obszary (bbox w skali 0..1000: [ymin, xmin, ymax, xmax]) dla każdego z poniższych pól.
+Zaznaczaj CAŁĄ czytelną frazę razem z etykietą i wykropkowanym miejscem (np. „Rozpoczęcie robót: ......” albo „Stawka za 1 m² wynosi ...... zł netto”), a nie same kropki. Staraj się nie zahaczać o sąsiednie linie tekstu.
 Jeśli to obraz wielostronicowy w pionie, wskaż dokładną pozycję na całym obrazku i ustaw pageNumber: 1.
 Zwróć wyłącznie czysty JSON w formacie:
 { "regions": [ { "id": "id_pola", "pageNumber": 1, "bbox": [ymin, xmin, ymax, xmax] } ] }

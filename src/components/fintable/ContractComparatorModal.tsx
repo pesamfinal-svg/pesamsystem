@@ -192,10 +192,12 @@ export function ContractComparatorModal({
   const [mappingProgress, setMappingProgress] = useState(0);
   const [mappingStatusNote, setMappingStatusNote] = useState<string | null>(null);
   const [pendingFocusFieldId, setPendingFocusFieldId] = useState<string | null>(null);
+  const [askMappingField, setAskMappingField] = useState<ContractBlankField | null>(null);
+  const [declinedMappingForDoc, setDeclinedMappingForDoc] = useState<string | null>(null);
   const pendingFocusFieldIdRef = useRef<string | null>(null);
   const blankFieldsRef = useRef<ContractBlankField[]>(blankFields);
   blankFieldsRef.current = blankFields;
-  const regionFetchTriedRef = useRef<string | null>(null);
+  const mappingAbortRef = useRef<AbortController | null>(null);
   const viewerScrollRef = useRef<HTMLDivElement | null>(null);
   const pageRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
@@ -218,8 +220,11 @@ export function ContractComparatorModal({
     setItems(record.tabelaPozycjiUmownych?.length ? record.tabelaPozycjiUmownych : []);
     setBlankFields(normalizeContractBlankFields(record));
     setActiveHighlight(null);
+    setAskMappingField(null);
+    setDeclinedMappingForDoc(null);
     setErrorMsg(null);
-    regionFetchTriedRef.current = null;
+    mappingAbortRef.current?.abort();
+    mappingAbortRef.current = null;
   }, [open, record]);
 
   // Load original scan (prop -> IndexedDB -> Firebase Storage)
@@ -340,25 +345,30 @@ export function ContractComparatorModal({
     };
   }, [open, sourceUrl, sourceMime]);
 
-  // For PNG/JPG scans, call lightweight auxiliary bbox endpoint ONCE if blanks lack coordinates
-  useEffect(() => {
-    const initialFields = blankFieldsRef.current;
-    if (!open || !sourceUrl || sourceMime.toLowerCase().includes('pdf')) return;
-    if (initialFields.length === 0) return;
-    if (initialFields.every((b) => Array.isArray(b.bbox) && b.bbox.length === 4)) return;
-    if (regionFetchTriedRef.current === record.meta.documentId) return;
-    regionFetchTriedRef.current = record.meta.documentId;
+  // On-demand region mapping triggered ONLY after user explicitly confirms "Tak, zmapuj"
+  const runRegionMapping = useCallback(
+    async (targetFieldId?: string) => {
+      const currentFields = blankFieldsRef.current;
+      if (!sourceUrl || sourceMime.toLowerCase().includes('pdf')) return;
+      if (currentFields.length === 0 || mappingRegions) return;
 
-    let cancelled = false;
-    const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 30000);
-    setMappingRegions(true);
-    setMappingProgress(12);
-    setMappingStatusNote(null);
-    const progressTimer = window.setInterval(() => {
-      setMappingProgress((p) => (p >= 90 ? 90 : p + 8));
-    }, 350);
-    (async () => {
+      mappingAbortRef.current?.abort();
+      const controller = new AbortController();
+      mappingAbortRef.current = controller;
+      const timeoutId = window.setTimeout(() => controller.abort(), 30000);
+
+      if (targetFieldId) {
+        pendingFocusFieldIdRef.current = targetFieldId;
+        setPendingFocusFieldId(targetFieldId);
+      }
+      setAskMappingField(null);
+      setMappingRegions(true);
+      setMappingProgress(12);
+      setMappingStatusNote(null);
+      const progressTimer = window.setInterval(() => {
+        setMappingProgress((p) => (p >= 90 ? 90 : p + 8));
+      }, 350);
+
       try {
         const token = await getAuthToken();
         const isDataUrl = sourceUrl.startsWith('data:');
@@ -374,7 +384,7 @@ export function ContractComparatorModal({
             ...(isDataUrl
               ? { imageBase64: sourceUrl, mimeType: sourceMime }
               : { storagePath: effectiveStoragePath || record.meta.storagePath }),
-            fields: initialFields.map((b) => ({
+            fields: currentFields.map((b) => ({
               id: b.id,
               label: b.label,
               paragraf: b.paragraf,
@@ -386,11 +396,11 @@ export function ContractComparatorModal({
           cachedInFirestore?: boolean;
           regions?: Array<{ id: string; pageNumber: number; bbox: BoundingBox }>;
         } | null;
-        if (!cancelled && res.ok && json?.success && Array.isArray(json.regions) && json.regions.length > 0) {
+        if (res.ok && json?.success && Array.isArray(json.regions) && json.regions.length > 0) {
           const byId = new Map(json.regions.map((r) => [r.id, r]));
           setMappingProgress(100);
           setMappingStatusNote(
-            `Zmapowano ${json.regions.length}/${initialFields.length} paragrafów${json.cachedInFirestore ? ' i zapisano w JSON umowy (0 ms dla kolejnych otwarć i Dyrekcji).' : '.'}`
+            `Zmapowano ${json.regions.length}/${currentFields.length} paragrafów${json.cachedInFirestore ? ' i zapisano w JSON umowy (0 ms dla kolejnych otwarć i Dyrekcji).' : '.'}`
           );
           setBlankFields((prev) => {
             const next = prev.map((b) => {
@@ -413,32 +423,38 @@ export function ContractComparatorModal({
             }
             return next;
           });
-        } else if (!cancelled) {
-          setMappingStatusNote('Nie udało się automatycznie zmapować wszystkich paragrafów.');
+        } else {
+          setMappingStatusNote('Nie udało się zmapować paragrafów na tym skanie.');
         }
       } catch (err) {
-        if (!cancelled) {
-          const isAbort = err instanceof DOMException && err.name === 'AbortError';
+        const isAbort = err instanceof DOMException && err.name === 'AbortError';
+        if (mappingAbortRef.current === controller) {
           setMappingStatusNote(
             isAbort
-              ? 'Mapowanie trwało zbyt długo (timeout 30 s). Zamknij i otwórz ponownie, aby spróbować jeszcze raz.'
+              ? 'Mapowanie trwało zbyt długo (timeout 30 s). Spróbuj ponownie.'
               : 'Błąd połączenia podczas mapowania paragrafów.'
           );
         }
       } finally {
         window.clearTimeout(timeoutId);
         window.clearInterval(progressTimer);
-        if (!cancelled) setMappingRegions(false);
+        if (mappingAbortRef.current === controller) {
+          mappingAbortRef.current = null;
+          setMappingRegions(false);
+        }
       }
-    })();
+    },
+    [sourceUrl, sourceMime, mappingRegions, getAuthToken, record.meta.documentId, record.meta.storagePath, effectiveStoragePath]
+  );
 
-    return () => {
-      cancelled = true;
-      window.clearTimeout(timeoutId);
-      window.clearInterval(progressTimer);
-      controller.abort();
-    };
-  }, [open, sourceUrl, sourceMime, record.meta.documentId, record.meta.storagePath, effectiveStoragePath, getAuthToken]);
+  // Abort mapping cleanly if modal closes
+  useEffect(() => {
+    if (!open && mappingAbortRef.current) {
+      mappingAbortRef.current.abort();
+      mappingAbortRef.current = null;
+      setMappingRegions(false);
+    }
+  }, [open]);
 
   // Smoothly auto-scroll left pane to highlighted region
   useEffect(() => {
@@ -483,9 +499,17 @@ export function ContractComparatorModal({
             label: field.paragraf ? `${field.paragraf} · ${field.label}` : field.label,
           });
         }
+        return;
+      }
+      if (
+        sourceUrl &&
+        !sourceMime.toLowerCase().includes('pdf') &&
+        declinedMappingForDoc !== record.meta.documentId
+      ) {
+        setAskMappingField(field);
       }
     },
-    [pdfPages, mappingRegions]
+    [pdfPages, mappingRegions, sourceUrl, sourceMime, declinedMappingForDoc, record.meta.documentId]
   );
 
   const focusStageOnScan = useCallback(
@@ -768,6 +792,24 @@ export function ContractComparatorModal({
                   Oryginał dokumentu
                   {isPdf && pdfPages.length > 0 ? ` (${pdfPages.length} str.)` : ''}
                 </span>
+                {!mappingRegions &&
+                  sourceUrl &&
+                  !isPdf &&
+                  blankFields.length > 0 &&
+                  !blankFields.every((b) => Array.isArray(b.bbox) && b.bbox.length === 4) && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setDeclinedMappingForDoc(null);
+                        void runRegionMapping();
+                      }}
+                      className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-800 font-bold text-[10px] cursor-pointer"
+                      title="Uruchom jednorazowe mapowanie paragrafów na skanie"
+                    >
+                      <Crosshair className="w-3 h-3 shrink-0" />
+                      Mapuj paragrafy
+                    </button>
+                  )}
                 {mappingRegions && (
                   <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-700 font-semibold text-[10px]">
                     <Loader2 className="w-3 h-3 animate-spin" />
@@ -873,21 +915,26 @@ export function ContractComparatorModal({
                       Str. {pg.pageNumber}/{pdfPages.length}
                     </span>
                     <img src={pg.dataUrl} alt={`Strona ${pg.pageNumber}`} className="w-full h-auto block" />
-                    {activeHighlight && activeHighlight.pageNumber === pg.pageNumber && (
-                      <div
-                        style={{
-                          top: `${activeHighlight.bbox[0] / 10}%`,
-                          left: `${activeHighlight.bbox[1] / 10}%`,
-                          height: `${Math.max(2, (activeHighlight.bbox[2] - activeHighlight.bbox[0]) / 10)}%`,
-                          width: `${Math.max(4, (activeHighlight.bbox[3] - activeHighlight.bbox[1]) / 10)}%`,
-                        }}
-                        className="absolute z-20 rounded border-2 border-amber-500 bg-amber-400/25 shadow-[0_0_0_4px_rgba(245,158,11,0.2)] pointer-events-none transition-all duration-200"
-                      >
-                        <div className="absolute -top-6 left-0 px-2 py-0.5 rounded bg-amber-500 text-amber-950 text-[10px] font-black whitespace-nowrap shadow">
-                          {activeHighlight.label}
-                        </div>
-                      </div>
-                    )}
+                    {activeHighlight && activeHighlight.pageNumber === pg.pageNumber && (() => {
+                      const top = Math.max(0, activeHighlight.bbox[0] / 10 - 0.35);
+                      const left = Math.max(0, activeHighlight.bbox[1] / 10 - 1.5);
+                      const rawH = (activeHighlight.bbox[2] - activeHighlight.bbox[0]) / 10 + 0.7;
+                      const rawW = (activeHighlight.bbox[3] - activeHighlight.bbox[1]) / 10 + 3;
+                      const height = Math.min(100 - top, Math.max(1.8, rawH));
+                      const width = Math.min(100 - left, Math.max(14, rawW));
+                      return (
+                        <div
+                          style={{
+                            top: `${top}%`,
+                            left: `${left}%`,
+                            height: `${height}%`,
+                            width: `${width}%`,
+                          }}
+                          className="absolute z-20 rounded-md border-2 border-amber-500/90 bg-amber-300/20 shadow-[0_0_0_3px_rgba(245,158,11,0.18)] pointer-events-none transition-all duration-200"
+                          title={activeHighlight.label}
+                        />
+                      );
+                    })()}
                   </div>
                 ))
               ) : (
@@ -899,21 +946,26 @@ export function ContractComparatorModal({
                   className="relative mx-auto bg-white shadow-md rounded border border-slate-300 overflow-hidden"
                 >
                   <img src={sourceUrl} alt="Oryginał umowy" className="w-full h-auto block" />
-                  {activeHighlight && (
-                    <div
-                      style={{
-                        top: `${activeHighlight.bbox[0] / 10}%`,
-                        left: `${activeHighlight.bbox[1] / 10}%`,
-                        height: `${Math.max(2, (activeHighlight.bbox[2] - activeHighlight.bbox[0]) / 10)}%`,
-                        width: `${Math.max(4, (activeHighlight.bbox[3] - activeHighlight.bbox[1]) / 10)}%`,
-                      }}
-                      className="absolute z-20 rounded border-2 border-amber-500 bg-amber-400/25 shadow-[0_0_0_4px_rgba(245,158,11,0.2)] pointer-events-none transition-all duration-200"
-                    >
-                      <div className="absolute -top-6 left-0 px-2 py-0.5 rounded bg-amber-500 text-amber-950 text-[10px] font-black whitespace-nowrap shadow">
-                        {activeHighlight.label}
-                      </div>
-                    </div>
-                  )}
+                  {activeHighlight && (() => {
+                    const top = Math.max(0, activeHighlight.bbox[0] / 10 - 0.35);
+                    const left = Math.max(0, activeHighlight.bbox[1] / 10 - 1.5);
+                    const rawH = (activeHighlight.bbox[2] - activeHighlight.bbox[0]) / 10 + 0.7;
+                    const rawW = (activeHighlight.bbox[3] - activeHighlight.bbox[1]) / 10 + 3;
+                    const height = Math.min(100 - top, Math.max(1.8, rawH));
+                    const width = Math.min(100 - left, Math.max(14, rawW));
+                    return (
+                      <div
+                        style={{
+                          top: `${top}%`,
+                          left: `${left}%`,
+                          height: `${height}%`,
+                          width: `${width}%`,
+                        }}
+                        className="absolute z-20 rounded-md border-2 border-amber-500/90 bg-amber-300/20 shadow-[0_0_0_3px_rgba(245,158,11,0.18)] pointer-events-none transition-all duration-200"
+                        title={activeHighlight.label}
+                      />
+                    );
+                  })()}
                 </div>
               )}
             </div>
@@ -1304,6 +1356,76 @@ export function ContractComparatorModal({
             </footer>
           </div>
         </div>
+
+        {/* Centered confirmation dialog: Ask user before mapping PNG/JPG scan */}
+        {askMappingField && !mappingRegions && (
+          <div className="fixed inset-0 z-[105] bg-slate-950/45 backdrop-blur-[1px] flex items-center justify-center p-4">
+            <div className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-2xl p-5 space-y-4">
+              <div className="flex items-start gap-3">
+                <span className="p-2 rounded-xl bg-amber-100 text-amber-800 shrink-0">
+                  <Crosshair className="w-5 h-5" />
+                </span>
+                <div className="space-y-1">
+                  <h4 className="text-sm font-black text-slate-900">
+                    Zmapować dokument?
+                  </h4>
+                  <p className="text-xs text-slate-600 leading-relaxed">
+                    Aby podświetlić pole <strong>„{askMappingField.label}”</strong> (oraz pozostałe pola) na tym skanie, mogę raz zmapować paragrafy przez AI i zapisać ich pozycje w JSON umowy.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center justify-end gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setDeclinedMappingForDoc(record.meta.documentId);
+                    setAskMappingField(null);
+                  }}
+                  className="px-4 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+                >
+                  Nie
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void runRegionMapping(askMappingField.id)}
+                  className="px-4 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-bold cursor-pointer"
+                >
+                  Tak, zmapuj
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* Centered progress bar overlay while mapping paragraphs */}
+        {mappingRegions && (
+          <div className="fixed inset-0 z-[110] bg-slate-950/45 backdrop-blur-[1px] flex items-center justify-center p-4">
+            <div className="w-full max-w-sm rounded-2xl bg-white border border-indigo-200 shadow-2xl p-5 space-y-3 text-center">
+              <Loader2 className="w-7 h-7 animate-spin text-indigo-600 mx-auto" />
+              <div className="space-y-1">
+                <div className="text-sm font-black text-slate-900">
+                  Mapuję paragrafy na skanie…
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  {pendingFocusFieldId
+                    ? 'Po zakończeniu wybrane pole podświetli się automatycznie i zapisze w JSON.'
+                    : 'Pozycje zapiszą się raz w JSON umowy.'}
+                </div>
+              </div>
+              <div className="space-y-1">
+                <div className="h-2.5 w-full rounded-full bg-indigo-100 overflow-hidden">
+                  <div
+                    style={{ width: `${mappingProgress}%` }}
+                    className="h-full rounded-full bg-indigo-600 transition-all duration-300"
+                  />
+                </div>
+                <div className="text-[11px] font-mono font-bold text-indigo-700">
+                  {mappingProgress}%
+                </div>
+              </div>
+            </div>
+          </div>
+        )}
       </div>
     </div>
   );
