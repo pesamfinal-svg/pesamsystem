@@ -21,6 +21,7 @@ import { getDocumentOriginalFile } from '@/lib/fintable/documentImageStore';
 import {
   getContractProtocolPolicy,
   normalizeContractBlankFields,
+  syncBlankFieldsIntoContractRecord,
   verifyContractTableMath,
   type ContextDocumentRecord,
   type ContractBlankField,
@@ -549,14 +550,8 @@ export function ContractComparatorModal({
     setSaving(true);
     setErrorMsg(null);
     try {
-      const remainingLabels = blankFields
-        .filter((f) => !f.value || !f.value.trim())
-        .map((f) => (f.paragraf ? `${f.label} (${f.paragraf})` : f.label));
-      const startDateBlank = blankFields.find((f) => f.target === 'START_DATE')?.value?.trim();
-      const endDateBlank = blankFields.find((f) => f.target === 'END_DATE')?.value?.trim();
       const storageToPersist = record.meta.storagePath || effectiveStoragePath || undefined;
-
-      const updatedRecord: ContextDocumentRecord = {
+      const baseRecord: ContextDocumentRecord = {
         ...record,
         meta: {
           ...record.meta,
@@ -565,8 +560,6 @@ export function ContractComparatorModal({
         dokument: {
           ...record.dokument,
           numer: docNumber.trim() || record.dokument.numer,
-          ...(startDateBlank ? { okresOd: startDateBlank } : {}),
-          ...(endDateBlank ? { okresDo: endDateBlank } : {}),
         },
         budowa: {
           przypisanaBudowa: selectedSiteObj.name,
@@ -581,10 +574,9 @@ export function ContractComparatorModal({
         },
         tabelaPozycjiUmownych: items.map((it, idx) => ({ ...it, lp: it.lp || idx + 1 })),
         audytMatematycznyKontraktu: liveAudit,
-        polaWykropkowane: blankFields,
-        polaDoUzupelnienia: remainingLabels,
         protocolPolicy,
       };
+      const updatedRecord = syncBlankFieldsIntoContractRecord(baseRecord, blankFields);
 
       const wantAlias = Boolean(
         addAliasChecked &&
@@ -888,6 +880,37 @@ export function ContractComparatorModal({
                       {MODEL_LABELS[record.warunkiFinansowe.modelRozliczenia]} ({items.length} etapów)
                     </div>
                     <p className="text-[11px] text-slate-700 leading-relaxed">{record.streszczeniePl}</p>
+                    {(record.warunkiFinansowe.formaPlatnosci ||
+                      record.warunkiFinansowe.kaucjaGwarancyjna ||
+                      record.warunkiFinansowe.gwarancjaMiesiace ||
+                      (record.zobowiazaniaIAlertyDlaRozliczenia?.length ?? 0) > 0) && (
+                      <div className="pt-2 space-y-1.5 border-t border-indigo-200/70">
+                        <div className="flex flex-wrap gap-1.5 text-[10px] font-bold">
+                          {record.warunkiFinansowe.formaPlatnosci && (
+                            <span className="px-2 py-0.5 rounded-full bg-white border border-indigo-200 text-slate-800">
+                              Płatność: {record.warunkiFinansowe.formaPlatnosci}
+                            </span>
+                          )}
+                          {record.warunkiFinansowe.kaucjaGwarancyjna && (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-900">
+                              Kaucja: {record.warunkiFinansowe.kaucjaGwarancyjna}
+                            </span>
+                          )}
+                          {typeof record.warunkiFinansowe.gwarancjaMiesiace === 'number' && (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-900">
+                              Gwarancja: {record.warunkiFinansowe.gwarancjaMiesiace} mies.
+                            </span>
+                          )}
+                        </div>
+                        {(record.zobowiazaniaIAlertyDlaRozliczenia?.length ?? 0) > 0 && (
+                          <ul className="list-disc pl-4 space-y-0.5 text-[10px] text-slate-700">
+                            {record.zobowiazaniaIAlertyDlaRozliczenia.slice(0, 4).map((ob, i) => (
+                              <li key={i}>{ob}</li>
+                            ))}
+                          </ul>
+                        )}
+                      </div>
+                    )}
                   </div>
 
                   <div className="space-y-1.5">

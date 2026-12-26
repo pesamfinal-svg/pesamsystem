@@ -1385,6 +1385,14 @@ export interface CategorizedTemplateTree {
       };
       zastapionyPrzezWersje?: number;
     };
+    politykaPodpisu?: {
+      wymaganyPodpisKierownika: 'REQUIRED' | 'NOT_REQUIRED';
+      powod?: string;
+      ustalil?: string;
+      ustalilUid?: string;
+      dataIso?: string;
+      wersja?: number;
+    };
   };
   tabela: {
     liczbaKolumnNaWydruku: number;
@@ -1444,6 +1452,7 @@ export function buildCategorizedTemplateTree(
   const bp = template.extractionRules.layoutBlueprint;
   const mp = template.mathProfile;
   const ver = template.extractionRules.versioning;
+  const sigPolicy = template.signaturePolicy ?? ver?.signaturePolicy ?? null;
   const sig = getTemplateDocumentSignature(template);
 
   return {
@@ -1479,6 +1488,18 @@ export function buildCategorizedTemplateTree(
         },
         ...(ver?.replacedByVersion ? { zastapionyPrzezWersje: ver.replacedByVersion } : {}),
       },
+      ...(sigPolicy
+        ? {
+            politykaPodpisu: {
+              wymaganyPodpisKierownika: sigPolicy.managerSignature,
+              ...(sigPolicy.reason ? { powod: sigPolicy.reason } : {}),
+              ustalil: sigPolicy.decidedByName,
+              ustalilUid: sigPolicy.decidedByUid,
+              dataIso: sigPolicy.decidedAtIso,
+              wersja: sigPolicy.decidedOnVersion,
+            },
+          }
+        : {}),
     },
     tabela: {
       liczbaKolumnNaWydruku: printedCols.length,
@@ -1672,6 +1693,24 @@ function convertCategorizedTreeToFlatCandidate(raw: Record<string, unknown>): Re
     rawVer?.cechyLogiczne && typeof rawVer.cechyLogiczne === 'object'
       ? (rawVer.cechyLogiczne as Record<string, unknown>)
       : null;
+  const rawSigPolicy =
+    dokument.politykaPodpisu && typeof dokument.politykaPodpisu === 'object'
+      ? (dokument.politykaPodpisu as Record<string, unknown>)
+      : null;
+  const parsedSigPolicy =
+    rawSigPolicy &&
+    (rawSigPolicy.wymaganyPodpisKierownika === 'REQUIRED' ||
+      rawSigPolicy.wymaganyPodpisKierownika === 'NOT_REQUIRED')
+      ? {
+          managerSignature: rawSigPolicy.wymaganyPodpisKierownika as 'REQUIRED' | 'NOT_REQUIRED',
+          ...(rawSigPolicy.powod ? { reason: String(rawSigPolicy.powod) } : {}),
+          decidedByName: String(rawSigPolicy.ustalil || 'Biuro'),
+          decidedByUid: String(rawSigPolicy.ustalilUid || 'imported'),
+          decidedAtIso: String(rawSigPolicy.dataIso || new Date().toISOString()),
+          decidedOnVersion: Number(rawSigPolicy.wersja ?? rawVer?.wersjaSchematu ?? 1),
+        }
+      : undefined;
+
   const versioning = rawVer
     ? {
         schemaVersion: Number(rawVer.wersjaSchematu ?? 1),
@@ -1696,6 +1735,7 @@ function convertCategorizedTreeToFlatCandidate(raw: Record<string, unknown>): Re
         ...(rawVer.zastapionyPrzezWersje
           ? { replacedByVersion: Number(rawVer.zastapionyPrzezWersje) }
           : {}),
+        ...(parsedSigPolicy ? { signaturePolicy: parsedSigPolicy } : {}),
       }
     : undefined;
 
@@ -1713,6 +1753,7 @@ function convertCategorizedTreeToFlatCandidate(raw: Record<string, unknown>): Re
     vatAggregationMode,
     columns,
     ...(mathProfile ? { mathProfile } : {}),
+    ...(parsedSigPolicy ? { signaturePolicy: parsedSigPolicy } : {}),
     extractionRules: {
       headerKeywords: printedColumns.map((c) => c.sourceHeader).slice(0, 12),
       unitMultipliers:

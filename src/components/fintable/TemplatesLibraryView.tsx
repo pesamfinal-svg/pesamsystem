@@ -311,6 +311,49 @@ export function TemplatesLibraryView({
                     </div>
                     <div className="text-xs font-semibold text-slate-800">{sc.schemaName}</div>
                     <p className="text-[11px] text-slate-600 leading-relaxed">{sc.verbalGuidelines}</p>
+                    {Array.isArray(sc.streams) && sc.streams.length > 0 && (
+                      <div className="pt-1.5 space-y-1">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                          Aktywne ścieżki rozliczeń ({sc.streams.length})
+                        </div>
+                        <div className="flex flex-wrap gap-1.5">
+                          {sc.streams.map((st) => {
+                            const kindLabel =
+                              st.kind === 'CONTRACT_SERVICE'
+                                ? 'Umowy'
+                                : st.kind === 'COMMERCIAL_POOL'
+                                  ? 'Rezerwacje / Inne'
+                                  : 'WZ';
+                            const protoLabel =
+                              st.kind === 'CONTRACT_SERVICE'
+                                ? st.protocolPolicy === 'NONE'
+                                  ? ' · protokół: niewymagany'
+                                  : st.protocolPolicy === 'REQUIRED' || st.requireSignedProtocol
+                                    ? ' · protokół: wymagany'
+                                    : ' · protokół: przypominaj'
+                                : '';
+                            return (
+                              <span
+                                key={st.id}
+                                title={st.verbalRulePl}
+                                className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${
+                                  st.enabled
+                                    ? st.kind === 'CONTRACT_SERVICE'
+                                      ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                                      : st.kind === 'COMMERCIAL_POOL'
+                                        ? 'bg-teal-50 text-teal-800 border-teal-200'
+                                        : 'bg-slate-100 text-slate-800 border-slate-200'
+                                    : 'bg-slate-50 text-slate-400 border-slate-200 line-through'
+                                }`}
+                              >
+                                {kindLabel}: {st.label}
+                                {protoLabel}
+                              </span>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    )}
                   </div>
                   <div className="pt-2 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2 text-[10px] text-slate-500 font-mono">
                     <span>Wyuczone aliasy nazw: <strong className="text-slate-800">{sc.learnedItemAliases.length}</strong></span>

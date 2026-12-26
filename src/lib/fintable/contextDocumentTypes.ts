@@ -37,6 +37,10 @@ export interface ContractFinancialTerms {
   formaPlatnosci: string | null;
   wymaganeDokumentyPrzedFaktura: string[];
   kaucjaGwarancyjna: string | null;
+  /** Ustrukturyzowane pola formalne z umowy (zsynchronizowane z polaWykropkowane). */
+  gwarancjaMiesiace?: number | null;
+  karaDziennaProcent?: number | null;
+  karaMaksymalnaProcent?: number | null;
 }
 
 export interface ContractMathAudit {
@@ -666,4 +670,114 @@ export function groupContextDocumentsForExplorer(
   return dossiers.sort((a, b) =>
     String(b.primary.meta?.processedAtIso || '').localeCompare(String(a.primary.meta?.processedAtIso || ''))
   );
+}
+
+function parseContractNumberInput(raw: string | null | undefined): number | null {
+  if (!raw) return null;
+  const cleaned = String(raw).replace(/\s+/g, '').replace(',', '.').replace(/[^0-9.-]/g, '').trim();
+  if (!cleaned) return null;
+  const n = Number(cleaned);
+  return Number.isFinite(n) ? n : null;
+}
+
+/**
+ * Synchronizuje uzupełnione przez użytkownika pola z `polaWykropkowane`
+ * do ustrukturyzowanych pól `dokument`, `warunkiFinansowe` i `tabelaPozycjiUmownych[].etapLubUwagi`.
+ */
+export function syncBlankFieldsIntoContractRecord(
+  record: ContextDocumentRecord,
+  blanks: ContractBlankField[]
+): ContextDocumentRecord {
+  let nextNumer = record.dokument.numer;
+  let nextOkresOd = record.dokument.okresOd;
+  let nextOkresDo = record.dokument.okresDo;
+  let nextPaymentDays = record.warunkiFinansowe.terminPlatnosciDni;
+  let nextLimitNet = record.warunkiFinansowe.limitKwotyNetto;
+  let nextWarrantyMonths = record.warunkiFinansowe.gwarancjaMiesiace ?? null;
+  let nextPenaltyDaily = record.warunkiFinansowe.karaDziennaProcent ?? null;
+  let nextPenaltyCap = record.warunkiFinansowe.karaMaksymalnaProcent ?? null;
+  const nextItems = (record.tabelaPozycjiUmownych ?? []).map((it) => ({ ...it }));
+
+  for (const field of blanks) {
+    const val = field.value ? String(field.value).trim() : '';
+    if (!val) continue;
+    switch (field.target) {
+      case 'CONTRACT_NUMBER':
+        nextNumer = val;
+        break;
+      case 'START_DATE':
+        nextOkresOd = val;
+        break;
+      case 'END_DATE':
+        nextOkresDo = val;
+        break;
+      case 'PAYMENT_DAYS': {
+        const n = parseContractNumberInput(val);
+        if (n !== null && n >= 0) nextPaymentDays = Math.round(n);
+        break;
+      }
+      case 'TOTAL_LIMIT_NET': {
+        const n = parseContractNumberInput(val);
+        if (n !== null && n >= 0) nextLimitNet = n;
+        break;
+      }
+      case 'WARRANTY_MONTHS': {
+        const n = parseContractNumberInput(val);
+        if (n !== null && n >= 0) nextWarrantyMonths = Math.round(n);
+        break;
+      }
+      case 'PENALTY_DAILY_PCT': {
+        const n = parseContractNumberInput(val);
+        if (n !== null && n >= 0) nextPenaltyDaily = n;
+        break;
+      }
+      case 'PENALTY_CAP_PCT': {
+        const n = parseContractNumberInput(val);
+        if (n !== null && n >= 0) nextPenaltyCap = n;
+        break;
+      }
+      case 'STAGE_DEADLINE': {
+        if (field.stageLp) {
+          const targetIdx = nextItems.findIndex((it, idx) => (it.lp || idx + 1) === field.stageLp);
+          if (targetIdx >= 0) {
+            const baseNote = (nextItems[targetIdx].etapLubUwagi || '')
+              .replace(/\s*\|\s*Termin:\s*[^|]+/i, '')
+              .replace(/^Termin:\s*[^|]+/i, '')
+              .trim();
+            nextItems[targetIdx].etapLubUwagi = baseNote
+              ? `${baseNote} | Termin: ${val}`
+              : `Termin: ${val}`;
+          }
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  const remainingLabels = blanks
+    .filter((f) => !f.value || !String(f.value).trim())
+    .map((f) => (f.paragraf ? `${f.label} (${f.paragraf})` : f.label));
+
+  return {
+    ...record,
+    dokument: {
+      ...record.dokument,
+      numer: nextNumer,
+      ...(nextOkresOd ? { okresOd: nextOkresOd } : {}),
+      ...(nextOkresDo ? { okresDo: nextOkresDo } : {}),
+    },
+    warunkiFinansowe: {
+      ...record.warunkiFinansowe,
+      terminPlatnosciDni: nextPaymentDays,
+      limitKwotyNetto: nextLimitNet,
+      ...(nextWarrantyMonths !== null ? { gwarancjaMiesiace: nextWarrantyMonths } : {}),
+      ...(nextPenaltyDaily !== null ? { karaDziennaProcent: nextPenaltyDaily } : {}),
+      ...(nextPenaltyCap !== null ? { karaMaksymalnaProcent: nextPenaltyCap } : {}),
+    },
+    tabelaPozycjiUmownych: nextItems,
+    polaWykropkowane: blanks,
+    polaDoUzupelnienia: remainingLabels,
+  };
 }

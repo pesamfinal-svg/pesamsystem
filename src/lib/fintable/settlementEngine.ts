@@ -34,6 +34,7 @@ import type {
   SettlementLineStatus,
   SettlementMissingWzAlert,
   SettlementOpenWzRemainder,
+  SettlementOperationalWarning,
   SettlementReportRecord,
   SettlementRoutingInfo,
   SettlementRunResult,
@@ -622,6 +623,7 @@ export function runDeterministicSettlement(params: {
   wzDocs: IncomingDocumentRecord[];
   commercialDocs?: IncomingDocumentRecord[];
   contractDocs?: ContextDocumentRecord[];
+  historicalInvoices?: IncomingDocumentRecord[];
   supplierTemplates?: ContractorTemplate[];
   schema: SettlementSchema;
   semanticHints?: SettlementSemanticPairHint[];
@@ -1390,6 +1392,18 @@ export function runDeterministicSettlement(params: {
         ? 'NEEDS_REVIEW'
         : 'READY_TO_APPROVE';
 
+  const operationalWarnings: SettlementOperationalWarning[] = [
+    ...auditContractCommercialTerms({
+      invoices,
+      contractDocs,
+      historicalInvoices: params.historicalInvoices,
+    }),
+    ...auditSiteRulesAndHistoricalPrices({
+      invoices,
+      historicalSupplierInvoices: params.historicalInvoices,
+    }),
+  ];
+
   return {
     runId: `settle_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
     executedAtIso: new Date().toISOString(),
@@ -1407,6 +1421,7 @@ export function runDeterministicSettlement(params: {
     missingWzAlerts,
     protocolReminders,
     contractProgress,
+    operationalWarnings,
     trace,
     summary: {
       totalInvoiceNet,
@@ -1775,6 +1790,15 @@ export function buildSettlementReportRecord(params: {
     sladWykonania: run.trace,
     ...(auditExplanations && auditExplanations.length > 0
       ? { wyjasnieniaAudytuAi: auditExplanations }
+      : {}),
+    ...(run.contractProgress && run.contractProgress.length > 0
+      ? { postepUmow: run.contractProgress }
+      : {}),
+    ...(run.protocolReminders && run.protocolReminders.length > 0
+      ? { przypomnieniaProtokolow: run.protocolReminders }
+      : {}),
+    ...(run.operationalWarnings && run.operationalWarnings.length > 0
+      ? { uwagiKontraktoweIHistoryczne: run.operationalWarnings }
       : {}),
     obiegAkceptacji: {
       etap,
@@ -2613,6 +2637,7 @@ export interface SiteSettlementBatchResult {
   suppliers: SiteBatchSupplierItem[];
   decisions: SiteBatchDecisionItem[];
   contractProgress: ContractStageProgress[];
+  operationalWarnings?: SettlementOperationalWarning[];
   totals: {
     suppliersCount: number;
     materialsSuppliersCount: number;
@@ -2727,6 +2752,7 @@ export function runSiteSettlementBatch(input: {
   const suppliers: SiteBatchSupplierItem[] = [];
   const allDecisions: SiteBatchDecisionItem[] = [];
   const allContractProgress: ContractStageProgress[] = [];
+  const allOperationalWarnings: SettlementOperationalWarning[] = [];
 
   for (const b of buckets.values()) {
     if (
@@ -2919,6 +2945,9 @@ export function runSiteSettlementBatch(input: {
     if (runResult.contractProgress) {
       allContractProgress.push(...runResult.contractProgress);
     }
+    if (runResult.operationalWarnings) {
+      allOperationalWarnings.push(...runResult.operationalWarnings);
+    }
   }
 
   // Sort: firms needing decisions first, then largest invoice value
@@ -2949,6 +2978,266 @@ export function runSiteSettlementBatch(input: {
     suppliers,
     decisions: allDecisions,
     contractProgress: allContractProgress,
+    operationalWarnings: allOperationalWarnings,
     totals,
   };
+}
+
+// ============================================================================
+// DODATKOWE AUDYTY 0 zł AI: WARUNKI UMOWY, ZASADY BUDOWY, CENY HISTORYCZNE
+// ============================================================================
+
+function parseIsoDayMs(raw: string | null | undefined): number | null {
+  const key = resolveDocumentDateKey(String(raw || ''));
+  if (!key) return null;
+  const ms = Date.parse(`${key}T00:00:00Z`);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function readInvoiceExtraText(inv: IncomingDocumentRecord, keys: string[]): string | null {
+  const extra = inv.polaDodatkowe ?? {};
+  for (const k of keys) {
+    const v = extra[k];
+    if (v !== undefined && v !== null && String(v).trim()) return String(v).trim();
+  }
+  for (const [k, v] of Object.entries(extra)) {
+    const lk = k.toLowerCase();
+    if (keys.some((want) => lk.includes(want.toLowerCase())) && v !== undefined && v !== null && String(v).trim()) {
+      return String(v).trim();
+    }
+  }
+  return null;
+}
+
+/**
+ * Deterministyczny audyt warunków handlowych umowy względem bieżących faktur (0 zł AI):
+ * termin płatności, forma płatności, kaucja gwarancyjna, okres obowiązywania, limit kwotowy, zbliżający się termin.
+ */
+export function auditContractCommercialTerms(params: {
+  invoices: IncomingDocumentRecord[];
+  contractDocs: ContextDocumentRecord[];
+  historicalInvoices?: IncomingDocumentRecord[];
+  nowIso?: string;
+}): SettlementOperationalWarning[] {
+  const { invoices, contractDocs, historicalInvoices = [], nowIso } = params;
+  const warnings: SettlementOperationalWarning[] = [];
+  const activeContracts = (contractDocs ?? []).filter(
+    (c) => c.dokument.typ === 'UMOWA' || c.dokument.typ === 'ZLECENIE'
+  );
+  if (activeContracts.length === 0) return warnings;
+
+  const nowMs = nowIso ? Date.parse(nowIso) : Date.now();
+  const seenKey = new Set<string>();
+  const pushWarn = (w: SettlementOperationalWarning) => {
+    if (seenKey.has(w.id)) return;
+    seenKey.add(w.id);
+    warnings.push(w);
+  };
+
+  for (const ctx of activeContracts) {
+    const terms = ctx.warunkiFinansowe;
+    const contractNum = ctx.dokument.numer;
+    const startMs = parseIsoDayMs(ctx.dokument.okresOd);
+    const endMs = parseIsoDayMs(ctx.dokument.okresDo);
+
+    if (terms.kaucjaGwarancyjna && terms.kaucjaGwarancyjna.trim() && invoices.length > 0) {
+      pushWarn({
+        id: `kaucja_${ctx.meta.documentId}`,
+        kind: 'RETENTION_DEPOSIT_REMINDER',
+        severity: 'INFO',
+        titlePl: `Kaucja gwarancyjna (umowa ${contractNum})`,
+        detailPl: `Umowa przewiduje kaucję gwarancyjną: ${terms.kaucjaGwarancyjna} — sprawdź potrącenie przed przelewem.`,
+        contractNumber: contractNum,
+      });
+    }
+
+    if (endMs !== null && Number.isFinite(nowMs)) {
+      const daysLeft = Math.ceil((endMs - nowMs) / 86_400_000);
+      if (daysLeft <= 14) {
+        const penaltyNote =
+          typeof terms.karaDziennaProcent === 'number'
+            ? ` (kara umowna: ${terms.karaDziennaProcent}% / dzień)`
+            : '';
+        pushWarn({
+          id: `deadline_${ctx.meta.documentId}`,
+          kind: 'CONTRACT_DEADLINE_SOON',
+          severity: 'WARNING',
+          titlePl:
+            daysLeft < 0
+              ? `Przekroczony termin umowy ${contractNum}`
+              : `Zbliża się koniec umowy ${contractNum} (${daysLeft} dni)`,
+          detailPl:
+            daysLeft < 0
+              ? `Termin zakończenia ${ctx.dokument.okresDo} minął ${Math.abs(daysLeft)} dni temu${penaltyNote}.`
+              : `Termin zakończenia przypada na ${ctx.dokument.okresDo}${penaltyNote}.`,
+          contractNumber: contractNum,
+        });
+      }
+    }
+
+    if (typeof terms.limitKwotyNetto === 'number' && terms.limitKwotyNetto > 0) {
+      const cNip = normalizeNip(ctx.dostawca?.nip || '');
+      const seenInvIds = new Set<string>();
+      let spent = 0;
+      for (const inv of [...historicalInvoices, ...invoices]) {
+        if (seenInvIds.has(inv.meta.documentId)) continue;
+        if (cNip && normalizeNip(inv.dostawca?.nip || '') !== cNip) continue;
+        seenInvIds.add(inv.meta.documentId);
+        spent += inv.podsumowanie?.razemNetto ?? 0;
+      }
+      const pct = Math.round((spent / terms.limitKwotyNetto) * 100);
+      if (pct >= 80) {
+        pushWarn({
+          id: `limit_${ctx.meta.documentId}`,
+          kind: 'CONTRACT_LIMIT_WARNING',
+          severity: pct > 100 ? 'WARNING' : 'INFO',
+          titlePl:
+            pct > 100
+              ? `Przekroczono limit umowy ${contractNum} (${pct}%)`
+              : `Wykorzystano ${pct}% limitu umowy ${contractNum}`,
+          detailPl:
+            pct > 100
+              ? `Łączna wartość faktur (${spent.toFixed(2)} zł netto) przekracza limit umowy (${terms.limitKwotyNetto.toFixed(2)} zł netto) o ${(spent - terms.limitKwotyNetto).toFixed(2)} zł.`
+              : `Łącznie zafakturowano ${spent.toFixed(2)} zł z limitu ${terms.limitKwotyNetto.toFixed(2)} zł netto.`,
+          contractNumber: contractNum,
+        });
+      }
+    }
+
+    for (const inv of invoices) {
+      const invDateMs = parseIsoDayMs(inv.dokument.dataWystawienia);
+      if (invDateMs !== null && ((startMs !== null && invDateMs < startMs) || (endMs !== null && invDateMs > endMs))) {
+        pushWarn({
+          id: `range_${ctx.meta.documentId}_${inv.meta.documentId}`,
+          kind: 'CONTRACT_DATE_OUT_OF_RANGE',
+          severity: 'WARNING',
+          titlePl: `Data faktury ${inv.dokument.numer} poza okresem umowy`,
+          detailPl: `Faktura z dnia ${inv.dokument.dataWystawienia} wypada poza okresem umowy ${contractNum} (${ctx.dokument.okresOd || '—'} – ${ctx.dokument.okresDo || '—'}).`,
+          invoiceNumber: inv.dokument.numer,
+          contractNumber: contractNum,
+        });
+      }
+
+      if (typeof terms.terminPlatnosciDni === 'number' && terms.terminPlatnosciDni > 0 && invDateMs !== null) {
+        const dueRaw = readInvoiceExtraText(inv, ['terminPlatnosci', 'paymentDueDate', 'termin płatności']);
+        const dueDaysMatch = dueRaw ? /(\d{1,3})\s*dni/i.exec(dueRaw) : null;
+        const dueDateMs = dueRaw ? parseIsoDayMs(dueRaw) : null;
+        const invoiceDays = dueDateMs !== null
+          ? Math.round((dueDateMs - invDateMs) / 86_400_000)
+          : dueDaysMatch
+            ? Number(dueDaysMatch[1])
+            : null;
+        if (invoiceDays !== null && invoiceDays >= 0 && invoiceDays < terms.terminPlatnosciDni - 1) {
+          pushWarn({
+            id: `payterm_${ctx.meta.documentId}_${inv.meta.documentId}`,
+            kind: 'PAYMENT_TERM_MISMATCH',
+            severity: 'WARNING',
+            titlePl: `Krótszy termin płatności na ${inv.dokument.numer}`,
+            detailPl: `Na fakturze wpisano ${invoiceDays} dni, podczas gdy umowa ${contractNum} gwarantuje ${terms.terminPlatnosciDni} dni.`,
+            invoiceNumber: inv.dokument.numer,
+            contractNumber: contractNum,
+          });
+        }
+      }
+
+      if (terms.formaPlatnosci && terms.formaPlatnosci.trim()) {
+        const invMethod = readInvoiceExtraText(inv, ['formaPlatnosci', 'paymentMethod', 'forma płatności', 'sposobPlatnosci']);
+        if (
+          invMethod &&
+          !invMethod.toLowerCase().includes(terms.formaPlatnosci.trim().toLowerCase()) &&
+          !terms.formaPlatnosci.trim().toLowerCase().includes(invMethod.toLowerCase())
+        ) {
+          pushWarn({
+            id: `paymethod_${ctx.meta.documentId}_${inv.meta.documentId}`,
+            kind: 'PAYMENT_METHOD_MISMATCH',
+            severity: 'INFO',
+            titlePl: `Inna forma płatności na ${inv.dokument.numer}`,
+            detailPl: `Faktura: „${invMethod}”, umowa ${contractNum}: „${terms.formaPlatnosci}”.`,
+            invoiceNumber: inv.dokument.numer,
+            contractNumber: contractNum,
+          });
+        }
+      }
+    }
+  }
+
+  return warnings;
+}
+
+/**
+ * Audyt zakazów/zasad zakupowych budowy (`kontrolaZasadBudowy`) oraz cichych podwyżek cen
+ * względem wcześniejszych faktur tego samego dostawcy (> 5% i >= 0,50 zł).
+ */
+export function auditSiteRulesAndHistoricalPrices(params: {
+  invoices: IncomingDocumentRecord[];
+  historicalSupplierInvoices?: IncomingDocumentRecord[];
+}): SettlementOperationalWarning[] {
+  const { invoices, historicalSupplierInvoices = [] } = params;
+  const warnings: SettlementOperationalWarning[] = [];
+
+  for (const inv of invoices) {
+    const violations = inv.kontrolaZasadBudowy?.naruszenia ?? [];
+    if (violations.length > 0) {
+      warnings.push({
+        id: `siterule_${inv.meta.documentId}`,
+        kind: 'SITE_RULE_VIOLATION',
+        severity: 'WARNING',
+        titlePl: `Zasady zakupowe budowy — ${inv.dokument.numer} (${violations.length} poz.)`,
+        detailPl: violations
+          .slice(0, 3)
+          .map((v) => `${v.productName}: ${v.reason}`)
+          .join(' · '),
+        invoiceNumber: inv.dokument.numer,
+      });
+    }
+  }
+
+  if (historicalSupplierInvoices.length > 0 && invoices.length > 0) {
+    const latestPriceByKey = new Map<string, { price: number; docNum: string; date: string; name: string }>();
+    const currentIds = new Set(invoices.map((i) => i.meta.documentId));
+    const sortedHist = [...historicalSupplierInvoices]
+      .filter((h) => !currentIds.has(h.meta.documentId) && isSettlementInvoiceDoc(h))
+      .sort((a, b) =>
+        String(a.dokument.dataWystawienia || '').localeCompare(String(b.dokument.dataWystawienia || ''))
+      );
+
+    for (const h of sortedHist) {
+      const nip = normalizeNip(h.dostawca?.nip || '');
+      for (const d of extractLineDescriptors(h, false)) {
+        if (d.unitNetPrice === null || d.unitNetPrice <= 0) continue;
+        const nameKey = d.productName.trim().toLowerCase().replace(/\s+/g, ' ');
+        if (!nameKey) continue;
+        latestPriceByKey.set(`${nip}::${nameKey}`, {
+          price: d.unitNetPrice,
+          docNum: h.dokument.numer,
+          date: h.dokument.dataWystawienia,
+          name: d.productName,
+        });
+      }
+    }
+
+    for (const inv of invoices) {
+      const nip = normalizeNip(inv.dostawca?.nip || '');
+      for (const d of extractLineDescriptors(inv, false)) {
+        if (d.unitNetPrice === null || d.unitNetPrice <= 0) continue;
+        const nameKey = d.productName.trim().toLowerCase().replace(/\s+/g, ' ');
+        const prev = latestPriceByKey.get(`${nip}::${nameKey}`);
+        if (!prev) continue;
+        const diff = round2(d.unitNetPrice - prev.price);
+        const pct = (diff / prev.price) * 100;
+        if (pct > 5 && diff >= 0.5) {
+          warnings.push({
+            id: `histprice_${inv.meta.documentId}_${d.lp}`,
+            kind: 'HISTORICAL_PRICE_INCREASE',
+            severity: 'WARNING',
+            titlePl: `Wzrost ceny względem historii: ${d.productName}`,
+            detailPl: `${prev.docNum} (${prev.date}): ${prev.price.toFixed(2)} zł → ${inv.dokument.numer}: ${d.unitNetPrice.toFixed(2)} zł (+${pct.toFixed(1)}%).`,
+            invoiceNumber: inv.dokument.numer,
+          });
+        }
+      }
+    }
+  }
+
+  return warnings;
 }

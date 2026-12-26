@@ -19,6 +19,7 @@ import {
 import {
   getContractProtocolPolicy,
   normalizeContractBlankFields,
+  syncBlankFieldsIntoContractRecord,
   verifyContractTableMath,
   type ContextDocumentRecord,
   type ContractBlankField,
@@ -253,13 +254,11 @@ export function ContextDocumentWorkspaceCard({
       const endDateBlank = blankFields.find((f) => f.target === 'END_DATE')?.value?.trim();
       const effectivePayDays = parsePlNumber(paymentDaysInput);
 
-      const updatedRecord: ContextDocumentRecord = {
+      const baseRecord: ContextDocumentRecord = {
         ...record,
         dokument: {
           ...record.dokument,
           numer: docNumber.trim() || record.dokument.numer,
-          ...(startDateBlank ? { okresOd: startDateBlank } : {}),
-          ...(endDateBlank ? { okresDo: endDateBlank } : {}),
         },
         budowa: {
           przypisanaBudowa: selectedSiteObj.name,
@@ -275,10 +274,9 @@ export function ContextDocumentWorkspaceCard({
         },
         tabelaPozycjiUmownych: cleanedItems,
         audytMatematycznyKontraktu: liveAudit,
-        polaWykropkowane: blankFields,
-        polaDoUzupelnienia: remainingLabels,
         protocolPolicy,
       };
+      const updatedRecord = syncBlankFieldsIntoContractRecord(baseRecord, blankFields);
 
       const wantAlias = Boolean(
         addAliasChecked &&
@@ -656,6 +654,56 @@ export function ContextDocumentWorkspaceCard({
                 </div>
                 {record.streszczeniePl}
               </div>
+
+              {(record.warunkiFinansowe.formaPlatnosci ||
+                record.warunkiFinansowe.terminPlatnosciDni ||
+                record.warunkiFinansowe.kaucjaGwarancyjna ||
+                record.warunkiFinansowe.gwarancjaMiesiace ||
+                record.warunkiFinansowe.karaDziennaProcent ||
+                (record.zobowiazaniaIAlertyDlaRozliczenia?.length ?? 0) > 0) && (
+                <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
+                  <div className="text-[10px] font-extrabold uppercase text-slate-600">
+                    Warunki handlowe i zobowiązania z umowy
+                  </div>
+                  <div className="flex flex-wrap gap-1.5 text-[10px] font-bold">
+                    {record.warunkiFinansowe.formaPlatnosci && (
+                      <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-800">
+                        Płatność: {record.warunkiFinansowe.formaPlatnosci}
+                      </span>
+                    )}
+                    {typeof record.warunkiFinansowe.terminPlatnosciDni === 'number' && (
+                      <span className="px-2 py-0.5 rounded-full bg-white border border-slate-200 text-slate-800">
+                        Termin: {record.warunkiFinansowe.terminPlatnosciDni} dni
+                      </span>
+                    )}
+                    {record.warunkiFinansowe.kaucjaGwarancyjna && (
+                      <span className="px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 text-amber-900">
+                        Kaucja: {record.warunkiFinansowe.kaucjaGwarancyjna}
+                      </span>
+                    )}
+                    {typeof record.warunkiFinansowe.gwarancjaMiesiace === 'number' && (
+                      <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-900">
+                        Gwarancja: {record.warunkiFinansowe.gwarancjaMiesiace} mies.
+                      </span>
+                    )}
+                    {typeof record.warunkiFinansowe.karaDziennaProcent === 'number' && (
+                      <span className="px-2 py-0.5 rounded-full bg-rose-50 border border-rose-200 text-rose-900">
+                        Kara: {record.warunkiFinansowe.karaDziennaProcent}%/dzień
+                        {typeof record.warunkiFinansowe.karaMaksymalnaProcent === 'number'
+                          ? ` (max ${record.warunkiFinansowe.karaMaksymalnaProcent}%)`
+                          : ''}
+                      </span>
+                    )}
+                  </div>
+                  {(record.zobowiazaniaIAlertyDlaRozliczenia?.length ?? 0) > 0 && (
+                    <ul className="list-disc pl-4 space-y-0.5 text-[11px] text-slate-700">
+                      {record.zobowiazaniaIAlertyDlaRozliczenia.map((ob, i) => (
+                        <li key={i}>{ob}</li>
+                      ))}
+                    </ul>
+                  )}
+                </div>
+              )}
 
               <div className="rounded-xl border border-slate-200 p-3 space-y-1.5">
                 <div className="text-[10px] font-extrabold uppercase text-slate-500">

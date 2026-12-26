@@ -6,6 +6,7 @@ import {
   normalizeContractBlankFields,
   shouldHandoffToContextDocumentSpecialist,
   summarizeContextDocsForSettlement,
+  syncBlankFieldsIntoContractRecord,
   verifyContractTableMath,
   type ContextDocumentRecord,
 } from './contextDocumentTypes';
@@ -284,4 +285,52 @@ test('groupContextDocumentsForExplorer collapses 5 Testbud contract copies into 
   assert.equal(dossiers[0].duplicateRecords.length, 4);
   assert.equal(dossiers[0].relatedDocs.length, 1);
   assert.equal(dossiers[0].relatedDocs[0].meta.documentId, 'p1');
+});
+
+test('syncBlankFieldsIntoContractRecord populates structured warranty, penalties, payment days, and stage deadlines', () => {
+  const base: ContextDocumentRecord = {
+    meta: {
+      documentId: 'ctx_sync_1',
+      rodzinaDokumentu: 'KONTRAKTY_I_KONTEKST',
+      ksiegujJakoKoszt: false,
+      processedAtIso: '2026-12-26T20:00:00Z',
+      modelUsed: 'gemini-4-hydrogen',
+    },
+    dostawca: { nazwa: 'Testbud', nip: '1111111111' },
+    nabywca: { nazwa: 'PESAM', nip: '8720004013' },
+    dokument: { typ: 'UMOWA', numer: 'DO UZUPEŁNIENIA', dataWystawienia: '2026-11-01', waluta: 'PLN' },
+    budowa: { przypisanaBudowa: 'SIM RYGLICE', budowaId: 's1', statusDopasowania: 'AUTO_MATCHED', surowyTekstZBudowy: 'Ryglice' },
+    warunkiFinansowe: {
+      modelRozliczenia: 'ETAPOWY',
+      limitKwotyNetto: null,
+      limitKwotyBrutto: null,
+      terminPlatnosciDni: null,
+      formaPlatnosci: 'przelew',
+      wymaganeDokumentyPrzedFaktura: [],
+      kaucjaGwarancyjna: null,
+    },
+    tabelaPozycjiUmownych: [
+      { lp: 1, opis: 'Etap I', ilosc: 500, jm: 'm2', cenaJednNetto: 12.5, wartoscNetto: 6250 },
+    ],
+    audytMatematycznyKontraktu: { status: 'SPÓJNY_MATEMATYCZNIE', sumaPozycjiNetto: 6250, limitDeklarowanyNetto: null, roznicaNetto: null, bledneWierszeLp: [], podsumowanie: '' },
+    zobowiazaniaIAlertyDlaRozliczenia: [],
+    streszczeniePl: '',
+  };
+
+  const synced = syncBlankFieldsIntoContractRecord(base, [
+    { id: 'b1', label: 'Numer umowy', target: 'CONTRACT_NUMBER', value: 'UM/10/2026', requiredForSettlement: true },
+    { id: 'b2', label: 'Termin płatności', target: 'PAYMENT_DAYS', value: '30', requiredForSettlement: true },
+    { id: 'b3', label: 'Gwarancja', target: 'WARRANTY_MONTHS', value: '36', requiredForSettlement: false },
+    { id: 'b4', label: 'Kara dzienna', target: 'PENALTY_DAILY_PCT', value: '0,5', requiredForSettlement: false },
+    { id: 'b5', label: 'Kara max', target: 'PENALTY_CAP_PCT', value: '10', requiredForSettlement: false },
+    { id: 'b6', label: 'Termin etapu I', target: 'STAGE_DEADLINE', stageLp: 1, value: '2026-12-15', requiredForSettlement: false },
+  ]);
+
+  assert.equal(synced.dokument.numer, 'UM/10/2026');
+  assert.equal(synced.warunkiFinansowe.terminPlatnosciDni, 30);
+  assert.equal(synced.warunkiFinansowe.gwarancjaMiesiace, 36);
+  assert.equal(synced.warunkiFinansowe.karaDziennaProcent, 0.5);
+  assert.equal(synced.warunkiFinansowe.karaMaksymalnaProcent, 10);
+  assert.match(synced.tabelaPozycjiUmownych[0].etapLubUwagi || '', /Termin: 2026-12-15/);
+  assert.equal(synced.polaDoUzupelnienia?.length ?? 0, 0);
 });

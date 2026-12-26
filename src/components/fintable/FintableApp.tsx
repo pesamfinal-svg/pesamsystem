@@ -4661,6 +4661,7 @@ function FinTableWorkspace() {
               canApproveCorrections={activePermissions.canApproveCorrections}
               canSendToAccountingReview={activePermissions.canSendToAccountingReview}
               activeOperator={activeOperator}
+              contextDocuments={contextDocuments}
               activeRecord={
                 activeIncomingDocId
                   ? incomingDocuments.find((r) => r.meta.documentId === activeIncomingDocId) ??

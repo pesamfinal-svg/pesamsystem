@@ -65,6 +65,11 @@ export function DocumentDecisionCard({
             {mathAcceptedByBiuro && decision.primaryDetailPl && (
               <span className="text-[11px] text-emerald-800 ml-2">· {decision.primaryDetailPl}</span>
             )}
+            {decision.contractHintPl && (
+              <div className="text-[10px] font-semibold text-indigo-800 mt-0.5">
+                {decision.contractHintPl}
+              </div>
+            )}
           </div>
         </div>
 
@@ -114,6 +119,11 @@ export function DocumentDecisionCard({
               <p className="text-[11px] text-slate-700 leading-relaxed">
                 {decision.primaryDetailPl}
               </p>
+              {decision.contractHintPl && (
+                <p className="text-[11px] font-semibold text-indigo-800 bg-indigo-50 border border-indigo-200 rounded-md px-2 py-0.5 mt-1">
+                  {decision.contractHintPl}
+                </p>
+              )}
             </div>
           </div>
 

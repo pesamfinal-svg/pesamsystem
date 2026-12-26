@@ -1003,6 +1003,28 @@ export function SettlementStapledDesk({
             </div>
           )}
 
+          {(runResult?.operationalWarnings?.length ?? 0) > 0 && (
+            <details className="rounded-xl border border-indigo-200 bg-indigo-50/50 px-3.5 py-2 text-xs">
+              <summary className="font-extrabold text-indigo-950 cursor-pointer select-none">
+                Kontrola warunków umowy, zasad budowy i cen historycznych ({runResult!.operationalWarnings!.length})
+              </summary>
+              <div className="mt-2 space-y-1.5">
+                {runResult!.operationalWarnings!.map((w) => (
+                  <div
+                    key={w.id}
+                    className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                      w.severity === 'WARNING'
+                        ? 'bg-amber-50 border-amber-200 text-amber-950'
+                        : 'bg-white border-indigo-200 text-slate-800'
+                    }`}
+                  >
+                    <span className="font-bold">{w.titlePl}:</span> {w.detailPl}
+                  </div>
+                ))}
+              </div>
+            </details>
+          )}
+
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl bg-slate-50 border border-slate-200/80 px-3.5 py-2.5 text-xs text-slate-800">
             <p className="leading-relaxed flex-1 min-w-[240px]">{settlementOverview.sentence}</p>
             <div className="flex items-center gap-1.5 shrink-0">

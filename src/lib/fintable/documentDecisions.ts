@@ -1,4 +1,5 @@
 import Big from 'big.js';
+import type { ContextDocumentRecord } from './contextDocumentTypes';
 import type {
   ContractorTemplate,
   ExtractedFinancialDocument,
@@ -41,6 +42,8 @@ export interface DocumentDecisionSummary {
   focusLineNo: number | null;
   signature: SignatureStatusResolution;
   needsAnyDecision: boolean;
+  /** Podpowiedź z pasującej umowy podwykonawcy (stawka, wyliczona kwota, termin płatności, kaucja). */
+  contractHintPl?: string | null;
 }
 
 function fmtPln(val: number | null | undefined): string {
@@ -137,8 +140,9 @@ export function buildDocumentDecisions(input: {
   document?: ExtractedFinancialDocument | null;
   mathReport?: MathVerificationReport | null;
   matchedTemplate?: ContractorTemplate | null;
+  contextDocuments?: ContextDocumentRecord[];
 }): DocumentDecisionSummary {
-  const { record, document: doc, mathReport, matchedTemplate } = input;
+  const { record, document: doc, mathReport, matchedTemplate, contextDocuments = [] } = input;
   const signature = resolveSignatureStatus(record, matchedTemplate);
 
   const mathAcceptedByBiuro = Boolean(
@@ -299,6 +303,49 @@ export function buildDocumentDecisions(input: {
     }
   }
 
+  // Optional hint from matching contractor UMOWA / ZLECENIE (0 zł AI)
+  let contractHintPl: string | null = null;
+  if (contextDocuments.length > 0 && (record || doc)) {
+    const invNip = String(record?.dostawca?.nip || doc?.seller?.nip || '').replace(/\D+/g, '');
+    const invSite = String(
+      record?.polaDodatkowe?.przypisanaBudowa || doc?.siteMatch?.matchedSiteName || ''
+    )
+      .trim()
+      .toLowerCase();
+    const matchedContract = contextDocuments.find((c) => {
+      if (c.dokument.typ !== 'UMOWA' && c.dokument.typ !== 'ZLECENIE') return false;
+      const cNip = String(c.dostawca?.nip || '').replace(/\D+/g, '');
+      if (!invNip || invNip.length < 6 || cNip !== invNip) return false;
+      const cSite = String(c.budowa?.przypisanaBudowa || '').trim().toLowerCase();
+      return !cSite || !invSite || cSite === invSite;
+    });
+    if (matchedContract) {
+      const parts: string[] = [];
+      const firstRate = matchedContract.tabelaPozycjiUmownych?.find(
+        (it) => typeof it.cenaJednNetto === 'number' && Number.isFinite(it.cenaJednNetto)
+      );
+      if (firstRate && typeof firstRate.cenaJednNetto === 'number') {
+        parts.push(`stawka ${fmtPln(firstRate.cenaJednNetto)}/${firstRate.jm || 'j.'}`);
+        const firstQty =
+          doc?.lineItems?.[0]?.quantity ??
+          discrepancies[0]?.quantity ??
+          null;
+        if (typeof firstQty === 'number' && firstQty > 0) {
+          parts.push(`dla ${firstQty} ${firstRate.jm || 'j.'} = ${fmtPln(round2(new Big(firstQty).times(firstRate.cenaJednNetto)))}`);
+        }
+      }
+      if (typeof matchedContract.warunkiFinansowe?.terminPlatnosciDni === 'number') {
+        parts.push(`termin płatności ${matchedContract.warunkiFinansowe.terminPlatnosciDni} dni`);
+      }
+      if (matchedContract.warunkiFinansowe?.kaucjaGwarancyjna) {
+        parts.push(`kaucja ${matchedContract.warunkiFinansowe.kaucjaGwarancyjna}`);
+      }
+      if (parts.length > 0) {
+        contractHintPl = `Wg umowy ${matchedContract.dokument.numer}: ${parts.join(' · ')}`;
+      }
+    }
+  }
+
   return {
     hasMathIssue,
     mathAcceptedByBiuro,
@@ -314,5 +361,6 @@ export function buildDocumentDecisions(input: {
     focusLineNo: firstDisc?.lineNo ?? null,
     signature,
     needsAnyDecision: hasMathIssue || signature.status === 'REQUIRED_MISSING',
+    contractHintPl,
   };
 }

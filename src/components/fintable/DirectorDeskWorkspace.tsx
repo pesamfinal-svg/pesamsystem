@@ -1319,6 +1319,80 @@ export function DirectorDeskWorkspace({
         }}
       />
 
+      {/* Collapsible contract budget, guarantees & Biuro protocol notes bar */}
+      {(() => {
+        const progressItems = reports.flatMap((r) => r.postepUmow ?? []);
+        const protoNotes = reports.flatMap((r) => r.przypomnieniaProtokolow ?? []);
+        if (progressItems.length === 0 && protoNotes.length === 0) return null;
+        const uniqueContracts = Array.from(
+          new Map(progressItems.map((p) => [p.contractDocumentId, p])).values()
+        );
+        const totalContracted = uniqueContracts.reduce(
+          (a, c) => a + (c.totalContractNet ?? c.settledNet + c.remainingNet),
+          0
+        );
+        const totalSettled = uniqueContracts.reduce((a, c) => a + c.settledNet, 0);
+        return (
+          <details className="shrink-0 rounded-xl border border-indigo-200 bg-indigo-50/50 px-3 py-1.5 text-xs">
+            <summary className="cursor-pointer select-none flex flex-wrap items-center justify-between gap-2 font-bold text-indigo-950">
+              <span>
+                Budżet umów na budowach ({uniqueContracts.length} umów · zafakturowano{' '}
+                <span className="font-mono">{totalSettled.toLocaleString('pl-PL', { minimumFractionDigits: 2 })} zł</span> /{' '}
+                <span className="font-mono">{totalContracted.toLocaleString('pl-PL', { minimumFractionDigits: 2 })} zł</span>)
+              </span>
+              {protoNotes.length > 0 && (
+                <span className="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-bold">
+                  Rozliczono bez protokołu: {protoNotes.length}
+                </span>
+              )}
+            </summary>
+            <div className="mt-2 space-y-1.5 pb-1">
+              {uniqueContracts.map((cp) => {
+                const denom = cp.totalContractNet ?? cp.settledNet + cp.remainingNet;
+                const pct = denom > 0 ? Math.min(100, Math.round((cp.settledNet / denom) * 100)) : 0;
+                const ctx = contextDocuments.find((c) => c.meta.documentId === cp.contractDocumentId);
+                return (
+                  <div
+                    key={cp.contractDocumentId}
+                    className="rounded-lg bg-white border border-indigo-100 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="font-bold text-slate-900">
+                        {cp.supplierName} · Umowa <span className="font-mono">{cp.contractNumber}</span>{' '}
+                        <span className="text-slate-500 font-normal">
+                          (etapy: {cp.settledStagesCount}/{cp.totalStagesCount})
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5 text-[10px]">
+                        {ctx?.warunkiFinansowe?.kaucjaGwarancyjna && (
+                          <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 font-semibold">
+                            Kaucja: {ctx.warunkiFinansowe.kaucjaGwarancyjna}
+                          </span>
+                        )}
+                        {typeof ctx?.warunkiFinansowe?.gwarancjaMiesiace === 'number' && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-900 font-semibold">
+                            Gwarancja: {ctx.warunkiFinansowe.gwarancjaMiesiace} mies.
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                    <div className="w-44 shrink-0 space-y-0.5">
+                      <div className="flex justify-between font-mono text-[10px] font-bold">
+                        <span>{pct}%</span>
+                        <span>zostało {cp.remainingNet.toLocaleString('pl-PL', { minimumFractionDigits: 2 })} zł</span>
+                      </div>
+                      <div className="h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                        <div style={{ width: `${pct}%` }} className="h-full rounded-full bg-indigo-600" />
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </details>
+        );
+      })()}
+
       {/* Main split pane: resizable left document list + spreadsheet workspace */}
       <div className={`flex items-stretch gap-0 ${isFullscreen ? 'flex-1 min-h-0' : ''}`}>
         {sidebarCollapsed && (

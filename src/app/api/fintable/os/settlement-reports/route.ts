@@ -592,6 +592,22 @@ export async function POST(req: Request) {
         }
       }
 
+      if (Array.isArray(body.updatedSchemas)) {
+        for (const sc of body.updatedSchemas.slice(0, 60)) {
+          if (!sc || typeof sc !== 'object' || !sc.id) continue;
+          const safeSchemaId = sanitizeId(String(sc.id));
+          writes.push({
+            ref: adminDb.collection('settlement_schemas').doc(safeSchemaId),
+            data: stripUndef({
+              ...sc,
+              id: safeSchemaId,
+              updatedAtIso: nowIso,
+            }) as Record<string, unknown>,
+            merge: true,
+          });
+        }
+      }
+
       for (let i = 0; i < writes.length; i += chunkSize) {
         const batch = adminDb.batch();
         for (const w of writes.slice(i, i + chunkSize)) {

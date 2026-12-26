@@ -315,6 +315,9 @@ export function SiteSettlementWizardModal({
       const updatedContextDocs = Object.entries(protocolOverrides).map(
         ([documentId, protocolPolicy]) => ({ documentId, protocolPolicy })
       );
+      const updatedSchemas = includedSuppliers
+        .filter((s) => s.isAutoBuiltSchema || s.contractDocs.some((c) => Boolean(protocolOverrides[c.meta.documentId])))
+        .map((s) => s.schemaUsed);
 
       const token = await getAuthToken();
       const saveRes = await fetch('/api/fintable/os/settlement-reports', {
@@ -330,6 +333,7 @@ export function SiteSettlementWizardModal({
           reports,
           updatedDocuments: Array.from(updatedDocsMap.values()),
           updatedContextDocs,
+          updatedSchemas,
           assignedToUid: recipient?.uid,
           assignedToName: recipient?.displayName,
           assignedToRole: recipient?.roleName || recipient?.operatorRole || 'DYREKTOR',
@@ -787,6 +791,27 @@ export function SiteSettlementWizardModal({
                     );
                   })}
                 </div>
+              )}
+              {(batch.operationalWarnings?.length ?? 0) > 0 && (
+                <details className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 text-xs">
+                  <summary className="font-extrabold text-indigo-950 cursor-pointer select-none">
+                    Dodatkowe uwagi z umów, zasad budowy i cen historycznych ({batch.operationalWarnings!.length})
+                  </summary>
+                  <div className="mt-2 space-y-1.5">
+                    {batch.operationalWarnings!.map((w) => (
+                      <div
+                        key={w.id}
+                        className={`rounded-lg border px-2.5 py-1.5 text-[11px] ${
+                          w.severity === 'WARNING'
+                            ? 'bg-amber-50 border-amber-200 text-amber-950'
+                            : 'bg-white border-indigo-200 text-slate-800'
+                        }`}
+                      >
+                        <strong>{w.titlePl}:</strong> {w.detailPl}
+                      </div>
+                    ))}
+                  </div>
+                </details>
               )}
             </div>
           )}

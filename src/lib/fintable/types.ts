@@ -1647,6 +1647,24 @@ export interface SettlementSemanticPairHint {
   reasonPl: string;
 }
 
+export interface SettlementOperationalWarning {
+  id: string;
+  kind:
+    | 'PAYMENT_TERM_MISMATCH'
+    | 'PAYMENT_METHOD_MISMATCH'
+    | 'CONTRACT_DATE_OUT_OF_RANGE'
+    | 'RETENTION_DEPOSIT_REMINDER'
+    | 'CONTRACT_LIMIT_WARNING'
+    | 'CONTRACT_DEADLINE_SOON'
+    | 'SITE_RULE_VIOLATION'
+    | 'HISTORICAL_PRICE_INCREASE';
+  severity: 'INFO' | 'WARNING';
+  titlePl: string;
+  detailPl: string;
+  invoiceNumber?: string;
+  contractNumber?: string;
+}
+
 export interface SettlementRunResult {
   runId: string;
   executedAtIso: string;
@@ -1666,6 +1684,8 @@ export interface SettlementRunResult {
   protocolReminders?: SettlementMissingWzAlert[];
   /** Postęp realizacji umów wieloetapowych (przyszłe etapy poza stołem niesparowanych). */
   contractProgress?: ContractStageProgress[];
+  /** Dodatkowe ostrzeżenia 0 zł AI: warunki umowy, zakazy budowy, wzrost cen vs historia. */
+  operationalWarnings?: SettlementOperationalWarning[];
   trace: SettlementTraceStep[];
   summary: {
     totalInvoiceNet: number;
@@ -2020,6 +2040,9 @@ export interface SettlementReportRecord {
   };
   sladWykonania: SettlementTraceStep[];
   wyjasnieniaAudytuAi?: SettlementAuditExplanation[];
+  postepUmow?: ContractStageProgress[];
+  przypomnieniaProtokolow?: SettlementMissingWzAlert[];
+  uwagiKontraktoweIHistoryczne?: SettlementOperationalWarning[];
   korektyDyrektora?: Record<string, DirectorLineOverride>;
   historiaKorektDyrektora?: DirectorEditHistoryEntry[];
   obiegAkceptacji: {

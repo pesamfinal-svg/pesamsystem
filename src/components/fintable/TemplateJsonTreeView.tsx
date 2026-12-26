@@ -208,6 +208,52 @@ export function TemplateJsonTreeView({ template }: TemplateJsonTreeViewProps) {
               value={tree.dokument.wersjonowanie.odciskKolumn}
               monoValue
             />
+            {(() => {
+              const sigPolicy =
+                template.signaturePolicy ??
+                template.extractionRules?.versioning?.signaturePolicy ??
+                null;
+              const statusText =
+                sigPolicy?.managerSignature === 'NOT_REQUIRED'
+                  ? 'Niewymagany (auto-akceptacja bez podpisu kierownika)'
+                  : sigPolicy?.managerSignature === 'REQUIRED'
+                    ? 'Wymagany podpis kierownika budowy'
+                    : 'Nieustalona (czeka na decyzję przy wgraniu)';
+              const detailParts = sigPolicy
+                ? [
+                    sigPolicy.reason ? `Powód: ${sigPolicy.reason}` : null,
+                    sigPolicy.decidedByName ? `Ustalił(a): ${sigPolicy.decidedByName}` : null,
+                    sigPolicy.decidedAtIso ? sigPolicy.decidedAtIso.slice(0, 10) : null,
+                    `v${sigPolicy.decidedOnVersion}`,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')
+                : null;
+              return (
+                <LeafRow
+                  jsonKey="dokument.politykaPodpisu"
+                  label="Wymóg podpisu kierownika"
+                  value={
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        className={`inline-flex items-center px-2 py-0.5 rounded-full border text-[10px] font-bold ${
+                          sigPolicy?.managerSignature === 'NOT_REQUIRED'
+                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                            : sigPolicy?.managerSignature === 'REQUIRED'
+                              ? 'bg-amber-50 text-amber-900 border-amber-200'
+                              : 'bg-slate-100 text-slate-600 border-slate-200'
+                        }`}
+                      >
+                        {statusText}
+                      </span>
+                      {detailParts && (
+                        <span className="text-[11px] text-slate-500">{detailParts}</span>
+                      )}
+                    </div>
+                  }
+                />
+              );
+            })()}
             {tree.dokument.cechyRozpoznawcze.length > 0 && (
               <LeafRow
                 jsonKey="dokument.cechyRozpoznawcze"

@@ -22,6 +22,7 @@ import type { LivePipelineState } from './LivePipelineFlowchart';
 import { MathProofPanel } from './MathProofPanel';
 import { SiteMatchBanner } from './SiteMatchBanner';
 import { VirtualCostTable } from './VirtualCostTable';
+import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
 import type {
   AgentTraceStep,
   BoundingBox,
@@ -200,6 +201,7 @@ interface FiszkaWorkspaceProps {
   canSendToAccountingReview?: boolean;
   activeOperator?: OperatorProfile;
   activeRecord?: IncomingDocumentRecord | null;
+  contextDocuments?: ContextDocumentRecord[];
   hasPendingEdits?: boolean;
   onSendToAccountingReview?: (reason: string) => void;
   onSaveAndApproveCorrection?: (note?: string) => void;
@@ -244,6 +246,7 @@ export function FiszkaWorkspace({
   canSendToAccountingReview = true,
   activeOperator,
   activeRecord = null,
+  contextDocuments = [],
   hasPendingEdits = false,
   onSendToAccountingReview,
   onSaveAndApproveCorrection,
@@ -254,6 +257,7 @@ export function FiszkaWorkspace({
     document: doc,
     mathReport,
     matchedTemplate: template,
+    contextDocuments,
   });
   const mathHasError = decisionSummary.hasMathIssue;
   const classification = doc.classification ?? template.extractionRules.classificationProfile;

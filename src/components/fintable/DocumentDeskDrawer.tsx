@@ -31,6 +31,7 @@ import { fmtMoney } from '@/lib/fintable/mathEngine';
 import { buildDocumentDecisions } from '@/lib/fintable/documentDecisions';
 import { DocumentDecisionCard } from './DocumentDecisionCard';
 import { DocumentNotesSection } from './DocumentNotesSection';
+import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
 import type {
   ColumnInterpretationKind,
   ColumnInterpretationRule,
@@ -48,6 +49,7 @@ export type DeskDrawerTab = 'overview' | 'items' | 'ocr_json';
 
 interface DocumentDeskDrawerProps {
   record: IncomingDocumentRecord;
+  contextDocuments?: ContextDocumentRecord[];
   siteLabel: string;
   contractorKey: string;
   contractorRole: ContractorBusinessRole;
@@ -121,6 +123,7 @@ function routingPathLabel(path: RoutingPath): string {
 
 export function DocumentDeskDrawer({
   record,
+  contextDocuments = [],
   siteLabel,
   contractorKey,
   contractorRole,
@@ -149,7 +152,7 @@ export function DocumentDeskDrawer({
   onReassignDocumentSite,
 }: DocumentDeskDrawerProps) {
   const [activeTab, setActiveTab] = useState<DeskDrawerTab>(initialTab);
-  const decisionSummary = buildDocumentDecisions({ record, matchedTemplate });
+  const decisionSummary = buildDocumentDecisions({ record, matchedTemplate, contextDocuments });
   const sigRequiredMissing = decisionSummary.signature.status === 'REQUIRED_MISSING';
   const [zoom, setZoom] = useState(1);
   const [customNoteForCol, setCustomNoteForCol] = useState<string | null>(null);

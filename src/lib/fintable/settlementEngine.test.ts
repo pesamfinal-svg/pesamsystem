@@ -2,6 +2,8 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   applyApprovedSettlementToRecords,
+  auditContractCommercialTerms,
+  auditSiteRulesAndHistoricalPrices,
   buildDefaultPresetSchema,
   buildFallbackDiscoveryPlan,
   buildSettlementReportRecord,
@@ -953,4 +955,100 @@ test('4-stage contract puts future stages in contractProgress instead of openWzR
   assert.equal(testbud.runResult.contractProgress![0].remainingNet, 18750);
   assert.equal(testbud.runResult.summary.missingWzDocsCount, 0);
   assert.equal(testbud.runResult.protocolReminders?.length, 1);
+});
+
+test('auditContractCommercialTerms and auditSiteRulesAndHistoricalPrices detect terms, kaucja, limit, deadline, site rules, and >5% price hikes', () => {
+  const contract: ContextDocumentRecord = {
+    meta: {
+      documentId: 'ctx_aud_1',
+      rodzinaDokumentu: 'KONTRAKTY_I_KONTEKST',
+      ksiegujJakoKoszt: false,
+      processedAtIso: '2026-11-01T10:00:00Z',
+      modelUsed: 'gemini-4-hydrogen',
+    },
+    dostawca: { nazwa: 'Testbud', nip: '1111111111' },
+    nabywca: { nazwa: 'PESAM', nip: '8720004013' },
+    dokument: {
+      typ: 'UMOWA',
+      numer: 'UM/AUD/1',
+      dataWystawienia: '2026-11-01',
+      okresOd: '2026-11-01',
+      okresDo: '2026-12-30',
+      waluta: 'PLN',
+    },
+    budowa: { przypisanaBudowa: 'SIM RYGLICE', budowaId: 's1', statusDopasowania: 'AUTO_MATCHED', surowyTekstZBudowy: 'Ryglice' },
+    warunkiFinansowe: {
+      modelRozliczenia: 'ETAPOWY',
+      limitKwotyNetto: 10000,
+      limitKwotyBrutto: null,
+      terminPlatnosciDni: 30,
+      formaPlatnosci: 'przelew',
+      wymaganeDokumentyPrzedFaktura: [],
+      kaucjaGwarancyjna: '5% na 36 mies.',
+      karaDziennaProcent: 0.5,
+    },
+    tabelaPozycjiUmownych: [],
+    audytMatematycznyKontraktu: { status: 'BEZ_TABELI_KWOTOWEJ', sumaPozycjiNetto: null, limitDeklarowanyNetto: 10000, roznicaNetto: null, bledneWierszeLp: [], podsumowanie: '' },
+    zobowiazaniaIAlertyDlaRozliczenia: [],
+    streszczeniePl: '',
+  };
+
+  const prevInv = makeDoc({
+    id: 'fv_prev',
+    typ: 'FAKTURA_VAT',
+    numer: 'FV/PREV/1',
+    data: '2026-11-10',
+    supplierNip: '1111111111',
+    supplierName: 'Testbud',
+    siteName: 'SIM RYGLICE',
+    items: [{ lp: 1, name: 'Cement', qty: 10, unit: 'szt.', unitNet: 100, net: 1000 }],
+  });
+
+  const curInv = makeDoc({
+    id: 'fv_cur',
+    typ: 'FAKTURA_VAT',
+    numer: 'FV/CUR/2',
+    data: '2026-12-20',
+    supplierNip: '1111111111',
+    supplierName: 'Testbud',
+    siteName: 'SIM RYGLICE',
+    extra: { terminPlatnosci: '2026-12-30' }, // 10 dni zamiast 30 dni
+    items: [{ lp: 1, name: 'Cement', qty: 100, unit: 'szt.', unitNet: 112, net: 11200 }],
+  });
+  curInv.kontrolaZasadBudowy = {
+    maNaruszenia: true,
+    liczbaOstrzezen: 1,
+    liczbaBlokad: 0,
+    naruszenia: [
+      {
+        ruleId: 'r1',
+        lineLp: 1,
+        productName: 'Cement',
+        categoryId: '01.01',
+        severity: 'WARNING',
+        reason: 'Zakaz zakupu z zewnątrz',
+        naturalRuleText: 'Nie kupuj cementu',
+        matchedBy: 'KEYWORD',
+      },
+    ],
+  };
+
+  const cWarns = auditContractCommercialTerms({
+    invoices: [curInv],
+    contractDocs: [contract],
+    historicalInvoices: [prevInv],
+    nowIso: '2026-12-26T10:00:00Z',
+  });
+  const kinds = new Set(cWarns.map((w) => w.kind));
+  assert.ok(kinds.has('RETENTION_DEPOSIT_REMINDER'));
+  assert.ok(kinds.has('CONTRACT_DEADLINE_SOON'));
+  assert.ok(kinds.has('CONTRACT_LIMIT_WARNING'));
+  assert.ok(kinds.has('PAYMENT_TERM_MISMATCH'));
+
+  const hWarns = auditSiteRulesAndHistoricalPrices({
+    invoices: [curInv],
+    historicalSupplierInvoices: [prevInv],
+  });
+  assert.ok(hWarns.some((w) => w.kind === 'SITE_RULE_VIOLATION'));
+  assert.ok(hWarns.some((w) => w.kind === 'HISTORICAL_PRICE_INCREASE'));
 });

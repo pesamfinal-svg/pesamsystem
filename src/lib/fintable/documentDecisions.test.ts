@@ -129,3 +129,43 @@ test('resolveSignatureStatus handles NOT_REQUIRED, SIGNED, and REQUIRED_MISSING 
   });
   assert.equal(resolveSignatureStatus(signedRec).status, 'SIGNED');
 });
+
+test('buildDocumentDecisions adds contractHintPl when matching subcontractor UMOWA exists', () => {
+  const d = buildDocumentDecisions({
+    record: makeInvoiceRecord(),
+    contextDocuments: [
+      {
+        meta: {
+          documentId: 'ctx_hint',
+          rodzinaDokumentu: 'KONTRAKTY_I_KONTEKST',
+          ksiegujJakoKoszt: false,
+          processedAtIso: '2026-11-01T10:00:00Z',
+          modelUsed: 'gemini-4-hydrogen',
+        },
+        dostawca: { nazwa: 'Testbud', nip: '1111111111' },
+        nabywca: { nazwa: 'PESAM', nip: '8720004013' },
+        dokument: { typ: 'UMOWA', numer: 'UM/2026/1', dataWystawienia: '2026-11-01', waluta: 'PLN' },
+        budowa: { przypisanaBudowa: 'SIM RYGLICE', budowaId: 's1', statusDopasowania: 'AUTO_MATCHED', surowyTekstZBudowy: 'Ryglice' },
+        warunkiFinansowe: {
+          modelRozliczenia: 'STAWKI_JEDNOSTKOWE',
+          limitKwotyNetto: 25000,
+          limitKwotyBrutto: null,
+          terminPlatnosciDni: 30,
+          formaPlatnosci: 'przelew',
+          wymaganeDokumentyPrzedFaktura: [],
+          kaucjaGwarancyjna: '5% na 36 mies.',
+        },
+        tabelaPozycjiUmownych: [
+          { lp: 1, opis: 'Etap I', ilosc: 500, jm: 'm2', cenaJednNetto: 12.5, wartoscNetto: 6250 },
+        ],
+        audytMatematycznyKontraktu: { status: 'SPÓJNY_MATEMATYCZNIE', sumaPozycjiNetto: 6250, limitDeklarowanyNetto: 25000, roznicaNetto: null, bledneWierszeLp: [], podsumowanie: '' },
+        zobowiazaniaIAlertyDlaRozliczenia: [],
+        streszczeniePl: '',
+      },
+    ],
+  });
+  assert.ok(d.contractHintPl);
+  assert.match(d.contractHintPl!, /UM\/2026\/1/);
+  assert.match(d.contractHintPl!, /12,50/);
+  assert.match(d.contractHintPl!, /30 dni/);
+});

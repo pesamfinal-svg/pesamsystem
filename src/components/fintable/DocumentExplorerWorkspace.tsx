@@ -1656,6 +1656,29 @@ export function DocumentExplorerWorkspace({
                           </div>
                         </div>
 
+                        <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px]">
+                          {typeof ctx.warunkiFinansowe?.terminPlatnosciDni === 'number' && (
+                            <span className="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 font-semibold text-slate-700">
+                              Termin płatności: {ctx.warunkiFinansowe.terminPlatnosciDni} dni
+                            </span>
+                          )}
+                          {ctx.warunkiFinansowe?.kaucjaGwarancyjna && (
+                            <span className="px-2 py-0.5 rounded-full bg-amber-50 border border-amber-200 font-semibold text-amber-900">
+                              Kaucja: {ctx.warunkiFinansowe.kaucjaGwarancyjna}
+                            </span>
+                          )}
+                          {ctx.dokument.okresDo && (
+                            <span className="px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 font-semibold text-indigo-900">
+                              Do: {ctx.dokument.okresDo}
+                            </span>
+                          )}
+                          {(ctx.zobowiazaniaIAlertyDlaRozliczenia?.length ?? 0) > 0 && (
+                            <span className="px-2 py-0.5 rounded-full bg-rose-50 border border-rose-200 font-semibold text-rose-800">
+                              Zobowiązań: {ctx.zobowiazaniaIAlertyDlaRozliczenia.length}
+                            </span>
+                          )}
+                        </div>
+
                         {dos.relatedDocs.length > 0 && (
                           <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px]">
                             <span className="font-bold text-slate-500">Podpięte:</span>
@@ -2061,6 +2084,15 @@ export function DocumentExplorerWorkspace({
                         setFocusedDocId(hit.documentId);
                         setDrawerTab('overview');
                         setDrawerDocId(hit.documentId);
+                      } else {
+                        const matched = groupedContracts.find(
+                          (d) =>
+                            d.primary.meta.documentId === hit.documentId ||
+                            d.duplicateRecords.some((x) => x.meta.documentId === hit.documentId) ||
+                            d.relatedDocs.some((x) => x.meta.documentId === hit.documentId)
+                        );
+                        setWorkspaceMode('contracts');
+                        if (matched) setActiveComparatorDossier(matched);
                       }
                     }}
                     className="w-full text-left rounded-md border border-indigo-100 bg-white hover:bg-indigo-50 px-2.5 py-1.5 text-[11px] transition cursor-pointer"
@@ -2350,6 +2382,21 @@ export function DocumentExplorerWorkspace({
                                 Spór
                               </span>
                             )}
+                            {item.rec.weryfikacjaPodpisuFizycznego?.status === 'DOPASOWANO_DO_PRACOWNIKA' && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-semibold">
+                                Podpis: {item.rec.weryfikacjaPodpisuFizycznego.pracownikNazwa || 'OK'} (
+                                {Math.round(item.rec.weryfikacjaPodpisuFizycznego.score * 100)}%)
+                              </span>
+                            )}
+                            {(item.rec.stanRozliczenia?.status === 'ROZLICZONA' ||
+                              (item.rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0) && (
+                              <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px] font-semibold">
+                                Spięty
+                                {(item.rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0
+                                  ? ` (${item.rec.stanRozliczenia!.powiazaneDokumenty!.length})`
+                                  : ''}
+                              </span>
+                            )}
                           </div>
 
                           {/* Col 11-12: Hover Quick Actions + Context Menu Trigger */}
@@ -2593,6 +2640,7 @@ export function DocumentExplorerWorkspace({
           constructionSites={constructionSites}
           activeOperator={activeOperator}
           permissions={permissions}
+          contextDocuments={visibleContextDocs}
           initialTab={drawerTab}
           currentIndex={Math.max(0, drawerIdx)}
           totalCount={Math.max(1, filteredList.length)}
