@@ -201,7 +201,7 @@ export async function POST(req: Request) {
             const tSpec = Date.now();
             writeEvent({
               type: 'progress',
-              nodeId: 'module1_synth',
+              nodeId: 'module1_heavy',
               status: 'active',
               detail:
                 'Przełączono na Specjalistę ds. Umów i Protokołów — analizuję paragrafy, etapy, obmiary i warunki rozliczenia...',
@@ -221,7 +221,7 @@ export async function POST(req: Request) {
             if (ctxRes.rerouteToFinancialAgent) {
               writeEvent({
                 type: 'progress',
-                nodeId: 'module1_synth',
+                nodeId: 'module1_heavy',
                 status: 'active',
                 detail: `Specjalista rozpoznał dokument księgowy (${ctxRes.suggestedFinancialDocType}) — powrót do silnika finansowego...`,
                 engine: '0 zł AI',
@@ -264,7 +264,7 @@ export async function POST(req: Request) {
               const specDurationMs = Math.max(1, Date.now() - tSpec);
               writeEvent({
                 type: 'progress',
-                nodeId: 'module1_synth',
+                nodeId: 'module1_heavy',
                 status: 'done',
                 detail: `Specjalista ds. Umów ułożył dokument: ${cleanRecord.dokument.typ} (${cleanRecord.warunkiFinansowe.modelRozliczenia})`,
                 engine: cleanRecord.meta.modelUsed,

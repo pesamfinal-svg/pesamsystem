@@ -70,8 +70,8 @@ export function applyPipelineEvent(
     [event.nodeId]: {
       status: event.status,
       detail: event.detail,
-      engine: event.engine ?? prev.nodes[event.nodeId].engine,
-      durationMs: event.durationMs ?? prev.nodes[event.nodeId].durationMs,
+      engine: event.engine ?? prev.nodes[event.nodeId]?.engine,
+      durationMs: event.durationMs ?? prev.nodes[event.nodeId]?.durationMs,
     },
   };
 
