@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
+  findDuplicateContextDocument,
+  normalizeContractBlankFields,
   shouldHandoffToContextDocumentSpecialist,
   summarizeContextDocsForSettlement,
   verifyContractTableMath,
@@ -123,4 +125,106 @@ test('shouldHandoffToContextDocumentSpecialist never steals financial / WZ / res
   for (const n of negatives) {
     assert.equal(shouldHandoffToContextDocumentSpecialist(n).shouldHandoff, false, n.rawTitleHeader);
   }
+});
+
+test('normalizeContractBlankFields classifies all 13 masonry blanks into settlement-required vs formal', () => {
+  const rec: ContextDocumentRecord = {
+    meta: {
+      documentId: 'ctx_umowa_1',
+      rodzinaDokumentu: 'KONTRAKTY_I_KONTEKST',
+      ksiegujJakoKoszt: false,
+      processedAtIso: '2026-12-26T19:00:00Z',
+      modelUsed: 'gemini-4-hydrogen',
+    },
+    dostawca: { nazwa: 'Testbud', nip: '1111111111' },
+    nabywca: { nazwa: 'PESAM', nip: '8720004013' },
+    dokument: { typ: 'UMOWA', numer: 'DO UZUPEŁNIENIA (wzór)', dataWystawienia: '2026-11-01', waluta: 'PLN' },
+    budowa: { przypisanaBudowa: 'SIM RYGLICE', budowaId: 's1', statusDopasowania: 'AUTO_MATCHED', surowyTekstZBudowy: 'Ryglice' },
+    warunkiFinansowe: {
+      modelRozliczenia: 'STAWKI_JEDNOSTKOWE',
+      limitKwotyNetto: null,
+      limitKwotyBrutto: null,
+      terminPlatnosciDni: null,
+      formaPlatnosci: 'przelew',
+      wymaganeDokumentyPrzedFaktura: ['PROTOKOL_ODBIORU'],
+      kaucjaGwarancyjna: null,
+    },
+    tabelaPozycjiUmownych: [
+      { lp: 1, opis: 'Etap I', ilosc: 500, jm: 'm2', cenaJednNetto: null, wartoscNetto: null },
+    ],
+    audytMatematycznyKontraktu: {
+      status: 'BEZ_TABELI_KWOTOWEJ',
+      sumaPozycjiNetto: null,
+      limitDeklarowanyNetto: null,
+      roznicaNetto: null,
+      bledneWierszeLp: [],
+      podsumowanie: '',
+    },
+    zobowiazaniaIAlertyDlaRozliczenia: [],
+    polaDoUzupelnienia: [
+      'Numer umowy',
+      'Data rozpoczęcia robót (§ 2 pkt 1)',
+      'Data zakończenia robót (§ 2 pkt 1)',
+      'Termin etapu I (§ 2 pkt 2)',
+      'Termin etapu II (§ 2 pkt 2)',
+      'Termin etapu III (§ 2 pkt 2)',
+      'Termin etapu IV (§ 2 pkt 2)',
+      'Stawka za 1 m2 netto (§ 3 pkt 1)',
+      'Termin płatności w dniach (§ 4 pkt 4)',
+      'Okres gwarancji w miesiącach (§ 6 pkt 1)',
+      'Wysokość kary umownej za dzień opóźnienia w % (§ 6 pkt 2)',
+      'Maksymalna wysokość kary umownej w % (§ 6 pkt 2)',
+      'Podpisy Zamawiającego i Wykonawcy',
+    ],
+    streszczeniePl: 'Wzór umowy murarskiej',
+  };
+
+  const fields = normalizeContractBlankFields(rec);
+  assert.equal(fields.length, 13);
+  const req = fields.filter((f) => f.requiredForSettlement);
+  assert.deepEqual(
+    req.map((f) => f.target),
+    ['CONTRACT_NUMBER', 'UNIT_RATE_NET', 'PAYMENT_DAYS']
+  );
+  assert.equal(fields.find((f) => f.target === 'STAGE_DEADLINE' && f.stageLp === 4)?.paragraf, '§ 2 pkt 2');
+});
+
+test('findDuplicateContextDocument detects re-uploaded template contract for same contractor/site/date', () => {
+  const base: ContextDocumentRecord = {
+    meta: {
+      documentId: 'ctx_umowa_old',
+      rodzinaDokumentu: 'KONTRAKTY_I_KONTEKST',
+      ksiegujJakoKoszt: false,
+      processedAtIso: '2026-12-26T18:00:00Z',
+      modelUsed: 'gemini-4-hydrogen',
+    },
+    dostawca: { nazwa: 'Testbud', nip: '1111111111' },
+    nabywca: { nazwa: 'PESAM', nip: '8720004013' },
+    dokument: { typ: 'UMOWA', numer: 'DO UZUPEŁNIENIA', dataWystawienia: '2026-11-01', waluta: 'PLN' },
+    budowa: { przypisanaBudowa: 'SIM RYGLICE', budowaId: 's1', statusDopasowania: 'AUTO_MATCHED', surowyTekstZBudowy: 'Ryglice' },
+    warunkiFinansowe: {
+      modelRozliczenia: 'ETAPOWY',
+      limitKwotyNetto: null,
+      limitKwotyBrutto: null,
+      terminPlatnosciDni: null,
+      formaPlatnosci: null,
+      wymaganeDokumentyPrzedFaktura: [],
+      kaucjaGwarancyjna: null,
+    },
+    tabelaPozycjiUmownych: [
+      { lp: 1, opis: 'Etap I', ilosc: 500, jm: 'm2', cenaJednNetto: null, wartoscNetto: null },
+      { lp: 2, opis: 'Etap II', ilosc: 500, jm: 'm2', cenaJednNetto: null, wartoscNetto: null },
+      { lp: 3, opis: 'Etap III', ilosc: 500, jm: 'm2', cenaJednNetto: null, wartoscNetto: null },
+      { lp: 4, opis: 'Etap IV', ilosc: 500, jm: 'm2', cenaJednNetto: null, wartoscNetto: null },
+    ],
+    audytMatematycznyKontraktu: { status: 'BEZ_TABELI_KWOTOWEJ', sumaPozycjiNetto: null, limitDeklarowanyNetto: null, roznicaNetto: null, bledneWierszeLp: [], podsumowanie: '' },
+    zobowiazaniaIAlertyDlaRozliczenia: [],
+    streszczeniePl: '',
+  };
+  const reupload: ContextDocumentRecord = {
+    ...base,
+    meta: { ...base.meta, documentId: 'ctx_umowa_new' },
+  };
+  const hit = findDuplicateContextDocument(reupload, [base]);
+  assert.equal(hit?.meta.documentId, 'ctx_umowa_old');
 });

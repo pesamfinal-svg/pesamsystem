@@ -83,19 +83,73 @@ export function CalculationSchemeVisual({
 
       <div className="p-4 space-y-5">
         {/* Stage 1: Visual Calculation Pipeline Flow */}
-        {!isQuantityOnly ? (
+        {!isQuantityOnly ? (() => {
+          const lineBaseFailures = report.checks.filter(
+            (c) =>
+              c.scope === 'LINE' &&
+              (!c.passed || c.severity === 'ERROR') &&
+              (c.targetField === 'netValue' || c.targetField === 'grossValue' || /ilo[sś][cć]|net|brutt/i.test(c.label)) &&
+              !/vat/i.test(c.targetField || '')
+          );
+          const vatBucketFailures = report.checks.filter(
+            (c) =>
+              (!c.passed || c.severity === 'ERROR') &&
+              (c.scope === 'BUCKET' || /vat/i.test(c.targetField || ''))
+          );
+          const lineInvariantFailures = report.checks.filter(
+            (c) =>
+              c.scope === 'LINE' &&
+              (!c.passed || c.severity === 'ERROR') &&
+              /netto\s*\+\s*vat|gross|brutto/i.test(c.label) &&
+              /vat/i.test(c.label)
+          );
+          const firstBaseFail = lineBaseFailures[0] ?? null;
+          const docSummaryConsistent =
+            Math.abs(report.computedTotalNet + report.computedTotalVat - report.computedTotalGross) <= 0.02 &&
+            Math.abs(report.deltaNet) <= 0.02 &&
+            Math.abs(report.deltaVat) <= 0.02 &&
+            Math.abs(report.deltaGross) <= 0.02;
+
+          return (
           <div className="grid grid-cols-1 md:grid-cols-4 gap-3 items-stretch">
-            <div className="border border-slate-200 rounded-md p-3 bg-slate-50 flex flex-col justify-between">
+            <div
+              className={`border rounded-md p-3 flex flex-col justify-between ${
+                firstBaseFail
+                  ? 'bg-red-50/80 border-red-300'
+                  : 'bg-slate-50 border-slate-200'
+              }`}
+            >
               <div className="text-[11px] font-medium text-slate-500">1. Baza pozycji</div>
               <div className="mt-1 font-mono text-xs font-semibold text-slate-900">
                 {isBruttoDriven ? 'Ilość × Cena Brutto' : 'Ilość × Cena Netto'}
               </div>
-              <div className="mt-1.5 font-mono text-[11px] text-blue-700 break-all">
-                {isBruttoDriven ? grossFormulaExpr : netFormulaExpr}
-              </div>
+              {firstBaseFail ? (
+                <div className="mt-1.5 text-[11px] font-semibold text-red-800 leading-snug">
+                  <div className="flex items-center gap-1">
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span>Błąd w poz. {firstBaseFail.lineNo ?? '?'}</span>
+                  </div>
+                  <div className="font-mono text-[10px] mt-0.5 break-words">
+                    {firstBaseFail.expected} ≠ {firstBaseFail.actual} (Δ{' '}
+                    {firstBaseFail.delta > 0 ? '+' : ''}
+                    {firstBaseFail.delta.toFixed(2)})
+                  </div>
+                </div>
+              ) : (
+                <div className="mt-1.5 text-[11px] font-semibold text-emerald-700 flex items-center gap-1">
+                  <CheckCircle2 className="w-3 h-3 shrink-0" />
+                  <span>Pozycje spójne</span>
+                </div>
+              )}
             </div>
 
-            <div className="border border-slate-200 rounded-md p-3 bg-slate-50 flex flex-col justify-between">
+            <div
+              className={`border rounded-md p-3 flex flex-col justify-between ${
+                vatBucketFailures.length > 0
+                  ? 'bg-red-50/80 border-red-300'
+                  : 'bg-slate-50 border-slate-200'
+              }`}
+            >
               <div className="text-[11px] font-medium text-slate-500">2. Podatek VAT</div>
               <div className="mt-1 font-mono text-xs font-semibold text-slate-900">
                 {report.hasRoundingAnnotation
@@ -104,18 +158,52 @@ export function CalculationSchemeVisual({
                     ? 'Wartość × Stawka VAT (wiersz)'
                     : 'Suma koszyka × Stawka VAT'}
               </div>
-              <div className="mt-1.5 font-mono text-[11px] text-blue-700 break-all">
-                {vatFormulaExpr}
+              <div
+                className={`mt-1.5 text-[11px] font-semibold flex items-center gap-1 ${
+                  vatBucketFailures.length > 0 ? 'text-red-800' : 'text-emerald-700'
+                }`}
+              >
+                {vatBucketFailures.length > 0 ? (
+                  <>
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span>Sprawdź stawkę/kwotę VAT</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-3 h-3 shrink-0" />
+                    <span>VAT spójny</span>
+                  </>
+                )}
               </div>
             </div>
 
-            <div className="border border-slate-200 rounded-md p-3 bg-slate-50 flex flex-col justify-between">
+            <div
+              className={`border rounded-md p-3 flex flex-col justify-between ${
+                lineInvariantFailures.length > 0
+                  ? 'bg-red-50/80 border-red-300'
+                  : 'bg-slate-50 border-slate-200'
+              }`}
+            >
               <div className="text-[11px] font-medium text-slate-500">3. Niezmiennik wiersza</div>
               <div className="mt-1 font-mono text-xs font-semibold text-slate-900">
                 Netto + VAT = Brutto
               </div>
-              <div className="mt-1.5 font-mono text-[11px] text-slate-600">
-                {grossFormulaExpr} (Δ = 0,00)
+              <div
+                className={`mt-1.5 text-[11px] font-semibold flex items-center gap-1 ${
+                  lineInvariantFailures.length > 0 ? 'text-red-800' : 'text-emerald-700'
+                }`}
+              >
+                {lineInvariantFailures.length > 0 ? (
+                  <>
+                    <AlertTriangle className="w-3 h-3 shrink-0" />
+                    <span>Niezgodny wiersz</span>
+                  </>
+                ) : (
+                  <>
+                    <CheckCircle2 className="w-3 h-3 shrink-0" />
+                    <span>Δ = 0,00</span>
+                  </>
+                )}
               </div>
             </div>
 
@@ -123,7 +211,9 @@ export function CalculationSchemeVisual({
               className={`border rounded-md p-3 flex flex-col justify-between ${
                 report.isVerified
                   ? 'bg-emerald-50/70 border-emerald-200'
-                  : 'bg-red-50/70 border-red-200'
+                  : docSummaryConsistent
+                    ? 'bg-amber-50/70 border-amber-300'
+                    : 'bg-red-50/70 border-red-200'
               }`}
             >
               <div className="text-[11px] font-medium text-slate-600">4. Razem dokument</div>
@@ -133,19 +223,34 @@ export function CalculationSchemeVisual({
               </div>
               <div
                 className={`mt-1.5 text-[11px] font-semibold flex items-center gap-1 ${
-                  report.isVerified ? 'text-emerald-800' : 'text-red-800'
+                  report.isVerified
+                    ? 'text-emerald-800'
+                    : docSummaryConsistent
+                      ? 'text-amber-900'
+                      : 'text-red-800'
                 }`}
               >
                 {report.isVerified ? (
-                  <CheckCircle2 className="w-3.5 h-3.5" />
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>Suma zgodna</span>
+                  </>
+                ) : docSummaryConsistent ? (
+                  <>
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0 text-emerald-700" />
+                    <span>Suma VAT spójna (uwaga w poz. {firstBaseFail?.lineNo ?? '—'})</span>
+                  </>
                 ) : (
-                  <AlertTriangle className="w-3.5 h-3.5" />
+                  <>
+                    <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+                    <span>Niezgodność sumy końcowej</span>
+                  </>
                 )}
-                {report.documentStatus}
               </div>
             </div>
           </div>
-        ) : (
+          );
+        })() : (
           <div className="border border-slate-200 rounded-md p-3 bg-slate-50 text-xs text-slate-700">
             Schemat ilościowy (WZ bez wyceny): sprawdzana jest kompletność nazw towarów, jednostek oraz niezerowa ilość ({doc.lineItems.length} pozycji).
           </div>

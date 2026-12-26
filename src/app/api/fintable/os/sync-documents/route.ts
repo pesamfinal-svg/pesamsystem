@@ -378,6 +378,7 @@ export async function POST(req: Request) {
       document?: IncomingDocumentRecord;
       documentId?: string;
       documentIds?: string[];
+      targetCollection?: 'fintable_documents' | 'fintable_context_documents';
       targetRecipientUids?: string[];
       customNote?: string;
       kind?: 'SIGN_REMINDER' | 'DOC_QUESTION' | 'TEXT';
@@ -519,23 +520,43 @@ export async function POST(req: Request) {
             originalFileName: String(body.originalFileName || `${safeId}.${ext}`).slice(0, 180),
           },
         });
-        await adminDb
-          .collection('fintable_documents')
-          .doc(safeId)
-          .set(
-            {
-              polaDodatkowe: {
-                storagePath,
+        const isContextDoc =
+          body.targetCollection === 'fintable_context_documents' || safeId.startsWith('ctx_');
+        if (isContextDoc) {
+          await adminDb
+            .collection('fintable_context_documents')
+            .doc(safeId)
+            .set(
+              {
+                meta: {
+                  storagePath,
+                  originalMimeType: mimeType,
+                  ...(body.originalFileName
+                    ? { originalFileName: String(body.originalFileName).slice(0, 180) }
+                    : {}),
+                },
               },
-              meta: {
-                originalMimeType: mimeType,
-                ...(body.originalFileName
-                  ? { originalFileName: String(body.originalFileName).slice(0, 180) }
-                  : {}),
+              { merge: true }
+            );
+        } else {
+          await adminDb
+            .collection('fintable_documents')
+            .doc(safeId)
+            .set(
+              {
+                polaDodatkowe: {
+                  storagePath,
+                },
+                meta: {
+                  originalMimeType: mimeType,
+                  ...(body.originalFileName
+                    ? { originalFileName: String(body.originalFileName).slice(0, 180) }
+                    : {}),
+                },
               },
-            },
-            { merge: true }
-          );
+              { merge: true }
+            );
+        }
         return NextResponse.json(
           { success: true, storagePath, sizeBytes: buffer.length },
           { headers: NO_STORE_HEADERS }

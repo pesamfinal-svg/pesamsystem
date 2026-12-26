@@ -2429,6 +2429,15 @@ function FinTableWorkspace() {
           if (rec.meta.documentId !== documentId) return rec;
           const next: IncomingDocumentRecord = {
             ...rec,
+            audytMatematyczny: {
+              ...rec.audytMatematyczny,
+              zaakceptowanoPrzezBiuro: {
+                osoba: activeOperator.name,
+                rola: activeOperator.role,
+                czasIso: now,
+                notatka: note?.trim() || 'Potwierdzono kwotę z faktury przez Biuro.',
+              },
+            },
             obiegKorekty: {
               ...(rec.obiegKorekty ?? {}),
               status: 'ZATWIERDZONY_PO_KOREKCIE',
@@ -2783,6 +2792,49 @@ function FinTableWorkspace() {
             fileName: displayFileName || ctxRecord.dokument.numer || 'umowa',
             savedAtIso: new Date().toISOString(),
           });
+          // Upload contract scan/PDF to Firebase Storage so Dyrekcja can open it anywhere
+          void (async () => {
+            try {
+              const token = await getFintableAuthToken();
+              if (!token || !filePayload.base64) return;
+              const uploadRes = await fetch('/api/fintable/os/sync-documents', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({
+                  action: 'UPLOAD_ORIGINAL_SCAN',
+                  targetCollection: 'fintable_context_documents',
+                  documentId: ctxRecord.meta.documentId,
+                  originalFileBase64: filePayload.base64,
+                  originalFileMimeType: filePayload.mimeType,
+                  originalFileName: displayFileName || ctxRecord.dokument.numer || 'umowa',
+                }),
+              });
+              const uploadJson = (await uploadRes.json().catch(() => null)) as {
+                success?: boolean;
+                storagePath?: string;
+              } | null;
+              if (uploadRes.ok && uploadJson?.success && uploadJson.storagePath) {
+                const pathVal = uploadJson.storagePath;
+                setActiveContextDoc((prev) =>
+                  prev && prev.meta.documentId === ctxRecord.meta.documentId
+                    ? { ...prev, meta: { ...prev.meta, storagePath: pathVal } }
+                    : prev
+                );
+                setContextDocuments((prev) =>
+                  prev.map((c) =>
+                    c.meta.documentId === ctxRecord.meta.documentId
+                      ? { ...c, meta: { ...c.meta, storagePath: pathVal } }
+                      : c
+                  )
+                );
+              }
+            } catch {
+              // fail-soft — IndexedDB copy still works locally
+            }
+          })();
           if (ingestTaskId) {
             void (async () => {
               try {
@@ -4549,6 +4601,11 @@ function FinTableWorkspace() {
                   ...prev.filter((c) => c.meta.documentId !== updated.meta.documentId),
                 ]);
                 if (addedAlias) handleAddAliasToSite(addedAlias.siteId, addedAlias.alias);
+              }}
+              onRecordDeleted={(deletedId) => {
+                setContextDocuments((prev) => prev.filter((c) => c.meta.documentId !== deletedId));
+                setActiveContextDoc(null);
+                showBanner('Usunięto umowę / duplikat z kartoteki budowy.');
               }}
               onOpenSettlementsForSite={() => {
                 setOpenOsAppRequest('APP_SETTLEMENTS');

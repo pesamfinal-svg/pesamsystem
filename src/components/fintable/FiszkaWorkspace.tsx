@@ -15,6 +15,8 @@ import { AgentTracePanel } from './AgentTracePanel';
 import { AiMagnifierPanel } from './AiMagnifierPanel';
 import { CalculationSchemeVisual } from './CalculationSchemeVisual';
 import { ContractorJsonPanel } from './ContractorJsonPanel';
+import { DocumentDecisionCard } from './DocumentDecisionCard';
+import { buildDocumentDecisions } from '@/lib/fintable/documentDecisions';
 import type { DocumentFocusRegion } from './DocumentViewer';
 import type { LivePipelineState } from './LivePipelineFlowchart';
 import { MathProofPanel } from './MathProofPanel';
@@ -247,7 +249,13 @@ export function FiszkaWorkspace({
   onSaveAndApproveCorrection,
   onAcceptRoundingSkill,
 }: FiszkaWorkspaceProps) {
-  const mathHasError = !mathReport.isVerified;
+  const decisionSummary = buildDocumentDecisions({
+    record: activeRecord,
+    document: doc,
+    mathReport,
+    matchedTemplate: template,
+  });
+  const mathHasError = decisionSummary.hasMathIssue;
   const classification = doc.classification ?? template.extractionRules.classificationProfile;
   const activeCustomRules = template.extractionRules.customMetadataRules ?? [];
   const extractedCustom = doc.customMetadata ?? {};
@@ -582,6 +590,28 @@ export function FiszkaWorkspace({
             onHighlightRegion({ bbox, label, found: true })
           }
           onOpenSitesManager={onOpenSitesManager}
+        />
+      )}
+
+      {(decisionSummary.hasMathIssue || decisionSummary.mathAcceptedByBiuro) && (
+        <DocumentDecisionCard
+          decision={decisionSummary}
+          compact
+          canApprove={canApproveCorrections}
+          onApproveMathAsIs={
+            onSaveAndApproveCorrection
+              ? (note) => onSaveAndApproveCorrection(note)
+              : undefined
+          }
+          onEditLineItem={(lineNo) => {
+            onSelectFiszka('items');
+            if (lineNo !== null) onSelectLine(lineNo);
+          }}
+          onSendToAccountingReview={
+            canSendToAccountingReview && onSendToAccountingReview
+              ? (reason) => onSendToAccountingReview(reason)
+              : undefined
+          }
         />
       )}
 

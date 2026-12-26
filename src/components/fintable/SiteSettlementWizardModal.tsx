@@ -1,0 +1,988 @@
+'use client';
+
+import React, { useEffect, useMemo, useState } from 'react';
+import {
+  AlertTriangle,
+  ArrowLeft,
+  ArrowRight,
+  Building2,
+  CheckCircle2,
+  FileText,
+  Layers,
+  Loader2,
+  Package,
+  Save,
+  Send,
+  ShieldCheck,
+  Sparkles,
+  Wrench,
+  X,
+} from 'lucide-react';
+import {
+  applyApprovedSettlementToRecords,
+  buildSettlementReportRecord,
+  runSiteSettlementBatch,
+  type SiteBatchSupplierItem,
+} from '@/lib/fintable/settlementEngine';
+import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
+import type {
+  ContractProtocolPolicy,
+  ContractorTemplate,
+  GeneratedExecutiveReport,
+  IncomingDocumentRecord,
+  OperatorProfile,
+  SettlementReportRecord,
+  SettlementSchema,
+} from '@/lib/fintable/types';
+
+interface RecipientOption {
+  uid: string;
+  displayName: string;
+  roleName?: string;
+  operatorRole?: string;
+  email?: string;
+}
+
+interface SiteSettlementWizardModalProps {
+  open: boolean;
+  onClose: () => void;
+  siteName: string;
+  monthKey: string;
+  siteRecords: IncomingDocumentRecord[];
+  siteContextDocs: ContextDocumentRecord[];
+  schemas: SettlementSchema[];
+  templates: ContractorTemplate[];
+  activeOperator: OperatorProfile;
+  getAuthToken: () => Promise<string | null>;
+  onSelectSingleSupplier?: (supplierKey: string) => void;
+  onBatchCompleted: (params: {
+    siteBatchId: string;
+    reportIds: string[];
+    reports: SettlementReportRecord[];
+    aiReport: GeneratedExecutiveReport | null;
+    updatedRecords: IncomingDocumentRecord[];
+    updatedProtocolPolicies: Record<string, ContractProtocolPolicy>;
+    isDraft: boolean;
+  }) => void;
+}
+
+type FilterKey = 'ALL' | 'NEEDS_DECISION' | 'READY' | 'MATERIALY' | 'USLUGI';
+
+function fmtPln(v: number | null | undefined): string {
+  if (typeof v !== 'number' || !Number.isFinite(v)) return '—';
+  return `${v.toLocaleString('pl-PL', {
+    minimumFractionDigits: 2,
+    maximumFractionDigits: 2,
+  })} zł`;
+}
+
+export function SiteSettlementWizardModal({
+  open,
+  onClose,
+  siteName,
+  monthKey,
+  siteRecords,
+  siteContextDocs,
+  schemas,
+  templates,
+  activeOperator,
+  getAuthToken,
+  onSelectSingleSupplier,
+  onBatchCompleted,
+}: SiteSettlementWizardModalProps) {
+  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [filter, setFilter] = useState<FilterKey>('ALL');
+  const [protocolOverrides, setProtocolOverrides] = useState<
+    Record<string, ContractProtocolPolicy>
+  >({});
+  const [acknowledgedDecisionIds, setAcknowledgedDecisionIds] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [excludedSupplierKeys, setExcludedSupplierKeys] = useState<Set<string>>(
+    () => new Set()
+  );
+  const [recipients, setRecipients] = useState<RecipientOption[]>([]);
+  const [selectedRecipientUid, setSelectedRecipientUid] = useState<string>('');
+  const [biuroNote, setBiuroNote] = useState<string>('');
+  const [submitting, setSubmitting] = useState(false);
+  const [submitStatus, setSubmitStatus] = useState<string | null>(null);
+  const [errorMsg, setErrorMsg] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    setStep(1);
+    setErrorMsg(null);
+    setSubmitStatus(null);
+    void (async () => {
+      try {
+        const token = await getAuthToken();
+        const res = await fetch('/api/fintable/os/users?mode=recipients', {
+          headers: token ? { Authorization: `Bearer ${token}` } : {},
+        });
+        const json = (await res.json().catch(() => null)) as {
+          users?: RecipientOption[];
+        } | null;
+        if (Array.isArray(json?.users) && json.users.length > 0) {
+          setRecipients(json.users);
+          const preferred =
+            json.users.find((u) =>
+              /dyrektor|szef|prezes|zarz/i.test(`${u.roleName || ''} ${u.operatorRole || ''}`)
+            ) || json.users[0];
+          if (preferred && !selectedRecipientUid) setSelectedRecipientUid(preferred.uid);
+        }
+      } catch {
+        // fail-soft
+      }
+    })();
+  }, [open, getAuthToken, selectedRecipientUid]);
+
+  // Pure 0ms JS computation for ALL suppliers on the site (~20 firms instantaneously!)
+  const batch = useMemo(
+    () =>
+      runSiteSettlementBatch({
+        siteName,
+        siteRecords,
+        siteContextDocs,
+        schemas,
+        templates,
+        monthKey,
+        protocolPolicyOverrides: protocolOverrides,
+      }),
+    [siteName, siteRecords, siteContextDocs, schemas, templates, monthKey, protocolOverrides]
+  );
+
+  const includedSuppliers = useMemo(
+    () => batch.suppliers.filter((s) => !excludedSupplierKeys.has(s.supplierKey)),
+    [batch.suppliers, excludedSupplierKeys]
+  );
+
+  const filteredSuppliers = useMemo(() => {
+    return batch.suppliers.filter((s) => {
+      if (filter === 'NEEDS_DECISION') {
+        return s.decisions.some((d) => !acknowledgedDecisionIds.has(d.id));
+      }
+      if (filter === 'READY') {
+        return s.decisions.every((d) => acknowledgedDecisionIds.has(d.id));
+      }
+      if (filter === 'MATERIALY') {
+        return s.category === 'MATERIALY' || s.category === 'MIESZANY';
+      }
+      if (filter === 'USLUGI') {
+        return s.category === 'USLUGI' || s.category === 'MIESZANY';
+      }
+      return true;
+    });
+  }, [batch.suppliers, filter, acknowledgedDecisionIds]);
+
+  const pendingDecisionsCount = useMemo(
+    () =>
+      batch.decisions.filter(
+        (d) =>
+          !excludedSupplierKeys.has(d.supplierKey) &&
+          !acknowledgedDecisionIds.has(d.id)
+      ).length,
+    [batch.decisions, excludedSupplierKeys, acknowledgedDecisionIds]
+  );
+
+  const includedTotals = useMemo(() => {
+    const r = (v: number) => Math.round(v * 100) / 100;
+    return {
+      suppliersCount: includedSuppliers.length,
+      invoiceNet: r(
+        includedSuppliers.reduce((a, s) => a + s.runResult.summary.totalInvoiceNet, 0)
+      ),
+      baseNet: r(
+        includedSuppliers.reduce((a, s) => a + s.runResult.summary.totalWzMatchedNet, 0)
+      ),
+      discountNet: r(
+        includedSuppliers.reduce((a, s) => a + s.runResult.summary.totalDiscountSavedNet, 0)
+      ),
+      fileCount: includedSuppliers.reduce((a, s) => a + s.totalFileCount, 0),
+      invoiceCount: includedSuppliers.reduce((a, s) => a + s.invoices.length, 0),
+      contractCount: includedSuppliers.reduce((a, s) => a + s.contextDocIds.length, 0),
+    };
+  }, [includedSuppliers]);
+
+  if (!open) return null;
+
+  const toggleExclude = (supplierKey: string) => {
+    setExcludedSupplierKeys((prev) => {
+      const next = new Set(prev);
+      if (next.has(supplierKey)) next.delete(supplierKey);
+      else next.add(supplierKey);
+      return next;
+    });
+  };
+
+  const acknowledgeDecision = (id: string) => {
+    setAcknowledgedDecisionIds((prev) => new Set(prev).add(id));
+  };
+
+  const acknowledgeAllSuggestions = () => {
+    const next = new Set(acknowledgedDecisionIds);
+    for (const d of batch.decisions) {
+      if (d.kind === 'PROTOCOL_REMINDER' || (d.amountDiffPln ?? 0) >= 0) {
+        next.add(d.id);
+      }
+    }
+    setAcknowledgedDecisionIds(next);
+  };
+
+  const handleSetContractProtocolPolicy = (
+    contractDocumentId: string,
+    policy: ContractProtocolPolicy,
+    decisionId?: string
+  ) => {
+    setProtocolOverrides((prev) => ({ ...prev, [contractDocumentId]: policy }));
+    if (decisionId) acknowledgeDecision(decisionId);
+  };
+
+  const handleSubmit = async (isDraft: boolean) => {
+    if (includedSuppliers.length === 0) {
+      setErrorMsg('Zaznacz przynajmniej jedną firmę do rozliczenia.');
+      return;
+    }
+    setSubmitting(true);
+    setErrorMsg(null);
+    setSubmitStatus(
+      isDraft
+        ? `Zapisuję roboczą paczkę budowy (${includedSuppliers.length} firm)...`
+        : `Zatwierdzam spięcie całej budowy (${includedSuppliers.length} firm) i pakuję pliki...`
+    );
+
+    try {
+      const nowIso = new Date().toISOString();
+      const recipient = recipients.find((u) => u.uid === selectedRecipientUid) ?? null;
+
+      const reports: SettlementReportRecord[] = includedSuppliers.map((s) =>
+        buildSettlementReportRecord({
+          run: s.runResult,
+          schema: s.schemaUsed,
+          invoices: s.invoices,
+          allSupplierWzDocs: s.supportingDocs,
+          monthKey,
+          routing: recipient
+            ? {
+                assignedToUid: recipient.uid,
+                assignedToName: recipient.displayName,
+                assignedToRole: recipient.roleName || recipient.operatorRole || 'DYREKTOR',
+                ...(recipient.email ? { assignedToEmail: recipient.email } : {}),
+                routedByUid: activeOperator.id || 'biuro',
+                routedByName: activeOperator.name,
+                routedAtIso: nowIso,
+                visibleToBoss: true,
+                visibleToUids: [recipient.uid, activeOperator.id].filter(Boolean),
+                ...(biuroNote.trim() ? { note: biuroNote.trim() } : {}),
+                emailSent: false,
+              }
+            : null,
+          biuroStamp: isDraft
+            ? null
+            : {
+                rola: 'BIURO',
+                osoba: activeOperator.name,
+                czasIso: nowIso,
+                decyzja: 'ZAAKCEPTOWANO',
+                ...(biuroNote.trim() ? { komentarz: biuroNote.trim() } : {}),
+              },
+        })
+      );
+
+      // Compute updated stanRozliczenia for settled documents across all included suppliers
+      let nextRecords = siteRecords;
+      const updatedDocsMap = new Map<
+        string,
+        { documentId: string; stanRozliczenia: IncomingDocumentRecord['stanRozliczenia'] }
+      >();
+      if (!isDraft) {
+        for (const s of includedSuppliers) {
+          nextRecords = applyApprovedSettlementToRecords(
+            nextRecords,
+            s.runResult,
+            activeOperator.name
+          );
+        }
+        for (const rec of nextRecords) {
+          if (rec.stanRozliczenia?.status) {
+            updatedDocsMap.set(rec.meta.documentId, {
+              documentId: rec.meta.documentId,
+              stanRozliczenia: rec.stanRozliczenia,
+            });
+          }
+        }
+      }
+
+      const updatedContextDocs = Object.entries(protocolOverrides).map(
+        ([documentId, protocolPolicy]) => ({ documentId, protocolPolicy })
+      );
+
+      const token = await getAuthToken();
+      const saveRes = await fetch('/api/fintable/os/settlement-reports', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          action: isDraft ? 'SAVE_SITE_BATCH_DRAFT' : 'APPROVE_SITE_BATCH',
+          siteName,
+          monthKey,
+          reports,
+          updatedDocuments: Array.from(updatedDocsMap.values()),
+          updatedContextDocs,
+          assignedToUid: recipient?.uid,
+          assignedToName: recipient?.displayName,
+          assignedToRole: recipient?.roleName || recipient?.operatorRole || 'DYREKTOR',
+          assignedToEmail: recipient?.email,
+          operatorName: activeOperator.name,
+          note: biuroNote.trim() || undefined,
+        }),
+      });
+      const saveJson = (await saveRes.json().catch(() => null)) as {
+        success?: boolean;
+        siteBatchId?: string;
+        reportIds?: string[];
+        error?: string;
+      } | null;
+
+      if (!saveRes.ok || !saveJson?.success || !Array.isArray(saveJson.reportIds)) {
+        throw new Error(saveJson?.error || 'Nie udało się zapisać rozliczenia budowy.');
+      }
+
+      let aiReport: GeneratedExecutiveReport | null = null;
+      if (!isDraft) {
+        setSubmitStatus(
+          `Generuję 1 zbiorczy raport zarządczy budowy dla Dyrekcji (${saveJson.reportIds.length} firm)...`
+        );
+        try {
+          const repRes = await fetch('/api/fintable/os/report-agent', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            },
+            body: JSON.stringify({
+              reportIds: saveJson.reportIds,
+              monthKey,
+              saveToHistory: true,
+              adHocPrompt: `Zbiorczy raport rozliczenia CAŁEJ BUDOWY „${siteName}” za okres ${monthKey} (${includedSuppliers.length} firm — materiały i usługi, ${includedTotals.fileCount} oryginalnych plików). Podsumuj wydatki według dostawców (materiały vs usługi), rabaty, postęp umów wieloetapowych oraz ewentualne uwagi Biura${biuroNote.trim() ? `: ${biuroNote.trim()}` : ''}.`,
+            }),
+          });
+          const repJson = (await repRes.json().catch(() => null)) as {
+            report?: GeneratedExecutiveReport;
+          } | null;
+          if (repRes.ok && repJson?.report) {
+            aiReport = repJson.report;
+          }
+        } catch {
+          // Batch itself is already saved — report-agent is fail-soft
+        }
+      }
+
+      onBatchCompleted({
+        siteBatchId: saveJson.siteBatchId || '',
+        reportIds: saveJson.reportIds,
+        reports,
+        aiReport,
+        updatedRecords: nextRecords,
+        updatedProtocolPolicies: protocolOverrides,
+        isDraft,
+      });
+      onClose();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Błąd zapisu paczki budowy.');
+    } finally {
+      setSubmitting(false);
+      setSubmitStatus(null);
+    }
+  };
+
+  const renderCategoryBadge = (s: SiteBatchSupplierItem) => {
+    if (s.category === 'USLUGI') {
+      return (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 text-[10px] font-bold">
+          <Wrench className="w-2.5 h-2.5" />
+          Usługi
+        </span>
+      );
+    }
+    if (s.category === 'MIESZANY') {
+      return (
+        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-purple-50 text-purple-800 border border-purple-200 text-[10px] font-bold">
+          <Layers className="w-2.5 h-2.5" />
+          Mieszany
+        </span>
+      );
+    }
+    return (
+      <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200 text-[10px] font-bold">
+        <Package className="w-2.5 h-2.5" />
+        Materiały
+      </span>
+    );
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-[130] bg-slate-950/65 backdrop-blur-[2px] flex items-center justify-center p-3 sm:p-5"
+      role="dialog"
+      aria-modal="true"
+    >
+      <div className="w-full max-w-6xl h-[90vh] max-h-[820px] rounded-2xl bg-white shadow-2xl border border-slate-200 flex flex-col overflow-hidden">
+        {/* Header */}
+        <header className="px-5 py-3.5 bg-gradient-to-r from-slate-900 via-indigo-950 to-slate-900 text-white shrink-0 space-y-2.5">
+          <div className="flex items-center justify-between gap-3">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-emerald-400/20 border border-emerald-300/40 flex items-center justify-center shrink-0">
+                <Building2 className="w-5 h-5 text-emerald-300" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-sm sm:text-base font-black truncate">
+                  Rozlicz całą budowę: {siteName} ({monthKey})
+                </h2>
+                <p className="text-[11px] text-slate-300 truncate">
+                  {batch.totals.suppliersCount} firm (materiały: {batch.totals.materialsSuppliersCount}, usługi:{' '}
+                  {batch.totals.servicesSuppliersCount}) · 1 zbiorczy raport + komplet{' '}
+                  {includedTotals.fileCount} oryginalnych plików dla Dyrekcji
+                </p>
+              </div>
+            </div>
+            <button
+              type="button"
+              onClick={onClose}
+              disabled={submitting}
+              className="p-1.5 rounded-lg text-slate-300 hover:bg-white/10 cursor-pointer"
+            >
+              <X className="w-5 h-5" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-3 gap-2 text-xs">
+            {[
+              { n: 1 as const, label: `1. Przegląd budowy (${batch.totals.suppliersCount} firm)` },
+              {
+                n: 2 as const,
+                label: `2. Decyzje Biura (${pendingDecisionsCount} do potwierdzenia)`,
+              },
+              { n: 3 as const, label: '3. 1 zbiorczy raport → Dyrekcja' },
+            ].map((s) => (
+              <button
+                key={s.n}
+                type="button"
+                onClick={() => setStep(s.n)}
+                className={`px-3 py-1.5 rounded-lg font-bold text-left truncate transition cursor-pointer ${
+                  step === s.n
+                    ? 'bg-emerald-400 text-emerald-950'
+                    : 'bg-white/10 text-slate-200 hover:bg-white/20'
+                }`}
+              >
+                {s.label}
+              </button>
+            ))}
+          </div>
+        </header>
+
+        {(errorMsg || submitStatus) && (
+          <div
+            className={`px-5 py-2 text-xs font-semibold border-b shrink-0 flex items-center gap-2 ${
+              errorMsg
+                ? 'bg-rose-50 text-rose-800 border-rose-200'
+                : 'bg-indigo-50 text-indigo-900 border-indigo-200'
+            }`}
+          >
+            {submitStatus && <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />}
+            <span>{errorMsg || submitStatus}</span>
+          </div>
+        )}
+
+        {/* Body */}
+        <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4 text-xs">
+          {/* STEP 1: All suppliers table (handles 20+ firms smoothly) */}
+          {step === 1 && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {(
+                    [
+                      { k: 'ALL' as const, label: `Wszystkie (${batch.totals.suppliersCount})` },
+                      {
+                        k: 'NEEDS_DECISION' as const,
+                        label: `⚠ Wymagają decyzji (${
+                          batch.suppliers.filter((s) =>
+                            s.decisions.some((d) => !acknowledgedDecisionIds.has(d.id))
+                          ).length
+                        })`,
+                      },
+                      {
+                        k: 'READY' as const,
+                        label: `✓ Gotowe (${
+                          batch.suppliers.filter((s) =>
+                            s.decisions.every((d) => acknowledgedDecisionIds.has(d.id))
+                          ).length
+                        })`,
+                      },
+                      {
+                        k: 'MATERIALY' as const,
+                        label: `Materiały (${batch.totals.materialsSuppliersCount})`,
+                      },
+                      {
+                        k: 'USLUGI' as const,
+                        label: `Usługi (${batch.totals.servicesSuppliersCount})`,
+                      },
+                    ] as const
+                  ).map((p) => (
+                    <button
+                      key={p.k}
+                      type="button"
+                      onClick={() => setFilter(p.k)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-bold border cursor-pointer ${
+                        filter === p.k
+                          ? 'bg-slate-900 text-white border-slate-900'
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {p.label}
+                    </button>
+                  ))}
+                </div>
+                <span className="text-[11px] text-slate-500">
+                  Zaznaczono: <strong>{includedSuppliers.length}</strong> / {batch.totals.suppliersCount} firm
+                </span>
+              </div>
+
+              <div className="rounded-xl border border-slate-200 overflow-hidden">
+                <table className="w-full text-[11px] border-collapse">
+                  <thead className="bg-slate-100 text-slate-600 sticky top-0">
+                    <tr>
+                      <th className="px-3 py-2 w-8 text-center">Wł.</th>
+                      <th className="px-3 py-2 text-left">Dostawca / Podwykonawca</th>
+                      <th className="px-2 py-2 text-left">Kategoria</th>
+                      <th className="px-2 py-2 text-left">Spięcie</th>
+                      <th className="px-2.5 py-2 text-right">FV netto</th>
+                      <th className="px-2.5 py-2 text-right">Podstawa</th>
+                      <th className="px-2.5 py-2 text-right">Różnica</th>
+                      <th className="px-2 py-2 text-center">Pliki</th>
+                      <th className="px-2.5 py-2 text-left">Status</th>
+                      <th className="px-2 py-2 w-16" />
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {filteredSuppliers.map((s) => {
+                      const excluded = excludedSupplierKeys.has(s.supplierKey);
+                      const openDecCount = s.decisions.filter(
+                        (d) => !acknowledgedDecisionIds.has(d.id)
+                      ).length;
+                      const diff =
+                        Math.round(
+                          (s.runResult.summary.totalInvoiceNet -
+                            s.runResult.summary.totalWzMatchedNet) *
+                            100
+                        ) / 100;
+                      return (
+                        <tr
+                          key={s.supplierKey}
+                          className={`${excluded ? 'opacity-45 bg-slate-50' : 'hover:bg-slate-50'}`}
+                        >
+                          <td className="px-3 py-2 text-center">
+                            <input
+                              type="checkbox"
+                              checked={!excluded}
+                              onChange={() => toggleExclude(s.supplierKey)}
+                              className="h-3.5 w-3.5 cursor-pointer"
+                            />
+                          </td>
+                          <td className="px-3 py-2">
+                            <div className="font-bold text-slate-900 truncate max-w-[230px]">
+                              {s.supplierName}
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-500">
+                              NIP: {s.supplierNip}
+                            </div>
+                          </td>
+                          <td className="px-2 py-2">{renderCategoryBadge(s)}</td>
+                          <td className="px-2 py-2 font-medium text-slate-700 whitespace-nowrap">
+                            {s.streamLabelPl}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                            {fmtPln(s.runResult.summary.totalInvoiceNet)}
+                          </td>
+                          <td className="px-2.5 py-2 text-right font-mono text-slate-700 whitespace-nowrap">
+                            {fmtPln(s.runResult.summary.totalWzMatchedNet)}
+                          </td>
+                          <td
+                            className={`px-2.5 py-2 text-right font-mono font-bold whitespace-nowrap ${
+                              diff < -0.02
+                                ? 'text-emerald-700'
+                                : diff > 0.02
+                                  ? 'text-rose-700'
+                                  : 'text-slate-500'
+                            }`}
+                          >
+                            {diff === 0 ? '0,00 zł' : `${diff > 0 ? '+' : ''}${fmtPln(diff)}`}
+                          </td>
+                          <td className="px-2 py-2 text-center font-mono text-slate-600">
+                            {s.totalFileCount}
+                          </td>
+                          <td className="px-2.5 py-2 whitespace-nowrap">
+                            {openDecCount > 0 ? (
+                              <span className="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-bold">
+                                ⚠ {openDecCount} dec.
+                              </span>
+                            ) : (
+                              <span className="px-2 py-0.5 rounded-full bg-emerald-100 border border-emerald-300 text-emerald-900 text-[10px] font-bold">
+                                ✓ Gotowe
+                              </span>
+                            )}
+                          </td>
+                          <td className="px-2 py-2 text-right">
+                            {onSelectSingleSupplier && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onSelectSingleSupplier(s.supplierKey);
+                                  onClose();
+                                }}
+                                className="text-[10px] font-bold text-indigo-700 hover:underline cursor-pointer"
+                              >
+                                Szczegóły
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 2: Only decisions needing human confirmation */}
+          {step === 2 && (
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-extrabold text-slate-900">
+                    Decyzje Biura ({pendingDecisionsCount} otwartych z {batch.decisions.length})
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    Wszystkie zgodne firmy zostały już wstępnie zatwierdzone — tutaj potwierdzasz tylko wyjątki i przypomnienia z umów.
+                  </p>
+                </div>
+                {pendingDecisionsCount > 0 && (
+                  <button
+                    type="button"
+                    onClick={acknowledgeAllSuggestions}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5" />
+                    Zatwierdź wszystkie przypomnienia i rabaty
+                  </button>
+                )}
+              </div>
+
+              {batch.decisions.length === 0 ? (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-6 text-center space-y-1">
+                  <CheckCircle2 className="w-7 h-7 text-emerald-600 mx-auto" />
+                  <div className="font-bold text-emerald-950">Brak wyjątków do potwierdzenia!</div>
+                  <div className="text-[11px] text-emerald-800">
+                    Przejdź do kroku 3, aby wygenerować 1 zbiorczy raport budowy dla Dyrekcji.
+                  </div>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {batch.decisions.map((d) => {
+                    const isAck = acknowledgedDecisionIds.has(d.id);
+                    const isExcluded = excludedSupplierKeys.has(d.supplierKey);
+                    const isProto = d.kind === 'PROTOCOL_REMINDER' || d.kind === 'PROTOCOL_BLOCKING';
+                    return (
+                      <div
+                        key={d.id}
+                        className={`rounded-xl border p-3.5 flex flex-col gap-2 ${
+                          isExcluded
+                            ? 'bg-slate-50 border-slate-200 opacity-60'
+                            : isAck
+                              ? 'bg-emerald-50/70 border-emerald-200'
+                              : isProto
+                                ? 'bg-amber-50/70 border-amber-300'
+                                : 'bg-rose-50/50 border-rose-200'
+                        }`}
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-start gap-2 min-w-0">
+                            {isAck ? (
+                              <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                            ) : (
+                              <AlertTriangle
+                                className={`w-4 h-4 shrink-0 mt-0.5 ${
+                                  isProto ? 'text-amber-600' : 'text-rose-600'
+                                }`}
+                              />
+                            )}
+                            <div className="min-w-0">
+                              <div className="font-bold text-slate-900">{d.titlePl}</div>
+                              <p className="text-[11px] text-slate-700 leading-snug mt-0.5">
+                                {d.detailPl}
+                              </p>
+                            </div>
+                          </div>
+                          {isExcluded && (
+                            <span className="px-2 py-0.5 rounded bg-slate-200 text-slate-700 text-[10px] font-bold shrink-0">
+                              Wyłączono z paczki
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-1.5 pl-6">
+                          {isProto && d.contractDocumentId ? (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => acknowledgeDecision(d.id)}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
+                              >
+                                ✓ Wystarczy — rozlicz bez protokołu
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  handleSetContractProtocolPolicy(
+                                    d.contractDocumentId!,
+                                    'NONE',
+                                    d.id
+                                  )
+                                }
+                                className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-[11px] font-semibold cursor-pointer"
+                              >
+                                Nie przypominaj więcej dla tej umowy
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => toggleExclude(d.supplierKey)}
+                                className="px-2.5 py-1 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-rose-800 text-[11px] font-semibold cursor-pointer"
+                              >
+                                {isExcluded ? 'Przywróć do paczki' : 'Wstrzymaj tę firmę (czekaj na protokół)'}
+                              </button>
+                            </>
+                          ) : (
+                            <>
+                              <button
+                                type="button"
+                                onClick={() => acknowledgeDecision(d.id)}
+                                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
+                              >
+                                ✓ Akceptuję spięcie
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => toggleExclude(d.supplierKey)}
+                                className="px-2.5 py-1 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-rose-800 text-[11px] font-semibold cursor-pointer"
+                              >
+                                {isExcluded ? 'Przywróć do paczki' : 'Wyłącz z paczki do wyjaśnienia'}
+                              </button>
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          )}
+
+          {/* STEP 3: Collective Summary + 1 Report & Full File Bundle to Dyrekcja */}
+          {step === 3 && (
+            <div className="space-y-4">
+              <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                  <div className="text-[10px] font-bold uppercase text-slate-500">
+                    Faktury razem (netto)
+                  </div>
+                  <div className="text-lg font-mono font-black text-slate-900 mt-0.5">
+                    {fmtPln(includedTotals.invoiceNet)}
+                  </div>
+                  <div className="text-[11px] text-slate-600">
+                    {includedTotals.suppliersCount} firm · {includedTotals.invoiceCount} FV
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
+                  <div className="text-[10px] font-bold uppercase text-slate-500">
+                    Potwierdzone bazą (netto)
+                  </div>
+                  <div className="text-lg font-mono font-black text-slate-900 mt-0.5">
+                    {fmtPln(includedTotals.baseNet)}
+                  </div>
+                  <div className="text-[11px] text-slate-600">WZ + Rezerwacje + Etapy umów</div>
+                </div>
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3">
+                  <div className="text-[10px] font-bold uppercase text-emerald-800">
+                    Rabaty / oszczędności
+                  </div>
+                  <div className="text-lg font-mono font-black text-emerald-900 mt-0.5">
+                    {fmtPln(includedTotals.discountNet)}
+                  </div>
+                  <div className="text-[11px] text-emerald-800">Różnica względem bazy</div>
+                </div>
+                <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-3">
+                  <div className="text-[10px] font-bold uppercase text-indigo-800">
+                    Paczka plików → Dyrekcja
+                  </div>
+                  <div className="text-lg font-mono font-black text-indigo-950 mt-0.5">
+                    {includedTotals.fileCount} plików
+                  </div>
+                  <div className="text-[11px] text-indigo-800">
+                    w tym {includedTotals.contractCount} umów w chmurze
+                  </div>
+                </div>
+              </div>
+
+              {batch.contractProgress.length > 0 && (
+                <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3.5 space-y-2">
+                  <div className="font-extrabold text-indigo-950 flex items-center gap-1.5">
+                    <FileText className="w-4 h-4 text-indigo-600" />
+                    Postęp umów na budowie (przyszłe etapy przechodzą na kolejne miesiące)
+                  </div>
+                  <div className="divide-y divide-indigo-200/70">
+                    {batch.contractProgress.map((cp) => (
+                      <div
+                        key={cp.contractDocumentId}
+                        className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                      >
+                        <div>
+                          <strong>{cp.supplierName}</strong> · Umowa{' '}
+                          <span className="font-mono">{cp.contractNumber}</span> — rozliczono{' '}
+                          <strong>
+                            {cp.settledStagesCount}/{cp.totalStagesCount}
+                          </strong>{' '}
+                          etapów
+                        </div>
+                        <div className="font-mono text-indigo-900 font-bold">
+                          pozostało {cp.remainingStagesCount} etapów ({fmtPln(cp.remainingNet)})
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3 rounded-xl border border-slate-200 bg-white p-4">
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] font-extrabold text-slate-900">
+                    Odbiorca paczki w Dyrekcji
+                  </label>
+                  <select
+                    value={selectedRecipientUid}
+                    onChange={(e) => setSelectedRecipientUid(e.target.value)}
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-900"
+                  >
+                    <option value="">— Widoczne dla Dyrekcji / Zarządu —</option>
+                    {recipients.map((u) => (
+                      <option key={u.uid} value={u.uid}>
+                        {u.displayName} {u.roleName ? `(${u.roleName})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="space-y-1.5">
+                  <label className="block text-[11px] font-extrabold text-slate-900">
+                    Notatka Biura do raportu (opcjonalnie)
+                  </label>
+                  <input
+                    type="text"
+                    value={biuroNote}
+                    onChange={(e) => setBiuroNote(e.target.value)}
+                    placeholder="np. Testbud rozliczony bez protokołu — zaakceptowano kwotę z FV"
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                  />
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-[11px] text-emerald-950 flex items-start gap-2">
+                <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                <span>
+                  Po zatwierdzeniu powstanie <strong>1 zbiorczy raport budowy „{siteName}”</strong> za okres{' '}
+                  <strong>{monthKey}</strong> obejmujący wszystkie {includedSuppliers.length} zaznaczonych firm
+                  (materiały + usługi) wraz z bezpośrednim podglądem wszystkich oryginalnych plików (FV, WZ,
+                  Rezerwacje, Umowy) na pulpicie <strong>DYREKCJA</strong>.
+                </span>
+              </div>
+            </div>
+          )}
+        </div>
+
+        {/* Footer */}
+        <footer className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
+          <div>
+            {step > 1 ? (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setStep((s) => (s === 3 ? 2 : 1))}
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                Wstecz
+              </button>
+            ) : (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={onClose}
+                className="px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-semibold cursor-pointer"
+              >
+                Zamknij
+              </button>
+            )}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            {step < 3 ? (
+              <button
+                type="button"
+                disabled={submitting}
+                onClick={() => setStep((s) => (s === 1 ? 2 : 3))}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold cursor-pointer"
+              >
+                {step === 1
+                  ? pendingDecisionsCount > 0
+                    ? `Przejdź do decyzji (${pendingDecisionsCount})`
+                    : 'Przejdź do podsumowania'
+                  : 'Podsumowanie i raport'}
+                <ArrowRight className="w-3.5 h-3.5" />
+              </button>
+            ) : (
+              <>
+                <button
+                  type="button"
+                  disabled={submitting || includedSuppliers.length === 0}
+                  onClick={() => void handleSubmit(true)}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-indigo-300 bg-white hover:bg-indigo-50 disabled:opacity-50 text-indigo-800 text-xs font-bold cursor-pointer"
+                >
+                  <Save className="w-3.5 h-3.5" />
+                  Zapisz roboczo
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting || includedSuppliers.length === 0}
+                  onClick={() => void handleSubmit(false)}
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs cursor-pointer"
+                >
+                  {submitting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <>
+                      <Sparkles className="w-3.5 h-3.5" />
+                      <Send className="w-3.5 h-3.5" />
+                    </>
+                  )}
+                  Wygeneruj 1 zbiorczy raport i wyślij do Dyrekcji
+                </button>
+              </>
+            )}
+          </div>
+        </footer>
+      </div>
+    </div>
+  );
+}

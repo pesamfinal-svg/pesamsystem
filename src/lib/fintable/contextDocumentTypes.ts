@@ -48,6 +48,30 @@ export interface ContractMathAudit {
   podsumowanie: string;
 }
 
+export type ContractBlankFieldTarget =
+  | 'CONTRACT_NUMBER'
+  | 'UNIT_RATE_NET'
+  | 'TOTAL_LIMIT_NET'
+  | 'START_DATE'
+  | 'END_DATE'
+  | 'STAGE_DEADLINE'
+  | 'PAYMENT_DAYS'
+  | 'WARRANTY_MONTHS'
+  | 'PENALTY_DAILY_PCT'
+  | 'PENALTY_CAP_PCT'
+  | 'SIGNATURES'
+  | 'CUSTOM';
+
+export interface ContractBlankField {
+  id: string;
+  label: string;
+  paragraf?: string;
+  target: ContractBlankFieldTarget;
+  stageLp?: number;
+  value: string | null;
+  requiredForSettlement: boolean;
+}
+
 export interface ContextDocumentRecord {
   meta: {
     documentId: string;
@@ -59,6 +83,8 @@ export interface ContextDocumentRecord {
     originalMimeType?: string;
     storagePath?: string;
     actorName?: string;
+    duplicateOfDocumentId?: string;
+    updatedExistingDuplicate?: boolean;
   };
   dostawca: {
     nazwa: string;
@@ -93,6 +119,10 @@ export interface ContextDocumentRecord {
   zobowiazaniaIAlertyDlaRozliczenia: string[];
   /** Wykryte niewypełnione / wykropkowane miejsca (np. „......” we wzorze umowy do uzupełnienia). */
   polaDoUzupelnienia?: string[];
+  /** Ustrukturyzowana lista wszystkich wykropkowanych pól z edytowalnymi wartościami. */
+  polaWykropkowane?: ContractBlankField[];
+  /** Polityka protokołów odbioru dla tej umowy: domyślnie 'WARN' (przypomnienie bez blokady). */
+  protocolPolicy?: 'REQUIRED' | 'WARN' | 'NONE';
   streszczeniePl: string;
 }
 
@@ -288,4 +318,187 @@ export function shouldHandoffToContextDocumentSpecialist(input: {
   }
 
   return { shouldHandoff: false, reason: 'Brak cech umowy/protokołu' };
+}
+
+function normalizeTextForBlank(raw: string): string {
+  return String(raw || '')
+    .toLowerCase()
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .replace(/ł/g, 'l');
+}
+
+function romanToStageLp(raw: string): number | undefined {
+  const m = /\betap[a-z]*\s+(iv|iii|ii|i|[1-9])\b/i.exec(raw);
+  if (!m) return undefined;
+  const tok = m[1].toUpperCase();
+  if (tok === 'I') return 1;
+  if (tok === 'II') return 2;
+  if (tok === 'III') return 3;
+  if (tok === 'IV') return 4;
+  const n = Number(tok);
+  return Number.isFinite(n) && n > 0 ? n : undefined;
+}
+
+function classifyBlankField(rawLabel: string, idx: number, record?: ContextDocumentRecord): ContractBlankField {
+  const cleanLabel = rawLabel.trim();
+  const parMatch = /\((§\s*[^)]+)\)/.exec(cleanLabel);
+  const paragraf = parMatch ? parMatch[1].trim() : undefined;
+  const labelWithoutPar = cleanLabel.replace(/\s*\(§\s*[^)]+\)\s*/g, '').trim() || cleanLabel;
+  const norm = normalizeTextForBlank(labelWithoutPar);
+
+  let target: ContractBlankFieldTarget = 'CUSTOM';
+  let requiredForSettlement = false;
+  let stageLp: number | undefined;
+  let value: string | null = null;
+
+  if (/numer\s+umowy|nr\s+umowy|numer\s+dokumentu/.test(norm)) {
+    target = 'CONTRACT_NUMBER';
+    requiredForSettlement = true;
+    const docNum = (record?.dokument?.numer || '').trim();
+    if (docNum && !/do\s+uzup|brak-nr|\.\.\./i.test(docNum)) {
+      value = docNum;
+    }
+  } else if (/stawk/.test(norm)) {
+    target = 'UNIT_RATE_NET';
+    requiredForSettlement = true;
+    const firstRate = record?.tabelaPozycjiUmownych?.find(
+      (it) => typeof it.cenaJednNetto === 'number' && Number.isFinite(it.cenaJednNetto)
+    )?.cenaJednNetto;
+    if (typeof firstRate === 'number') value = firstRate.toFixed(2).replace('.', ',');
+  } else if (/limit|wartosc\s+umowy|wynagrodzenie\s+cal/.test(norm)) {
+    target = 'TOTAL_LIMIT_NET';
+    requiredForSettlement = true;
+    const lim = record?.warunkiFinansowe?.limitKwotyNetto;
+    if (typeof lim === 'number' && Number.isFinite(lim)) value = lim.toFixed(2).replace('.', ',');
+  } else if (/termin\s+platnosci|platnosc.*dni/.test(norm)) {
+    target = 'PAYMENT_DAYS';
+    requiredForSettlement = true;
+    const pd = record?.warunkiFinansowe?.terminPlatnosciDni;
+    if (typeof pd === 'number' && Number.isFinite(pd)) value = String(pd);
+  } else if (/rozpocz/.test(norm)) {
+    target = 'START_DATE';
+    value = record?.dokument?.okresOd || null;
+  } else if (/zakoncz/.test(norm)) {
+    target = 'END_DATE';
+    value = record?.dokument?.okresDo || null;
+  } else if (/termin\s+etap|etap/.test(norm)) {
+    target = 'STAGE_DEADLINE';
+    stageLp = romanToStageLp(labelWithoutPar);
+  } else if (/gwaranc/.test(norm)) {
+    target = 'WARRANTY_MONTHS';
+  } else if (/maksymaln.*kar|kar.*nie\s+wiecej|limit\s+kar/.test(norm)) {
+    target = 'PENALTY_CAP_PCT';
+  } else if (/kar/.test(norm)) {
+    target = 'PENALTY_DAILY_PCT';
+  } else if (/podpis/.test(norm)) {
+    target = 'SIGNATURES';
+  }
+
+  return {
+    id: `blank_${target.toLowerCase()}_${stageLp ?? idx + 1}`,
+    label: labelWithoutPar,
+    ...(paragraf ? { paragraf } : {}),
+    target,
+    ...(stageLp ? { stageLp } : {}),
+    value,
+    requiredForSettlement,
+  };
+}
+
+/**
+ * Zwraca spójną, ustrukturyzowaną listę wszystkich wykropkowanych pól wzoru umowy.
+ * Mapuje wstecznie starsze rekordy posiadające wyłącznie `polaDoUzupelnienia: string[]`.
+ */
+export function normalizeContractBlankFields(record: ContextDocumentRecord): ContractBlankField[] {
+  if (Array.isArray(record.polaWykropkowane) && record.polaWykropkowane.length > 0) {
+    return record.polaWykropkowane.map((f, idx) => ({
+      ...f,
+      id: f.id || `blank_${idx + 1}`,
+      value: f.value === undefined ? null : f.value,
+    }));
+  }
+  const raw = Array.isArray(record.polaDoUzupelnienia) ? record.polaDoUzupelnienia : [];
+  return raw
+    .map((s) => String(s || '').trim())
+    .filter(Boolean)
+    .map((label, idx) => classifyBlankField(label, idx, record));
+}
+
+function isPlaceholderContractNumber(num: string): boolean {
+  const clean = String(num || '').trim().toLowerCase();
+  return !clean || /do\s+uzup|brak-nr|wzor|\.\.\./i.test(clean);
+}
+
+/**
+ * Wykrywa, czy dana umowa/aneks/protokół istnieje już w `fintable_context_documents`,
+ * aby zapobiec powielaniu tej samej umowy przy ponownym wgraniu lub kliknięciu „Ponów”.
+ */
+export function findDuplicateContextDocument(
+  candidate: ContextDocumentRecord,
+  existingDocs: ContextDocumentRecord[]
+): ContextDocumentRecord | null {
+  const normNip = (v: string) => String(v || '').replace(/\D+/g, '');
+  const candNip = normNip(candidate.dostawca?.nip || '');
+  const candType = candidate.dokument?.typ;
+  const candNum = String(candidate.dokument?.numer || '').trim().toLowerCase();
+  const candDate = String(candidate.dokument?.dataWystawienia || '').trim();
+  const candSite = String(
+    candidate.budowa?.przypisanaBudowa || candidate.budowa?.surowyTekstZBudowy || ''
+  )
+    .trim()
+    .toLowerCase();
+  const candItemsLen = candidate.tabelaPozycjiUmownych?.length ?? 0;
+
+  for (const ex of existingDocs) {
+    if (!ex?.meta?.documentId || ex.meta.documentId === candidate.meta?.documentId) continue;
+    if (ex.dokument?.typ !== candType) continue;
+    const exNip = normNip(ex.dostawca?.nip || '');
+    const sameNip = candNip.length >= 6 && exNip === candNip;
+    const sameName =
+      !sameNip &&
+      (ex.dostawca?.nazwa || '').trim().toLowerCase() ===
+        (candidate.dostawca?.nazwa || '').trim().toLowerCase() &&
+      (candidate.dostawca?.nazwa || '').trim().length > 3;
+    if (!sameNip && !sameName) continue;
+
+    // 1. Exact non-placeholder document number match
+    const exNum = String(ex.dokument?.numer || '').trim().toLowerCase();
+    if (!isPlaceholderContractNumber(candNum) && !isPlaceholderContractNumber(exNum) && candNum === exNum) {
+      return ex;
+    }
+
+    // 2. Same blank/template contract re-uploaded (same issue date + same site or same stage count)
+    const exDate = String(ex.dokument?.dataWystawienia || '').trim();
+    const exSite = String(ex.budowa?.przypisanaBudowa || ex.budowa?.surowyTekstZBudowy || '')
+      .trim()
+      .toLowerCase();
+    const exItemsLen = ex.tabelaPozycjiUmownych?.length ?? 0;
+
+    if (
+      candDate &&
+      exDate === candDate &&
+      ((candSite && exSite && (candSite === exSite || candSite.includes(exSite) || exSite.includes(candSite))) ||
+        (candItemsLen > 0 && candItemsLen === exItemsLen))
+    ) {
+      return ex;
+    }
+  }
+
+  return null;
+}
+
+/**
+ * Zwraca etykietę polityki protokołu dla umowy.
+ */
+export function getContractProtocolPolicy(
+  record: Pick<ContextDocumentRecord, 'protocolPolicy' | 'warunkiFinansowe'>
+): 'REQUIRED' | 'WARN' | 'NONE' {
+  if (record.protocolPolicy === 'REQUIRED' || record.protocolPolicy === 'NONE' || record.protocolPolicy === 'WARN') {
+    return record.protocolPolicy;
+  }
+  const mentionsProtocol = (record.warunkiFinansowe?.wymaganeDokumentyPrzedFaktura ?? []).some((d) =>
+    /protok/i.test(String(d))
+  );
+  return mentionsProtocol ? 'WARN' : 'NONE';
 }

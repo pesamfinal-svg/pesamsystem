@@ -42,6 +42,7 @@ import {
 import * as XLSX from 'xlsx';
 import { SettlementApprovalsWorkspace } from './SettlementApprovalsWorkspace';
 import { SettlementDiscoveryModal } from './SettlementDiscoveryModal';
+import { SiteSettlementWizardModal } from './SiteSettlementWizardModal';
 import { ReportSettlementDeskTab, SettlementStapledDesk } from './SettlementStapledDesk';
 import { ExecutiveReportRenderer } from './ExecutiveReportRenderer';
 import { PesamUserPicker } from './PesamUserPicker';
@@ -711,6 +712,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   const [selectedSiteName, setSelectedSiteName] = useState<string>(
     initialSiteName || siteBuckets[0]?.siteName || ''
   );
+  const [siteWizardOpen, setSiteWizardOpen] = useState(false);
   const [auditExplanations, setAuditExplanations] = useState<SettlementAuditExplanation[]>([]);
   const [openReportWizardSignal, setOpenReportWizardSignal] = useState(0);
 
@@ -1824,6 +1826,16 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
         <div className="flex flex-wrap items-center gap-1.5">
           {workspaceView === 'SETTLE' && (
             <>
+              {activeSiteBucket && supplierGroups.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setSiteWizardOpen(true)}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 px-3 py-1.5 text-xs font-extrabold text-white shadow-xs cursor-pointer"
+                >
+                  <Sparkles className="h-3.5 w-3.5" />
+                  <span>Rozlicz całą budowę ({supplierGroups.length} firm — 1 raport)</span>
+                </button>
+              )}
               <button
                 type="button"
                 disabled={isSyncingFirestore}
@@ -1955,7 +1967,15 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
 
             {activeSiteBucket && (
               <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
-                <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 px-1">
+                <button
+                  type="button"
+                  onClick={() => setSiteWizardOpen(true)}
+                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold shadow-xs cursor-pointer"
+                >
+                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
+                  <span>Rozlicz całą budowę ({supplierGroups.length})</span>
+                </button>
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 px-1 pt-0.5">
                   2. Dostawcy na budowie ({supplierGroups.length})
                 </div>
                 <div className="space-y-1.5">
@@ -2947,6 +2967,60 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
             }
             setDiscoveryModalMode(null);
             void handleSaveDraftSchemaAndRun(schema);
+          }}
+        />
+      )}
+      {siteWizardOpen && activeSiteBucket && (
+        <SiteSettlementWizardModal
+          open={siteWizardOpen}
+          onClose={() => setSiteWizardOpen(false)}
+          siteName={activeSiteBucket.siteName}
+          monthKey={settlementMonthKey}
+          siteRecords={activeSiteBucket.docs}
+          siteContextDocs={effectiveContextDocs}
+          schemas={settlementSchemas}
+          templates={templates}
+          activeOperator={activeOperator}
+          getAuthToken={getAuthToken}
+          onSelectSingleSupplier={(supKey) => setSelectedSupplierKey(supKey)}
+          onBatchCompleted={(res) => {
+            if (Object.keys(res.updatedProtocolPolicies).length > 0) {
+              setFallbackContextDocs((prev) =>
+                prev.map((c) =>
+                  res.updatedProtocolPolicies[c.meta.documentId]
+                    ? { ...c, protocolPolicy: res.updatedProtocolPolicies[c.meta.documentId] }
+                    : c
+                )
+              );
+            }
+            if (typeof window !== 'undefined') {
+              window.dispatchEvent(new Event('pesam-acceptances-updated'));
+            }
+            if (res.isDraft) {
+              setNoticeMsg(
+                `Zapisano roboczą paczkę budowy „${activeSiteBucket.siteName}” (${res.reports.length} firm).`
+              );
+              setTimeout(() => setNoticeMsg(null), 6000);
+            } else {
+              void onSyncFromFirestore();
+              setNoticeMsg(
+                `Zatwierdzono rozliczenie całej budowy „${activeSiteBucket.siteName}” (${res.reports.length} firm) i przekazano paczkę plików do Dyrekcji.`
+              );
+              setTimeout(() => setNoticeMsg(null), 7000);
+              if (res.aiReport && res.reports[0]) {
+                setReportAgentModal({
+                  fullscreen: false,
+                  tab: 'report',
+                  status: 'done',
+                  siteName: activeSiteBucket.siteName,
+                  supplierName: `Cała budowa (${res.reports.length} firm)`,
+                  focusPrompt: `Zbiorczy raport budowy ${activeSiteBucket.siteName}`,
+                  settlementReport: res.reports[0],
+                  report: res.aiReport,
+                  errorMsg: null,
+                });
+              }
+            }
           }}
         />
       )}

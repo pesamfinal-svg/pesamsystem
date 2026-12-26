@@ -38,6 +38,7 @@ import {
   inferContractorBusinessRole,
 } from '@/lib/fintable/documentEnrichmentJs';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
+import { resolveSignatureStatus } from '@/lib/fintable/documentDecisions';
 import { fmtMoney } from '@/lib/fintable/mathEngine';
 import type { SemanticSearchHit } from '@/lib/fintable/semanticSearchEngine';
 import {
@@ -335,12 +336,17 @@ export function DocumentExplorerWorkspace({
       const dateKey = resolveDocumentDateKey(rec.dokument.dataWystawienia);
       const monthKey = resolveDocumentMonthKey(rec.dokument.dataWystawienia);
       const hasDateIssue = !dateKey;
-      const mathVerified = rec.audytMatematyczny.status === 'SPÓJNY_MATEMATYCZNIE';
+      const sigStatus = resolveSignatureStatus(rec, matchedTemplate);
+      const mathVerified =
+        rec.audytMatematyczny.status === 'SPÓJNY_MATEMATYCZNIE' ||
+        rec.obiegKorekty?.status === 'ZATWIERDZONY_PO_KOREKCIE' ||
+        Boolean(rec.audytMatematyczny.zaakceptowanoPrzezBiuro);
       return {
         rec,
         matchedTemplate,
         unresolvedColumns,
         origin,
+        sigStatus,
         series,
         shortage,
         summary,
@@ -430,7 +436,7 @@ export function DocumentExplorerWorkspace({
       OPEN_WZ: enrichedRecords.filter(
         (x) => x.rec.dokument.typ === 'WZ' && x.rec.stanRozliczenia?.status !== 'ROZLICZONA'
       ).length,
-      UNSIGNED: enrichedRecords.filter((x) => !x.origin.isSigned).length,
+      UNSIGNED: enrichedRecords.filter((x) => x.sigStatus.status === 'REQUIRED_MISSING').length,
       OCR_CHECK: enrichedRecords.filter((x) => !x.mathVerified).length,
     };
   }, [enrichedRecords]);
@@ -449,7 +455,7 @@ export function DocumentExplorerWorkspace({
         return false;
       }
 
-      if (quickChip === 'UNSIGNED' && item.origin.isSigned) return false;
+      if (quickChip === 'UNSIGNED' && item.sigStatus.status !== 'REQUIRED_MISSING') return false;
       if (quickChip === 'OCR_CHECK' && item.mathVerified) return false;
       if (
         quickChip === 'OPEN_WZ' &&
@@ -1892,7 +1898,9 @@ export function DocumentExplorerWorkspace({
                               <Eye className="w-3.5 h-3.5" />
                             </button>
 
-                            {!item.origin.isSigned && permissions.canSignDocuments && (
+                            {!item.origin.isSigned &&
+                          item.sigStatus.status === 'REQUIRED_MISSING' &&
+                          permissions.canSignDocuments && (
                               <button
                                 type="button"
                                 onClick={() => handleBatchSign([docId])}

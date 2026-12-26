@@ -1,6 +1,8 @@
 import { adminDb } from '@/lib/firebase/admin';
 import {
   CONTEXT_DOCUMENTS_COLLECTION,
+  findDuplicateContextDocument,
+  normalizeContractBlankFields,
   type ContextDocumentRecord,
 } from '@/lib/fintable/contextDocumentTypes';
 import {
@@ -245,13 +247,67 @@ export async function POST(req: Request) {
               });
               writeEvent({ type: 'result', data: finFallback });
             } else {
-              const safeId = sanitizeId(ctxRes.record.meta.documentId);
+              let safeId = sanitizeId(ctxRes.record.meta.documentId);
+              let mergedDuplicate: ContextDocumentRecord | null = null;
+              try {
+                const existingSnap = await adminDb
+                  .collection(CONTEXT_DOCUMENTS_COLLECTION)
+                  .limit(100)
+                  .get();
+                const existingDocs = existingSnap.docs.map(
+                  (d) => d.data() as ContextDocumentRecord
+                );
+                mergedDuplicate = findDuplicateContextDocument(ctxRes.record, existingDocs);
+                if (mergedDuplicate) {
+                  safeId = sanitizeId(mergedDuplicate.meta.documentId);
+                }
+              } catch {
+                // fail-soft deduplication
+              }
+
+              const baseBlanks = normalizeContractBlankFields(ctxRes.record);
+              const mergedBlanks = mergedDuplicate
+                ? (() => {
+                    const prevBlanks = normalizeContractBlankFields(mergedDuplicate);
+                    const prevById = new Map(prevBlanks.map((b) => [b.id, b]));
+                    return baseBlanks.map((b) => {
+                      const prev = prevById.get(b.id);
+                      if (prev?.value && (!b.value || !b.value.trim())) {
+                        return { ...b, value: prev.value };
+                      }
+                      return b;
+                    });
+                  })()
+                : baseBlanks;
+
               const cleanRecord: ContextDocumentRecord = stripUndefinedDeep({
                 ...ctxRes.record,
                 meta: {
                   ...ctxRes.record.meta,
                   documentId: safeId,
+                  ...(mergedDuplicate
+                    ? {
+                        updatedExistingDuplicate: true,
+                        duplicateOfDocumentId: mergedDuplicate.meta.documentId,
+                      }
+                    : {}),
                 },
+                ...(mergedDuplicate &&
+                mergedDuplicate.dokument.numer &&
+                !/do\s+uzup|brak-nr|\.\.\./i.test(mergedDuplicate.dokument.numer) &&
+                /do\s+uzup|brak-nr|\.\.\./i.test(ctxRes.record.dokument.numer)
+                  ? {
+                      dokument: {
+                        ...ctxRes.record.dokument,
+                        numer: mergedDuplicate.dokument.numer,
+                      },
+                    }
+                  : {}),
+                ...(mergedDuplicate && mergedDuplicate.budowa.przypisanaBudowa && !ctxRes.record.budowa.przypisanaBudowa
+                  ? { budowa: mergedDuplicate.budowa }
+                  : {}),
+                ...(mergedDuplicate?.protocolPolicy ? { protocolPolicy: mergedDuplicate.protocolPolicy } : {}),
+                ...(mergedBlanks.length > 0 ? { polaWykropkowane: mergedBlanks } : {}),
               });
               await adminDb
                 .collection(CONTEXT_DOCUMENTS_COLLECTION)

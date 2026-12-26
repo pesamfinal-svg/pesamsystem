@@ -451,6 +451,8 @@ export async function POST(req: Request) {
     const body = (await req.json()) as {
       action?:
         | 'SAVE_DRAFT'
+        | 'APPROVE_SITE_BATCH'
+        | 'SAVE_SITE_BATCH_DRAFT'
         | 'STAMP_APPROVAL'
         | 'ROUTE_TO_RECIPIENT'
         | 'SAVE_DIRECTOR_EDITS'
@@ -458,6 +460,18 @@ export async function POST(req: Request) {
         | 'GENERATE_BOSS_AI_REPORT';
       reportId?: string;
       draftReport?: SettlementReportRecord;
+      siteName?: string;
+      monthKey?: string;
+      reports?: SettlementReportRecord[];
+      updatedDocuments?: Array<{
+        documentId: string;
+        stanRozliczenia: IncomingDocumentRecord['stanRozliczenia'];
+      }>;
+      updatedContextDocs?: Array<{
+        documentId: string;
+        protocolPolicy: 'REQUIRED' | 'WARN' | 'NONE';
+      }>;
+      updatedSchemas?: Array<{ id: string; [key: string]: unknown }>;
       stampRole?: 'BIURO' | 'DYREKTOR' | 'PREZES';
       operatorName?: string;
       decision?: 'ZAAKCEPTOWANO' | 'UWAGI';
@@ -476,6 +490,121 @@ export async function POST(req: Request) {
         directorEdits: Record<string, DirectorLineOverride>;
       }>;
     };
+
+    if (
+      (body.action === 'APPROVE_SITE_BATCH' || body.action === 'SAVE_SITE_BATCH_DRAFT') &&
+      Array.isArray(body.reports) &&
+      body.reports.length > 0
+    ) {
+      const stripUndef = (v: unknown): unknown => {
+        if (Array.isArray(v)) return v.map(stripUndef);
+        if (v && typeof v === 'object') {
+          const out: Record<string, unknown> = {};
+          for (const [k, val] of Object.entries(v as Record<string, unknown>)) {
+            if (val !== undefined) out[k] = stripUndef(val);
+          }
+          return out;
+        }
+        return v;
+      };
+      const isDraft = body.action === 'SAVE_SITE_BATCH_DRAFT';
+      const nowIso = new Date().toISOString();
+      const siteSlug = sanitizeId(body.siteName || body.reports[0]?.meta?.siteName || 'budowa').toLowerCase();
+      const monthSlug = sanitizeId(body.monthKey || body.reports[0]?.meta?.monthKey || nowIso.slice(0, 7)).toLowerCase();
+      const siteBatchId = isDraft
+        ? `batch_draft_${siteSlug}_${monthSlug}`.slice(0, 120)
+        : `batch_${siteSlug}_${monthSlug}_${Date.now().toString(36)}`.slice(0, 120);
+
+      const savedIds: string[] = [];
+      const chunkSize = 400;
+      const writes: Array<{ ref: FirebaseFirestore.DocumentReference; data: Record<string, unknown>; merge: boolean }> = [];
+
+      for (const incoming of body.reports.slice(0, 60)) {
+        const supSlug = sanitizeId(incoming.meta?.supplierNip || incoming.meta?.supplierName || 'sup').toLowerCase();
+        const repId = isDraft
+          ? `draft_${siteSlug}_${supSlug}_${monthSlug}`.slice(0, 120)
+          : sanitizeId(incoming.id || `sr_${supSlug}_${Date.now().toString(36)}`).slice(0, 120);
+
+        const nextReport = stripUndef({
+          ...incoming,
+          id: repId,
+          createdAtIso: incoming.createdAtIso || nowIso,
+          updatedAtIso: nowIso,
+          meta: {
+            ...incoming.meta,
+            siteBatchId,
+            monthKey: body.monthKey || incoming.meta?.monthKey || nowIso.slice(0, 7),
+          },
+          obiegAkceptacji: isDraft
+            ? { etap: 'ROBOCZE', pieczatki: incoming.obiegAkceptacji?.pieczatki ?? [] }
+            : {
+                etap: 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA',
+                pieczatki: incoming.obiegAkceptacji?.pieczatki ?? [],
+                ...(body.assignedToUid
+                  ? {
+                      routing: {
+                        assignedToUid: body.assignedToUid,
+                        assignedToName: body.assignedToName || 'Dyrekcja',
+                        assignedToRole: body.assignedToRole || 'DYREKTOR',
+                        ...(body.assignedToEmail ? { assignedToEmail: body.assignedToEmail } : {}),
+                        routedByUid: auth.actor?.uid || 'biuro',
+                        routedByName: body.operatorName || auth.actor?.name || 'Biuro',
+                        routedAtIso: nowIso,
+                        visibleToBoss: true,
+                        visibleToUids: [body.assignedToUid, auth.actor?.uid || ''].filter(Boolean),
+                        ...(body.note ? { note: body.note } : {}),
+                        emailSent: false,
+                      },
+                    }
+                  : incoming.obiegAkceptacji?.routing
+                    ? { routing: incoming.obiegAkceptacji.routing }
+                    : {}),
+              },
+        }) as Record<string, unknown>;
+
+        writes.push({
+          ref: adminDb.collection('settlement_reports').doc(repId),
+          data: nextReport,
+          merge: false,
+        });
+        savedIds.push(repId);
+      }
+
+      if (!isDraft && Array.isArray(body.updatedDocuments)) {
+        for (const u of body.updatedDocuments.slice(0, 300)) {
+          if (!u?.documentId || !u.stanRozliczenia) continue;
+          writes.push({
+            ref: adminDb.collection('fintable_documents').doc(sanitizeId(u.documentId)),
+            data: stripUndef({ stanRozliczenia: u.stanRozliczenia }) as Record<string, unknown>,
+            merge: true,
+          });
+        }
+      }
+
+      if (Array.isArray(body.updatedContextDocs)) {
+        for (const c of body.updatedContextDocs.slice(0, 60)) {
+          if (!c?.documentId || !c.protocolPolicy) continue;
+          writes.push({
+            ref: adminDb.collection('fintable_context_documents').doc(sanitizeId(c.documentId)),
+            data: { protocolPolicy: c.protocolPolicy },
+            merge: true,
+          });
+        }
+      }
+
+      for (let i = 0; i < writes.length; i += chunkSize) {
+        const batch = adminDb.batch();
+        for (const w of writes.slice(i, i + chunkSize)) {
+          batch.set(w.ref, w.data, { merge: w.merge });
+        }
+        await batch.commit();
+      }
+
+      return NextResponse.json(
+        { success: true, siteBatchId, reportIds: savedIds, count: savedIds.length },
+        { headers: NO_STORE_HEADERS }
+      );
+    }
 
     if (body.action === 'SAVE_DRAFT' && body.draftReport) {
       const incoming = body.draftReport;

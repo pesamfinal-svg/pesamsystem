@@ -5,6 +5,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Eye,
+  FileText,
   Layers,
   Loader2,
   Maximize2,
@@ -48,6 +49,7 @@ import {
 import { ReportSettlementDeskTab } from './SettlementStapledDesk';
 import { DocumentQuickPreviewPane } from './SiteSettlementWorkspace';
 import { UnpairedDocMatcherModal } from './UnpairedDocMatcherModal';
+import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
 import type {
   ConstructionSite,
   DirectorCustomColumnDef,
@@ -201,6 +203,7 @@ export function DirectorDeskWorkspace({
   const [questionRow, setQuestionRow] = useState<DirectorSheetRow | null>(null);
   const [splitRow, setSplitRow] = useState<DirectorSheetRow | null>(null);
   const [incomingRecords, setIncomingRecords] = useState<IncomingDocumentRecord[]>([]);
+  const [contextDocuments, setContextDocuments] = useState<ContextDocumentRecord[]>([]);
   const [loadingIncomingRecords, setLoadingIncomingRecords] = useState(false);
   const [expandedWzCardIds, setExpandedWzCardIds] = useState<Record<string, boolean>>({});
   const [previewTarget, setPreviewTarget] = useState<
@@ -229,10 +232,14 @@ export function DirectorDeskWorkspace({
           success?: boolean;
           documents?: IncomingDocumentRecord[];
           records?: IncomingDocumentRecord[];
+          contextDocuments?: ContextDocumentRecord[];
         };
         const docs = json.documents ?? json.records ?? [];
         if (json.success && Array.isArray(docs)) {
           setIncomingRecords(docs);
+        }
+        if (json.success && Array.isArray(json.contextDocuments)) {
+          setContextDocuments(json.contextDocuments);
         }
       }
     } catch {
@@ -1665,9 +1672,40 @@ export function DirectorDeskWorkspace({
                       : previewTarget.title}
                   </h3>
                   {previewTarget.kind === 'report' && (
-                    <p className="text-[10px] text-slate-500 truncate">
-                      {previewTarget.report.meta.siteName} · {previewTarget.report.meta.supplierName}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-1.5 mt-0.5">
+                      <p className="text-[10px] text-slate-500 truncate">
+                        {previewTarget.report.meta.siteName} · {previewTarget.report.meta.supplierName}
+                      </p>
+                      {(previewTarget.report.meta.contextDocIdsMatched ?? []).map((ctxId) => {
+                        const ctx = contextDocuments.find((c) => c.meta.documentId === ctxId);
+                        const path = ctx?.meta?.storagePath;
+                        if (!ctx || !path) return null;
+                        return (
+                          <button
+                            key={ctxId}
+                            type="button"
+                            onClick={() => {
+                              void (async () => {
+                                const token = await getAuthToken();
+                                const r = await fetch(
+                                  `/api/shared/document-preview?path=${encodeURIComponent(path)}`,
+                                  { headers: token ? { Authorization: `Bearer ${token}` } : {} }
+                                );
+                                if (!r.ok) return;
+                                const blob = await r.blob();
+                                const url = URL.createObjectURL(blob);
+                                window.open(url, '_blank', 'noopener,noreferrer');
+                              })();
+                            }}
+                            className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 hover:bg-amber-200 border border-amber-300 text-amber-950 text-[10px] font-bold cursor-pointer"
+                            title="Otwórz oryginalny plik umowy / protokołu z chmury"
+                          >
+                            <FileText className="w-3 h-3" />
+                            Oryginał: {ctx.dokument.typ} {ctx.dokument.numer}
+                          </button>
+                        );
+                      })}
+                    </div>
                   )}
                 </div>
               </div>

@@ -7,6 +7,8 @@
 import { GoogleGenAI } from '@google/genai';
 import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import {
+  getContractProtocolPolicy,
+  normalizeContractBlankFields,
   verifyContractTableMath,
   type ContextDocumentAnalysisResult,
   type ContextDocumentRecord,
@@ -389,6 +391,12 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON o poniższej strukturze:
     ...(polaDoUzupelnienia.length > 0 ? { polaDoUzupelnienia } : {}),
     streszczeniePl: String(parsed.streszczeniePl || '').trim(),
   };
+
+  const polaWykropkowane = normalizeContractBlankFields(record);
+  if (polaWykropkowane.length > 0) {
+    record.polaWykropkowane = polaWykropkowane;
+  }
+  record.protocolPolicy = getContractProtocolPolicy(record);
 
   return {
     rerouteToFinancialAgent: false,

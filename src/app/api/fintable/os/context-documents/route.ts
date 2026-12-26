@@ -125,6 +125,14 @@ export async function POST(req: Request) {
         updatedItems,
         body.record.warunkiFinansowe?.limitKwotyNetto ?? null
       );
+      const nextBlanks = Array.isArray(body.record.polaWykropkowane)
+        ? body.record.polaWykropkowane
+        : undefined;
+      const remainingLabels = nextBlanks
+        ? nextBlanks
+            .filter((b) => !b.value || !String(b.value).trim())
+            .map((b) => (b.paragraf ? `${b.label} (${b.paragraf})` : b.label))
+        : body.record.polaDoUzupelnienia;
       const nextRecord: ContextDocumentRecord = stripUndefinedDeep({
         ...body.record,
         meta: {
@@ -133,6 +141,9 @@ export async function POST(req: Request) {
         },
         tabelaPozycjiUmownych: updatedItems,
         audytMatematycznyKontraktu: recomputedAudit,
+        ...(nextBlanks ? { polaWykropkowane: nextBlanks } : {}),
+        ...(remainingLabels ? { polaDoUzupelnienia: remainingLabels } : {}),
+        ...(body.record.protocolPolicy ? { protocolPolicy: body.record.protocolPolicy } : {}),
       });
       await adminDb
         .collection(CONTEXT_DOCUMENTS_COLLECTION)

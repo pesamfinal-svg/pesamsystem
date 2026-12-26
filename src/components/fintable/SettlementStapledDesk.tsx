@@ -650,15 +650,23 @@ export function SettlementStapledDesk({
       0
     );
 
+    const roleSet = new Set(
+      lines.flatMap((m) =>
+        m.wzSources.map((s) => s.sourceRoleLabel || (s.sourceDocType === 'UMOWA' ? 'Umowa' : 'WZ'))
+      )
+    );
+    const primarySourceLabel =
+      roleSet.size === 1 ? Array.from(roleSet)[0] : roleSet.size > 1 ? 'Dok. bazowe' : 'WZ';
+
     const sentences: string[] = [];
     sentences.push(
-      `Spięto ${matchedOkCount}/${lines.length} pozycji z ${openInvoices.length} FV i ${stapledWzCount} WZ.`
+      `Spięto ${matchedOkCount}/${lines.length} pozycji z ${openInvoices.length} FV i ${stapledWzCount} ${primarySourceLabel}.`
     );
     if (Math.abs(diffPln) <= 0.005) {
-      sentences.push('Suma netto na fakturach i podpiętych WZ zgadza się 1:1 co do grosza.');
+      sentences.push(`Suma netto na fakturach i podpiętych ${primarySourceLabel} zgadza się 1:1 co do grosza.`);
     } else if (diffPln < 0) {
       sentences.push(
-        `Faktury są łącznie tańsze od WZ o ${fmtPln(Math.abs(diffPln))}${discountTotal > 0.01 ? ' (rabat)' : ''}.`
+        `Faktury są łącznie tańsze od ${primarySourceLabel} o ${fmtPln(Math.abs(diffPln))}${discountTotal > 0.01 ? ' (rabat)' : ''}.`
       );
     } else {
       const sample = higherLines
@@ -666,7 +674,7 @@ export function SettlementStapledDesk({
         .map((m) => m.invoiceProductName)
         .join(', ');
       sentences.push(
-        `Kwota na FV jest wyższa od sumy WZ o +${fmtPln(diffPln)}${
+        `Kwota na FV jest wyższa od sumy ${primarySourceLabel} o +${fmtPln(diffPln)}${
           higherLines.length > 0
             ? ` (${higherLines.length} poz.: ${sample}${higherLines.length > 2 ? '…' : ''})`
             : ''
@@ -674,7 +682,7 @@ export function SettlementStapledDesk({
       );
     }
     if (unmatchedTotalCount === 0) {
-      sentences.push('Brak niesparowanych WZ i pozycji bez pokrycia — komplet gotowy do pieczątki.');
+      sentences.push(`Brak niesparowanych ${primarySourceLabel} i pozycji bez pokrycia — komplet gotowy do pieczątki.`);
     } else {
       sentences.push(`Na stole zostało ${unmatchedTotalCount} elementów wymagających uwagi.`);
     }
@@ -684,6 +692,7 @@ export function SettlementStapledDesk({
       totalWzNet,
       diffPln,
       stapledWzCount,
+      primarySourceLabel,
       totalLines: lines.length,
       matchedOkCount,
       higherCount: higherLines.length,
@@ -863,7 +872,7 @@ export function SettlementStapledDesk({
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600">
-                  Różnica (FV − WZ)
+                  Różnica (FV − {settlementOverview.primarySourceLabel})
                 </span>
                 {settlementOverview.diffLines.length > 0 && (
                   <Columns2 className="w-3.5 h-3.5 text-rose-500" />
@@ -984,7 +993,7 @@ export function SettlementStapledDesk({
                           className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer shrink-0"
                         >
                           <Columns2 className="w-3.5 h-3.5" />
-                          Wycinek FV ↔ WZ
+                          Wycinek FV ↔ {m.wzSources[0]?.sourceRoleLabel || 'WZ'}
                         </button>
                       </div>
                     </div>
@@ -1222,22 +1231,42 @@ export function SettlementStapledDesk({
           </div>
 
           <div className="divide-y divide-slate-100 max-h-[60vh] overflow-y-auto text-xs">
-            {/* Braki WZ wskazane na FV */}
-            {(runResult?.missingWzAlerts ?? []).map((al, idx) => (
-              <div key={`miss-${idx}`} className="px-3.5 py-2.5 bg-rose-50/60 flex items-start justify-between gap-2">
+            {/* Nieblokujące przypomnienia o protokołach odbioru (tryb 'WARN') */}
+            {(runResult?.protocolReminders ?? []).map((rem, idx) => (
+              <div key={`prem-${idx}`} className="px-3.5 py-2.5 bg-amber-50/70 flex items-start justify-between gap-2">
                 <div className="min-w-0">
                   <div className="flex items-center gap-1.5">
-                    <span className="px-1.5 py-0.2 rounded bg-rose-600 text-white font-mono text-[10px] font-bold">
-                      BRAK
+                    <span className="px-1.5 py-0.2 rounded bg-amber-500 text-white font-mono text-[10px] font-bold">
+                      PROTOKÓŁ
                     </span>
-                    <span className="font-mono font-bold text-rose-950 truncate">{al.missingWzNumber}</span>
+                    <span className="font-mono font-bold text-amber-950 truncate">{rem.missingWzNumber}</span>
                   </div>
-                  <div className="text-[11px] text-rose-800 mt-0.5">
-                    Wskazana na {al.invoiceNumber} — brak skanu WZ w systemie.
+                  <div className="text-[11px] text-amber-900 mt-0.5 leading-snug">
+                    {rem.messagePl}
                   </div>
                 </div>
               </div>
             ))}
+
+            {/* Braki WZ lub wymaganych protokołów wskazane na FV */}
+            {(runResult?.missingWzAlerts ?? []).map((al, idx) => {
+              const isProtocol = al.alertKind === 'MISSING_PROTOCOL' || /protok/i.test(al.missingWzNumber);
+              return (
+                <div key={`miss-${idx}`} className="px-3.5 py-2.5 bg-rose-50/60 flex items-start justify-between gap-2">
+                  <div className="min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <span className="px-1.5 py-0.2 rounded bg-rose-600 text-white font-mono text-[10px] font-bold">
+                        {isProtocol ? 'PROTOKÓŁ' : 'BRAK WZ'}
+                      </span>
+                      <span className="font-mono font-bold text-rose-950 truncate">{al.missingWzNumber}</span>
+                    </div>
+                    <div className="text-[11px] text-rose-800 mt-0.5 leading-snug">
+                      {al.messagePl || `Wskazana na ${al.invoiceNumber} — brak skanu w systemie.`}
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
 
             {/* Niesparowane pozycje z FV */}
             {unmatchedInvoiceLines.map((line) => (
@@ -1344,16 +1373,41 @@ export function SettlementStapledDesk({
             {looseWzDocs.length === 0 &&
               unmatchedInvoiceLines.length === 0 &&
               (runResult?.missingWzAlerts.length ?? 0) === 0 &&
+              (runResult?.protocolReminders?.length ?? 0) === 0 &&
               partialWzRemainders.length === 0 && (
                 <div className="p-8 text-center text-xs text-emerald-700 space-y-1">
                   <CheckCircle2 className="w-6 h-6 text-emerald-500 mx-auto" />
                   <div className="font-bold">Stół jest czysty!</div>
                   <div className="text-[11px] text-slate-500">
-                    Wszystkie dokumenty WZ są przypięte do faktur.
+                    Wszystkie dokumenty bazowe są przypięte do faktur.
                   </div>
                 </div>
               )}
           </div>
+
+          {/* Calm separate section for future contract stages (NOT errors / unmatched WZ!) */}
+          {(runResult?.contractProgress ?? []).some((cp) => cp.remainingStagesCount > 0) && (
+            <div className="border-t border-indigo-200 bg-indigo-50/60 px-3.5 py-2.5 space-y-1.5 text-xs">
+              <div className="font-extrabold text-indigo-950 text-[11px]">
+                Pozostało w umowie na kolejne okresy
+              </div>
+              {(runResult?.contractProgress ?? []).map((cp) => (
+                <div key={cp.contractDocumentId} className="space-y-1 text-[11px] text-indigo-900">
+                  <div className="flex items-center justify-between gap-2 font-semibold">
+                    <span>
+                      Umowa {cp.contractNumber}: rozliczono {cp.settledStagesCount}/{cp.totalStagesCount} etapów
+                    </span>
+                    <span className="font-mono font-bold">
+                      zostało {fmtPln(cp.remainingNet)}
+                    </span>
+                  </div>
+                  <div className="text-[10px] text-indigo-800/90">
+                    {cp.remainingStages.map((s) => `Etap ${s.lp}: ${s.opis}`).slice(0, 3).join(' · ')}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
         )}
 
@@ -1363,7 +1417,7 @@ export function SettlementStapledDesk({
             <div className="px-3.5 py-2.5 border-b border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
                 <Paperclip className="w-3.5 h-3.5 text-blue-600" />
-                Spięte pakiety (Faktura + podpięte WZ)
+                Spięte pakiety (Faktura + {settlementOverview?.primarySourceLabel || 'WZ'})
               </span>
               <div className="flex items-center gap-2">
                 {openInvoices.length > 0 && (
@@ -1436,9 +1490,13 @@ export function SettlementStapledDesk({
                   const matchedOkCount = invMatches.filter(
                     (m) => m.status === 'MATCHED_OK' || m.status === 'MATCHED_WITH_DISCOUNT'
                   ).length;
+                  const invSourceLabel =
+                    invMatches.flatMap((m) => m.wzSources)[0]?.sourceRoleLabel ||
+                    settlementOverview?.primarySourceLabel ||
+                    'WZ';
                   const hoverSummary =
                     invMatches.length > 0
-                      ? `Spięto ${matchedOkCount}/${invMatches.length} pozycji z ${stapledWzIds.length} WZ` +
+                      ? `Spięto ${matchedOkCount}/${invMatches.length} pozycji z ${stapledWzIds.length} ${invSourceLabel}` +
                         (discountTotal > 0.01 ? ` · Rabat: −${fmtPln(discountTotal)}` : '') +
                         (problemCount > 0 ? ` · Uwagi: ${problemCount}` : '')
                       : 'Kliknij, aby zobaczyć szczegóły';
@@ -3155,7 +3213,7 @@ export function SettlementStapledDesk({
                                       : 'bg-rose-100 text-rose-800'
                                 }`}
                               >
-                                Różnica (FV − WZ): {scanDiff > 0 ? '+' : ''}
+                                Różnica (FV − {activeScanLine.wzSources[0]?.sourceRoleLabel || settlementOverview?.primarySourceLabel || 'WZ'}): {scanDiff > 0 ? '+' : ''}
                                 {fmtPln(scanDiff)}
                               </span>
                             )}
@@ -3264,7 +3322,7 @@ export function SettlementStapledDesk({
                         <div className="flex flex-wrap items-center justify-between gap-2">
                           <div className="flex flex-wrap items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-1.5">
                             <span className="text-[10px] font-black uppercase text-slate-500 mr-1">
-                              Podpięte WZ ({availableDrawerWzIds.length}):
+                              Podpięte {settlementOverview?.primarySourceLabel || 'WZ'} ({availableDrawerWzIds.length}):
                             </span>
                             {availableDrawerWzIds.length > 1 && (
                               <button

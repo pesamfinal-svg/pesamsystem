@@ -776,6 +776,12 @@ export interface IncomingDocumentRecord {
     wszystkieTesty: number;
     uzyteSkille: MathAuditSkillId[];
     podsumowanie: string;
+    zaakceptowanoPrzezBiuro?: {
+      osoba: string;
+      rola?: string;
+      czasIso: string;
+      notatka?: string;
+    };
   };
   obiegPodpisow?: DocumentApprovalWorkflow;
   obiegKorekty?: DocumentCorrectionWorkflow;
@@ -1482,6 +1488,28 @@ export type SettlementStreamKind =
   | 'COMMERCIAL_POOL'
   | 'CONTRACT_SERVICE';
 
+export type ContractProtocolPolicy = 'REQUIRED' | 'WARN' | 'NONE';
+
+export interface ContractStageProgress {
+  contractDocumentId: string;
+  contractNumber: string;
+  supplierName: string;
+  supplierNip: string;
+  totalStagesCount: number;
+  settledStagesCount: number;
+  remainingStagesCount: number;
+  totalContractNet: number | null;
+  settledNet: number;
+  remainingNet: number;
+  remainingStages: Array<{
+    lp: number;
+    opis: string;
+    ilosc: number | null;
+    jm: string | null;
+    wartoscNetto: number | null;
+  }>;
+}
+
 export interface SettlementStreamRule {
   id: string;
   kind: SettlementStreamKind;
@@ -1493,6 +1521,8 @@ export interface SettlementStreamRule {
   linkingMode: 'BY_SITE_POOL' | 'BY_EXPLICIT_REFS' | 'HYBRID' | 'CASCADE_VIA_WZ';
   allowPartialConsumption: boolean;
   requireSignedProtocol?: boolean;
+  /** Domyślnie 'WARN' (przypomina bez blokady). 'NONE' wyłącza przypomnienia, 'REQUIRED' blokuje. */
+  protocolPolicy?: ContractProtocolPolicy;
   pricePolicyMode: 'BASE_CAN_BE_HIGHER' | 'STRICT_1_TO_1' | 'ALLOW_VARIANCE_PCT';
   maxVariancePct?: number;
   createdAtIso: string;
@@ -1576,6 +1606,9 @@ export interface SettlementMissingWzAlert {
   invoiceNumber: string;
   missingWzNumber: string;
   messagePl: string;
+  alertKind?: 'MISSING_WZ' | 'MISSING_PROTOCOL' | 'MISSING_RESERVATION';
+  severity?: 'BLOCKING' | 'INFO_REMINDER';
+  contractDocumentId?: string;
 }
 
 export interface SettlementOpenWzRemainder {
@@ -1629,6 +1662,10 @@ export interface SettlementRunResult {
   lineMatches: SettlementLineMatch[];
   openWzRemainders: SettlementOpenWzRemainder[];
   missingWzAlerts: SettlementMissingWzAlert[];
+  /** Nieblokujące przypomnienia o protokołach odbioru (tryb 'WARN'). */
+  protocolReminders?: SettlementMissingWzAlert[];
+  /** Postęp realizacji umów wieloetapowych (przyszłe etapy poza stołem niesparowanych). */
+  contractProgress?: ContractStageProgress[];
   trace: SettlementTraceStep[];
   summary: {
     totalInvoiceNet: number;
@@ -1934,6 +1971,8 @@ export interface SettlementReportRecord {
     wzNumbersMatched: string[];
     wzIdsUnmatched: string[];
     wzNumbersUnmatched: string[];
+    siteBatchId?: string;
+    contextDocIdsMatched?: string[];
   };
   kategoryzacja: {
     statusOgolny: 'GOTOWE' | 'CZESCIOWE' | 'ALERTY';

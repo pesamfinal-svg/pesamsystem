@@ -19,6 +19,7 @@ const testEntries = [
   'src/lib/fintable/incomingDocumentBuilder.test.ts',
   'src/lib/fintable/documentDeduplication.test.ts',
   'src/lib/fintable/contextDocumentTypes.test.ts',
+  'src/lib/fintable/documentDecisions.test.ts',
   'src/lib/fintable/semanticSearchEngine.test.ts',
   'src/lib/fintable/settlementEngine.test.ts',
   'src/lib/fintable/osAccess.test.ts',

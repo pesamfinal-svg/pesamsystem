@@ -18,9 +18,11 @@ import {
   resolveDocumentDateKey,
   resolveDocumentMonthKey,
 } from '../shared/date-utils';
-import type { ContextDocumentRecord } from './contextDocumentTypes';
+import { getContractProtocolPolicy, type ContextDocumentRecord } from './contextDocumentTypes';
 import type {
   BoundingBox,
+  ContractProtocolPolicy,
+  ContractStageProgress,
   ContractorTemplate,
   DocumentType,
   IncomingDocumentLineRow,
@@ -654,7 +656,19 @@ export function runDeterministicSettlement(params: {
   // Step 1: Select open candidate supporting documents across ALL active streams
   const t0 = Date.now();
   const missingWzAlerts: SettlementMissingWzAlert[] = [];
+  const protocolReminders: SettlementMissingWzAlert[] = [];
+  const seenProtocolContractIds = new Set<string>();
   const selectedWzMap = new Map<string, IncomingDocumentRecord>();
+  const virtualContractMetaByDocId = new Map<
+    string,
+    {
+      contractDocumentId: string;
+      contractNumber: string;
+      supplierName: string;
+      supplierNip: string;
+      totalContractNet: number | null;
+    }
+  >();
 
   const wzStream = effectiveStreams.find((s) => s.kind === 'WZ_DELIVERY');
   const commercialStream = effectiveStreams.find((s) => s.kind === 'COMMERCIAL_POOL');
@@ -692,6 +706,8 @@ export function runDeterministicSettlement(params: {
                 invoiceDocumentId: inv.meta.documentId,
                 invoiceNumber: inv.dokument.numer,
                 missingWzNumber: refNo,
+                alertKind: 'MISSING_WZ',
+                severity: 'BLOCKING',
                 messagePl: `Faktura ${inv.dokument.numer} powołuje się na dokument ${refNo}, którego brakuje w bazie WZ — sprawdź czy kierowca go wgrał!`,
               });
             }
@@ -784,15 +800,45 @@ export function runDeterministicSettlement(params: {
         ? contractStream.contextDocTypes
         : ['UMOWA', 'ANEKS', 'ZLECENIE', 'OFERTA_WARUNKI']
     );
-    let addedContracts = 0;
 
+    // Defensive deduplication for legacy duplicate contracts (prefer record with real number / rate)
+    const dedupedContractsMap = new Map<string, ContextDocumentRecord>();
     for (const ctx of contractDocs) {
       if (!allowedCtxTypes.has(ctx.dokument.typ as 'UMOWA' | 'ANEKS' | 'ZLECENIE' | 'OFERTA_WARUNKI')) {
         continue;
       }
+      const cNip = normalizeNip(ctx.dostawca?.nip || '') || (ctx.dostawca?.nazwa || '').trim().toLowerCase();
+      const dedupeKey = `${cNip}::${ctx.dokument.typ}::${ctx.dokument.dataWystawienia || ''}::${ctx.tabelaPozycjiUmownych?.length ?? 0}`;
+      const scoreRecord = (r: ContextDocumentRecord) => {
+        let s = 0;
+        if (r.dokument.numer && !/do\s+uzup|brak-nr|\.\.\./i.test(r.dokument.numer)) s += 10;
+        if (r.warunkiFinansowe?.limitKwotyNetto) s += 5;
+        if ((r.tabelaPozycjiUmownych ?? []).some((it) => typeof it.cenaJednNetto === 'number')) s += 5;
+        if (r.protocolPolicy) s += 3;
+        if (r.meta?.storagePath) s += 2;
+        return s;
+      };
+      const prev = dedupedContractsMap.get(dedupeKey);
+      if (!prev || scoreRecord(ctx) > scoreRecord(prev)) {
+        dedupedContractsMap.set(dedupeKey, ctx);
+      }
+    }
+
+    let addedContracts = 0;
+
+    for (const ctx of dedupedContractsMap.values()) {
       const virtualRec = convertContextContractToVirtualRecord(ctx);
       if (virtualRec.tabelaPozycji.length === 0) continue;
       selectedWzMap.set(virtualRec.meta.documentId, virtualRec);
+      virtualContractMetaByDocId.set(virtualRec.meta.documentId, {
+        contractDocumentId: ctx.meta.documentId,
+        contractNumber: ctx.dokument.numer,
+        supplierName: ctx.dostawca.nazwa,
+        supplierNip: ctx.dostawca.nip,
+        totalContractNet:
+          ctx.warunkiFinansowe?.limitKwotyNetto ??
+          (ctx.tabelaPozycjiUmownych.reduce((acc, it) => acc + (it.wartoscNetto ?? 0), 0) || null),
+      });
       sourceMetaByDocId.set(virtualRec.meta.documentId, {
         sourceDocType: ctx.dokument.typ,
         sourceRoleLabel:
@@ -806,18 +852,39 @@ export function runDeterministicSettlement(params: {
       });
       addedContracts += 1;
 
-      const reqProtocol =
-        Boolean(contractStream.requireSignedProtocol) ||
-        (ctx.warunkiFinansowe?.wymaganeDokumentyPrzedFaktura ?? []).some((d) =>
-          /protok/i.test(String(d))
-        );
-      if (reqProtocol && !hasProtocol && invoices.length > 0) {
-        missingWzAlerts.push({
+      // Effective protocol policy: stream override > legacy requireSignedProtocol:true > contract setting > default WARN/NONE
+      const effectivePolicy: ContractProtocolPolicy = contractStream.protocolPolicy
+        ? contractStream.protocolPolicy
+        : contractStream.requireSignedProtocol === true
+          ? 'REQUIRED'
+          : contractStream.requireSignedProtocol === false
+            ? 'NONE'
+            : getContractProtocolPolicy(ctx);
+
+      if (
+        effectivePolicy !== 'NONE' &&
+        !hasProtocol &&
+        invoices.length > 0 &&
+        !seenProtocolContractIds.has(ctx.meta.documentId)
+      ) {
+        seenProtocolContractIds.add(ctx.meta.documentId);
+        const alertObj: SettlementMissingWzAlert = {
           invoiceDocumentId: invoices[0].meta.documentId,
           invoiceNumber: invoices[0].dokument.numer,
           missingWzNumber: `PROTOKÓŁ ODBIORU (${ctx.dokument.numer})`,
-          messagePl: `Umowa ${ctx.dokument.numer} wymaga Protokołu Odbioru przed rozliczeniem faktury — nie znaleziono protokołu na tej budowie.`,
-        });
+          alertKind: 'MISSING_PROTOCOL',
+          severity: effectivePolicy === 'REQUIRED' ? 'BLOCKING' : 'INFO_REMINDER',
+          contractDocumentId: ctx.meta.documentId,
+          messagePl:
+            effectivePolicy === 'REQUIRED'
+              ? `Umowa ${ctx.dokument.numer} wymaga wgrania Protokołu Odbioru przed rozliczeniem faktury — brak skanu protokołu na budowie.`
+              : `Przypomnienie: umowa ${ctx.dokument.numer} wspomina o protokole odbioru etapu — nie wgrano go na budowie. Biuro może zatwierdzić rozliczenie bez protokołu.`,
+        };
+        if (effectivePolicy === 'REQUIRED') {
+          missingWzAlerts.push(alertObj);
+        } else {
+          protocolReminders.push(alertObj);
+        }
       }
     }
 
@@ -825,7 +892,7 @@ export function runDeterministicSettlement(params: {
       'JS_DETERMINISTIC',
       'LINK_BY_SITE_POOL',
       'Kontrakty i umowy wykonawcy',
-      `Ścieżka „${contractStream.label}”: wczytano ${addedContracts} dokumentów umownych${hasProtocol ? ' (protokół odbioru obecny).' : '.'}`,
+      `Ścieżka „${contractStream.label}”: wczytano ${addedContracts} dokumentów umownych${hasProtocol ? ' (protokół odbioru obecny).' : protocolReminders.length > 0 ? ` (${protocolReminders.length} przypomnienie o protokole — nieblokujące).` : '.'}`,
       addedContracts === 0 ? 'warning' : 'done',
       1
     );
@@ -1220,10 +1287,53 @@ export function runDeterministicSettlement(params: {
     Math.max(1, Date.now() - t1)
   );
 
-  // Step 3: Collect remaining open WZ items (not yet invoiced / partially settled)
-  const openWzRemainders: SettlementOpenWzRemainder[] = wzLinesPool
-    .filter((w) => w.remainingQuantity > 0.001)
-    .map((w) => ({
+  // Step 3: Separate real open WZ/commercial remainders from future contract stages (Etap II, III, IV...)
+  const openWzRemainders: SettlementOpenWzRemainder[] = [];
+  const contractProgressMap = new Map<string, ContractStageProgress>();
+
+  for (const [virtualId, cMeta] of virtualContractMetaByDocId.entries()) {
+    const lines = wzLinesPool.filter((w) => w.documentId === virtualId);
+    const settledLines = lines.filter((w) => w.remainingQuantity <= 0.001 || w.remainingQuantity < w.quantity - 0.001);
+    const remainingLines = lines.filter((w) => w.remainingQuantity > 0.001);
+    const settledNet = round2(
+      lines.reduce((acc, w) => {
+        const usedQty = Math.max(0, w.quantity - w.remainingQuantity);
+        return acc + (w.unitNetPrice !== null ? usedQty * w.unitNetPrice : 0);
+      }, 0)
+    );
+    const remainingNet = round2(
+      remainingLines.reduce(
+        (acc, w) => acc + (w.unitNetPrice !== null ? w.unitNetPrice * w.remainingQuantity : 0),
+        0
+      )
+    );
+    contractProgressMap.set(virtualId, {
+      contractDocumentId: cMeta.contractDocumentId,
+      contractNumber: cMeta.contractNumber,
+      supplierName: cMeta.supplierName,
+      supplierNip: cMeta.supplierNip,
+      totalStagesCount: lines.length,
+      settledStagesCount: settledLines.length,
+      remainingStagesCount: remainingLines.length,
+      totalContractNet: cMeta.totalContractNet,
+      settledNet,
+      remainingNet,
+      remainingStages: remainingLines.map((w) => ({
+        lp: w.lp,
+        opis: w.productName,
+        ilosc: round3(w.remainingQuantity),
+        jm: w.unit,
+        wartoscNetto:
+          w.unitNetPrice !== null ? round2(w.unitNetPrice * w.remainingQuantity) : null,
+      })),
+    });
+  }
+
+  for (const w of wzLinesPool) {
+    if (w.remainingQuantity <= 0.001) continue;
+    // Future contract stages belong in contractProgress, NOT in unmatched WZ remainders!
+    if (virtualContractMetaByDocId.has(w.documentId)) continue;
+    openWzRemainders.push({
       wzDocumentId: w.documentId,
       wzNumber: w.documentNumber,
       wzDate: w.issueDate,
@@ -1238,7 +1348,9 @@ export function runDeterministicSettlement(params: {
       remainingNetValue:
         w.unitNetPrice !== null ? round2(w.unitNetPrice * w.remainingQuantity) : null,
       bbox: w.bbox,
-    }));
+    });
+  }
+  const contractProgress = Array.from(contractProgressMap.values());
 
   const totalInvoiceNet = round2(
     lineMatches.reduce((acc, m) => acc + (m.invoiceNetValue ?? 0), 0)
@@ -1293,6 +1405,8 @@ export function runDeterministicSettlement(params: {
     lineMatches,
     openWzRemainders,
     missingWzAlerts,
+    protocolReminders,
+    contractProgress,
     trace,
     summary: {
       totalInvoiceNet,
@@ -1613,6 +1727,14 @@ export function buildSettlementReportRecord(params: {
       wzNumbersMatched,
       wzIdsUnmatched: caleNiepolaczoneWz.map((w) => w.wzDocumentId),
       wzNumbersUnmatched: caleNiepolaczoneWz.map((w) => w.wzNumber),
+      contextDocIdsMatched: Array.from(
+        new Set([
+          ...run.wzIdsMatched
+            .filter((id) => id.startsWith('ctx_'))
+            .map((id) => id.slice(4)),
+          ...(run.contractProgress ?? []).map((cp) => cp.contractDocumentId),
+        ])
+      ),
     },
     kategoryzacja: {
       statusOgolny,
@@ -2300,7 +2422,13 @@ export function buildFallbackDiscoveryPlan(input: {
       contextDocTypes: ['UMOWA', 'ANEKS', 'ZLECENIE', 'OFERTA_WARUNKI'],
       linkingMode: 'BY_SITE_POOL',
       allowPartialConsumption: true,
-      requireSignedProtocol: answers['require_protocol'] !== 'NO_PROTOCOL',
+      protocolPolicy:
+        answers['require_protocol'] === 'REQUIRED'
+          ? 'REQUIRED'
+          : answers['require_protocol'] === 'NO_PROTOCOL'
+            ? 'NONE'
+            : 'WARN',
+      requireSignedProtocol: answers['require_protocol'] === 'REQUIRED',
       pricePolicyMode: priceModeChoice,
       createdAtIso: nowIso,
       verbalRulePl: 'Weryfikuj faktury względem limitu/pozycji umowy oraz wymaganego protokołu odbioru.',
@@ -2439,5 +2567,388 @@ export function buildFallbackDiscoveryPlan(input: {
     proposedSchema,
     wizardQuestions,
     replyPl: input.landscape.summaryPl,
+  };
+}
+
+// ============================================================================
+// BATCH SITE SETTLEMENT (np. 20 firm: materiały + usługi -> 1 zbiorczy raport budowy)
+// ============================================================================
+
+export type SiteSupplierCategory = 'MATERIALY' | 'USLUGI' | 'MIESZANY';
+
+export interface SiteBatchDecisionItem {
+  id: string;
+  supplierKey: string;
+  supplierName: string;
+  supplierNip: string;
+  kind: 'PROTOCOL_REMINDER' | 'PROTOCOL_BLOCKING' | 'PRICE_VARIANCE' | 'MISSING_WZ' | 'EXTRA_INVOICE_LINE';
+  severity: 'INFO_REMINDER' | 'WARNING' | 'BLOCKING';
+  titlePl: string;
+  detailPl: string;
+  contractDocumentId?: string;
+  amountDiffPln?: number;
+}
+
+export interface SiteBatchSupplierItem {
+  supplierKey: string;
+  supplierNip: string;
+  supplierName: string;
+  category: SiteSupplierCategory;
+  streamLabelPl: string;
+  schemaUsed: SettlementSchema;
+  isAutoBuiltSchema: boolean;
+  invoices: IncomingDocumentRecord[];
+  supportingDocs: IncomingDocumentRecord[];
+  contractDocs: ContextDocumentRecord[];
+  runResult: SettlementRunResult;
+  reportPreview: SettlementReportRecord;
+  decisions: SiteBatchDecisionItem[];
+  totalFileCount: number;
+  contextDocIds: string[];
+  readyWithoutDecision: boolean;
+}
+
+export interface SiteSettlementBatchResult {
+  siteName: string;
+  suppliers: SiteBatchSupplierItem[];
+  decisions: SiteBatchDecisionItem[];
+  contractProgress: ContractStageProgress[];
+  totals: {
+    suppliersCount: number;
+    materialsSuppliersCount: number;
+    servicesSuppliersCount: number;
+    readyCount: number;
+    needsDecisionCount: number;
+    totalInvoiceNet: number;
+    totalBaseMatchedNet: number;
+    totalDiscountSavedNet: number;
+    totalFileCount: number;
+    totalInvoiceCount: number;
+    totalWzCount: number;
+    totalCommercialCount: number;
+    totalContractCount: number;
+  };
+}
+
+/**
+ * Błyskawicznie (0 ms JS) przelicza całą budowę dla wszystkich dostawców i podwykonawców naraz
+ * (materiały WZ + rezerwacje/proformy + usługi umowne), bez wywoływania AI w pętli.
+ */
+export function runSiteSettlementBatch(input: {
+  siteName: string;
+  siteRecords: IncomingDocumentRecord[];
+  siteContextDocs: ContextDocumentRecord[];
+  schemas: SettlementSchema[];
+  templates: ContractorTemplate[];
+  monthKey?: string;
+  protocolPolicyOverrides?: Record<string, ContractProtocolPolicy>; // keyed by contractDocumentId
+}): SiteSettlementBatchResult {
+  const {
+    siteName,
+    siteRecords,
+    siteContextDocs,
+    schemas,
+    templates,
+    monthKey,
+    protocolPolicyOverrides = {},
+  } = input;
+
+  // Group docs by supplier NIP / normalized name
+  type Bucket = {
+    supplierKey: string;
+    supplierNip: string;
+    supplierName: string;
+    invoices: IncomingDocumentRecord[];
+    wzDocs: IncomingDocumentRecord[];
+    commercialDocs: IncomingDocumentRecord[];
+    contractDocs: ContextDocumentRecord[];
+  };
+  const buckets = new Map<string, Bucket>();
+
+  for (const rec of siteRecords) {
+    const nip = normalizeNip(rec.dostawca?.nip || '');
+    const key = nip || (rec.dostawca?.nazwa || 'dostawca').trim().toLowerCase();
+    const cur: Bucket = buckets.get(key) ?? {
+      supplierKey: key,
+      supplierNip: nip || rec.dostawca?.nip || 'BRAK',
+      supplierName: rec.dostawca?.nazwa || 'Dostawca',
+      invoices: [],
+      wzDocs: [],
+      commercialDocs: [],
+      contractDocs: [],
+    };
+    const isSettled = rec.stanRozliczenia?.status === 'ROZLICZONA';
+    if (!isSettled && isSettlementInvoiceDoc(rec)) cur.invoices.push(rec);
+    else if (!isSettled && isSettlementWzDoc(rec)) cur.wzDocs.push(rec);
+    else if (!isSettled && isSettlementCommercialDoc(rec)) cur.commercialDocs.push(rec);
+    buckets.set(key, cur);
+  }
+
+  for (const rawCtx of siteContextDocs) {
+    const ctxSite = (rawCtx.budowa?.przypisanaBudowa || '').trim().toLowerCase();
+    const activeLower = siteName.trim().toLowerCase();
+    if (ctxSite && ctxSite !== activeLower) continue;
+    const override = protocolPolicyOverrides[rawCtx.meta.documentId];
+    const ctx: ContextDocumentRecord = override
+      ? { ...rawCtx, protocolPolicy: override }
+      : rawCtx;
+
+    const cNip = normalizeNip(ctx.dostawca?.nip || '');
+    let matchedKey: string | null = null;
+    for (const [k, b] of buckets.entries()) {
+      const bNip = normalizeNip(b.supplierNip);
+      if (cNip && bNip && cNip === bNip) {
+        matchedKey = k;
+        break;
+      }
+      if (
+        b.supplierName.trim().toLowerCase() === (ctx.dostawca?.nazwa || '').trim().toLowerCase()
+      ) {
+        matchedKey = k;
+        break;
+      }
+    }
+    if (matchedKey) {
+      buckets.get(matchedKey)!.contractDocs.push(ctx);
+    } else if (ctxSite) {
+      const key = cNip || (ctx.dostawca?.nazwa || 'kontrahent').trim().toLowerCase();
+      buckets.set(key, {
+        supplierKey: key,
+        supplierNip: cNip || ctx.dostawca?.nip || 'BRAK',
+        supplierName: ctx.dostawca?.nazwa || 'Kontrahent',
+        invoices: [],
+        wzDocs: [],
+        commercialDocs: [],
+        contractDocs: [ctx],
+      });
+    }
+  }
+
+  const suppliers: SiteBatchSupplierItem[] = [];
+  const allDecisions: SiteBatchDecisionItem[] = [];
+  const allContractProgress: ContractStageProgress[] = [];
+
+  for (const b of buckets.values()) {
+    if (
+      b.invoices.length === 0 &&
+      b.wzDocs.length === 0 &&
+      b.commercialDocs.length === 0 &&
+      b.contractDocs.length === 0
+    ) {
+      continue;
+    }
+
+    const supNip = normalizeNip(b.supplierNip);
+    const supTemplates = templates.filter(
+      (t) => supNip && normalizeNip(t.contractorNip) === supNip
+    );
+    const savedSchema =
+      schemas.find(
+        (s) =>
+          (supNip && normalizeNip(s.supplierNip) === supNip) ||
+          s.supplierName.trim().toLowerCase() === b.supplierName.trim().toLowerCase()
+      ) ?? null;
+
+    let schemaUsed: SettlementSchema;
+    let isAutoBuiltSchema = false;
+
+    if (savedSchema) {
+      schemaUsed = savedSchema;
+    } else {
+      const landscape = probeSupplierDocumentLandscape({
+        supplierNip: b.supplierNip,
+        supplierName: b.supplierName,
+        siteName,
+        invoices: b.invoices,
+        wzDocs: b.wzDocs,
+        commercialDocs: b.commercialDocs,
+        contractDocs: b.contractDocs,
+        supplierTemplates: supTemplates,
+        existingSchema: null,
+      });
+      schemaUsed = buildFallbackDiscoveryPlan({
+        siteName,
+        supplierNip: b.supplierNip,
+        supplierName: b.supplierName,
+        landscape,
+        existingSchema: null,
+      }).proposedSchema;
+      isAutoBuiltSchema = true;
+    }
+
+    // Apply per-contract protocol policy overrides dynamically
+    const contractOverridePolicies = b.contractDocs
+      .map((c) => protocolPolicyOverrides[c.meta.documentId])
+      .filter(Boolean) as ContractProtocolPolicy[];
+    if (contractOverridePolicies.length > 0 && Array.isArray(schemaUsed.streams)) {
+      const overridePol = contractOverridePolicies[0];
+      schemaUsed = {
+        ...schemaUsed,
+        streams: schemaUsed.streams.map((st) =>
+          st.kind === 'CONTRACT_SERVICE'
+            ? {
+                ...st,
+                protocolPolicy: overridePol,
+                requireSignedProtocol: overridePol === 'REQUIRED',
+              }
+            : st
+        ),
+      };
+    }
+
+    const runResult = runDeterministicSettlement({
+      siteName,
+      supplierNip: b.supplierNip,
+      supplierName: b.supplierName,
+      invoices: b.invoices,
+      wzDocs: b.wzDocs,
+      commercialDocs: b.commercialDocs,
+      contractDocs: b.contractDocs,
+      supplierTemplates: supTemplates,
+      schema: schemaUsed,
+    });
+
+    const supportingDocs = [...b.wzDocs, ...b.commercialDocs];
+    const reportPreview = buildSettlementReportRecord({
+      run: runResult,
+      schema: schemaUsed,
+      invoices: b.invoices,
+      allSupplierWzDocs: supportingDocs,
+      monthKey,
+    });
+
+    const hasMaterials = b.wzDocs.length > 0 || b.commercialDocs.length > 0;
+    const hasContracts = b.contractDocs.length > 0;
+    const category: SiteSupplierCategory =
+      hasMaterials && hasContracts
+        ? 'MIESZANY'
+        : hasContracts
+          ? 'USLUGI'
+          : 'MATERIALY';
+
+    const streamParts: string[] = [];
+    if (b.wzDocs.length > 0) streamParts.push(`WZ (${b.wzDocs.length})`);
+    if (b.commercialDocs.length > 0) streamParts.push(`Rez./Inne (${b.commercialDocs.length})`);
+    if (b.contractDocs.length > 0) streamParts.push(`Umowa`);
+    const streamLabelPl = streamParts.length > 0 ? `FV ↔ ${streamParts.join(' + ')}` : 'Same faktury';
+
+    const decisions: SiteBatchDecisionItem[] = [];
+    for (const rem of runResult.protocolReminders ?? []) {
+      decisions.push({
+        id: `proto_rem_${b.supplierKey}_${rem.contractDocumentId || rem.missingWzNumber}`,
+        supplierKey: b.supplierKey,
+        supplierName: b.supplierName,
+        supplierNip: b.supplierNip,
+        kind: 'PROTOCOL_REMINDER',
+        severity: 'INFO_REMINDER',
+        titlePl: `Protokół odbioru (${b.supplierName})`,
+        detailPl: rem.messagePl,
+        contractDocumentId: rem.contractDocumentId,
+      });
+    }
+    for (const al of runResult.missingWzAlerts) {
+      decisions.push({
+        id: `miss_${b.supplierKey}_${al.missingWzNumber}`,
+        supplierKey: b.supplierKey,
+        supplierName: b.supplierName,
+        supplierNip: b.supplierNip,
+        kind: al.alertKind === 'MISSING_PROTOCOL' ? 'PROTOCOL_BLOCKING' : 'MISSING_WZ',
+        severity: 'BLOCKING',
+        titlePl:
+          al.alertKind === 'MISSING_PROTOCOL'
+            ? `Wymagany protokół odbioru (${b.supplierName})`
+            : `Brak dokumentu ${al.missingWzNumber} (${b.supplierName})`,
+        detailPl: al.messagePl,
+        contractDocumentId: al.contractDocumentId,
+      });
+    }
+    for (const m of runResult.lineMatches) {
+      if (m.status === 'PRICE_ALERT_HIGHER_ON_INVOICE' || m.status === 'QTY_MISMATCH') {
+        decisions.push({
+          id: `price_${b.supplierKey}_${m.id}`,
+          supplierKey: b.supplierKey,
+          supplierName: b.supplierName,
+          supplierNip: b.supplierNip,
+          kind: 'PRICE_VARIANCE',
+          severity: 'WARNING',
+          titlePl: `Różnica ceny/ilości: ${m.invoiceProductName} (${b.supplierName})`,
+          detailPl: m.explanationPl,
+          amountDiffPln: m.discountNetPln ?? undefined,
+        });
+      } else if (m.status === 'EXTRA_ON_INVOICE_NO_WZ') {
+        decisions.push({
+          id: `extra_${b.supplierKey}_${m.id}`,
+          supplierKey: b.supplierKey,
+          supplierName: b.supplierName,
+          supplierNip: b.supplierNip,
+          kind: 'EXTRA_INVOICE_LINE',
+          severity: 'WARNING',
+          titlePl: `Pozycja bez dokumentu bazowego: ${m.invoiceProductName} (${b.supplierName})`,
+          detailPl: m.explanationPl,
+        });
+      }
+    }
+
+    const contextDocIds = Array.from(
+      new Set(
+        (runResult.contractProgress ?? []).map((cp) => cp.contractDocumentId)
+      )
+    );
+    const totalFileCount =
+      b.invoices.length + b.wzDocs.length + b.commercialDocs.length + contextDocIds.length;
+
+    suppliers.push({
+      supplierKey: b.supplierKey,
+      supplierNip: b.supplierNip,
+      supplierName: b.supplierName,
+      category,
+      streamLabelPl,
+      schemaUsed,
+      isAutoBuiltSchema,
+      invoices: b.invoices,
+      supportingDocs,
+      contractDocs: b.contractDocs,
+      runResult,
+      reportPreview,
+      decisions,
+      totalFileCount,
+      contextDocIds,
+      readyWithoutDecision: decisions.length === 0,
+    });
+    allDecisions.push(...decisions);
+    if (runResult.contractProgress) {
+      allContractProgress.push(...runResult.contractProgress);
+    }
+  }
+
+  // Sort: firms needing decisions first, then largest invoice value
+  suppliers.sort(
+    (a, b) =>
+      b.decisions.length - a.decisions.length ||
+      b.runResult.summary.totalInvoiceNet - a.runResult.summary.totalInvoiceNet
+  );
+
+  const totals = {
+    suppliersCount: suppliers.length,
+    materialsSuppliersCount: suppliers.filter((s) => s.category === 'MATERIALY' || s.category === 'MIESZANY').length,
+    servicesSuppliersCount: suppliers.filter((s) => s.category === 'USLUGI' || s.category === 'MIESZANY').length,
+    readyCount: suppliers.filter((s) => s.readyWithoutDecision).length,
+    needsDecisionCount: suppliers.filter((s) => !s.readyWithoutDecision).length,
+    totalInvoiceNet: round2(suppliers.reduce((a, s) => a + s.runResult.summary.totalInvoiceNet, 0)),
+    totalBaseMatchedNet: round2(suppliers.reduce((a, s) => a + s.runResult.summary.totalWzMatchedNet, 0)),
+    totalDiscountSavedNet: round2(suppliers.reduce((a, s) => a + s.runResult.summary.totalDiscountSavedNet, 0)),
+    totalFileCount: suppliers.reduce((a, s) => a + s.totalFileCount, 0),
+    totalInvoiceCount: suppliers.reduce((a, s) => a + s.invoices.length, 0),
+    totalWzCount: suppliers.reduce((a, s) => a + s.supportingDocs.filter(isSettlementWzDoc).length, 0),
+    totalCommercialCount: suppliers.reduce((a, s) => a + s.supportingDocs.filter(isSettlementCommercialDoc).length, 0),
+    totalContractCount: suppliers.reduce((a, s) => a + s.contextDocIds.length, 0),
+  };
+
+  return {
+    siteName,
+    suppliers,
+    decisions: allDecisions,
+    contractProgress: allContractProgress,
+    totals,
   };
 }

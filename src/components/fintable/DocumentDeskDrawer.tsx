@@ -28,6 +28,8 @@ import {
 import { getDocumentOriginalFile } from '@/lib/fintable/documentImageStore';
 import type { UnresolvedAmbiguousColumn } from '@/lib/fintable/documentEnrichmentJs';
 import { fmtMoney } from '@/lib/fintable/mathEngine';
+import { buildDocumentDecisions } from '@/lib/fintable/documentDecisions';
+import { DocumentDecisionCard } from './DocumentDecisionCard';
 import { DocumentNotesSection } from './DocumentNotesSection';
 import type {
   ColumnInterpretationKind,
@@ -147,6 +149,8 @@ export function DocumentDeskDrawer({
   onReassignDocumentSite,
 }: DocumentDeskDrawerProps) {
   const [activeTab, setActiveTab] = useState<DeskDrawerTab>(initialTab);
+  const decisionSummary = buildDocumentDecisions({ record, matchedTemplate });
+  const sigRequiredMissing = decisionSummary.signature.status === 'REQUIRED_MISSING';
   const [zoom, setZoom] = useState(1);
   const [customNoteForCol, setCustomNoteForCol] = useState<string | null>(null);
   const [customNoteDraft, setCustomNoteDraft] = useState('');
@@ -346,7 +350,7 @@ export function DocumentDeskDrawer({
           </div>
 
           <div className="flex items-center gap-1.5 flex-wrap shrink-0">
-            {!origin.isSigned && permissions.canSignDocuments && (
+            {sigRequiredMissing && permissions.canSignDocuments && (
               <button
                 type="button"
                 onClick={() => onSignDocument(record.meta.documentId, activeOperator.name)}
@@ -368,7 +372,8 @@ export function DocumentDeskDrawer({
               </button>
             )}
 
-            {record.obiegKorekty?.status === 'DO_WERYFIKACJI_KSIEGOWEJ' &&
+            {(record.obiegKorekty?.status === 'DO_WERYFIKACJI_KSIEGOWEJ' ||
+              decisionSummary.hasMathIssue) &&
               permissions.canApproveCorrections && (
                 <button
                   type="button"
@@ -376,7 +381,9 @@ export function DocumentDeskDrawer({
                   className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-blue-700 hover:bg-blue-800 text-white text-xs font-semibold cursor-pointer"
                 >
                   <CheckCircle2 className="w-3.5 h-3.5" />
-                  Zatwierdź korektę
+                  {record.obiegKorekty?.status === 'DO_WERYFIKACJI_KSIEGOWEJ'
+                    ? 'Zatwierdź korektę'
+                    : 'Potwierdź kwotę'}
                 </button>
               )}
 
@@ -556,22 +563,46 @@ export function DocumentDeskDrawer({
 
             {activeTab === 'overview' && (
               <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-4 text-xs">
-                {/* Summary KPI strip */}
-                {!origin.isSigned && (
-                  <div className="rounded-xl border-2 border-rose-300 bg-rose-50 px-3 py-2.5 flex items-start gap-2.5 text-xs">
-                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                    <div className="min-w-0">
-                      <div className="font-black text-rose-900 uppercase tracking-wide text-[11px]">
-                        Brak podpisu cyfrowego
-                      </div>
-                      <div className="text-[11px] text-rose-800 leading-snug mt-0.5">
-                        Dokument nie ma jeszcze cyfrowego podpisu kierownika budowy. Wyślij go na
-                        Messenger do kierownika(ów) budowy — albo kliknij „Potwierdź podpis ze
-                        skanu”, jeśli na papierowym dokumencie widnieje już odręczny podpis.
-                      </div>
-                    </div>
-                  </div>
-                )}
+                {/* Unified Decision Card: Math discrepancy + coherent signature policy status */}
+                <DocumentDecisionCard
+                  decision={decisionSummary}
+                  canApprove={permissions.canApproveCorrections}
+                  canSign={permissions.canSignDocuments}
+                  onApproveMathAsIs={(note) => onApproveCorrection(record.meta.documentId, note)}
+                  onEditLineItem={() => setActiveTab('items')}
+                  onSendToAccountingReview={
+                    permissions.canSendToAccountingReview
+                      ? (reason) => onSendToAccountingReview(record.meta.documentId, reason)
+                      : undefined
+                  }
+                  onSignDocument={() => onSignDocument(record.meta.documentId, activeOperator.name)}
+                  onRequestManagerSignature={
+                    getAuthToken
+                      ? () => {
+                          setManagerSendMsg(null);
+                          setShowManagerPicker(true);
+                          void (async () => {
+                            try {
+                              const token = await getAuthToken();
+                              let list = managerCandidates;
+                              if (list.length === 0) {
+                                const uRes = await fetch('/api/fintable/os/users?mode=recipients', {
+                                  headers: token ? { Authorization: `Bearer ${token}` } : {},
+                                });
+                                const uJson = (await uRes.json().catch(() => null)) as {
+                                  users?: Array<{ uid: string; displayName: string; roleName?: string }>;
+                                } | null;
+                                list = Array.isArray(uJson?.users) ? uJson.users : [];
+                                setManagerCandidates(list);
+                              }
+                            } catch {
+                              // ignore
+                            }
+                          })();
+                        }
+                      : undefined
+                  }
+                />
 
                 {managerSendMsg && (
                   <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-[11px] font-semibold text-indigo-900">
@@ -915,7 +946,7 @@ export function DocumentDeskDrawer({
                 {/* Action buttons */}
                 <div className="flex flex-wrap items-center justify-between gap-2 pt-3 border-t border-slate-200">
                   <div className="flex flex-wrap items-center gap-1.5">
-                    {!origin.isSigned && getAuthToken && (
+                    {sigRequiredMissing && getAuthToken && (
                       <button
                         type="button"
                         disabled={sendingToManager}

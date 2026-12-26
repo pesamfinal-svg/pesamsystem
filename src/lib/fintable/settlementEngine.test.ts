@@ -10,6 +10,7 @@ import {
   probeSupplierDocumentLandscape,
   probeSupplierSettlementSample,
   runDeterministicSettlement,
+  runSiteSettlementBatch,
 } from './settlementEngine';
 import type { ContextDocumentRecord } from './contextDocumentTypes';
 import type { ContractorTemplate, IncomingDocumentRecord } from './types';
@@ -776,7 +777,7 @@ test('CONTRACT_SERVICE: Umowa + Faktura za usługę + alert braku Protokołu Odb
     landscape,
   });
 
-  // Without protocol -> matched 1/1 but warns about missing PROTOKOL_ODBIORU
+  // Without protocol under default WARN policy -> matched 1/1, non-blocking reminder (NOT blocking missingWzAlerts)
   const runNoProto = runDeterministicSettlement({
     siteName: 'testowa',
     supplierNip: '5556667788',
@@ -787,10 +788,53 @@ test('CONTRACT_SERVICE: Umowa + Faktura za usługę + alert braku Protokołu Odb
     schema: plan.proposedSchema,
   });
   assert.equal(runNoProto.summary.matchedLinesCount, 1);
-  assert.equal(runNoProto.summary.missingWzDocsCount, 1);
-  assert.match(runNoProto.missingWzAlerts[0].missingWzNumber, /PROTOKÓŁ ODBIORU/);
+  assert.equal(runNoProto.summary.missingWzDocsCount, 0);
+  assert.equal(runNoProto.protocolReminders?.length, 1);
+  assert.match(runNoProto.protocolReminders![0].missingWzNumber, /PROTOKÓŁ ODBIORU/);
 
-  // With protocol -> matched 1/1 and 0 missing protocol alerts
+  // Explicit REQUIRED policy -> blocking alert
+  const requiredSchema = {
+    ...plan.proposedSchema,
+    streams: plan.proposedSchema.streams?.map((st) =>
+      st.kind === 'CONTRACT_SERVICE'
+        ? { ...st, protocolPolicy: 'REQUIRED' as const, requireSignedProtocol: true }
+        : st
+    ),
+  };
+  const runReqProto = runDeterministicSettlement({
+    siteName: 'testowa',
+    supplierNip: '5556667788',
+    supplierName: 'ELEKTRO BUD',
+    invoices: [fv],
+    wzDocs: [],
+    contractDocs: [umowa],
+    schema: requiredSchema,
+  });
+  assert.equal(runReqProto.summary.missingWzDocsCount, 1);
+  assert.equal(runReqProto.missingWzAlerts[0].alertKind, 'MISSING_PROTOCOL');
+
+  // Explicit NONE policy -> 0 alerts & 0 reminders
+  const noneSchema = {
+    ...plan.proposedSchema,
+    streams: plan.proposedSchema.streams?.map((st) =>
+      st.kind === 'CONTRACT_SERVICE'
+        ? { ...st, protocolPolicy: 'NONE' as const, requireSignedProtocol: false }
+        : st
+    ),
+  };
+  const runNoneProto = runDeterministicSettlement({
+    siteName: 'testowa',
+    supplierNip: '5556667788',
+    supplierName: 'ELEKTRO BUD',
+    invoices: [fv],
+    wzDocs: [],
+    contractDocs: [umowa],
+    schema: noneSchema,
+  });
+  assert.equal(runNoneProto.summary.missingWzDocsCount, 0);
+  assert.equal(runNoneProto.protocolReminders?.length ?? 0, 0);
+
+  // With protocol -> matched 1/1 and 0 missing protocol alerts or reminders
   const runWithProto = runDeterministicSettlement({
     siteName: 'testowa',
     supplierNip: '5556667788',
@@ -798,8 +842,115 @@ test('CONTRACT_SERVICE: Umowa + Faktura za usługę + alert braku Protokołu Odb
     invoices: [fv],
     wzDocs: [],
     contractDocs: [umowa, protokol],
-    schema: plan.proposedSchema,
+    schema: requiredSchema,
   });
   assert.equal(runWithProto.summary.matchedLinesCount, 1);
   assert.equal(runWithProto.summary.missingWzDocsCount, 0);
+  assert.equal(runWithProto.protocolReminders?.length ?? 0, 0);
+});
+
+test('4-stage contract puts future stages in contractProgress instead of openWzRemainders, and runSiteSettlementBatch scales to 20 firms', () => {
+  const umowa4: ContextDocumentRecord = {
+    meta: {
+      documentId: 'ctx_mur_1',
+      rodzinaDokumentu: 'KONTRAKTY_I_KONTEKST',
+      ksiegujJakoKoszt: false,
+      processedAtIso: '2026-11-01T10:00:00Z',
+      modelUsed: 'gemini-4-hydrogen',
+    },
+    dostawca: { nazwa: 'Testbud', nip: '1111111111' },
+    nabywca: { nazwa: 'PESAM', nip: '8720004013' },
+    dokument: { typ: 'UMOWA', numer: 'UM/2026/1', dataWystawienia: '2026-11-01', waluta: 'PLN' },
+    budowa: { przypisanaBudowa: 'SIM RYGLICE', budowaId: 'ryg', statusDopasowania: 'AUTO_MATCHED', surowyTekstZBudowy: 'Ryglice' },
+    warunkiFinansowe: {
+      modelRozliczenia: 'STAWKI_JEDNOSTKOWE',
+      limitKwotyNetto: 25000,
+      limitKwotyBrutto: null,
+      terminPlatnosciDni: 30,
+      formaPlatnosci: 'przelew',
+      wymaganeDokumentyPrzedFaktura: ['PROTOKOL_ODBIORU'],
+      kaucjaGwarancyjna: null,
+    },
+    tabelaPozycjiUmownych: [1, 2, 3, 4].map((lp) => ({
+      lp,
+      opis: `Etap ${lp} - Roboty murarskie`,
+      ilosc: 500,
+      jm: 'm2',
+      cenaJednNetto: 12.5,
+      wartoscNetto: 6250,
+    })),
+    audytMatematycznyKontraktu: {
+      status: 'SPÓJNY_MATEMATYCZNIE',
+      sumaPozycjiNetto: 25000,
+      limitDeklarowanyNetto: 25000,
+      roznicaNetto: 0,
+      bledneWierszeLp: [],
+      podsumowanie: 'OK',
+    },
+    zobowiazaniaIAlertyDlaRozliczenia: [],
+    streszczeniePl: '4 etapy',
+  };
+
+  const fvEtap1 = makeDoc({
+    id: 'fv_mur_1',
+    typ: 'FAKTURA_VAT',
+    numer: 'FA/MUR/1',
+    data: '2026-11-17',
+    supplierNip: '1111111111',
+    supplierName: 'Testbud',
+    siteName: 'SIM RYGLICE',
+    items: [{ lp: 1, name: 'Etap 1 - Roboty murarskie', qty: 500, unit: 'm2', unitNet: 12.5, net: 6250 }],
+  });
+
+  // Add 19 material suppliers (FV + WZ) to verify 20-supplier batch scale
+  const matRecords: IncomingDocumentRecord[] = [];
+  for (let i = 1; i <= 19; i++) {
+    const nip = `222000${String(i).padStart(4, '0')}`;
+    const name = `Dostawca Mat ${i}`;
+    matRecords.push(
+      makeDoc({
+        id: `fv_mat_${i}`,
+        typ: 'FAKTURA_VAT',
+        numer: `FV/MAT/${i}`,
+        data: '2026-11-15',
+        supplierNip: nip,
+        supplierName: name,
+        siteName: 'SIM RYGLICE',
+        items: [{ lp: 1, name: 'Cement', qty: 10, unit: 'szt.', unitNet: 100, net: 1000 }],
+      }),
+      makeDoc({
+        id: `wz_mat_${i}`,
+        typ: 'WZ',
+        numer: `WZ/MAT/${i}`,
+        data: '2026-11-14',
+        supplierNip: nip,
+        supplierName: name,
+        siteName: 'SIM RYGLICE',
+        items: [{ lp: 1, name: 'Cement', qty: 10, unit: 'szt.', unitNet: 100, net: 1000 }],
+      })
+    );
+  }
+
+  const batch = runSiteSettlementBatch({
+    siteName: 'SIM RYGLICE',
+    siteRecords: [fvEtap1, ...matRecords],
+    siteContextDocs: [umowa4],
+    schemas: [],
+    templates: [],
+    monthKey: '2026-11',
+  });
+
+  assert.equal(batch.totals.suppliersCount, 20);
+  assert.equal(batch.totals.servicesSuppliersCount, 1);
+  assert.equal(batch.totals.materialsSuppliersCount, 19);
+  assert.equal(batch.totals.totalInvoiceNet, 6250 + 19000);
+  assert.equal(batch.totals.totalContractCount, 1);
+
+  const testbud = batch.suppliers.find((s) => s.supplierNip === '1111111111')!;
+  assert.equal(testbud.runResult.openWzRemainders.length, 0);
+  assert.equal(testbud.runResult.contractProgress?.length, 1);
+  assert.equal(testbud.runResult.contractProgress![0].remainingStagesCount, 3);
+  assert.equal(testbud.runResult.contractProgress![0].remainingNet, 18750);
+  assert.equal(testbud.runResult.summary.missingWzDocsCount, 0);
+  assert.equal(testbud.runResult.protocolReminders?.length, 1);
 });
