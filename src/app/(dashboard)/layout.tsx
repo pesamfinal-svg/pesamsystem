@@ -25,13 +25,48 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
     const router = useRouter();
     const pathname = usePathname();
     const [isChatOpen, setIsChatOpen] = useState(false);
-    const [acceptanceBadgeCount, setAcceptanceBadgeCount] = useState<number>(0);
+    const [acceptanceCounts, setAcceptanceCounts] = useState<{
+        badgeCount: number;
+        managerPendingCount: number;
+        openDisputesCount: number;
+        biuroConfirmCount: number;
+        staleTasksCount: number;
+        settlementPendingCount: number;
+    }>({
+        badgeCount: 0,
+        managerPendingCount: 0,
+        openDisputesCount: 0,
+        biuroConfirmCount: 0,
+        staleTasksCount: 0,
+        settlementPendingCount: 0,
+    });
+    const acceptanceBadgeCount = acceptanceCounts.badgeCount;
+    const [acceptanceMenuOpen, setAcceptanceMenuOpen] = useState(false);
+    const acceptanceMenuRef = useRef<HTMLDivElement | null>(null);
     const [isRefreshingHeader, setIsRefreshingHeader] = useState(false);
     const [userMenuOpen, setUserMenuOpen] = useState(false);
     const [showApkModal, setShowApkModal] = useState(false);
     const [showPwaInfo, setShowPwaInfo] = useState(false);
     const [showAdminResetModal, setShowAdminResetModal] = useState(false);
     const userMenuRef = useRef<HTMLDivElement | null>(null);
+
+    useEffect(() => {
+        if (!acceptanceMenuOpen) return;
+        const onClickOutside = (e: MouseEvent) => {
+            if (acceptanceMenuRef.current && !acceptanceMenuRef.current.contains(e.target as Node)) {
+                setAcceptanceMenuOpen(false);
+            }
+        };
+        const onKeyDown = (e: KeyboardEvent) => {
+            if (e.key === "Escape") setAcceptanceMenuOpen(false);
+        };
+        document.addEventListener("mousedown", onClickOutside);
+        document.addEventListener("keydown", onKeyDown);
+        return () => {
+            document.removeEventListener("mousedown", onClickOutside);
+            document.removeEventListener("keydown", onKeyDown);
+        };
+    }, [acceptanceMenuOpen]);
 
     useEffect(() => {
         if (!userMenuOpen) return;
@@ -64,9 +99,24 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                 cache: "no-store",
             });
             if (!res.ok) return;
-            const json = (await res.json()) as { success?: boolean; badgeCount?: number };
+            const json = (await res.json()) as {
+                success?: boolean;
+                badgeCount?: number;
+                managerPendingCount?: number;
+                openDisputesCount?: number;
+                biuroConfirmCount?: number;
+                staleTasksCount?: number;
+                settlementPendingCount?: number;
+            };
             if (json.success && typeof json.badgeCount === "number") {
-                setAcceptanceBadgeCount(json.badgeCount);
+                setAcceptanceCounts({
+                    badgeCount: json.badgeCount,
+                    managerPendingCount: json.managerPendingCount ?? 0,
+                    openDisputesCount: json.openDisputesCount ?? 0,
+                    biuroConfirmCount: json.biuroConfirmCount ?? 0,
+                    staleTasksCount: json.staleTasksCount ?? 0,
+                    settlementPendingCount: json.settlementPendingCount ?? 0,
+                });
             }
         } catch {
             // cichy fallback licznika
@@ -75,12 +125,15 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
 
     useEffect(() => {
         if (!firebaseUser) return;
-        void fetchAcceptanceCount();
+        const timer = setTimeout(() => {
+            void fetchAcceptanceCount();
+        }, 0);
         const handleRefresh = () => {
             void fetchAcceptanceCount();
         };
         window.addEventListener("pesam-acceptances-updated", handleRefresh);
         return () => {
+            clearTimeout(timer);
             window.removeEventListener("pesam-acceptances-updated", handleRefresh);
         };
         // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -238,35 +291,122 @@ export default function DashboardLayout({ children }: { children: React.ReactNod
                     </div>
 
                     <div className="flex items-center gap-2.5">
-                        <Link
-                            href="/dashboard/biuro?tab=messenger"
-                            onClick={() => {
-                                if (typeof window !== "undefined") {
-                                    window.dispatchEvent(new CustomEvent("pesam-open-messenger"));
+                        <div className="relative" ref={acceptanceMenuRef}>
+                            <button
+                                type="button"
+                                onClick={() => setAcceptanceMenuOpen((o) => !o)}
+                                title={
+                                    acceptanceBadgeCount > 0
+                                        ? `Centrum Akceptacji (${acceptanceBadgeCount}): kliknij, aby zobaczyć rozbicie`
+                                        : "Centrum Akceptacji — brak zaległych zadań"
                                 }
-                            }}
-                            className={`relative inline-flex items-center gap-2.5 px-5 py-2.5 rounded-xl text-sm font-extrabold tracking-tight transition-all shadow-md border-2 whitespace-nowrap ${
-                                acceptanceBadgeCount > 0
-                                    ? "bg-rose-600 hover:bg-rose-700 text-white border-rose-500 ring-4 ring-rose-500/25 animate-pulse"
-                                    : pathname === "/dashboard/akceptacje"
-                                    ? "bg-blue-600 text-white border-blue-600"
-                                    : "bg-blue-50 hover:bg-blue-100 text-blue-900 border-blue-200"
-                            }`}
-                        >
-                            {acceptanceBadgeCount > 0 && (
-                                <span className="relative flex h-3 w-3 shrink-0" aria-hidden="true">
-                                    <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-300 opacity-90" />
-                                    <span className="relative inline-flex rounded-full h-3 w-3 bg-amber-400" />
-                                </span>
+                                className={`relative inline-flex items-center gap-2.5 px-5 py-2.5 rounded-xl text-sm font-extrabold tracking-tight transition-all shadow-md border-2 whitespace-nowrap cursor-pointer ${
+                                    acceptanceBadgeCount > 0
+                                        ? "bg-rose-600 hover:bg-rose-700 text-white border-rose-500 ring-2 ring-rose-500/20"
+                                        : pathname === "/dashboard/akceptacje"
+                                        ? "bg-blue-600 text-white border-blue-600"
+                                        : "bg-blue-50 hover:bg-blue-100 text-blue-900 border-blue-200"
+                                }`}
+                            >
+                                {acceptanceBadgeCount > 0 && (
+                                    <span className="relative flex h-2.5 w-2.5 shrink-0" aria-hidden="true">
+                                        <span className="animate-ping absolute inline-flex h-full w-full rounded-full bg-amber-300 opacity-85" />
+                                        <span className="relative inline-flex rounded-full h-2.5 w-2.5 bg-amber-400" />
+                                    </span>
+                                )}
+                                <span className="text-base leading-none" aria-hidden="true">📬</span>
+                                <span>Centrum Akceptacji</span>
+                                {acceptanceBadgeCount > 0 && (
+                                    <span className="inline-flex items-center justify-center min-w-[26px] h-6 px-2 rounded-full bg-white text-rose-700 text-xs font-black leading-none shadow-xs">
+                                        {acceptanceBadgeCount}
+                                    </span>
+                                )}
+                                <ChevronDown className="w-4 h-4 opacity-80" />
+                            </button>
+
+                            {acceptanceMenuOpen && (
+                                <div className="absolute right-0 top-full mt-2 w-80 rounded-2xl border border-slate-200 bg-white shadow-2xl z-50 overflow-hidden text-xs">
+                                    <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between">
+                                        <span className="font-black text-slate-900">
+                                            Co składa się na licznik ({acceptanceBadgeCount})
+                                        </span>
+                                    </div>
+                                    <div className="divide-y divide-slate-100">
+                                        <Link
+                                            href="/dashboard/akceptacje"
+                                            onClick={() => setAcceptanceMenuOpen(false)}
+                                            className="flex items-center justify-between px-4 py-2.5 hover:bg-slate-50 transition"
+                                        >
+                                            <span className="font-semibold text-slate-800">Dokumenty do podpisu (kierownik)</span>
+                                            <span className={`font-mono font-black px-2 py-0.5 rounded-full text-[11px] ${acceptanceCounts.managerPendingCount > 0 ? "bg-rose-100 text-rose-800" : "bg-slate-100 text-slate-500"}`}>
+                                                {acceptanceCounts.managerPendingCount}
+                                            </span>
+                                        </Link>
+                                        <Link
+                                            href="/dashboard/biuro"
+                                            onClick={() => setAcceptanceMenuOpen(false)}
+                                            className="flex items-center justify-between px-4 py-2.5 hover:bg-slate-50 transition"
+                                        >
+                                            <span className="font-semibold text-slate-800">Rozliczenia budów (Dyrekcja / Szef)</span>
+                                            <span className={`font-mono font-black px-2 py-0.5 rounded-full text-[11px] ${acceptanceCounts.settlementPendingCount > 0 ? "bg-indigo-100 text-indigo-800" : "bg-slate-100 text-slate-500"}`}>
+                                                {acceptanceCounts.settlementPendingCount}
+                                            </span>
+                                        </Link>
+                                        <Link
+                                            href="/dashboard/akceptacje"
+                                            onClick={() => setAcceptanceMenuOpen(false)}
+                                            className="flex items-center justify-between px-4 py-2.5 hover:bg-slate-50 transition"
+                                        >
+                                            <span className="font-semibold text-slate-800">Do potwierdzenia przez Biuro</span>
+                                            <span className={`font-mono font-black px-2 py-0.5 rounded-full text-[11px] ${acceptanceCounts.biuroConfirmCount > 0 ? "bg-amber-100 text-amber-900" : "bg-slate-100 text-slate-500"}`}>
+                                                {acceptanceCounts.biuroConfirmCount}
+                                            </span>
+                                        </Link>
+                                        <Link
+                                            href="/dashboard/akceptacje"
+                                            onClick={() => setAcceptanceMenuOpen(false)}
+                                            className="flex items-center justify-between px-4 py-2.5 hover:bg-slate-50 transition"
+                                        >
+                                            <span className="font-semibold text-slate-800">Otwarte spory / uwagi</span>
+                                            <span className={`font-mono font-black px-2 py-0.5 rounded-full text-[11px] ${acceptanceCounts.openDisputesCount > 0 ? "bg-rose-100 text-rose-800" : "bg-slate-100 text-slate-500"}`}>
+                                                {acceptanceCounts.openDisputesCount}
+                                            </span>
+                                        </Link>
+                                        <Link
+                                            href="/dashboard/biuro"
+                                            onClick={() => setAcceptanceMenuOpen(false)}
+                                            className="flex items-center justify-between px-4 py-2.5 hover:bg-slate-50 transition"
+                                        >
+                                            <span className="font-semibold text-slate-800">Zaległe wgrania (Android)</span>
+                                            <span className={`font-mono font-black px-2 py-0.5 rounded-full text-[11px] ${acceptanceCounts.staleTasksCount > 0 ? "bg-amber-100 text-amber-900" : "bg-slate-100 text-slate-500"}`}>
+                                                {acceptanceCounts.staleTasksCount}
+                                            </span>
+                                        </Link>
+                                    </div>
+                                    <div className="px-3 py-2 bg-slate-50 border-t border-slate-200 flex items-center justify-between gap-2">
+                                        <Link
+                                            href="/dashboard/biuro?tab=messenger"
+                                            onClick={() => {
+                                                setAcceptanceMenuOpen(false);
+                                                if (typeof window !== "undefined") {
+                                                    window.dispatchEvent(new CustomEvent("pesam-open-messenger"));
+                                                }
+                                            }}
+                                            className="flex-1 text-center px-2.5 py-1.5 rounded-lg bg-white border border-slate-300 hover:bg-slate-100 text-slate-800 font-bold"
+                                        >
+                                            Otwórz Messenger
+                                        </Link>
+                                        <Link
+                                            href="/dashboard/akceptacje"
+                                            onClick={() => setAcceptanceMenuOpen(false)}
+                                            className="flex-1 text-center px-2.5 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white font-bold"
+                                        >
+                                            Kolejka akceptacji
+                                        </Link>
+                                    </div>
+                                </div>
                             )}
-                            <span className="text-base leading-none" aria-hidden="true">📬</span>
-                            <span>Centrum Akceptacji</span>
-                            {acceptanceBadgeCount > 0 && (
-                                <span className="inline-flex items-center justify-center min-w-[26px] h-6 px-2 rounded-full bg-white text-rose-700 text-xs font-black leading-none shadow-xs">
-                                    {acceptanceBadgeCount}
-                                </span>
-                            )}
-                        </Link>
+                        </div>
 
                         <button
                             type="button"

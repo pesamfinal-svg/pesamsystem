@@ -723,7 +723,12 @@ export async function GET(req: Request) {
       });
 
     const openDisputesCount = disputes.filter((d) => d.dispute?.status === 'OPEN').length;
-    const biuroConfirmDocs = allDocs.filter((d) => Boolean(d.biuroNeedsConfirmation));
+    const biuroConfirmDocs = allDocs.filter(
+      (d) =>
+        Boolean(d.biuroNeedsConfirmation) &&
+        !d.managerSignature?.is_signed &&
+        !(d.collectionType === 'WZ' && d.isBilled)
+    );
     const biuroConfirmCount = biuroConfirmDocs.length;
 
     let staleIngestTasks: IngestTaskRecord[] = [];

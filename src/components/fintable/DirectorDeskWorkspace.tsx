@@ -1082,6 +1082,9 @@ export function DirectorDeskWorkspace({
       } else {
         setSigMenuDocId(null);
         setNotice('✅ Zapisano decyzję o podpisie kierownika.');
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new Event('pesam-acceptances-updated'));
+        }
         await loadData();
       }
     } catch {
@@ -1123,6 +1126,9 @@ export function DirectorDeskWorkspace({
       } else {
         setReports((prev) => prev.map((r) => (r.id === json.report!.id ? json.report! : r)));
         setDirectorComment('');
+        if (typeof window !== 'undefined') {
+          window.dispatchEvent(new Event('pesam-acceptances-updated'));
+        }
         setNotice(
           decision === 'ZAAKCEPTOWANO'
             ? '✅ Podpisano jako Dyrektor i przekazano do Pulpitu Szefa.'
