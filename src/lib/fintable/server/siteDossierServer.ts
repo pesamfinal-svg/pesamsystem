@@ -4,6 +4,7 @@
 // oraz Kanonicznego Rejestru Taksonomii (`site_dossier_taxonomy/default`).
 
 import { adminDb } from '@/lib/firebase/admin';
+import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
 import { deduplicateIncomingDocuments } from '@/lib/fintable/documentDeduplication';
 import type { SiteExpenseLike } from '@/lib/fintable/reportToolsEngine';
 import {
@@ -234,6 +235,22 @@ async function writeBootstrapChainIfEmpty(params: {
   return blocks;
 }
 
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
 export async function refreshSiteDossierInFirestore(
   siteName: string,
   options?: {
@@ -254,16 +271,25 @@ export async function refreshSiteDossierInFirestore(
   const trimmedName = String(siteName || '').trim();
   const dossierId = toSiteDossierId(trimmedName);
 
-  const [existingSnap, settlementsSnap, docsSnap, expensesSnap, aiSnap, sitesSnap, taxonomy] =
-    await Promise.all([
-      adminDb.collection(SITE_DOSSIERS_COLLECTION).doc(dossierId).get().catch(() => null),
-      adminDb.collection('settlement_reports').limit(200).get().catch(() => null),
-      adminDb.collection('fintable_documents').limit(450).get().catch(() => null),
-      adminDb.collection('site_expenses').limit(300).get().catch(() => null),
-      adminDb.collection('executive_ai_reports').limit(60).get().catch(() => null),
-      adminDb.collection('sites').limit(150).get().catch(() => null),
-      getSiteDossierTaxonomy(),
-    ]);
+  const [
+    existingSnap,
+    settlementsSnap,
+    docsSnap,
+    contextDocsSnap,
+    expensesSnap,
+    aiSnap,
+    sitesSnap,
+    taxonomy,
+  ] = await Promise.all([
+    adminDb.collection(SITE_DOSSIERS_COLLECTION).doc(dossierId).get().catch(() => null),
+    adminDb.collection('settlement_reports').limit(200).get().catch(() => null),
+    adminDb.collection('fintable_documents').limit(450).get().catch(() => null),
+    adminDb.collection('fintable_context_documents').limit(200).get().catch(() => null),
+    adminDb.collection('site_expenses').limit(300).get().catch(() => null),
+    adminDb.collection('executive_ai_reports').limit(60).get().catch(() => null),
+    adminDb.collection('sites').limit(150).get().catch(() => null),
+    getSiteDossierTaxonomy(),
+  ]);
 
   const existingDossier = existingSnap?.exists
     ? ({ ...(existingSnap.data() as SiteDossierRecord), id: existingSnap.id } as SiteDossierRecord)
@@ -280,6 +306,13 @@ export async function refreshSiteDossierInFirestore(
       })
     : [];
   const documents = deduplicateIncomingDocuments(rawDocuments);
+
+  const contextDocuments: ContextDocumentRecord[] = contextDocsSnap
+    ? contextDocsSnap.docs.map((d) => {
+        const raw = d.data() as ContextDocumentRecord;
+        return { ...raw, meta: { ...raw.meta, documentId: raw.meta?.documentId || d.id } };
+      })
+    : [];
 
   const expenses: SiteExpenseLike[] = expensesSnap
     ? expensesSnap.docs.map((d) => {
@@ -317,6 +350,7 @@ export async function refreshSiteDossierInFirestore(
     siteMeta,
     settlements,
     documents,
+    contextDocuments,
     expenses,
     aiReports,
     existingDossier,
@@ -362,7 +396,7 @@ export async function refreshSiteDossierInFirestore(
   await adminDb
     .collection(SITE_DOSSIERS_COLLECTION)
     .doc(dossierId)
-    .set(dossier, { merge: true });
+    .set(stripUndefinedDeep(dossier), { merge: true });
 
   return {
     dossier,

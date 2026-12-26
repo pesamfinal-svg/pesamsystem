@@ -275,3 +275,131 @@ test('rebuildSiteDossier applies director category overrides, full reassignments
   assert.equal(dossierDebica.korektyDyrektora?.bilansPoKorektachNetto, 700);
   assert.equal(dossierDebica.korektyDyrektora?.podzialyWirtualne.length, 2);
 });
+
+test('rebuildSiteDossier indexes context documents, contract progress, protocol reminders, warnings, and Biuro math approvals', () => {
+  const s = makeSettlement('SIM RYGLICE', '2026-12', 6000, 'Usługa murarska');
+  s.meta.contextDocIdsMatched = ['ctx_um_1'];
+  s.postepUmow = [
+    {
+      contractDocumentId: 'ctx_um_1',
+      contractNumber: 'UM/1/2026',
+      supplierName: 'Testbud',
+      supplierNip: '1111111111',
+      totalStagesCount: 4,
+      settledStagesCount: 1,
+      remainingStagesCount: 3,
+      totalContractNet: 25000,
+      settledNet: 6000,
+      remainingNet: 19000,
+      remainingStages: [],
+    },
+  ];
+  s.przypomnieniaProtokolow = [
+    {
+      invoiceDocumentId: 'inv_1',
+      invoiceNumber: 'FA/1/2026',
+      missingWzNumber: 'PROTOKÓŁ_1',
+      messagePl: 'Zatwierdzono bez protokołu odbioru.',
+      alertKind: 'MISSING_PROTOCOL',
+      severity: 'INFO_REMINDER',
+      contractDocumentId: 'ctx_um_1',
+    },
+  ];
+  s.uwagiKontraktoweIHistoryczne = [
+    {
+      id: 'w_1',
+      kind: 'HISTORICAL_PRICE_INCREASE',
+      severity: 'WARNING',
+      titlePl: 'Wzrost ceny +8%',
+      detailPl: 'Wyższa stawka względem historii.',
+      invoiceNumber: 'FA/1/2026',
+    },
+  ];
+
+  const doc = {
+    meta: { documentId: 'inv_1', processedAtIso: '2026-12-08T10:00:00.000Z' },
+    dokument: { typ: 'FAKTURA_VAT', numer: 'FA/1/2026', dataWystawienia: '2026-12-08', waluta: 'PLN' },
+    dostawca: { nazwa: 'Testbud', nip: '1111111111' },
+    podsumowanie: { razemNetto: 6000, razemVat: 1380, razemBrutto: 7380, koszykiVat: [] },
+    polaDodatkowe: { przypisanaBudowa: 'SIM RYGLICE' },
+    audytMatematyczny: {
+      status: 'BLAD_DO_WERYFIKACJI',
+      bledneWierszeLp: [],
+      zaakceptowanoPrzezBiuro: {
+        osoba: 'Marzena',
+        rola: 'BIURO',
+        czasIso: '2026-12-09T10:00:00.000Z',
+        notatka: 'Zgodne z załącznikiem',
+      },
+    },
+  } as unknown as IncomingDocumentRecord;
+
+  const dossier = rebuildSiteDossier({
+    siteName: 'SIM RYGLICE',
+    settlements: [s],
+    documents: [doc],
+    contextDocuments: [
+      {
+        meta: {
+          documentId: 'ctx_um_1',
+          rodzinaDokumentu: 'KONTRAKTY_I_KONTEKST',
+          ksiegujJakoKoszt: false,
+          processedAtIso: '2026-12-01T10:00:00.000Z',
+          modelUsed: 'gemini-3.5-flash',
+          storagePath: 'biuro_originals/ctx_um_1.png',
+        },
+        dostawca: { nazwa: 'Testbud', nip: '1111111111' },
+        nabywca: { nazwa: 'PESAM', nip: '8720004013' },
+        dokument: {
+          typ: 'UMOWA',
+          numer: 'UM/1/2026',
+          dataWystawienia: '2026-11-01',
+          okresOd: '2026-11-01',
+          okresDo: '2027-03-31',
+          waluta: 'PLN',
+        },
+        budowa: {
+          przypisanaBudowa: 'SIM RYGLICE',
+          budowaId: 's_1',
+          statusDopasowania: 'AUTO_MATCHED',
+          surowyTekstZBudowy: 'Ryglice',
+        },
+        warunkiFinansowe: {
+          modelRozliczenia: 'ETAPOWY',
+          limitKwotyNetto: 25000,
+          limitKwotyBrutto: null,
+          terminPlatnosciDni: 14,
+          formaPlatnosci: 'przelew',
+          wymaganeDokumentyPrzedFaktura: ['Protokół odbioru'],
+          kaucjaGwarancyjna: '5%',
+          gwarancjaMiesiace: 36,
+          karaDziennaProcent: 0.2,
+          karaMaksymalnaProcent: 10,
+        },
+        tabelaPozycjiUmownych: [],
+        audytMatematycznyKontraktu: {
+          status: 'BEZ_TABELI_KWOTOWEJ',
+          sumaPozycjiNetto: null,
+          limitDeklarowanyNetto: 25000,
+          roznicaNetto: null,
+          bledneWierszeLp: [],
+          podsumowanie: 'OK',
+        },
+        zobowiazaniaIAlertyDlaRozliczenia: [],
+        protocolPolicy: 'WARN',
+        streszczeniePl: 'Umowa na roboty murarskie.',
+      },
+    ],
+  });
+
+  assert.equal(dossier.umowyIProtokoly?.length, 1);
+  assert.equal(dossier.umowyIProtokoly?.[0].numer, 'UM/1/2026');
+  assert.equal(dossier.umowyIProtokoly?.[0].gwarancjaMiesiace, 36);
+  assert.equal(dossier.umowyIProtokoly?.[0].kaucjaGwarancyjna, '5%');
+  assert.equal(dossier.podsumowanieAudytowIRozliczen?.postepUmow.length, 1);
+  assert.equal(dossier.podsumowanieAudytowIRozliczen?.postepUmow[0].remainingNet, 19000);
+  assert.equal(dossier.podsumowanieAudytowIRozliczen?.liczbaPrzypomnienProtokolow, 1);
+  assert.equal(dossier.podsumowanieAudytowIRozliczen?.liczbaUwagKontraktowychIHistorycznych, 1);
+  assert.equal(dossier.podsumowanieAudytowIRozliczen?.akceptacjeMatematyczneBiura.length, 1);
+  assert.equal(dossier.podsumowanieAudytowIRozliczen?.akceptacjeMatematyczneBiura[0].osoba, 'Marzena');
+});

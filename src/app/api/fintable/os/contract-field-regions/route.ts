@@ -12,6 +12,7 @@ import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import {
   CONTEXT_DOCUMENTS_COLLECTION,
+  normalizeContractBlankFields,
   type ContextDocumentRecord,
 } from '@/lib/fintable/contextDocumentTypes';
 import type { BoundingBox } from '@/lib/fintable/types';
@@ -167,6 +168,7 @@ ${fieldsListText}`;
     }
 
     // Cache coordinates on the existing contract record (fail-soft, never alters extracted content)
+    let cachedInFirestore = false;
     if (body.documentId && validRegions.length > 0) {
       try {
         const safeId = sanitizeId(body.documentId);
@@ -174,13 +176,15 @@ ${fieldsListText}`;
         const snap = await ref.get();
         if (snap.exists) {
           const data = snap.data() as ContextDocumentRecord;
-          if (Array.isArray(data.polaWykropkowane) && data.polaWykropkowane.length > 0) {
+          const baseBlanks = normalizeContractBlankFields(data);
+          if (baseBlanks.length > 0) {
             const byId = new Map(validRegions.map((vr) => [vr.id, vr]));
-            const nextBlanks = data.polaWykropkowane.map((b) => {
+            const nextBlanks = baseBlanks.map((b) => {
               const hit = byId.get(b.id);
               return hit ? { ...b, bbox: hit.bbox, pageNumber: hit.pageNumber } : b;
             });
             await ref.set({ polaWykropkowane: nextBlanks }, { merge: true });
+            cachedInFirestore = true;
           }
         }
       } catch {
@@ -188,7 +192,10 @@ ${fieldsListText}`;
       }
     }
 
-    return NextResponse.json({ success: true, regions: validRegions }, { headers: NO_STORE_HEADERS });
+    return NextResponse.json(
+      { success: true, regions: validRegions, cachedInFirestore },
+      { headers: NO_STORE_HEADERS }
+    );
   } catch (err) {
     console.error('[POST /api/fintable/os/contract-field-regions] Error:', err);
     return NextResponse.json(

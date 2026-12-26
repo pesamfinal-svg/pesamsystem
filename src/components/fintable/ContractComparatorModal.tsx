@@ -189,6 +189,12 @@ export function ContractComparatorModal({
   const [zoom, setZoom] = useState<number>(100);
   const [activeHighlight, setActiveHighlight] = useState<ActiveHighlight | null>(null);
   const [mappingRegions, setMappingRegions] = useState(false);
+  const [mappingProgress, setMappingProgress] = useState(0);
+  const [mappingStatusNote, setMappingStatusNote] = useState<string | null>(null);
+  const [pendingFocusFieldId, setPendingFocusFieldId] = useState<string | null>(null);
+  const pendingFocusFieldIdRef = useRef<string | null>(null);
+  const blankFieldsRef = useRef<ContractBlankField[]>(blankFields);
+  blankFieldsRef.current = blankFields;
   const regionFetchTriedRef = useRef<string | null>(null);
   const viewerScrollRef = useRef<HTMLDivElement | null>(null);
   const pageRefs = useRef<Record<number, HTMLDivElement | null>>({});
@@ -336,20 +342,29 @@ export function ContractComparatorModal({
 
   // For PNG/JPG scans, call lightweight auxiliary bbox endpoint ONCE if blanks lack coordinates
   useEffect(() => {
+    const initialFields = blankFieldsRef.current;
     if (!open || !sourceUrl || sourceMime.toLowerCase().includes('pdf')) return;
-    if (blankFields.length === 0) return;
-    if (blankFields.every((b) => Array.isArray(b.bbox) && b.bbox.length === 4)) return;
+    if (initialFields.length === 0) return;
+    if (initialFields.every((b) => Array.isArray(b.bbox) && b.bbox.length === 4)) return;
     if (regionFetchTriedRef.current === record.meta.documentId) return;
     regionFetchTriedRef.current = record.meta.documentId;
 
     let cancelled = false;
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 30000);
     setMappingRegions(true);
+    setMappingProgress(12);
+    setMappingStatusNote(null);
+    const progressTimer = window.setInterval(() => {
+      setMappingProgress((p) => (p >= 90 ? 90 : p + 8));
+    }, 350);
     (async () => {
       try {
         const token = await getAuthToken();
         const isDataUrl = sourceUrl.startsWith('data:');
         const res = await fetch('/api/fintable/os/contract-field-regions', {
           method: 'POST',
+          signal: controller.signal,
           headers: {
             'Content-Type': 'application/json',
             ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -359,7 +374,7 @@ export function ContractComparatorModal({
             ...(isDataUrl
               ? { imageBase64: sourceUrl, mimeType: sourceMime }
               : { storagePath: effectiveStoragePath || record.meta.storagePath }),
-            fields: blankFields.map((b) => ({
+            fields: initialFields.map((b) => ({
               id: b.id,
               label: b.label,
               paragraf: b.paragraf,
@@ -368,28 +383,62 @@ export function ContractComparatorModal({
         });
         const json = (await res.json().catch(() => null)) as {
           success?: boolean;
+          cachedInFirestore?: boolean;
           regions?: Array<{ id: string; pageNumber: number; bbox: BoundingBox }>;
         } | null;
         if (!cancelled && res.ok && json?.success && Array.isArray(json.regions) && json.regions.length > 0) {
           const byId = new Map(json.regions.map((r) => [r.id, r]));
-          setBlankFields((prev) =>
-            prev.map((b) => {
+          setMappingProgress(100);
+          setMappingStatusNote(
+            `Zmapowano ${json.regions.length}/${initialFields.length} paragrafów${json.cachedInFirestore ? ' i zapisano w JSON umowy (0 ms dla kolejnych otwarć i Dyrekcji).' : '.'}`
+          );
+          setBlankFields((prev) => {
+            const next = prev.map((b) => {
               const hit = byId.get(b.id);
               return hit ? { ...b, bbox: hit.bbox, pageNumber: hit.pageNumber } : b;
-            })
+            });
+            const pendingId = pendingFocusFieldIdRef.current;
+            if (pendingId) {
+              const target = next.find((b) => b.id === pendingId && b.bbox);
+              if (target?.bbox) {
+                setActiveHighlight({
+                  fieldId: target.id,
+                  pageNumber: target.pageNumber || 1,
+                  bbox: target.bbox,
+                  label: target.paragraf ? `${target.paragraf} · ${target.label}` : target.label,
+                });
+              }
+              pendingFocusFieldIdRef.current = null;
+              setPendingFocusFieldId(null);
+            }
+            return next;
+          });
+        } else if (!cancelled) {
+          setMappingStatusNote('Nie udało się automatycznie zmapować wszystkich paragrafów.');
+        }
+      } catch (err) {
+        if (!cancelled) {
+          const isAbort = err instanceof DOMException && err.name === 'AbortError';
+          setMappingStatusNote(
+            isAbort
+              ? 'Mapowanie trwało zbyt długo (timeout 30 s). Zamknij i otwórz ponownie, aby spróbować jeszcze raz.'
+              : 'Błąd połączenia podczas mapowania paragrafów.'
           );
         }
-      } catch {
-        // fail-soft
       } finally {
+        window.clearTimeout(timeoutId);
+        window.clearInterval(progressTimer);
         if (!cancelled) setMappingRegions(false);
       }
     })();
 
     return () => {
       cancelled = true;
+      window.clearTimeout(timeoutId);
+      window.clearInterval(progressTimer);
+      controller.abort();
     };
-  }, [open, sourceUrl, sourceMime, blankFields, record.meta.documentId, record.meta.storagePath, effectiveStoragePath, getAuthToken]);
+  }, [open, sourceUrl, sourceMime, record.meta.documentId, record.meta.storagePath, effectiveStoragePath, getAuthToken]);
 
   // Smoothly auto-scroll left pane to highlighted region
   useEffect(() => {
@@ -409,12 +458,19 @@ export function ContractComparatorModal({
   const focusFieldOnScan = useCallback(
     (field: ContractBlankField) => {
       if (Array.isArray(field.bbox) && field.bbox.length === 4) {
+        pendingFocusFieldIdRef.current = null;
+        setPendingFocusFieldId(null);
         setActiveHighlight({
           fieldId: field.id,
           pageNumber: field.pageNumber || 1,
           bbox: field.bbox,
           label: field.paragraf ? `${field.paragraf} · ${field.label}` : field.label,
         });
+        return;
+      }
+      if (mappingRegions) {
+        pendingFocusFieldIdRef.current = field.id;
+        setPendingFocusFieldId(field.id);
         return;
       }
       if (pdfPages.length > 0) {
@@ -429,7 +485,7 @@ export function ContractComparatorModal({
         }
       }
     },
-    [pdfPages]
+    [pdfPages, mappingRegions]
   );
 
   const focusStageOnScan = useCallback(
@@ -758,6 +814,38 @@ export function ContractComparatorModal({
               ref={viewerScrollRef}
               className="flex-1 min-h-0 overflow-auto p-3 space-y-3 relative"
             >
+              {mappingRegions && (
+                <div className="sticky top-0 z-30 rounded-xl border border-indigo-300 bg-indigo-50/95 backdrop-blur-xs p-2.5 shadow-sm space-y-1.5 text-[11px] text-indigo-950">
+                  <div className="flex items-center justify-between gap-2 font-bold">
+                    <span className="inline-flex items-center gap-1.5">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600" />
+                      AI jednorazowo lokalizuje paragrafy na skanie ({blankFields.length} pól)…
+                    </span>
+                    <span className="font-mono text-[10px]">{mappingProgress}%</span>
+                  </div>
+                  <div className="h-1.5 rounded-full bg-indigo-200 overflow-hidden">
+                    <div
+                      style={{ width: `${mappingProgress}%` }}
+                      className="h-full rounded-full bg-indigo-600 transition-all duration-300"
+                    />
+                  </div>
+                  <div className="text-[10px] text-indigo-800">
+                    Po zakończeniu współrzędne zapiszą się w JSON umowy — każde kolejne otwarcie (także u Dyrekcji) podświetla od razu bez użycia AI.
+                  </div>
+                </div>
+              )}
+              {!mappingRegions && mappingStatusNote && (
+                <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-3 py-1.5 text-[11px] font-semibold text-emerald-900 flex items-center justify-between gap-2">
+                  <span>{mappingStatusNote}</span>
+                  <button
+                    type="button"
+                    onClick={() => setMappingStatusNote(null)}
+                    className="text-emerald-700 hover:underline cursor-pointer text-[10px]"
+                  >
+                    OK
+                  </button>
+                </div>
+              )}
               {loadingSource ? (
                 <div className="h-full flex items-center justify-center text-xs text-slate-500 gap-2">
                   <Loader2 className="w-4 h-4 animate-spin" />
@@ -964,6 +1052,25 @@ export function ContractComparatorModal({
                       Kliknij dowolne pole — na dokumencie po lewej podświetli się właściwy fragment umowy.
                     </span>
                   </div>
+
+                  {mappingRegions && (
+                    <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-2 text-[11px] text-indigo-900 space-y-1">
+                      <div className="flex items-center gap-1.5 font-bold">
+                        <Loader2 className="w-3.5 h-3.5 animate-spin text-indigo-600 shrink-0" />
+                        <span>
+                          {pendingFocusFieldId
+                            ? 'Szukam wybranego paragrafu na skanie — zaznaczy się automatycznie…'
+                            : 'Trwa jednorazowe mapowanie paragrafów na skanie…'}
+                        </span>
+                      </div>
+                      <div className="h-1 rounded-full bg-indigo-200 overflow-hidden">
+                        <div
+                          style={{ width: `${mappingProgress}%` }}
+                          className="h-full rounded-full bg-indigo-600 transition-all duration-300"
+                        />
+                      </div>
+                    </div>
+                  )}
 
                   {settlementBlanks.length > 0 && (
                     <div className="rounded-xl border border-amber-300 bg-amber-50/70 p-3 space-y-2">

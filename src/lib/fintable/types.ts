@@ -2197,6 +2197,7 @@ export interface ReportAgentToolTrace {
   tool:
     | 'BRAIN_PLANNER'
     | 'READ_SITE_DOSSIER'
+    | 'READ_CONTRACTS_AND_AUDITS'
     | 'AUDIT_SIGNATURES'
     | 'AUDIT_SITE_RULES'
     | 'P2P_KPIS'
@@ -2211,6 +2212,60 @@ export interface ReportAgentToolTrace {
   matchedCount?: number;
   durationMs: number;
   status: 'OK' | 'WARN' | 'ERROR';
+}
+
+export type ExecutiveReportChatAction =
+  | {
+      type: 'OPEN_PAIRING';
+      label: string;
+      settlementReportId: string;
+      invoiceId?: string;
+      wzId?: string;
+      lineId?: string;
+      subtitle?: string;
+    }
+  | {
+      type: 'OPEN_DOCUMENT';
+      label: string;
+      documentId: string;
+      documentNumber?: string;
+      highlightLp?: number;
+      subtitle?: string;
+    }
+  | {
+      type: 'OPEN_CONTRACT';
+      label: string;
+      contextDocumentId: string;
+      contractNumber?: string;
+      storagePath?: string;
+      subtitle?: string;
+    };
+
+export interface ExecutiveReportChatDocumentItem {
+  documentId: string;
+  docType: string;
+  documentNumber: string;
+  supplierName: string;
+  issueDate: string;
+  totalNet: number | null;
+  signed: boolean;
+  signedLabel: string;
+  settlementReportId?: string;
+  isContextDoc?: boolean;
+  storagePath?: string;
+}
+
+export interface ExecutiveReportChatMessage {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  createdAtIso: string;
+  authorName?: string;
+  actions?: ExecutiveReportChatAction[];
+  documentsList?: ExecutiveReportChatDocumentItem[];
+  suggestedBlock?: ExecutiveReportBlock | null;
+  addedBlockId?: string | null;
+  dataSourcesUsed?: string[];
 }
 
 export interface GeneratedExecutiveReport {
@@ -2229,6 +2284,7 @@ export interface GeneratedExecutiveReport {
   adHocPrompt?: string | null;
   blocks: ExecutiveReportBlock[];
   agentTrace: ReportAgentToolTrace[];
+  chatHistory?: ExecutiveReportChatMessage[];
 }
 
 // ============================================================================
@@ -2383,6 +2439,65 @@ export interface SiteDossierChainHead {
   ostatnieBloki: SiteKnowledgeBlock[];
 }
 
+export interface SiteDossierContractSummary {
+  documentId: string;
+  typ: string;
+  numer: string;
+  dataWystawienia: string;
+  okresOd?: string;
+  okresDo?: string;
+  dostawcaNazwa: string;
+  dostawcaNip: string;
+  modelRozliczenia: string;
+  limitKwotyNetto: number | null;
+  terminPlatnosciDni: number | null;
+  kaucjaGwarancyjna: string | null;
+  gwarancjaMiesiace?: number | null;
+  karaDziennaProcent?: number | null;
+  karaMaksymalnaProcent?: number | null;
+  protocolPolicy: 'REQUIRED' | 'WARN' | 'NONE';
+  audytMatematycznyStatus: string;
+  wymaganeDokumentyPrzedFaktura: string[];
+  zobowiazaniaIAlertyDlaRozliczenia: string[];
+  liczbaPozycji: number;
+  niewypelnionePolaCount: number;
+  streszczeniePl: string;
+  storagePath?: string;
+}
+
+export interface SiteDossierAuditsSummary {
+  postepUmow: ContractStageProgress[];
+  liczbaPrzypomnienProtokolow: number;
+  przypomnieniaProtokolow: Array<{
+    settlementReportId: string;
+    monthKey: string;
+    supplierName: string;
+    title: string;
+    invoiceNumber?: string;
+  }>;
+  liczbaUwagKontraktowychIHistorycznych: number;
+  uwagiKontraktoweIHistoryczne: Array<{
+    settlementReportId: string;
+    monthKey: string;
+    supplierName: string;
+    kind: SettlementOperationalWarning['kind'];
+    severity: SettlementOperationalWarning['severity'];
+    titlePl: string;
+    detailPl: string;
+    invoiceNumber?: string;
+    contractNumber?: string;
+  }>;
+  akceptacjeMatematyczneBiura: Array<{
+    documentId: string;
+    documentNumber: string;
+    supplierName: string;
+    osoba: string;
+    rola?: string;
+    czasIso: string;
+    notatka?: string;
+  }>;
+}
+
 export interface SiteDossierRecord {
   id: string;
   formatVersion: 'QDLATY_SITE_DOSSIER_V1';
@@ -2427,6 +2542,8 @@ export interface SiteDossierRecord {
   rejestrDokumentow?: SiteDossierDocumentRef[];
   grafParowan?: SiteDossierPairingLink[];
   lancuchWiedzy?: SiteDossierChainHead;
+  umowyIProtokoly?: SiteDossierContractSummary[];
+  podsumowanieAudytowIRozliczen?: SiteDossierAuditsSummary;
   korektyDyrektora?: {
     przeniesieniaWychodzaceNetto: number;
     przeniesieniaPrzychodzaceNetto: number;

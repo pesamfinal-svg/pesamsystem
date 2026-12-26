@@ -31,6 +31,7 @@ interface ExecutiveReportModalProps {
   generationProgress?: { current: number; total: number; currentSite?: string } | null;
   onGenerate?: () => void;
   onGenerateMode?: (mode: 'COMBINED' | 'PER_SITE') => void;
+  onReportUpdated?: (updated: GeneratedExecutiveReport) => void;
   onClose: () => void;
   getAuthToken?: () => Promise<string | null>;
 }
@@ -67,6 +68,7 @@ export function ExecutiveReportModal({
   generationProgress = null,
   onGenerate,
   onGenerateMode,
+  onReportUpdated,
   onClose,
   getAuthToken,
 }: ExecutiveReportModalProps) {
@@ -76,6 +78,7 @@ export function ExecutiveReportModal({
   const [monthFilter, setMonthFilter] = useState<string>('ALL');
   const [activeReportId, setActiveReportId] = useState<string | null>(null);
   const [genMenuOpen, setGenMenuOpen] = useState(false);
+  const [reportOverrides, setReportOverrides] = useState<Record<string, GeneratedExecutiveReport>>({});
 
   const scope: ExecutiveReportScope =
     scopeOverride ?? (reports.length > 0 ? 'SELECTED' : (allReports ?? reports).length > 0 ? 'ALL' : 'SELECTED');
@@ -141,8 +144,9 @@ export function ExecutiveReportModal({
 
   const activeReport = useMemo(() => {
     if (scopedReports.length === 0) return null;
-    return scopedReports.find((r) => r.id === activeReportId) ?? scopedReports[0];
-  }, [scopedReports, activeReportId]);
+    const base = scopedReports.find((r) => r.id === activeReportId) ?? scopedReports[0];
+    return reportOverrides[base.id] ?? base;
+  }, [scopedReports, activeReportId, reportOverrides]);
 
   if (!open) return null;
 
@@ -453,6 +457,10 @@ export function ExecutiveReportModal({
                 report={activeReport}
                 getAuthToken={getAuthToken}
                 onClose={onClose}
+                onReportUpdated={(updated) => {
+                  setReportOverrides((prev) => ({ ...prev, [updated.id]: updated }));
+                  onReportUpdated?.(updated);
+                }}
               />
             )}
           </div>

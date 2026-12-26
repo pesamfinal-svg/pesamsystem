@@ -1662,6 +1662,9 @@ export function DirectorDeskWorkspace({
         generating={generatingAi}
         generationProgress={generationProgress}
         onGenerateMode={(m) => void handleGenerateAiReport(m)}
+        onReportUpdated={(updated) =>
+          setAiReports((prev) => prev.map((r) => (r.id === updated.id ? updated : r)))
+        }
         onClose={() => setReportModalOpen(false)}
         getAuthToken={getAuthToken}
       />

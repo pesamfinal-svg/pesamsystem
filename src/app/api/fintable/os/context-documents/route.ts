@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { adminDb } from '@/lib/firebase/admin';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
+import { refreshSiteDossierInFirestore } from '@/lib/fintable/server/siteDossierServer';
 import {
   CONTEXT_DOCUMENTS_COLLECTION,
   verifyContractTableMath,
@@ -99,7 +100,14 @@ export async function POST(req: Request) {
 
     if (body.action === 'DELETE' && body.documentId) {
       const safeId = sanitizeId(body.documentId);
+      const prevSnap = await adminDb.collection(CONTEXT_DOCUMENTS_COLLECTION).doc(safeId).get().catch(() => null);
+      const prevSite = prevSnap?.exists
+        ? String((prevSnap.data() as ContextDocumentRecord)?.budowa?.przypisanaBudowa || '').trim()
+        : '';
       await adminDb.collection(CONTEXT_DOCUMENTS_COLLECTION).doc(safeId).delete();
+      if (prevSite) {
+        await refreshSiteDossierInFirestore(prevSite).catch(() => {});
+      }
       return NextResponse.json({ success: true, deletedId: safeId }, { headers: NO_STORE_HEADERS });
     }
 
@@ -165,6 +173,11 @@ export async function POST(req: Request) {
         }
       }
 
+      const siteToRefresh = String(nextRecord.budowa?.przypisanaBudowa || '').trim();
+      if (siteToRefresh) {
+        await refreshSiteDossierInFirestore(siteToRefresh).catch(() => {});
+      }
+
       return NextResponse.json(
         { success: true, record: nextRecord, addedAlias },
         { headers: NO_STORE_HEADERS }
@@ -202,6 +215,11 @@ export async function POST(req: Request) {
         .collection(CONTEXT_DOCUMENTS_COLLECTION)
         .doc(safeId)
         .set(cleanRecord, { merge: true });
+
+      const siteToRefresh = String(cleanRecord.budowa?.przypisanaBudowa || '').trim();
+      if (siteToRefresh) {
+        await refreshSiteDossierInFirestore(siteToRefresh).catch(() => {});
+      }
 
       return NextResponse.json(
         {

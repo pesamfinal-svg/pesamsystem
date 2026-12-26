@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import {
   Bar,
   BarChart,
@@ -21,12 +21,15 @@ import {
   Download,
   Info,
   Loader2,
+  MessageSquare,
   Printer,
   SearchCheck,
+  Trash2,
   X,
   XCircle,
 } from 'lucide-react';
 import { buildStandalonePrintableReportHtml } from '@/lib/fintable/executiveReportPrintHtml';
+import { ExecutiveReportChatPanel } from './ExecutiveReportChatPanel';
 import type {
   ExecutiveReportBlock,
   GeneratedExecutiveReport,
@@ -36,6 +39,7 @@ interface ExecutiveReportRendererProps {
   report: GeneratedExecutiveReport;
   getAuthToken?: () => Promise<string | null>;
   onClose?: () => void;
+  onReportUpdated?: (updated: GeneratedExecutiveReport) => void;
 }
 
 const CHART_PALETTE = [
@@ -382,27 +386,98 @@ function renderBlock(block: ExecutiveReportBlock) {
   return null;
 }
 
-export type ReportViewTab = 'SUMMARY' | 'RULES' | 'DATA' | 'TRACE' | 'ALL';
+export type ReportViewTab = 'SUMMARY' | 'RULES' | 'DATA' | 'CHAT' | 'TRACE' | 'ALL';
 
 export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = ({
   report,
   getAuthToken,
   onClose,
+  onReportUpdated,
 }) => {
+  const [currentReport, setCurrentReport] = useState<GeneratedExecutiveReport>(report);
   const [activeTab, setActiveTab] = useState<ReportViewTab>('SUMMARY');
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
+  const [removingBlockId, setRemovingBlockId] = useState<string | null>(null);
 
-  const summaryBlocks = report.blocks.filter(
+  useEffect(() => {
+    setCurrentReport(report);
+  }, [report]);
+
+  const handleReportUpdated = (updated: GeneratedExecutiveReport) => {
+    setCurrentReport(updated);
+    onReportUpdated?.(updated);
+  };
+
+  const handleRemoveAddedBlock = async (blockId: string) => {
+    if (removingBlockId) return;
+    setRemovingBlockId(blockId);
+    setPdfError(null);
+    try {
+      const token = getAuthToken ? await getAuthToken() : null;
+      const res = await fetch('/api/fintable/os/executive-report-chat', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          reportId: currentReport.id,
+          operation: 'REMOVE_BLOCK',
+          blockId,
+        }),
+      });
+      const data = (await res.json()) as {
+        success?: boolean;
+        error?: string;
+        report?: GeneratedExecutiveReport;
+      };
+      if (!res.ok || !data.success || !data.report) {
+        throw new Error(data.error || 'Nie udało się usunąć bloku z raportu.');
+      }
+      handleReportUpdated(data.report);
+    } catch (err) {
+      setPdfError(err instanceof Error ? err.message : 'Błąd usuwania bloku.');
+    } finally {
+      setRemovingBlockId(null);
+    }
+  };
+
+  const renderRemovableBlock = (block: ExecutiveReportBlock) => {
+    const isAddedFromChat = String(block.id || '').startsWith('chat_');
+    if (!isAddedFromChat) return renderBlock(block);
+    return (
+      <div key={block.id} className="relative group">
+        <div className="mb-1 flex items-center justify-between gap-2 print:hidden">
+          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-purple-100 border border-purple-200 text-[10px] font-bold text-purple-800">
+            Dopięte z czatu AI
+          </span>
+          <button
+            type="button"
+            disabled={removingBlockId === block.id}
+            onClick={() => void handleRemoveAddedBlock(block.id)}
+            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-rose-700 text-[10px] font-bold cursor-pointer disabled:opacity-50"
+          >
+            <Trash2 className="w-3 h-3" />
+            Usuń z raportu
+          </button>
+        </div>
+        {renderBlock(block)}
+      </div>
+    );
+  };
+
+  const summaryBlocks = currentReport.blocks.filter(
     (b) => b.type === 'KPI_GRID' || b.type === 'CALLOUT_ALERT' || b.type === 'NARRATIVE'
   );
-  const rulesBlocks = report.blocks.filter(
+  const rulesBlocks = currentReport.blocks.filter(
     (b) => b.type === 'CHECKLIST_AUDIT' || b.type === 'CALLOUT_ALERT'
   );
-  const dataBlocks = report.blocks.filter(
+  const dataBlocks = currentReport.blocks.filter(
     (b) => b.type === 'DATA_TABLE' || b.type === 'BAR_CHART' || b.type === 'PIE_CHART'
   );
-  const traceSteps = report.agentTrace ?? [];
+  const traceSteps = currentReport.agentTrace ?? [];
+  const chatCount = currentReport.chatHistory?.length ?? 0;
 
   const handleDownloadPdf = async () => {
     setDownloadingPdf(true);
@@ -415,7 +490,7 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
-        body: JSON.stringify({ report }),
+        body: JSON.stringify({ report: currentReport }),
       });
       if (!res.ok) {
         const errJson = (await res.json().catch(() => null)) as { error?: string } | null;
@@ -425,11 +500,11 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
       const url = URL.createObjectURL(blob);
       const a = document.createElement('a');
       a.href = url;
-      const slug = (report.siteNames?.[0] || 'budowy')
+      const slug = (currentReport.siteNames?.[0] || 'budowy')
         .normalize('NFD')
         .replace(/[\u0300-\u036f]/g, '')
         .replace(/[^a-zA-Z0-9_-]+/g, '_');
-      a.download = `Raport_PESAM_${slug}_${report.monthKey || 'okres'}.pdf`;
+      a.download = `Raport_PESAM_${slug}_${currentReport.monthKey || 'okres'}.pdf`;
       document.body.appendChild(a);
       a.click();
       a.remove();
@@ -442,7 +517,7 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
   };
 
   const handleCleanPrint = () => {
-    const html = buildStandalonePrintableReportHtml(report);
+    const html = buildStandalonePrintableReportHtml(currentReport);
     const iframe = document.createElement('iframe');
     iframe.style.position = 'fixed';
     iframe.style.right = '0';
@@ -496,6 +571,18 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
         <div className="flex flex-wrap items-center gap-2 print:hidden">
           <button
             type="button"
+            onClick={() => setActiveTab('CHAT')}
+            className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-black cursor-pointer transition ${
+              activeTab === 'CHAT'
+                ? 'bg-purple-500 text-white ring-2 ring-purple-300/60'
+                : 'bg-purple-600/90 hover:bg-purple-500 text-white'
+            }`}
+          >
+            <MessageSquare className="h-3.5 w-3.5" />
+            <span>Zapytaj AI{chatCount > 0 ? ` (${chatCount})` : ''}</span>
+          </button>
+          <button
+            type="button"
             disabled={downloadingPdf}
             onClick={() => void handleDownloadPdf()}
             className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 px-3 py-1.5 text-xs font-black text-white cursor-pointer disabled:opacity-50"
@@ -540,8 +627,9 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
             { id: 'SUMMARY', label: 'Podsumowanie', count: summaryBlocks.length },
             { id: 'RULES', label: 'Reguły i Audyt', count: rulesBlocks.length },
             { id: 'DATA', label: 'Dane i Wykresy', count: dataBlocks.length },
+            { id: 'CHAT', label: 'Czat i dowody', count: chatCount },
             { id: 'TRACE', label: 'Ślad audytu', count: traceSteps.length },
-            { id: 'ALL', label: 'Pełny widok', count: report.blocks.length },
+            { id: 'ALL', label: 'Pełny widok', count: currentReport.blocks.length },
           ] as const
         ).map((tab) => {
           const active = activeTab === tab.id;
@@ -573,14 +661,14 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
       <div className="p-4 space-y-4">
         {activeTab === 'SUMMARY' &&
           (summaryBlocks.length > 0 ? (
-            summaryBlocks.map((block) => renderBlock(block))
+            summaryBlocks.map((block) => renderRemovableBlock(block))
           ) : (
-            report.blocks.map((block) => renderBlock(block))
+            currentReport.blocks.map((block) => renderRemovableBlock(block))
           ))}
 
         {activeTab === 'RULES' &&
           (rulesBlocks.length > 0 ? (
-            rulesBlocks.map((block) => renderBlock(block))
+            rulesBlocks.map((block) => renderRemovableBlock(block))
           ) : (
             <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center text-xs text-slate-500">
               Brak alertów i list kontrolnych reguł w tym raporcie.
@@ -589,14 +677,23 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
 
         {activeTab === 'DATA' &&
           (dataBlocks.length > 0 ? (
-            dataBlocks.map((block) => renderBlock(block))
+            dataBlocks.map((block) => renderRemovableBlock(block))
           ) : (
             <div className="rounded-xl border border-dashed border-slate-300 bg-white p-6 text-center text-xs text-slate-500">
               Brak tabel i wykresów w tym raporcie.
             </div>
           ))}
 
-        {activeTab === 'ALL' && report.blocks.map((block) => renderBlock(block))}
+        {activeTab === 'CHAT' && (
+          <ExecutiveReportChatPanel
+            report={currentReport}
+            getAuthToken={getAuthToken}
+            onReportUpdated={handleReportUpdated}
+            onJumpToFullReport={() => setActiveTab('ALL')}
+          />
+        )}
+
+        {activeTab === 'ALL' && currentReport.blocks.map((block) => renderRemovableBlock(block))}
 
         {(activeTab === 'TRACE' || activeTab === 'ALL') &&
           (traceSteps.length > 0 ? (

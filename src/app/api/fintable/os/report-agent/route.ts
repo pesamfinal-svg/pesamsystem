@@ -11,6 +11,13 @@
 import { NextResponse } from 'next/server';
 import { GoogleGenAI } from '@google/genai';
 import { deduplicateIncomingDocuments } from '@/lib/fintable/documentDeduplication';
+import {
+  getContractProtocolPolicy,
+  normalizeContractBlankFields,
+  summarizeContextDocsForSettlement,
+  type ContextDocumentRecord,
+} from '@/lib/fintable/contextDocumentTypes';
+import { normalizePolishKey } from '@/lib/fintable/siteDossierEngine';
 import { adminDb } from '@/lib/firebase/admin';
 import { getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
@@ -403,8 +410,9 @@ Zwróć wyłącznie poprawny JSON:
     }
 
     const needsDocs = true;
-    const [docsSnap, expensesSnap] = await Promise.all([
+    const [docsSnap, contextDocsSnap, expensesSnap] = await Promise.all([
       needsDocs ? adminDb.collection('fintable_documents').limit(450).get().catch(() => null) : Promise.resolve(null),
+      adminDb.collection('fintable_context_documents').limit(200).get().catch(() => null),
       plan.includeSiteExpenses
         ? adminDb.collection('site_expenses').limit(300).get().catch(() => null)
         : Promise.resolve(null),
@@ -424,6 +432,102 @@ Zwróć wyłącznie poprawny JSON:
       }
     }
     const allDocs = deduplicateIncomingDocuments(rawDocs);
+
+    // 4a0. Umowy, aneksy, protokoły (fintable_context_documents) + nowe pola audytowe z rozliczeń i FV
+    const tContracts = Date.now();
+    const normSiteNames = new Set(siteNames.map((sn) => normalizePolishKey(sn)));
+    const matchedContextIds = new Set<string>();
+    for (const r of reports) {
+      for (const cid of r.meta.contextDocIdsMatched ?? []) {
+        if (cid) matchedContextIds.add(cid);
+      }
+    }
+    const allContextDocs: ContextDocumentRecord[] = contextDocsSnap
+      ? contextDocsSnap.docs.map((d) => {
+          const raw = d.data() as ContextDocumentRecord;
+          return { ...raw, meta: { ...raw.meta, documentId: raw.meta?.documentId || d.id } };
+        })
+      : [];
+    const relevantContextDocs = allContextDocs.filter((cd) => {
+      const cdSiteNorm = normalizePolishKey(
+        cd.budowa?.przypisanaBudowa || cd.budowa?.surowyTekstZBudowy || ''
+      );
+      return normSiteNames.has(cdSiteNorm) || matchedContextIds.has(cd.meta.documentId);
+    });
+    const contractsSummary = summarizeContextDocsForSettlement(relevantContextDocs, 20).map(
+      (summary, idx) => {
+        const rawDoc = relevantContextDocs[idx];
+        const blanks = rawDoc ? normalizeContractBlankFields(rawDoc) : [];
+        return {
+          ...summary,
+          protocolPolicy: rawDoc ? getContractProtocolPolicy(rawDoc) : 'WARN',
+          niewypelnionePolaCount: blanks.filter((b) => !String(b.value ?? '').trim()).length,
+        };
+      }
+    );
+    const contractProgressSummary = reports.flatMap((r) =>
+      (r.postepUmow ?? []).map((cp) => ({
+        raportId: r.id,
+        budowa: r.meta.siteName,
+        ...cp,
+      }))
+    );
+    const protocolRemindersSummary = reports.flatMap((r) =>
+      (r.przypomnieniaProtokolow ?? []).map((pr) => ({
+        raportId: r.id,
+        budowa: r.meta.siteName,
+        dostawca: r.meta.supplierName,
+        faktura: pr.invoiceNumber || null,
+        wyjasnienie: pr.messagePl || pr.missingWzNumber || 'Brak protokołu odbioru',
+      }))
+    );
+    const operationalWarningsSummary = reports.flatMap((r) =>
+      (r.uwagiKontraktoweIHistoryczne ?? []).map((w) => ({
+        raportId: r.id,
+        budowa: r.meta.siteName,
+        dostawca: r.meta.supplierName,
+        rodzaj: w.kind,
+        waznosc: w.severity,
+        tytul: w.titlePl,
+        szczegoly: w.detailPl,
+        faktura: w.invoiceNumber || null,
+        umowa: w.contractNumber || null,
+      }))
+    );
+    const biuroMathApprovals = allDocs
+      .filter((d) => {
+        const acc = d.audytMatematyczny?.zaakceptowanoPrzezBiuro;
+        if (!acc?.osoba) return false;
+        const docSiteNorm = normalizePolishKey(
+          String(d.polaDodatkowe?.przypisanaBudowa || '')
+        );
+        return settlementDocIds.has(d.meta.documentId) || normSiteNames.has(docSiteNorm);
+      })
+      .map((d) => ({
+        documentId: d.meta.documentId,
+        numer: d.dokument.numer || d.meta.documentId,
+        dostawca: d.dostawca?.nazwa || 'Nieznany dostawca',
+        osoba: d.audytMatematyczny!.zaakceptowanoPrzezBiuro!.osoba,
+        rola: d.audytMatematyczny!.zaakceptowanoPrzezBiuro!.rola || null,
+        czasIso: d.audytMatematyczny!.zaakceptowanoPrzezBiuro!.czasIso,
+        notatka: d.audytMatematyczny!.zaakceptowanoPrzezBiuro!.notatka || null,
+      }));
+    agentTrace.push({
+      tool: 'READ_CONTRACTS_AND_AUDITS',
+      title: 'Umowy, protokoły i audyty rozliczeń',
+      detail: `Umowy/protokoły: ${contractsSummary.length} · Postęp etapów: ${contractProgressSummary.length} · Przypomnienia o protokołach: ${protocolRemindersSummary.length} · Uwagi kontraktowe/cenowe: ${operationalWarningsSummary.length} · Akceptacje mat. Biura: ${biuroMathApprovals.length}`,
+      matchedCount:
+        contractsSummary.length +
+        protocolRemindersSummary.length +
+        operationalWarningsSummary.length +
+        biuroMathApprovals.length,
+      durationMs: Math.max(1, Date.now() - tContracts),
+      status:
+        operationalWarningsSummary.some((w) => w.waznosc === 'WARNING') ||
+        protocolRemindersSummary.length > 0
+          ? 'WARN'
+          : 'OK',
+    });
 
     // 4a. Agregacja kosztów
     const tCosts = Date.now();
@@ -627,11 +731,17 @@ Zwróć wyłącznie poprawny JSON:
       kontrolaRegulBudowy: siteRulesAudit,
       wskaznikiP2p: p2pKpis,
       wyjasnieniaAudytuBiura: auditExplanations,
+      umowyIProtokoly: contractsSummary,
+      postepUmow: contractProgressSummary,
+      przypomnieniaProtokolow: protocolRemindersSummary,
+      uwagiKontraktoweIHistoryczne: operationalWarningsSummary,
+      akceptacjeMatematyczneBiura: biuroMathApprovals,
       wytyczneMozgu: plan.editorialFocus,
       teczkiBudow: existingDossiers.map((d) => ({
         budowa: d.meta.siteName,
         bilansCalkowity: d.bilansCalkowity,
         liczbaMiesiecy: Object.keys(d.miesiace).length,
+        liczbaUmowIProtokolow: d.umowyIProtokoly?.length ?? 0,
         ostatnieWnioskiAi: d.wiedzaZRaportowAi.slice(0, 3),
         sekcjeDodatkowe: Object.values(d.sekcjeDodatkowe || {}).map((s) => ({
           klucz: s.taxonomyKey,
@@ -650,7 +760,8 @@ Twoje zadanie: złożyć profesjonalny, wizualny raport zarządczy po polsku dla
 3. Zawsze uwzględnij standardowy rdzeń KPI i kontroli podpisów ORAZ wpleć ciekawe wnioski operacyjne z \`telemetriaObiegu\` (np. udział wgrań z telefonu vs web, czasy SLA, najwolniej podpisywane dokumenty) i \`porownanieHistoryczne\` (zmiany cen względem wcześniejszych dostaw), jeśli są dostępne w danych.
 4. Jeśli w danych występuje \`wyjasnieniaAudytuBiura\` (niepuste), MUSISZ je wyraźnie przywołać w raporcie (np. w \`CHECKLIST_AUDIT\`, \`CALLOUT_ALERT\` lub \`NARRATIVE\`), aby Dyrektor i Szef dokładnie widzieli, dlaczego dana rozbieżność została zweryfikowana i zaakceptowana przez Biuro.
 5. Jeśli \`kontrolaRegulBudowy.violations\` zawiera naruszenia, MUSISZ je wyraźnie pokazać w \`CALLOUT_ALERT\` (CRITICAL dla BLOCK, WARNING dla WARNING) oraz w \`CHECKLIST_AUDIT\` z numerami dokumentów i nazwami pozycji.
-6. Dobieraj najlepsze bloki wizualne:
+6. Jeśli w danych występują \`umowyIProtokoly\`, \`postepUmow\`, \`przypomnieniaProtokolow\`, \`uwagiKontraktoweIHistoryczne\` lub \`akceptacjeMatematyczneBiura\`, uwzględnij je w raporcie (np. budżet/postęp etapów umów, terminy obowiązywania, gwarancję, kaucję gwarancyjną, kary umowne, rozliczenia zatwierdzone bez protokołu odbioru, ostrzeżenia o podwyżkach cen >5% względem historii oraz ręczne akceptacje matematyczne Biura).
+7. Dobieraj najlepsze bloki wizualne:
    - \`KPI_GRID\` na górze (4–5 kluczowych liczb: Suma FV netto, WZ netto, Rabaty, Podpisane FV, Alerty).
    - \`NARRATIVE\` (krótkie podsumowanie zarządcze, kluczowe wnioski, 1 konkretna rekomendacja decyzyjna).
    - \`CHECKLIST_AUDIT\` dla kontroli podpisów i spełnienia wymagań schematu (status: "PASS" | "WARN" | "FAIL" | "INFO", z numerami dokumentów w \`evidenceDocs\`).

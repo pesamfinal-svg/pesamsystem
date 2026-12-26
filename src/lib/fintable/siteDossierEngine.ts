@@ -19,12 +19,20 @@ import {
   extractDocSignatureStatus,
   type SiteExpenseLike,
 } from './reportToolsEngine';
+import {
+  getContractProtocolPolicy,
+  normalizeContractBlankFields,
+  type ContextDocumentRecord,
+} from './contextDocumentTypes';
 import type {
   ConstructionSite,
+  ContractStageProgress,
   GeneratedExecutiveReport,
   IncomingDocumentRecord,
   SettlementReportRecord,
   SiteDossierAiInsightEntry,
+  SiteDossierAuditsSummary,
+  SiteDossierContractSummary,
   SiteDossierCustomEntry,
   SiteDossierDocumentRef,
   SiteDossierMaterialIndexEntry,
@@ -373,6 +381,7 @@ export function rebuildSiteDossier(params: {
   siteMeta?: Partial<ConstructionSite> | null;
   settlements: SettlementReportRecord[];
   documents: IncomingDocumentRecord[];
+  contextDocuments?: ContextDocumentRecord[];
   expenses?: SiteExpenseLike[];
   aiReports?: GeneratedExecutiveReport[];
   existingDossier?: SiteDossierRecord | null;
@@ -753,6 +762,121 @@ export function rebuildSiteDossier(params: {
     totalInvNet - przeniesieniaWychodzaceNetto + przeniesieniaPrzychodzaceNetto
   );
 
+  // Umowy, aneksy i protokoły przypisane do budowy (lub powiązane w rozliczeniach)
+  const matchedContextIds = new Set<string>();
+  for (const s of siteSettlements) {
+    for (const cid of s.meta.contextDocIdsMatched ?? []) {
+      if (cid) matchedContextIds.add(cid);
+    }
+  }
+  const siteContextDocs = (params.contextDocuments ?? []).filter((cd) => {
+    const cdSite = normalizePolishKey(
+      cd.budowa?.przypisanaBudowa || cd.budowa?.surowyTekstZBudowy || ''
+    );
+    return cdSite === targetNorm || matchedContextIds.has(cd.meta?.documentId);
+  });
+
+  const umowyIProtokoly: SiteDossierContractSummary[] = siteContextDocs.map((cd) => {
+    const blanks = normalizeContractBlankFields(cd);
+    const unfilledCount = blanks.filter((b) => !String(b.value ?? '').trim()).length;
+    return {
+      documentId: cd.meta.documentId,
+      typ: cd.dokument.typ,
+      numer: cd.dokument.numer || cd.meta.documentId,
+      dataWystawienia: cd.dokument.dataWystawienia || '',
+      ...(cd.dokument.okresOd ? { okresOd: cd.dokument.okresOd } : {}),
+      ...(cd.dokument.okresDo ? { okresDo: cd.dokument.okresDo } : {}),
+      dostawcaNazwa: cd.dostawca?.nazwa || 'Nieznany wykonawca',
+      dostawcaNip: cd.dostawca?.nip || '',
+      modelRozliczenia: cd.warunkiFinansowe?.modelRozliczenia || 'INNY',
+      limitKwotyNetto: cd.warunkiFinansowe?.limitKwotyNetto ?? null,
+      terminPlatnosciDni: cd.warunkiFinansowe?.terminPlatnosciDni ?? null,
+      kaucjaGwarancyjna: cd.warunkiFinansowe?.kaucjaGwarancyjna ?? null,
+      ...(cd.warunkiFinansowe?.gwarancjaMiesiace !== undefined
+        ? { gwarancjaMiesiace: cd.warunkiFinansowe.gwarancjaMiesiace }
+        : {}),
+      ...(cd.warunkiFinansowe?.karaDziennaProcent !== undefined
+        ? { karaDziennaProcent: cd.warunkiFinansowe.karaDziennaProcent }
+        : {}),
+      ...(cd.warunkiFinansowe?.karaMaksymalnaProcent !== undefined
+        ? { karaMaksymalnaProcent: cd.warunkiFinansowe.karaMaksymalnaProcent }
+        : {}),
+      protocolPolicy: getContractProtocolPolicy(cd),
+      audytMatematycznyStatus: cd.audytMatematycznyKontraktu?.status || 'BEZ_TABELI_KWOTOWEJ',
+      wymaganeDokumentyPrzedFaktura: cd.warunkiFinansowe?.wymaganeDokumentyPrzedFaktura ?? [],
+      zobowiazaniaIAlertyDlaRozliczenia: cd.zobowiazaniaIAlertyDlaRozliczenia ?? [],
+      liczbaPozycji: Array.isArray(cd.tabelaPozycjiUmownych) ? cd.tabelaPozycjiUmownych.length : 0,
+      niewypelnionePolaCount: unfilledCount,
+      streszczeniePl: String(cd.streszczeniePl || '').slice(0, 400),
+      ...(cd.meta.storagePath ? { storagePath: cd.meta.storagePath } : {}),
+    };
+  });
+
+  // Podsumowanie postępu umów, przypomnień o protokołach, ostrzeżeń i ręcznych akceptacji matematycznych
+  const postepUmowByContract = new Map<string, ContractStageProgress>();
+  const przypomnieniaProtokolow: SiteDossierAuditsSummary['przypomnieniaProtokolow'] = [];
+  const uwagiKontraktoweIHistoryczne: SiteDossierAuditsSummary['uwagiKontraktoweIHistoryczne'] = [];
+
+  for (const s of siteSettlements) {
+    const mKey =
+      (s.meta.monthKey && /^\d{4}-\d{2}$/.test(s.meta.monthKey) ? s.meta.monthKey : '') ||
+      String(s.createdAtIso || nowIso).slice(0, 7);
+    for (const cp of s.postepUmow ?? []) {
+      const key = cp.contractDocumentId || cp.contractNumber;
+      const prev = postepUmowByContract.get(key);
+      if (!prev || cp.settledNet >= prev.settledNet) {
+        postepUmowByContract.set(key, cp);
+      }
+    }
+    for (const pr of s.przypomnieniaProtokolow ?? []) {
+      przypomnieniaProtokolow.push({
+        settlementReportId: s.id,
+        monthKey: mKey,
+        supplierName: s.meta.supplierName || 'Nieznany dostawca',
+        title: String(pr.messagePl || pr.missingWzNumber || 'Brak protokołu odbioru').slice(0, 240),
+        ...(pr.invoiceNumber ? { invoiceNumber: pr.invoiceNumber } : {}),
+      });
+    }
+    for (const w of s.uwagiKontraktoweIHistoryczne ?? []) {
+      uwagiKontraktoweIHistoryczne.push({
+        settlementReportId: s.id,
+        monthKey: mKey,
+        supplierName: s.meta.supplierName || 'Nieznany dostawca',
+        kind: w.kind,
+        severity: w.severity,
+        titlePl: w.titlePl,
+        detailPl: w.detailPl,
+        ...(w.invoiceNumber ? { invoiceNumber: w.invoiceNumber } : {}),
+        ...(w.contractNumber ? { contractNumber: w.contractNumber } : {}),
+      });
+    }
+  }
+
+  const akceptacjeMatematyczneBiura: SiteDossierAuditsSummary['akceptacjeMatematyczneBiura'] = [];
+  for (const d of siteDocs) {
+    const acc = d.audytMatematyczny?.zaakceptowanoPrzezBiuro;
+    if (acc && acc.osoba) {
+      akceptacjeMatematyczneBiura.push({
+        documentId: d.meta.documentId,
+        documentNumber: d.dokument.numer || d.meta.documentId,
+        supplierName: d.dostawca?.nazwa || 'Nieznany dostawca',
+        osoba: acc.osoba,
+        ...(acc.rola ? { rola: acc.rola } : {}),
+        czasIso: acc.czasIso,
+        ...(acc.notatka ? { notatka: acc.notatka } : {}),
+      });
+    }
+  }
+
+  const podsumowanieAudytowIRozliczen: SiteDossierAuditsSummary = {
+    postepUmow: Array.from(postepUmowByContract.values()),
+    liczbaPrzypomnienProtokolow: przypomnieniaProtokolow.length,
+    przypomnieniaProtokolow: przypomnieniaProtokolow.slice(0, 60),
+    liczbaUwagKontraktowychIHistorycznych: uwagiKontraktoweIHistoryczne.length,
+    uwagiKontraktoweIHistoryczne: uwagiKontraktoweIHistoryczne.slice(0, 80),
+    akceptacjeMatematyczneBiura: akceptacjeMatematyczneBiura.slice(0, 60),
+  };
+
   let dossier: SiteDossierRecord = {
     id: toSiteDossierId(params.siteName),
     formatVersion: 'QDLATY_SITE_DOSSIER_V1',
@@ -796,6 +920,8 @@ export function rebuildSiteDossier(params: {
     ...(params.existingDossier?.lancuchWiedzy
       ? { lancuchWiedzy: params.existingDossier.lancuchWiedzy }
       : {}),
+    umowyIProtokoly,
+    podsumowanieAudytowIRozliczen,
     korektyDyrektora: {
       przeniesieniaWychodzaceNetto,
       przeniesieniaPrzychodzaceNetto,
