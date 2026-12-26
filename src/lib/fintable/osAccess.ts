@@ -261,3 +261,29 @@ export function resolveDefaultUploadSiteId(
   }
   return '';
 }
+
+/**
+ * Zwraca true dla czysto terenowego operatora (Kierownik budowy / Kierowca / Magazynier / Pracownik),
+ * który nie ma uprawnień do zarządzania wzorcami JSON ani podejmowania decyzji o wymogu podpisu.
+ * Taki użytkownik wyłącznie wskazuje budowę i wgrywa dokument — bez modali administracyjnych.
+ */
+export function isFieldOnlyOperator(
+  operator: OperatorProfile | null | undefined,
+  permissions?: Partial<OperatorPermissions> | null
+): boolean {
+  if (permissions) {
+    if (
+      permissions.canManageTemplates ||
+      permissions.canDecideManagerSignature ||
+      permissions.canManagePermissions
+    ) {
+      return false;
+    }
+    return true;
+  }
+  if (!operator) return true;
+  return (
+    operator.role === 'KIEROWNIK' ||
+    operator.role === 'PRACOWNIK'
+  );
+}

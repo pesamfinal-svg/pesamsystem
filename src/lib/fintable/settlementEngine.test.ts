@@ -3,22 +3,27 @@ import test from 'node:test';
 import {
   applyApprovedSettlementToRecords,
   buildDefaultPresetSchema,
+  buildFallbackDiscoveryPlan,
   buildSettlementReportRecord,
   detectSettlementSchemaDrift,
   extractWzNumbersFromDocument,
+  probeSupplierDocumentLandscape,
   probeSupplierSettlementSample,
   runDeterministicSettlement,
 } from './settlementEngine';
-import type { IncomingDocumentRecord } from './types';
+import type { ContextDocumentRecord } from './contextDocumentTypes';
+import type { ContractorTemplate, IncomingDocumentRecord } from './types';
 
 function makeDoc(params: {
   id: string;
-  typ: 'WZ' | 'FAKTURA_VAT';
+  typ: 'WZ' | 'FAKTURA_VAT' | 'INNY' | 'PROFORMA';
   numer: string;
   data: string;
   supplierName: string;
   supplierNip: string;
   siteName: string;
+  templateId?: string;
+  templateName?: string;
   extra?: Record<string, string | number | boolean | null>;
   items: Array<{
     lp: number;
@@ -35,8 +40,8 @@ function makeDoc(params: {
     meta: {
       documentId: params.id,
       processedAtIso: `${params.data}T10:00:00.000Z`,
-      templateId: 'tpl_test',
-      templateName: 'Test',
+      templateId: params.templateId ?? 'tpl_test',
+      templateName: params.templateName ?? 'Test',
       templateVersion: 1,
       templateLifecycleStatus: 'ACTIVE',
       routingPath: 'FAST_PATH',
@@ -473,4 +478,328 @@ test('Ogrodnik 3-decimal split quantities preserve exact 0.001 precision and pri
   assert.equal(m.discountNetPln, 0);
   assert.equal(m.status, 'MATCHED_OK');
   assert.equal(res.openWzRemainders.length, 0);
+});
+
+test('FIRMA TESTOWA ALFA (budowa testowa): FV + Rezerwacja towaru (INNY), 0 WZ — skaner wykrywa rabat 240 zł i spina 1/1', () => {
+  const fv = makeDoc({
+    id: 'fv_alfa_1',
+    typ: 'FAKTURA_VAT',
+    numer: 'TEST/FA/001/12/2026',
+    data: '2026-12-26',
+    supplierName: 'FIRMA TESTOWA ALFA SP. Z O.O.',
+    supplierNip: '1234563218',
+    siteName: 'testowa',
+    templateId: 'tpl_alfa_fv',
+    templateName: 'FIRMA TESTOWA ALFA SP. Z O.O. (FAKTURA_VAT)',
+    items: [
+      {
+        lp: 1,
+        name: 'BLOCZEK Z BETONU KOMÓRKOWEGO 24x24x59',
+        qty: 480,
+        unit: 'szt.',
+        unitNet: 12.5,
+        net: 6000,
+      },
+    ],
+  });
+
+  const rez = makeDoc({
+    id: 'rez_alfa_1',
+    typ: 'INNY',
+    numer: 'TEST/REZ/001/12/2026',
+    data: '2026-12-26',
+    supplierName: 'FIRMA TESTOWA ALFA SP. Z O.O.',
+    supplierNip: '1234563218',
+    siteName: 'testowa',
+    templateId: 'tpl_alfa_inny',
+    templateName: 'FIRMA TESTOWA ALFA SP. Z O.O. (INNY)',
+    items: [
+      {
+        lp: 1,
+        name: 'BLOCZEK Z BETONU KOMÓRKOWEGO 24x24x59',
+        qty: 480,
+        unit: 'szt.',
+        unitNet: 13.0,
+        net: 6240,
+      },
+    ],
+  });
+
+  const supplierTemplates: ContractorTemplate[] = [
+    {
+      id: 'tpl_alfa_inny',
+      contractorNip: '1234563218',
+      contractorName: 'FIRMA TESTOWA ALFA SP. Z O.O.',
+      documentType: 'INNY',
+      templateName: 'FIRMA TESTOWA ALFA SP. Z O.O. (INNY)',
+      verbalDescription: 'Rezerwacja towaru',
+      mathMode: 'NETTO_DRIVEN',
+      vatAggregationMode: 'PER_BUCKET',
+      columns: [],
+      extractionRules: {
+        headerKeywords: [],
+        unitMultipliers: {},
+        priceBasisPerUnit: 'PER_STATED_UNIT',
+        discountHandling: 'NONE',
+        currencyDefault: 'PLN',
+        summaryKeywords: [],
+      },
+      sampleCount: 1,
+    },
+  ];
+
+  const landscape = probeSupplierDocumentLandscape({
+    siteName: 'testowa',
+    supplierNip: '1234563218',
+    supplierName: 'FIRMA TESTOWA ALFA SP. Z O.O.',
+    invoices: [fv],
+    wzDocs: [],
+    commercialDocs: [rez],
+    supplierTemplates,
+    existingSchema: null,
+  });
+
+  assert.equal(landscape.needsDiscoveryWizard, true);
+  assert.equal(landscape.triggerReason, 'FIRST_TIME_SUPPLIER');
+  assert.equal(landscape.detectedPairPreviews.length, 1);
+  assert.equal(landscape.detectedPairPreviews[0].streamKind, 'COMMERCIAL_POOL');
+  assert.equal(landscape.detectedPairPreviews[0].baseDocRoleLabel, 'Rezerwacja towaru');
+  assert.equal(landscape.detectedPairPreviews[0].priceDiffNet, 240);
+  assert.equal(landscape.detectedPairPreviews[0].isDiscountOnInvoice, true);
+
+  const plan = buildFallbackDiscoveryPlan({
+    siteName: 'testowa',
+    supplierNip: '1234563218',
+    supplierName: 'FIRMA TESTOWA ALFA SP. Z O.O.',
+    landscape,
+  });
+
+  const run = runDeterministicSettlement({
+    siteName: 'testowa',
+    supplierNip: '1234563218',
+    supplierName: 'FIRMA TESTOWA ALFA SP. Z O.O.',
+    invoices: [fv],
+    wzDocs: [],
+    commercialDocs: [rez],
+    supplierTemplates,
+    schema: plan.proposedSchema,
+  });
+
+  assert.equal(run.summary.matchedLinesCount, 1);
+  assert.equal(run.summary.extraInvoiceLinesCount, 0);
+  assert.equal(run.summary.totalDiscountSavedNet, 240);
+  assert.equal(run.lineMatches[0].status, 'MATCHED_WITH_DISCOUNT');
+  assert.equal(run.lineMatches[0].wzSources[0].sourceRoleLabel, 'Rezerwacja towaru');
+});
+
+test('Ewolucja wielomiesięczna CMB (v1 WZ_DELIVERY -> v2 WZ_DELIVERY + COMMERCIAL_POOL)', () => {
+  const v1Schema = buildDefaultPresetSchema({
+    supplierNip: '8720001122',
+    supplierName: 'CMB',
+    preset: 'OGRODNIK_SITE_POOL',
+  });
+
+  const fv1 = makeDoc({
+    id: 'fv_cmb_1',
+    typ: 'FAKTURA_VAT',
+    numer: 'FV/01/2026',
+    data: '2026-11-15',
+    supplierName: 'CMB',
+    supplierNip: '8720001122',
+    siteName: 'SZERZYNY',
+    items: [{ lp: 1, name: 'STAL ŻEBROWANA FI 12', qty: 1000, unit: 'kg', unitNet: 4.0, net: 4000 }],
+  });
+  const wz1 = makeDoc({
+    id: 'wz_cmb_1',
+    typ: 'WZ',
+    numer: 'WZ/01/2026',
+    data: '2026-11-10',
+    supplierName: 'CMB',
+    supplierNip: '8720001122',
+    siteName: 'SZERZYNY',
+    items: [{ lp: 1, name: 'STAL ŻEBROWANA FI 12', qty: 1000, unit: 'kg', unitNet: 4.0, net: 4000 }],
+  });
+  const fv2 = makeDoc({
+    id: 'fv_cmb_2',
+    typ: 'FAKTURA_VAT',
+    numer: 'FV/02/2026',
+    data: '2026-12-15',
+    supplierName: 'CMB',
+    supplierNip: '8720001122',
+    siteName: 'SZERZYNY',
+    items: [{ lp: 1, name: 'STYROPIAN EPS 100', qty: 50, unit: 'm3', unitNet: 200, net: 10000 }],
+  });
+  const rez2 = makeDoc({
+    id: 'rez_cmb_2',
+    typ: 'INNY',
+    numer: 'REZ/02/2026',
+    data: '2026-12-05',
+    supplierName: 'CMB',
+    supplierNip: '8720001122',
+    siteName: 'SZERZYNY',
+    items: [{ lp: 1, name: 'STYROPIAN EPS 100', qty: 50, unit: 'm3', unitNet: 200, net: 10000 }],
+  });
+
+  // v1 run matches only FV1 <-> WZ1
+  const runV1 = runDeterministicSettlement({
+    siteName: 'SZERZYNY',
+    supplierNip: '8720001122',
+    supplierName: 'CMB',
+    invoices: [fv1, fv2],
+    wzDocs: [wz1],
+    commercialDocs: [rez2],
+    schema: v1Schema,
+  });
+  assert.equal(runV1.summary.matchedLinesCount, 1);
+  assert.equal(runV1.summary.extraInvoiceLinesCount, 1);
+
+  // Landscape detects NEW_UNHANDLED_DOCUMENT_STREAM for COMMERCIAL_POOL
+  const landscape = probeSupplierDocumentLandscape({
+    siteName: 'SZERZYNY',
+    supplierNip: '8720001122',
+    supplierName: 'CMB',
+    invoices: [fv1, fv2],
+    wzDocs: [wz1],
+    commercialDocs: [rez2],
+    existingSchema: v1Schema,
+  });
+  assert.equal(landscape.needsDiscoveryWizard, true);
+  assert.equal(landscape.triggerReason, 'NEW_UNHANDLED_DOCUMENT_STREAM');
+  assert.ok(landscape.unhandledCandidateStreams.includes('COMMERCIAL_POOL'));
+
+  // Extending schema to v2 matches BOTH FV1<->WZ1 and FV2<->REZ2
+  const planV2 = buildFallbackDiscoveryPlan({
+    siteName: 'SZERZYNY',
+    supplierNip: '8720001122',
+    supplierName: 'CMB',
+    landscape,
+    existingSchema: v1Schema,
+  });
+  assert.equal(planV2.proposedSchema.version, 2);
+  const runV2 = runDeterministicSettlement({
+    siteName: 'SZERZYNY',
+    supplierNip: '8720001122',
+    supplierName: 'CMB',
+    invoices: [fv1, fv2],
+    wzDocs: [wz1],
+    commercialDocs: [rez2],
+    schema: planV2.proposedSchema,
+  });
+  assert.equal(runV2.summary.matchedLinesCount, 2);
+  assert.equal(runV2.summary.extraInvoiceLinesCount, 0);
+});
+
+test('CONTRACT_SERVICE: Umowa + Faktura za usługę + alert braku Protokołu Odbioru', () => {
+  const umowa: ContextDocumentRecord = {
+    meta: {
+      documentId: 'ctx_umowa_1',
+      rodzinaDokumentu: 'KONTRAKTY_I_KONTEKST',
+      ksiegujJakoKoszt: false,
+      processedAtIso: '2026-12-01T10:00:00.000Z',
+      modelUsed: 'test',
+    },
+    dostawca: { nazwa: 'ELEKTRO BUD', nip: '5556667788' },
+    nabywca: { nazwa: 'PESAM', nip: '8720004013' },
+    dokument: {
+      typ: 'UMOWA',
+      numer: 'UM/10/2026',
+      dataWystawienia: '2026-12-01',
+      waluta: 'PLN',
+    },
+    budowa: {
+      przypisanaBudowa: 'testowa',
+      budowaId: 's_testowa',
+      statusDopasowania: 'AUTO_MATCHED',
+      surowyTekstZBudowy: 'testowa',
+    },
+    warunkiFinansowe: {
+      modelRozliczenia: 'RYCZALT',
+      limitKwotyNetto: 25000,
+      limitKwotyBrutto: 30750,
+      terminPlatnosciDni: 14,
+      formaPlatnosci: 'przelew',
+      wymaganeDokumentyPrzedFaktura: ['PROTOKOL_ODBIORU'],
+      kaucjaGwarancyjna: null,
+    },
+    tabelaPozycjiUmownych: [],
+    audytMatematycznyKontraktu: {
+      status: 'BEZ_TABELI_KWOTOWEJ',
+      sumaPozycjiNetto: null,
+      limitDeklarowanyNetto: 25000,
+      roznicaNetto: null,
+      bledneWierszeLp: [],
+      podsumowanie: 'OK',
+    },
+    zobowiazaniaIAlertyDlaRozliczenia: [],
+    streszczeniePl: 'Instalacje elektryczne ryczałt 25 000 zł',
+  };
+
+  const protokol: ContextDocumentRecord = {
+    ...umowa,
+    meta: { ...umowa.meta, documentId: 'ctx_prot_1' },
+    dokument: { ...umowa.dokument, typ: 'PROTOKOL_ODBIORU', numer: 'PROT/10/2026' },
+  };
+
+  const fv = makeDoc({
+    id: 'fv_elec_1',
+    typ: 'FAKTURA_VAT',
+    numer: 'FV/ELEK/01/2026',
+    data: '2026-12-20',
+    supplierName: 'ELEKTRO BUD',
+    supplierNip: '5556667788',
+    siteName: 'testowa',
+    items: [
+      {
+        lp: 1,
+        name: 'Wykonanie robót budowlanych wg umowy',
+        qty: 1,
+        unit: 'kpl.',
+        unitNet: 25000,
+        net: 25000,
+      },
+    ],
+  });
+
+  const landscape = probeSupplierDocumentLandscape({
+    siteName: 'testowa',
+    supplierNip: '5556667788',
+    supplierName: 'ELEKTRO BUD',
+    invoices: [fv],
+    wzDocs: [],
+    commercialDocs: [],
+    contractDocs: [umowa],
+  });
+  const plan = buildFallbackDiscoveryPlan({
+    siteName: 'testowa',
+    supplierNip: '5556667788',
+    supplierName: 'ELEKTRO BUD',
+    landscape,
+  });
+
+  // Without protocol -> matched 1/1 but warns about missing PROTOKOL_ODBIORU
+  const runNoProto = runDeterministicSettlement({
+    siteName: 'testowa',
+    supplierNip: '5556667788',
+    supplierName: 'ELEKTRO BUD',
+    invoices: [fv],
+    wzDocs: [],
+    contractDocs: [umowa],
+    schema: plan.proposedSchema,
+  });
+  assert.equal(runNoProto.summary.matchedLinesCount, 1);
+  assert.equal(runNoProto.summary.missingWzDocsCount, 1);
+  assert.match(runNoProto.missingWzAlerts[0].missingWzNumber, /PROTOKÓŁ ODBIORU/);
+
+  // With protocol -> matched 1/1 and 0 missing protocol alerts
+  const runWithProto = runDeterministicSettlement({
+    siteName: 'testowa',
+    supplierNip: '5556667788',
+    supplierName: 'ELEKTRO BUD',
+    invoices: [fv],
+    wzDocs: [],
+    contractDocs: [umowa, protokol],
+    schema: plan.proposedSchema,
+  });
+  assert.equal(runWithProto.summary.matchedLinesCount, 1);
+  assert.equal(runWithProto.summary.missingWzDocsCount, 0);
 });

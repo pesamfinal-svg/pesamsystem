@@ -121,6 +121,12 @@ export async function fetchUserTemplates(uid: string): Promise<ContractorTemplat
             : {}),
         },
         sampleCount: Number(data.sampleCount ?? 1),
+        ...((data.signaturePolicy ?? data.extractionRules?.versioning?.signaturePolicy)
+          ? {
+              signaturePolicy:
+                data.signaturePolicy ?? data.extractionRules?.versioning?.signaturePolicy,
+            }
+          : {}),
         source: 'firestore',
       } as ContractorTemplate;
     });
@@ -177,7 +183,14 @@ export async function saveTemplateToFirestore(
         ? { classificationProfile: template.extractionRules.classificationProfile }
         : {}),
       ...(template.extractionRules.versioning
-        ? { versioning: template.extractionRules.versioning }
+        ? {
+            versioning: {
+              ...template.extractionRules.versioning,
+              ...(template.signaturePolicy && !template.extractionRules.versioning.signaturePolicy
+                ? { signaturePolicy: template.signaturePolicy }
+                : {}),
+            },
+          }
         : {}),
       ...(template.extractionRules.columnInterpretations &&
       template.extractionRules.columnInterpretations.length > 0
@@ -185,6 +198,7 @@ export async function saveTemplateToFirestore(
         : {}),
       ...(template.mathProfile ? { mathProfile: template.mathProfile } : {}),
     },
+    ...(template.signaturePolicy ? { signaturePolicy: template.signaturePolicy } : {}),
     sampleCount: Math.max(1, Math.min(1000000, Math.round(template.sampleCount || 1))),
     updatedAt: serverTimestamp(),
     ...(isExistingInFirestore ? {} : { createdAt: serverTimestamp() }),

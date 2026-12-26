@@ -96,10 +96,12 @@ import {
 } from '@/lib/fintable/osDesktopEngine';
 import { useAuth } from '@/lib/auth/AuthContext';
 import {
+  isFieldOnlyOperator,
   isOsAdmin,
   pesamUserToOperator,
   resolveDefaultUploadSiteId,
 } from '@/lib/fintable/osAccess';
+import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
 import {
   deleteOsEmployee,
   deleteSharedOsFunction,
@@ -119,6 +121,11 @@ import {
   SignatureDecisionDialog,
   type SignatureDecisionPayload,
 } from './SignatureDecisionDialog';
+import {
+  DocumentIngestWizardModal,
+  type DocumentIngestWizardResult,
+  type DocumentIngestWizardSession,
+} from './DocumentIngestWizardModal';
 import type {
   AgentAnalysisResult,
   AgentStreamEvent,
@@ -462,6 +469,10 @@ function FinTableWorkspace() {
     reason?: string;
   } | null>(null);
   const [isNotifyingDraftTemplate, setIsNotifyingDraftTemplate] = useState(false);
+  const [ingestWizardSession, setIngestWizardSession] =
+    useState<DocumentIngestWizardSession | null>(null);
+  const [savingIngestWizard, setSavingIngestWizard] = useState(false);
+  const [contextDocuments, setContextDocuments] = useState<ContextDocumentRecord[]>([]);
   const reanalyzeCarryoverRef = useRef<{
     replaceDocId: string;
     originalRecord?: IncomingDocumentRecord;
@@ -862,8 +873,13 @@ function FinTableWorkspace() {
         documents?: IncomingDocumentRecord[];
         settlementSchemas?: SettlementSchema[];
         sites?: Array<{ id: string; name: string; aliases: string[] }>;
+        contextDocuments?: ContextDocumentRecord[];
       };
       if (!res.ok || !json.success) return;
+
+      if (Array.isArray(json.contextDocuments)) {
+        setContextDocuments(json.contextDocuments);
+      }
 
       if (Array.isArray(json.documents)) {
         setIncomingDocuments((prev) => {
@@ -979,7 +995,25 @@ function FinTableWorkspace() {
       }
     };
     window.addEventListener('pesam-admin-data-reset', onAdminReset);
-    return () => window.removeEventListener('pesam-admin-data-reset', onAdminReset);
+    const onSiteAliasAdded = (ev: Event) => {
+      const detail = (ev as CustomEvent<{ siteId?: string; siteName?: string; alias?: string }>).detail;
+      if (!detail?.siteId || !detail?.alias) return;
+      const newAlias = detail.alias.trim();
+      setConstructionSites((prev) =>
+        prev.map((s) => {
+          if (s.id !== detail.siteId) return s;
+          if ((s.aliases ?? []).some((a) => a.trim().toLowerCase() === newAlias.toLowerCase())) {
+            return s;
+          }
+          return { ...s, aliases: [...(s.aliases ?? []), newAlias] };
+        })
+      );
+    };
+    window.addEventListener('pesam-site-alias-added', onSiteAliasAdded);
+    return () => {
+      window.removeEventListener('pesam-admin-data-reset', onAdminReset);
+      window.removeEventListener('pesam-site-alias-added', onSiteAliasAdded);
+    };
   }, [handleSyncFromFirestore]);
 
   const handleSaveSettlementSchema = useCallback(
@@ -1461,8 +1495,8 @@ function FinTableWorkspace() {
 
   // Permissions for FinTable actions always come from the logged-in user (never from previewed user)
   const loggedInOsSettings = useMemo(
-    () => resolveUserOsSettings(loggedInOperator, userOsSettingsMap),
-    [loggedInOperator, userOsSettingsMap]
+    () => resolveUserOsSettings(loggedInOperator, userOsSettingsMap, { isAdmin }),
+    [loggedInOperator, userOsSettingsMap, isAdmin]
   );
   const activePermissions = loggedInOsSettings.permissions;
 
@@ -2141,6 +2175,7 @@ function FinTableWorkspace() {
     setAgentError(null);
     setPendingSiteConflictHint(null);
     setPendingDraftTemplateAlert(null);
+    setIngestWizardSession(null);
   }, []);
 
   const handleReassignDocumentSite = useCallback(
@@ -2736,6 +2771,8 @@ function FinTableWorkspace() {
         setMagnifierHighlight(null);
         setActiveFiszka(data.mathReport.isVerified ? 'items' : 'math');
 
+        const fieldOnlyUser = isFieldOnlyOperator(activeOperator, activePermissions);
+        let savedRecordForWizard: IncomingDocumentRecord | null = null;
         if (data.incomingDocumentRecord) {
           const savedAtIso = new Date().toISOString();
           const resolvedOriginalFileName =
@@ -2814,6 +2851,7 @@ function FinTableWorkspace() {
             },
           };
           resolvedSavedDocId = rec.meta.documentId;
+          savedRecordForWizard = rec;
           setActiveIncomingDocId(rec.meta.documentId);
           const recDedupKey = `${rec.dokument.typ}::${normalizeNip(rec.dostawca?.nip || '')}::${(rec.dokument.numer || '').trim().toUpperCase()}`;
           const displacedExistingDocs = incomingDocuments.filter((r) => {
@@ -2831,14 +2869,7 @@ function FinTableWorkspace() {
               }),
             ].slice(0, 100)
           );
-          if (
-            rec.obiegPodpisow?.status === 'DO_DECYZJI_BIURA' &&
-            activePermissions.canDecideManagerSignature
-          ) {
-            setSignatureDecisionQueue((prev) =>
-              prev.some((d) => d.meta.documentId === rec.meta.documentId) ? prev : [...prev, rec]
-            );
-          }
+          // Decyzja o podpisie kierownika dla nowo wgranego dokumentu jest teraz obsługiwana w DocumentIngestWizardModal
           // Zapisz zaktualizowany dokument również w Firestore (i wykryj 409 duplikat, żeby dać człowiekowi decyzję)
           void (async () => {
             const token = await getFintableAuthToken();
@@ -3006,6 +3037,9 @@ function FinTableWorkspace() {
           !looksLikeBogusSeller &&
           (!data.matchedExistingTemplateId || Boolean(data.isNewVersionFromDrift) || wasDraftAndUpdated);
 
+        let savedTemplateForWizard: ContractorTemplate | null =
+          data.generatedTemplate ?? matchedPrev ?? null;
+
         if (shouldPersistGenerated) {
           const tplToSave = data.generatedTemplate;
           const ver = getTemplateSchemaVersion(tplToSave);
@@ -3016,6 +3050,7 @@ function FinTableWorkspace() {
           if (user) {
             try {
               const saved = await saveTemplateToFirestore(user.uid, tplToSave, isExistingCloud);
+              savedTemplateForWizard = saved;
               setTemplates((prev) =>
                 prev.some((t) => t.id === saved.id)
                   ? prev.map((t) => (t.id === saved.id ? saved : t))
@@ -3028,6 +3063,7 @@ function FinTableWorkspace() {
                   : ` Zapisano wzorzec ${saved.contractorName} (${saved.documentType}) v${ver} [${statusText}] w Firestore.`;
             } catch {
               const localSaved: ContractorTemplate = { ...tplToSave, source: 'builtin' };
+              savedTemplateForWizard = localSaved;
               setTemplates((prev) =>
                 prev.some((t) => t.id === localSaved.id)
                   ? prev.map((t) => (t.id === localSaved.id ? localSaved : t))
@@ -3037,6 +3073,7 @@ function FinTableWorkspace() {
             }
           } else {
             const localSaved: ContractorTemplate = { ...tplToSave, source: 'builtin' };
+            savedTemplateForWizard = localSaved;
             setTemplates((prev) =>
               prev.some((t) => t.id === localSaved.id)
                 ? prev.map((t) => (t.id === localSaved.id ? localSaved : t))
@@ -3050,49 +3087,166 @@ function FinTableWorkspace() {
           }
         }
 
-        if (chosenSite && rawAiSiteMatch?.rawText?.trim()) {
+        // Ustal budowę (wybraną przed wgraniem lub rozpoznaną przez AI)
+        const autoMatchedSite =
+          !chosenSite && rawAiSiteMatch?.matchedSiteId && rawAiSiteMatch.status === 'AUTO_MATCHED'
+            ? constructionSites.find((s) => s.id === rawAiSiteMatch.matchedSiteId) ?? null
+            : null;
+        const resolvedSiteForWizard = chosenSite ?? autoMatchedSite;
+
+        let computedSiteAliasHint: DocumentIngestWizardSession['siteAliasHint'] = null;
+        if (resolvedSiteForWizard && rawAiSiteMatch?.rawText?.trim()) {
           const normClue = normalizeSiteText(rawAiSiteMatch.rawText);
-          const knownForChosen = [chosenSite.name, ...(chosenSite.aliases ?? [])].map(normalizeSiteText);
+          const knownForChosen = [
+            resolvedSiteForWizard.name,
+            ...(resolvedSiteForWizard.aliases ?? []),
+          ].map(normalizeSiteText);
           const alreadyKnown = Boolean(normClue && knownForChosen.includes(normClue));
           if (!alreadyKnown && normClue) {
             const isConflict = Boolean(
-              rawAiSiteMatch.matchedSiteId && rawAiSiteMatch.matchedSiteId !== chosenSite.id
+              rawAiSiteMatch.matchedSiteId &&
+                rawAiSiteMatch.matchedSiteId !== resolvedSiteForWizard.id
             );
-            setPendingSiteConflictHint({
+            computedSiteAliasHint = {
               rawText: rawAiSiteMatch.rawText.trim(),
               sourceLabel: rawAiSiteMatch.sourceLabel || 'Skan',
-              chosenSiteId: chosenSite.id,
-              chosenSiteName: chosenSite.name,
               aiSuggestedSiteId: rawAiSiteMatch.matchedSiteId,
               aiSuggestedSiteName: rawAiSiteMatch.matchedSiteName,
               isConflict,
-              documentId: resolvedSavedDocId || data.incomingDocumentRecord?.meta.documentId || '',
-            });
-          } else {
-            setPendingSiteConflictHint(null);
+            };
           }
-        } else {
-          setPendingSiteConflictHint(null);
         }
 
-        const isDraftTpl =
-          data.generatedTemplate &&
-          getTemplateLifecycleStatus(data.generatedTemplate) === 'DRAFT';
+        const isDraftTpl = Boolean(
+          savedTemplateForWizard && getTemplateLifecycleStatus(savedTemplateForWizard) === 'DRAFT'
+        );
         const isAmbiguousTpl = (data.routerDiagnostics?.ambiguousTemplateIds?.length ?? 0) > 1;
-        if (data.generatedTemplate && (isDraftTpl || isAmbiguousTpl)) {
-          setPendingDraftTemplateAlert({
-            template: data.generatedTemplate,
-            documentId: resolvedSavedDocId || data.incomingDocumentRecord?.meta.documentId,
-            documentNumber: data.document.documentNumber,
-            isAmbiguous: isAmbiguousTpl,
-            reason: isAmbiguousTpl
-              ? data.routerDiagnostics?.driftReason
-              : data.isNewVersionFromDrift
-                ? data.routerDiagnostics?.driftReason || 'Wykryto zmianę układu kolumn.'
-                : 'Nowy wzorzec dostawcy oczekuje na akceptację.',
-          });
-        } else {
-          setPendingDraftTemplateAlert(null);
+        const draftInfo =
+          savedTemplateForWizard && (isDraftTpl || isAmbiguousTpl)
+            ? {
+                isAmbiguous: isAmbiguousTpl,
+                reason: isAmbiguousTpl
+                  ? data.routerDiagnostics?.driftReason
+                  : data.isNewVersionFromDrift
+                    ? data.routerDiagnostics?.driftReason || 'Wykryto zmianę układu kolumn.'
+                    : 'Nowy wzorzec dostawcy oczekuje na akceptację.',
+              }
+            : null;
+
+        const existingTplSigPolicy =
+          savedTemplateForWizard?.extractionRules?.versioning?.signaturePolicy ??
+          savedTemplateForWizard?.signaturePolicy ??
+          matchedPrev?.extractionRules?.versioning?.signaturePolicy ??
+          matchedPrev?.signaturePolicy ??
+          null;
+        const needsSignaturePolicy = Boolean(
+          !fieldOnlyUser &&
+            activePermissions.canDecideManagerSignature &&
+            (!existingTplSigPolicy ||
+              savedRecordForWizard?.obiegPodpisow?.status === 'DO_DECYZJI_BIURA')
+        );
+
+        // Wyczyść stare stany banerów inline
+        setPendingSiteConflictHint(null);
+        setPendingDraftTemplateAlert(null);
+
+        if (savedRecordForWizard) {
+          if (fieldOnlyUser) {
+            // Kierownik / Kierowca na WWW: żadnych modali o wzorcach, aliasach i podpisie.
+            // Jedynie jeśli nie ma wybranej budowy, pokazujemy prosty wybór budowy.
+            const notifyFieldAliasAndDraft = (targetSite: ConstructionSite | null) => {
+              void (async () => {
+                const token = await getFintableAuthToken();
+                if (!token) return;
+                if (targetSite && rawAiSiteMatch?.rawText?.trim()) {
+                  const normClue = normalizeSiteText(rawAiSiteMatch.rawText);
+                  const known = [targetSite.name, ...(targetSite.aliases ?? [])].map(normalizeSiteText);
+                  if (normClue && !known.includes(normClue)) {
+                    await fetch('/api/fintable/os/sync-documents', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        Authorization: `Bearer ${token}`,
+                      },
+                      body: JSON.stringify({
+                        action: 'NOTIFY_SITE_ALIAS_PROPOSAL',
+                        targetSiteId: targetSite.id,
+                        targetSiteName: targetSite.name,
+                        proposedAlias: rawAiSiteMatch.rawText.trim(),
+                        aiSuggestedSiteId: rawAiSiteMatch.matchedSiteId,
+                        aiSuggestedSiteName: rawAiSiteMatch.matchedSiteName,
+                        documentId: savedRecordForWizard!.meta.documentId,
+                        documentNumber: data.document.documentNumber,
+                        documentType: data.document.documentType,
+                        supplierName: data.document.seller.name,
+                        sourceChannel: 'WWW',
+                      }),
+                    }).catch(() => {});
+                  }
+                }
+                if (draftInfo && savedTemplateForWizard) {
+                  await fetch('/api/fintable/os/sync-documents', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({
+                      action: 'NOTIFY_DRAFT_TEMPLATE',
+                      templateInfo: {
+                        templateId: savedTemplateForWizard.id,
+                        templateName: savedTemplateForWizard.templateName,
+                        documentType: savedTemplateForWizard.documentType,
+                        supplierName: savedTemplateForWizard.contractorName,
+                        schemaVersion: getTemplateSchemaVersion(savedTemplateForWizard),
+                        documentId: savedRecordForWizard!.meta.documentId,
+                        documentNumber: data.document.documentNumber,
+                        reason: draftInfo.reason,
+                      },
+                    }),
+                  }).catch(() => {});
+                }
+              })();
+            };
+
+            if (!resolvedSiteForWizard) {
+              setIngestWizardSession({
+                documentRecord: savedRecordForWizard,
+                template: savedTemplateForWizard,
+                mathVerified: data.mathReport.isVerified,
+                mathSummary: data.mathReport.summaryMessage,
+                isFieldOnly: true,
+                initialSiteId: '',
+                needsSiteSelection: true,
+                siteAliasHint: computedSiteAliasHint,
+                draftTemplateInfo: draftInfo,
+                needsSignaturePolicy: false,
+              });
+            } else {
+              notifyFieldAliasAndDraft(resolvedSiteForWizard);
+            }
+          } else {
+            // Księgowość / Biuro / Admin: otwórz jeden Modal Kreatora tylko gdy wymagana jest decyzja
+            const needsWizard =
+              !resolvedSiteForWizard ||
+              Boolean(computedSiteAliasHint) ||
+              Boolean(draftInfo) ||
+              needsSignaturePolicy;
+            if (needsWizard) {
+              setIngestWizardSession({
+                documentRecord: savedRecordForWizard,
+                template: savedTemplateForWizard,
+                mathVerified: data.mathReport.isVerified,
+                mathSummary: data.mathReport.summaryMessage,
+                isFieldOnly: false,
+                initialSiteId: resolvedSiteForWizard?.id || '',
+                needsSiteSelection: !resolvedSiteForWizard,
+                siteAliasHint: computedSiteAliasHint,
+                draftTemplateInfo: draftInfo,
+                needsSignaturePolicy,
+              });
+            }
+          }
         }
 
         showBanner(
@@ -4302,119 +4456,6 @@ function FinTableWorkspace() {
             />
           ) : documentState && mathReport && generatedTemplate ? (
             <div className="space-y-2.5">
-              {pendingSiteConflictHint && (
-                <div
-                  role="region"
-                  aria-label="Konflikt lub alias budowy"
-                  className={`rounded-lg border px-3.5 py-2.5 text-xs flex flex-wrap items-center justify-between gap-2 ${
-                    pendingSiteConflictHint.isConflict
-                      ? 'bg-rose-50 border-rose-300 text-rose-950'
-                      : 'bg-amber-50 border-amber-300 text-amber-950'
-                  }`}
-                >
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="font-semibold">
-                      {pendingSiteConflictHint.isConflict
-                        ? `Uwaga: konflikt budowy — wybrano „${pendingSiteConflictHint.chosenSiteName}”, a na skanie (${pendingSiteConflictHint.sourceLabel}) jest „${pendingSiteConflictHint.rawText}” (pasuje do „${pendingSiteConflictHint.aiSuggestedSiteName}”).`
-                        : `Na skanie (${pendingSiteConflictHint.sourceLabel}) wykryto „${pendingSiteConflictHint.rawText}” — nie ma go jeszcze jako aliasu dla „${pendingSiteConflictHint.chosenSiteName}”.`}
-                    </div>
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        handleAddAliasToSite(
-                          pendingSiteConflictHint.chosenSiteId,
-                          pendingSiteConflictHint.rawText
-                        );
-                        setPendingSiteConflictHint(null);
-                      }}
-                      className="px-2.5 py-1 rounded-md bg-emerald-700 hover:bg-emerald-800 text-white font-semibold cursor-pointer"
-                    >
-                      {pendingSiteConflictHint.isConflict
-                        ? `Zostań przy „${pendingSiteConflictHint.chosenSiteName}” i dopisz alias`
-                        : `Dopisz alias „${pendingSiteConflictHint.rawText}”`}
-                    </button>
-                    {pendingSiteConflictHint.isConflict &&
-                      pendingSiteConflictHint.aiSuggestedSiteId &&
-                      pendingSiteConflictHint.aiSuggestedSiteName &&
-                      pendingSiteConflictHint.documentId && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            void handleReassignDocumentSite({
-                              documentId: pendingSiteConflictHint.documentId,
-                              targetSiteId: pendingSiteConflictHint.aiSuggestedSiteId!,
-                              targetSiteName: pendingSiteConflictHint.aiSuggestedSiteName!,
-                            })
-                          }
-                          className="px-2.5 py-1 rounded-md bg-white border border-rose-300 hover:bg-rose-100 text-rose-900 font-semibold cursor-pointer"
-                        >
-                          Przepisz na „{pendingSiteConflictHint.aiSuggestedSiteName}”
-                        </button>
-                      )}
-                    <button
-                      type="button"
-                      onClick={() => setPendingSiteConflictHint(null)}
-                      className="px-2 py-1 rounded-md border border-slate-300 bg-white text-slate-600 cursor-pointer"
-                    >
-                      Pomiń
-                    </button>
-                  </div>
-                </div>
-              )}
-
-              {pendingDraftTemplateAlert && (
-                <div
-                  role="region"
-                  aria-label="Zatwierdzenie wzorca DRAFT"
-                  className="rounded-lg border border-indigo-300 bg-indigo-50 px-3.5 py-2.5 text-xs text-indigo-950 flex flex-wrap items-center justify-between gap-2"
-                >
-                  <div className="min-w-0 flex-1 space-y-0.5">
-                    <div className="font-semibold">
-                      {pendingDraftTemplateAlert.isAmbiguous
-                        ? `Kolizja aktywnych wzorców: ${pendingDraftTemplateAlert.template.contractorName}`
-                        : `Nowy wzorzec DRAFT: „${pendingDraftTemplateAlert.template.templateName}” v${getTemplateSchemaVersion(pendingDraftTemplateAlert.template)}`}
-                    </div>
-                    {pendingDraftTemplateAlert.reason && (
-                      <div className="text-[11px] text-indigo-800">
-                        {pendingDraftTemplateAlert.reason}
-                      </div>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-1.5 shrink-0">
-                    <button
-                      type="button"
-                      disabled={isSavingTemplate}
-                      onClick={() => {
-                        void handleApproveTemplate(pendingDraftTemplateAlert.template);
-                        setPendingDraftTemplateAlert(null);
-                      }}
-                      className="px-2.5 py-1 rounded-md bg-indigo-700 hover:bg-indigo-800 disabled:opacity-50 text-white font-semibold cursor-pointer"
-                    >
-                      Zatwierdź wzorzec (ACTIVE)
-                    </button>
-                    <button
-                      type="button"
-                      disabled={isNotifyingDraftTemplate}
-                      onClick={() => void handleNotifyDraftTemplate()}
-                      className="px-2.5 py-1 rounded-md bg-white border border-indigo-300 hover:bg-indigo-100 disabled:opacity-50 text-indigo-900 font-semibold cursor-pointer"
-                    >
-                      {isNotifyingDraftTemplate
-                        ? 'Wysyłanie…'
-                        : 'Wyślij do Księgowej (Messenger)'}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => setPendingDraftTemplateAlert(null)}
-                      className="px-2 py-1 rounded-md border border-slate-300 bg-white text-slate-600 cursor-pointer"
-                    >
-                      Zamknij
-                    </button>
-                  </div>
-                </div>
-              )}
-
               <FiszkaWorkspace
               activeFiszka={activeFiszka}
               onSelectFiszka={handleSelectFiszka}
@@ -5443,6 +5484,7 @@ function FinTableWorkspace() {
             onQuickAddEmployee={handleAddEmployee}
             onNavigateDatabase={() => setOpenOsAppRequest('APP_DATABASE')}
             settlementSchemas={settlementSchemas}
+            contextDocuments={contextDocuments}
             getAuthToken={getFintableAuthToken}
             onSaveSettlementSchema={handleSaveSettlementSchema}
             onDeleteSettlementSchema={handleDeleteSettlementSchema}
@@ -5852,6 +5894,284 @@ function FinTableWorkspace() {
           </div>
         </div>
       )}
+      <DocumentIngestWizardModal
+        key={ingestWizardSession?.documentRecord.meta.documentId || 'closed'}
+        session={ingestWizardSession}
+        constructionSites={constructionSites}
+        canManageTemplates={Boolean(activePermissions.canManageTemplates)}
+        saving={savingIngestWizard}
+        onClose={() => setIngestWizardSession(null)}
+        onComplete={async (wizardResult: DocumentIngestWizardResult) => {
+          if (!ingestWizardSession) return;
+          setSavingIngestWizard(true);
+          try {
+            const doc = ingestWizardSession.documentRecord;
+            const docId = doc.meta.documentId;
+            const token = await getFintableAuthToken();
+            const nowIso = new Date().toISOString();
+
+            // 1. Przypisanie budowy + ewentualny alias / zgłoszenie aliasu na Messenger
+            const targetSite = constructionSites.find((s) => s.id === wizardResult.siteId) ?? null;
+            if (targetSite) {
+              const curSiteId =
+                typeof doc.polaDodatkowe?.budowaId === 'string' ? doc.polaDodatkowe.budowaId : '';
+              if (curSiteId !== targetSite.id || wizardResult.addSiteAliasText) {
+                await handleReassignDocumentSite({
+                  documentId: docId,
+                  targetSiteId: targetSite.id,
+                  targetSiteName: targetSite.name,
+                  ...(wizardResult.addSiteAliasText
+                    ? { addAliasText: wizardResult.addSiteAliasText }
+                    : {}),
+                });
+                setDocumentState((prev) =>
+                  prev
+                    ? {
+                        ...prev,
+                        siteMatch: {
+                          rawText: targetSite.name,
+                          sourceLabel: 'Wybrano w kreatorze',
+                          matchedSiteId: targetSite.id,
+                          matchedSiteName: targetSite.name,
+                          matchedVia: 'EXACT_NAME',
+                          status: 'CONFIRMED',
+                        },
+                      }
+                    : prev
+                );
+              }
+              if (
+                token &&
+                (wizardResult.sendSiteAliasToMessenger ||
+                  (ingestWizardSession.isFieldOnly && ingestWizardSession.siteAliasHint?.rawText))
+              ) {
+                const aliasText = ingestWizardSession.siteAliasHint?.rawText;
+                if (aliasText) {
+                  await fetch('/api/fintable/os/sync-documents', {
+                    method: 'POST',
+                    headers: {
+                      'Content-Type': 'application/json',
+                      Authorization: `Bearer ${token}`,
+                    },
+                    body: JSON.stringify({
+                      action: 'NOTIFY_SITE_ALIAS_PROPOSAL',
+                      targetSiteId: targetSite.id,
+                      targetSiteName: targetSite.name,
+                      proposedAlias: aliasText,
+                      aiSuggestedSiteId: ingestWizardSession.siteAliasHint?.aiSuggestedSiteId,
+                      aiSuggestedSiteName: ingestWizardSession.siteAliasHint?.aiSuggestedSiteName,
+                      documentId: docId,
+                      documentNumber: doc.dokument.numer,
+                      documentType: doc.dokument.typ,
+                      supplierName: doc.dostawca.nazwa,
+                      sourceChannel: 'WWW',
+                    }),
+                  }).catch(() => {});
+                }
+              }
+            }
+
+            // Field-only operator ends here (+ cicha notyfikacja o DRAFT wzorcu dla Księgowości)
+            if (ingestWizardSession.isFieldOnly) {
+              if (token && ingestWizardSession.draftTemplateInfo && ingestWizardSession.template) {
+                const tpl = ingestWizardSession.template;
+                await fetch('/api/fintable/os/sync-documents', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    Authorization: `Bearer ${token}`,
+                  },
+                  body: JSON.stringify({
+                    action: 'NOTIFY_DRAFT_TEMPLATE',
+                    templateInfo: {
+                      templateId: tpl.id,
+                      templateName: tpl.templateName,
+                      documentType: tpl.documentType,
+                      supplierName: tpl.contractorName,
+                      schemaVersion: getTemplateSchemaVersion(tpl),
+                      documentId: docId,
+                      documentNumber: doc.dokument.numer,
+                      reason: ingestWizardSession.draftTemplateInfo.reason,
+                    },
+                  }),
+                }).catch(() => {});
+              }
+              setIngestWizardSession(null);
+              showBanner(`Przypisano dokument do budowy „${wizardResult.siteName}”.`);
+              return;
+            }
+
+            // 2. Wzorzec JSON (korekta typu + zatwierdzenie ACTIVE lub wysłanie do Księgowej)
+            let workingTemplate = ingestWizardSession.template;
+            if (workingTemplate && wizardResult.correctedDocumentType && wizardResult.correctedDocumentType !== workingTemplate.documentType) {
+              workingTemplate = {
+                ...workingTemplate,
+                documentType: wizardResult.correctedDocumentType,
+              };
+              setIncomingDocuments((prev) =>
+                prev.map((r) =>
+                  r.meta.documentId === docId
+                    ? { ...r, dokument: { ...r.dokument, typ: wizardResult.correctedDocumentType! } }
+                    : r
+                )
+              );
+              setDocumentState((prev) =>
+                prev ? { ...prev, documentType: wizardResult.correctedDocumentType! } : prev
+              );
+              setTemplates((prev) =>
+                prev.map((t) => (t.id === workingTemplate!.id ? workingTemplate! : t))
+              );
+            }
+
+            const shouldApproveActive =
+              Boolean(workingTemplate && wizardResult.templateAction === 'APPROVE_ACTIVE');
+
+            if (
+              token &&
+              workingTemplate &&
+              wizardResult.templateAction === 'SEND_TO_ACCOUNTING'
+            ) {
+              await fetch('/api/fintable/os/sync-documents', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  Authorization: `Bearer ${token}`,
+                },
+                body: JSON.stringify({
+                  action: 'NOTIFY_DRAFT_TEMPLATE',
+                  templateInfo: {
+                    templateId: workingTemplate.id,
+                    templateName: workingTemplate.templateName,
+                    documentType: workingTemplate.documentType,
+                    supplierName: workingTemplate.contractorName,
+                    schemaVersion: getTemplateSchemaVersion(workingTemplate),
+                    documentId: docId,
+                    documentNumber: doc.dokument.numer,
+                    reason: ingestWizardSession.draftTemplateInfo?.reason,
+                  },
+                }),
+              }).catch(() => {});
+            }
+
+            // 3. Decyzja o podpisie kierownika + zapis signaturePolicy w contractorTemplates
+            const sig = wizardResult.signatureDecision;
+            let savedSigPolicy = workingTemplate?.signaturePolicy ?? null;
+            if (sig) {
+              const res = await fetch('/api/fintable/os/signature-decision', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                },
+                body: JSON.stringify({
+                  action: 'SET_DOCUMENT_SIGNATURE_DECISION',
+                  documentIds: [docId],
+                  decision: sig.decision,
+                  ...(sig.reason ? { reason: sig.reason } : {}),
+                  ...(sig.paperSignerName ? { paperSignerName: sig.paperSignerName } : {}),
+                  ...(sig.saveToTemplate && workingTemplate?.id
+                    ? {
+                        saveToTemplateId: workingTemplate.id,
+                        templateManagerSignature: sig.templateManagerSignature,
+                        templateSnapshot: workingTemplate,
+                        approveTemplateActive: shouldApproveActive,
+                      }
+                    : {}),
+                }),
+              });
+              const json = (await res.json().catch(() => null)) as {
+                success?: boolean;
+                templatePolicySaved?: boolean;
+                savedPolicy?: ContractorTemplate['signaturePolicy'];
+                error?: string;
+              } | null;
+              if (!res.ok || !json?.success) {
+                setAgentError(json?.error || 'Nie udało się zapisać decyzji o podpisie.');
+              } else {
+                const nextObieg = evaluateApprovalWorkflow({
+                  operator: {
+                    id: activeOperator.id,
+                    name: doc.obiegPodpisow?.wprowadzil.osoba || activeOperator.name,
+                    role:
+                      (doc.obiegPodpisow?.wprowadzil.rola as OperatorProfile['role']) ||
+                      activeOperator.role,
+                  },
+                  assignedSite: targetSite,
+                  timestampIso: nowIso,
+                  explicitDecision: {
+                    mode: sig.decision,
+                    reason: sig.reason,
+                    actorUid: activeOperator.id,
+                    actorName: activeOperator.name,
+                    actorRole: activeOperator.role,
+                    paperSignerName: sig.paperSignerName,
+                  },
+                });
+                setIncomingDocuments((prev) =>
+                  prev.map((r) =>
+                    r.meta.documentId === docId ? { ...r, obiegPodpisow: nextObieg } : r
+                  )
+                );
+                if (json.savedPolicy) {
+                  savedSigPolicy = json.savedPolicy;
+                } else if (sig.saveToTemplate) {
+                  savedSigPolicy = {
+                    managerSignature: sig.templateManagerSignature,
+                    ...(sig.templateManagerSignature === 'NOT_REQUIRED' && sig.reason
+                      ? { reason: sig.reason }
+                      : {}),
+                    decidedByName: activeOperator.name,
+                    decidedByUid: activeOperator.id,
+                    decidedAtIso: nowIso,
+                    decidedOnVersion: workingTemplate ? getTemplateSchemaVersion(workingTemplate) : 1,
+                  };
+                }
+              }
+            }
+
+            if (workingTemplate) {
+              const templateWithPolicy: ContractorTemplate = {
+                ...workingTemplate,
+                ...(savedSigPolicy ? { signaturePolicy: savedSigPolicy } : {}),
+                extractionRules: {
+                  ...workingTemplate.extractionRules,
+                  ...(workingTemplate.extractionRules.versioning
+                    ? {
+                        versioning: {
+                          ...workingTemplate.extractionRules.versioning,
+                          ...(savedSigPolicy ? { signaturePolicy: savedSigPolicy } : {}),
+                        },
+                      }
+                    : {}),
+                },
+              };
+              if (shouldApproveActive) {
+                await handleApproveTemplate(templateWithPolicy);
+              } else if (savedSigPolicy) {
+                setTemplates((prev) =>
+                  prev.map((t) => (t.id === templateWithPolicy.id ? templateWithPolicy : t))
+                );
+                if (user) {
+                  await saveTemplateToFirestore(
+                    user.uid,
+                    templateWithPolicy,
+                    templateWithPolicy.source === 'firestore'
+                  ).catch(() => {});
+                }
+              }
+            }
+
+            setIngestWizardSession(null);
+            showBanner(
+              shouldApproveActive
+                ? 'Zapisano ustawienia dokumentu, zatwierdzono wzorzec (ACTIVE) i dopisano regułę podpisu do JSON-a.'
+                : 'Zapisano ustawienia kreatora wprowadzenia dokumentu.'
+            );
+          } finally {
+            setSavingIngestWizard(false);
+          }
+        }}
+      />
       <SignatureDecisionDialog
         open={signatureDecisionQueue.length > 0}
         documents={signatureDecisionQueue}

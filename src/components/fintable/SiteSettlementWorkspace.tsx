@@ -41,10 +41,11 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { SettlementApprovalsWorkspace } from './SettlementApprovalsWorkspace';
-import { SettlementSchemaWizard } from './SettlementSchemaWizard';
+import { SettlementDiscoveryModal } from './SettlementDiscoveryModal';
 import { ReportSettlementDeskTab, SettlementStapledDesk } from './SettlementStapledDesk';
 import { ExecutiveReportRenderer } from './ExecutiveReportRenderer';
 import { PesamUserPicker } from './PesamUserPicker';
+import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import { getDocumentOriginalFile } from '@/lib/fintable/documentImageStore';
 import { normalizeNip } from '@/lib/fintable/mathEngine';
@@ -55,9 +56,15 @@ import {
   buildSettlementReportRecord,
   describeSettlementSchemaMathFunctions,
   extractLineDescriptors,
+  inferCommercialSubtypeLabel,
+  isSettlementCommercialDoc,
+  isSettlementInvoiceDoc,
+  isSettlementWzDoc,
+  probeSupplierDocumentLandscape,
 } from '@/lib/fintable/settlementEngine';
 import type {
   ConstructionSite,
+  ContractorTemplate,
   IncomingDocumentRecord,
   OperatorProfile,
   SettlementAuditExplanation,
@@ -77,6 +84,8 @@ interface SiteSettlementWorkspaceProps {
   records: IncomingDocumentRecord[];
   constructionSites: ConstructionSite[];
   settlementSchemas: SettlementSchema[];
+  templates?: ContractorTemplate[];
+  contextDocuments?: ContextDocumentRecord[];
   activeOperator: OperatorProfile;
   initialSiteName?: string | null;
   getAuthToken: () => Promise<string | null>;
@@ -187,18 +196,9 @@ function fmtPln(val: number | null | undefined): string {
   })} zł`;
 }
 
-function isInvoiceDoc(rec: IncomingDocumentRecord): boolean {
-  return (
-    rec.dokument.typ === 'FAKTURA_VAT' ||
-    rec.dokument.typ === 'FAKTURA_ZALICZKOWA' ||
-    rec.dokument.typ === 'KOREKTA' ||
-    rec.dokument.typ === 'RACHUNEK'
-  );
-}
-
-function isWzDoc(rec: IncomingDocumentRecord): boolean {
-  return rec.dokument.typ === 'WZ';
-}
+const isInvoiceDoc = isSettlementInvoiceDoc;
+const isWzDoc = isSettlementWzDoc;
+const isCommercialDoc = isSettlementCommercialDoc;
 
 function statusPill(status: SettlementLineMatch['status']): { label: string; cls: string } {
   switch (status) {
@@ -213,7 +213,7 @@ function statusPill(status: SettlementLineMatch['status']): { label: string; cls
     case 'MISSING_TYPICAL_DISCOUNT':
       return { label: '💡 Brak typowego rabatu', cls: 'bg-yellow-50 text-yellow-800 border-yellow-300' };
     case 'EXTRA_ON_INVOICE_NO_WZ':
-      return { label: '❌ Brak na WZ', cls: 'bg-rose-50 text-rose-800 border-rose-300' };
+      return { label: '❌ Brak pokrycia', cls: 'bg-rose-50 text-rose-800 border-rose-300' };
     case 'TRANSPORT_OR_PALLET':
       return { label: '🚚 Transport / Paleta', cls: 'bg-indigo-50 text-indigo-800 border-indigo-200' };
   }
@@ -549,6 +549,8 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   records,
   constructionSites,
   settlementSchemas,
+  templates = [],
+  contextDocuments,
   activeOperator,
   initialSiteName,
   getAuthToken,
@@ -559,7 +561,47 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   onOpenOriginalModal,
   isSyncingFirestore = false,
 }) => {
-  // Build site buckets from records + registered sites
+  const [fallbackContextDocs, setFallbackContextDocs] = useState<ContextDocumentRecord[]>([]);
+  const [discoveryModalMode, setDiscoveryModalMode] = useState<
+    'DESIGN_SCHEMA' | 'EXTEND_NEW_STREAM' | null
+  >(null);
+  const dismissedDiscoveryKeysRef = React.useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (contextDocuments && contextDocuments.length > 0) return;
+    let cancelled = false;
+    void (async () => {
+      try {
+        const token = await getAuthToken();
+        if (!token || cancelled) return;
+        const res = await fetch('/api/fintable/os/context-documents', {
+          headers: { Authorization: `Bearer ${token}` },
+          cache: 'no-store',
+        });
+        if (!res.ok || cancelled) return;
+        const json = (await res.json().catch(() => null)) as {
+          documents?: ContextDocumentRecord[];
+          contextDocuments?: ContextDocumentRecord[];
+        } | null;
+        const list = json?.documents ?? json?.contextDocuments ?? [];
+        if (!cancelled && Array.isArray(list) && list.length > 0) {
+          setFallbackContextDocs(list);
+        }
+      } catch {
+        // fail-soft
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [contextDocuments, getAuthToken]);
+
+  const effectiveContextDocs = useMemo(
+    () => (contextDocuments && contextDocuments.length > 0 ? contextDocuments : fallbackContextDocs),
+    [contextDocuments, fallbackContextDocs]
+  );
+
+  // Build site buckets from records + registered sites + context docs
   const siteBuckets = useMemo(() => {
     const map = new Map<
       string,
@@ -567,10 +609,13 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
         siteName: string;
         openWzCount: number;
         openInvCount: number;
+        openCommercialCount: number;
+        contractsCount: number;
         settledCount: number;
         wzNet: number;
         invNet: number;
         docs: IncomingDocumentRecord[];
+        contractDocs: ContextDocumentRecord[];
       }
     >();
 
@@ -579,10 +624,13 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
         siteName: site.name,
         openWzCount: 0,
         openInvCount: 0,
+        openCommercialCount: 0,
+        contractsCount: 0,
         settledCount: 0,
         wzNet: 0,
         invNet: 0,
         docs: [],
+        contractDocs: [],
       });
     }
 
@@ -592,10 +640,13 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
         siteName: sName,
         openWzCount: 0,
         openInvCount: 0,
+        openCommercialCount: 0,
+        contractsCount: 0,
         settledCount: 0,
         wzNet: 0,
         invNet: 0,
         docs: [],
+        contractDocs: [],
       };
       cur.docs.push(rec);
       const isSettled = rec.stanRozliczenia?.status === 'ROZLICZONA';
@@ -606,14 +657,32 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
       } else if (isInvoiceDoc(rec)) {
         if (!isSettled) cur.openInvCount += 1;
         cur.invNet += rec.podsumowanie.razemNetto ?? 0;
+      } else if (isCommercialDoc(rec)) {
+        if (!isSettled) cur.openCommercialCount += 1;
       }
       map.set(sName, cur);
     }
 
+    for (const ctx of effectiveContextDocs) {
+      const ctxSite = ctx.budowa?.przypisanaBudowa?.trim();
+      if (!ctxSite) continue;
+      const bucket = map.get(ctxSite);
+      if (bucket) {
+        bucket.contractDocs.push(ctx);
+        bucket.contractsCount += 1;
+      }
+    }
+
     return Array.from(map.values())
       .filter((b) => b.docs.length > 0)
-      .sort((a, b) => b.openInvCount + b.openWzCount - (a.openInvCount + a.openWzCount));
-  }, [records, constructionSites]);
+      .sort(
+        (a, b) =>
+          b.openInvCount +
+          b.openWzCount +
+          b.openCommercialCount -
+          (a.openInvCount + a.openWzCount + a.openCommercialCount)
+      );
+  }, [records, constructionSites, effectiveContextDocs]);
 
   const [selectedSiteName, setSelectedSiteName] = useState<string>(
     initialSiteName || siteBuckets[0]?.siteName || ''
@@ -645,6 +714,8 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
         supplierName: string;
         openInvoices: IncomingDocumentRecord[];
         openWzDocs: IncomingDocumentRecord[];
+        openCommercialDocs: IncomingDocumentRecord[];
+        contractDocs: ContextDocumentRecord[];
         allDocs: IncomingDocumentRecord[];
       }
     >();
@@ -658,20 +729,44 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
         supplierName: rec.dostawca.nazwa || 'Dostawca',
         openInvoices: [],
         openWzDocs: [],
+        openCommercialDocs: [],
+        contractDocs: [],
         allDocs: [],
       };
       cur.allDocs.push(rec);
       const isSettled = rec.stanRozliczenia?.status === 'ROZLICZONA';
       if (!isSettled && isInvoiceDoc(rec)) cur.openInvoices.push(rec);
       if (!isSettled && isWzDoc(rec)) cur.openWzDocs.push(rec);
+      if (!isSettled && isCommercialDoc(rec)) cur.openCommercialDocs.push(rec);
       map.set(key, cur);
+    }
+
+    // Attach supplier contract/protocol docs (matching site or unassigned site with same NIP)
+    for (const ctx of effectiveContextDocs) {
+      const cNip = normalizeNip(ctx.dostawca?.nip || '');
+      const ctxSite = (ctx.budowa?.przypisanaBudowa || '').trim().toLowerCase();
+      const activeSiteLower = activeSiteBucket.siteName.trim().toLowerCase();
+      if (ctxSite && ctxSite !== activeSiteLower) continue;
+      for (const grp of map.values()) {
+        const gNip = normalizeNip(grp.supplierNip);
+        const sameNip = Boolean(cNip && gNip && cNip === gNip);
+        const sameName =
+          grp.supplierName.trim().toLowerCase() ===
+          (ctx.dostawca?.nazwa || '').trim().toLowerCase();
+        if (sameNip || sameName) {
+          grp.contractDocs.push(ctx);
+        }
+      }
     }
 
     return Array.from(map.values()).sort(
       (a, b) =>
-        b.openInvoices.length + b.openWzDocs.length - (a.openInvoices.length + a.openWzDocs.length)
+        b.openInvoices.length +
+        b.openWzDocs.length +
+        b.openCommercialDocs.length -
+        (a.openInvoices.length + a.openWzDocs.length + a.openCommercialDocs.length)
     );
-  }, [activeSiteBucket]);
+  }, [activeSiteBucket, effectiveContextDocs]);
 
   const [selectedSupplierKey, setSelectedSupplierKey] = useState<string>('');
   const [reportAgentModal, setReportAgentModal] = useState<{
@@ -866,6 +961,104 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
     return m;
   }, [records]);
 
+  const supplierTemplates = useMemo(() => {
+    if (!activeSupplier || templates.length === 0) return [];
+    const normNip = normalizeNip(activeSupplier.supplierNip);
+    const lowName = activeSupplier.supplierName.trim().toLowerCase();
+    return templates.filter(
+      (t) =>
+        (normNip && normalizeNip(t.contractorNip) === normNip) ||
+        (lowName && t.contractorName.trim().toLowerCase() === lowName)
+    );
+  }, [activeSupplier, templates]);
+
+  const activeSupplierWzDocs = useMemo(
+    () => (activeSupplier ? activeSupplier.allDocs.filter(isWzDoc) : []),
+    [activeSupplier]
+  );
+  const activeSupplierCommercialDocs = useMemo(
+    () => (activeSupplier ? activeSupplier.allDocs.filter(isCommercialDoc) : []),
+    [activeSupplier]
+  );
+  const activeSupplierSupportingDocs = useMemo(
+    () => [...activeSupplierWzDocs, ...activeSupplierCommercialDocs],
+    [activeSupplierWzDocs, activeSupplierCommercialDocs]
+  );
+
+  const landscape = useMemo(
+    () =>
+      activeSiteBucket && activeSupplier
+        ? probeSupplierDocumentLandscape({
+            siteName: activeSiteBucket.siteName,
+            supplierNip: activeSupplier.supplierNip,
+            supplierName: activeSupplier.supplierName,
+            invoices: activeSupplier.openInvoices,
+            wzDocs: activeSupplierWzDocs,
+            commercialDocs: activeSupplierCommercialDocs,
+            contractDocs: activeSupplier.contractDocs,
+            supplierTemplates,
+            existingSchema: activeSchema,
+          })
+        : null,
+    [
+      activeSiteBucket,
+      activeSupplier,
+      activeSupplierWzDocs,
+      activeSupplierCommercialDocs,
+      supplierTemplates,
+      activeSchema,
+    ]
+  );
+
+  const discoverySessionKey = useMemo(() => {
+    if (!activeSiteBucket || !activeSupplier) return '';
+    const openIds = [
+      ...activeSupplier.openInvoices.map((d) => d.meta.documentId),
+      ...activeSupplier.openWzDocs.map((d) => d.meta.documentId),
+      ...activeSupplier.openCommercialDocs.map((d) => d.meta.documentId),
+    ]
+      .sort()
+      .join(',');
+    return `${activeSiteBucket.siteName}::${activeSupplier.supplierKey}::v${activeSchema?.version ?? 0}::${openIds}`;
+  }, [activeSiteBucket, activeSupplier, activeSchema?.version]);
+
+  // Auto-open SettlementDiscoveryModal on first-time supplier OR when a new unhandled doc stream appears (Month 2!)
+  useEffect(() => {
+    if (
+      workspaceView !== 'SETTLE' ||
+      !activeSiteBucket ||
+      !activeSupplier ||
+      !landscape ||
+      activeSupplier.openInvoices.length === 0 ||
+      discoveryModalMode !== null
+    ) {
+      return;
+    }
+    if (!discoverySessionKey || dismissedDiscoveryKeysRef.current.has(discoverySessionKey)) {
+      return;
+    }
+    if (!activeSchema) {
+      setDiscoveryModalMode('DESIGN_SCHEMA');
+      return;
+    }
+    if (
+      runResult &&
+      runResult.summary.extraInvoiceLinesCount > 0 &&
+      landscape.unhandledCandidateStreams.length > 0
+    ) {
+      setDiscoveryModalMode('EXTEND_NEW_STREAM');
+    }
+  }, [
+    workspaceView,
+    activeSiteBucket,
+    activeSupplier,
+    landscape,
+    activeSchema,
+    runResult,
+    discoveryModalMode,
+    discoverySessionKey,
+  ]);
+
   const callExecuteWithFlash = async (
     schemaToUse: SettlementSchema,
     manualHints: SettlementSemanticPairHint[] = [],
@@ -875,6 +1068,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
     setIsExecutingFlash(true);
     setErrorMsg(null);
     const wzList = activeSupplier.allDocs.filter(isWzDoc);
+    const commercialList = activeSupplier.allDocs.filter(isCommercialDoc);
     if (!opts?.silentModal) {
       startBrainSession(
         'Wykonawca Rozliczeń — JS + Flash-Lite',
@@ -884,7 +1078,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
           tool: 'prepare_request',
           category: 'DATA',
           title: 'Wysyłam paczkę dokumentów i schemat do silnika rozliczeń',
-          detail: `Faktury: ${activeSupplier.openInvoices.length} · WZ: ${wzList.length} · Schemat: ${schemaToUse.schemaName}`,
+          detail: `Faktury: ${activeSupplier.openInvoices.length} · WZ: ${wzList.length} · Rezerwacje/Inne: ${commercialList.length} · Umowy: ${activeSupplier.contractDocs.length} · Schemat: ${schemaToUse.schemaName}`,
           status: 'done',
           timestampIso: new Date().toISOString(),
         }
@@ -905,6 +1099,9 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
           supplierName: activeSupplier.supplierName,
           invoices: activeSupplier.openInvoices,
           wzDocs: wzList,
+          commercialDocs: commercialList,
+          contractDocs: activeSupplier.contractDocs,
+          supplierTemplates,
           schema: schemaToUse,
           manualPairHints: manualHints,
         }),
@@ -988,6 +1185,9 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
           userPrompt: promptText.trim(),
           invoices: activeSupplier.openInvoices,
           wzDocs: wzList,
+          commercialDocs: activeSupplier.allDocs.filter(isCommercialDoc),
+          contractDocs: activeSupplier.contractDocs,
+          supplierTemplates,
           existingSchema: activeSchema || draftSchema,
           lastRunResult: runResult,
           chatHistory: chatMessages,
@@ -1115,11 +1315,11 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
       run: runResult,
       schema: effectiveSchema,
       invoices: activeSupplier.openInvoices,
-      allSupplierWzDocs: activeSupplier.allDocs.filter(isWzDoc),
+      allSupplierWzDocs: activeSupplierSupportingDocs,
       biuroStamp: null,
       auditExplanations,
     });
-  }, [runResult, activeSupplier, activeSchema, draftSchema, auditExplanations]);
+  }, [runResult, activeSupplier, activeSchema, draftSchema, auditExplanations, activeSupplierSupportingDocs]);
 
   const handleSaveDraft = async () => {
     if (!liveReportRecord || !activeSupplier) return;
@@ -1190,7 +1390,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
         run: runResult,
         schema: effectiveSchema,
         invoices: activeSupplier.openInvoices,
-        allSupplierWzDocs: activeSupplier.allDocs.filter(isWzDoc),
+        allSupplierWzDocs: activeSupplierSupportingDocs,
         monthKey: settlementMonthKey,
         routing,
         auditExplanations,
@@ -1697,12 +1897,14 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     >
                       <div className="font-bold truncate">📍 {b.siteName}</div>
                       <div
-                        className={`text-[10px] mt-0.5 flex items-center gap-2 ${
+                        className={`text-[10px] mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 ${
                           active ? 'text-blue-100' : 'text-slate-500'
                         }`}
                       >
                         <span>📦 WZ: {b.openWzCount}</span>
                         <span>🧾 FV: {b.openInvCount}</span>
+                        {b.openCommercialCount > 0 && <span>📋 Inne/Rez: {b.openCommercialCount}</span>}
+                        {b.contractsCount > 0 && <span>📜 Umowy: {b.contractsCount}</span>}
                       </div>
                     </button>
                   );
@@ -1744,6 +1946,18 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                           <span>WZ: {g.openWzDocs.length}</span>
                           <span>·</span>
                           <span>FV: {g.openInvoices.length}</span>
+                          {g.openCommercialDocs.length > 0 && (
+                            <>
+                              <span>·</span>
+                              <span>REZ/INNE: {g.openCommercialDocs.length}</span>
+                            </>
+                          )}
+                          {g.contractDocs.length > 0 && (
+                            <>
+                              <span>·</span>
+                              <span>UMOWY: {g.contractDocs.length}</span>
+                            </>
+                          )}
                           <span
                             className={`ml-auto px-1.5 py-0.5 rounded font-bold ${
                               hasSchema
@@ -1855,6 +2069,16 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     <span className="text-xs text-slate-500">
                       FV: <strong>{activeSupplier.openInvoices.length}</strong> · WZ:{' '}
                       <strong>{activeSupplier.openWzDocs.length}</strong>
+                      {activeSupplier.openCommercialDocs.length > 0 && (
+                        <>
+                          {' '}· REZ/INNE: <strong>{activeSupplier.openCommercialDocs.length}</strong>
+                        </>
+                      )}
+                      {activeSupplier.contractDocs.length > 0 && (
+                        <>
+                          {' '}· UMOWY: <strong>{activeSupplier.contractDocs.length}</strong>
+                        </>
+                      )}
                     </span>
                     {activeSchema ? (
                       <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
@@ -1898,12 +2122,16 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                             onClick={() => {
                               setSchemaMenuOpen(false);
                               setWizardDriftReason(null);
-                              setIsEditingSchema(true);
+                              setDiscoveryModalMode(
+                                activeSchema && (landscape?.unhandledCandidateStreams.length ?? 0) > 0
+                                  ? 'EXTEND_NEW_STREAM'
+                                  : 'DESIGN_SCHEMA'
+                              );
                             }}
                             className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2 font-medium text-slate-800 cursor-pointer"
                           >
                             <Bot className="w-3.5 h-3.5 text-purple-600" />
-                            {activeSchema ? 'Wymyśl / edytuj schemat z AI' : 'Otwórz kreator schematu'}
+                            {activeSchema ? 'Kreator / dopisz ścieżkę AI' : 'Otwórz kreator schematu'}
                           </button>
 
                           {runResult && (
@@ -1947,43 +2175,58 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                   </div>
                 </div>
 
-                {/* Główna przestrzeń: Kreator Human-in-the-Loop albo Stół Księgowej (Zszywacz) */}
-                {activeSupplier.openInvoices.length > 0 && (!activeSchema || isEditingSchema) ? (
-                  <SettlementSchemaWizard
-                    siteName={activeSiteBucket.siteName}
-                    supplierName={activeSupplier.supplierName}
-                    supplierNip={activeSupplier.supplierNip}
-                    invoices={activeSupplier.openInvoices}
-                    wzDocs={activeSupplier.allDocs.filter(isWzDoc)}
-                    existingSchema={activeSchema}
-                    driftReasonPl={wizardDriftReason}
-                    isConsultingAi={isConsultingGemini4}
-                    chatMessages={chatMessages}
-                    draftSchema={draftSchema}
-                    onAskAi={(promptText) =>
-                      void callGemini4Architect(
-                        activeSchema && runResult ? 'ASK_EXPERT' : 'DESIGN_SCHEMA',
-                        promptText
-                      )
-                    }
-                    onSaveSchemaAndRun={(schema) => void handleSaveDraftSchemaAndRun(schema)}
-                    onDismissDraft={() => setDraftSchema(null)}
-                    onCancel={
-                      activeSchema
-                        ? () => {
-                            setIsEditingSchema(false);
-                            setWizardDriftReason(null);
-                          }
-                        : undefined
-                    }
-                  />
-                ) : (
+                {/* Baner szybkiego otwarcia Kreatora Schematu / Nowej Ścieżki */}
+                {activeSupplier.openInvoices.length > 0 && !activeSchema && (
+                  <div className="rounded-2xl border border-purple-300 bg-purple-50/80 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-purple-950">
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="font-extrabold flex items-center gap-1.5">
+                        <Sparkles className="w-4 h-4 text-purple-700" />
+                        Brak schematu rozliczeń dla {activeSupplier.supplierName}
+                      </div>
+                      <div className="text-[11px] text-purple-800">
+                        {landscape?.summaryPl || 'Otwórz 3-krokowy kreator AI, aby zobaczyć wykryte połączenia dokumentów.'}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setDiscoveryModalMode('DESIGN_SCHEMA')}
+                      className="px-4 py-2 rounded-xl bg-purple-700 hover:bg-purple-800 text-white font-bold cursor-pointer shrink-0"
+                    >
+                      Otwórz Kreator Schematu AI
+                    </button>
+                  </div>
+                )}
+
+                {activeSupplier.openInvoices.length > 0 &&
+                  activeSchema &&
+                  (landscape?.unhandledCandidateStreams.length ?? 0) > 0 && (
+                    <div className="rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+                      <div className="space-y-0.5 min-w-0">
+                        <div className="font-extrabold flex items-center gap-1.5">
+                          <AlertTriangle className="w-4 h-4 text-amber-600" />
+                          Wykryto nowy typ dokumentów na budowie (nieobjęty schematem v{activeSchema.version})
+                        </div>
+                        <div className="text-[11px] text-amber-900">
+                          {landscape?.summaryPl}
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => setDiscoveryModalMode('EXTEND_NEW_STREAM')}
+                        className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer shrink-0"
+                      >
+                        Dopisz ścieżkę w Kreatorze AI
+                      </button>
+                    </div>
+                  )}
+
+                {/* Stół Księgowej (Zszywacz) */}
                   <SettlementStapledDesk
                     siteName={activeSiteBucket.siteName}
                     supplierName={activeSupplier.supplierName}
                     openInvoices={activeSupplier.openInvoices}
-                    allWzDocs={activeSupplier.allDocs.filter(isWzDoc)}
-                    openWzDocs={activeSupplier.openWzDocs}
+                    allWzDocs={activeSupplierSupportingDocs}
+                    openWzDocs={[...activeSupplier.openWzDocs, ...activeSupplier.openCommercialDocs]}
                     docById={docById}
                     activeSchema={activeSchema}
                     runResult={runResult}
@@ -2007,12 +2250,10 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     onSaveLearnedAliases={handleSaveLearnedAliases}
                     onRebuildSchemaWithAi={(reasonPl) => {
                       setWizardDriftReason(reasonPl || null);
-                      setIsEditingSchema(true);
-                      void callGemini4Architect(
-                        'DESIGN_SCHEMA',
-                        reasonPl
-                          ? `Zapisany schemat nie spiął dokumentów (${reasonPl}). Przeanalizuj nowe dokumenty i zaproponuj zaktualizowany schemat.`
-                          : 'Przeanalizuj dokumenty dostawcy i zaproponuj schemat rozliczenia.'
+                      setDiscoveryModalMode(
+                        activeSchema && (landscape?.unhandledCandidateStreams.length ?? 0) > 0
+                          ? 'EXTEND_NEW_STREAM'
+                          : 'DESIGN_SCHEMA'
                       );
                     }}
                     onOpenOriginalModal={onOpenOriginalModal}
@@ -2051,7 +2292,11 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                         />
                         <DocumentQuickPreviewPane
                           doc={rightDoc}
-                          roleLabel="DOKUMENT WZ"
+                          roleLabel={
+                            rightDoc
+                              ? inferCommercialSubtypeLabel(rightDoc, supplierTemplates).toUpperCase()
+                              : 'DOKUMENT BAZOWY'
+                          }
                           highlightLp={hWz}
                           highlightLps={hWzList}
                           onSelectLine={onSelectWzLp}
@@ -2062,7 +2307,6 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                       </div>
                     )}
                   />
-                )}
               </>
             )}
           </div>
@@ -2634,6 +2878,36 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
             </div>
           </div>
         </div>
+      )}
+      {discoveryModalMode && activeSiteBucket && activeSupplier && landscape && (
+        <SettlementDiscoveryModal
+          open={Boolean(discoveryModalMode)}
+          mode={discoveryModalMode}
+          siteName={activeSiteBucket.siteName}
+          supplierNip={activeSupplier.supplierNip}
+          supplierName={activeSupplier.supplierName}
+          invoices={activeSupplier.openInvoices}
+          wzDocs={activeSupplierWzDocs}
+          commercialDocs={activeSupplierCommercialDocs}
+          contractDocs={activeSupplier.contractDocs}
+          supplierTemplates={supplierTemplates}
+          landscape={landscape}
+          existingSchema={activeSchema}
+          getAuthToken={getAuthToken}
+          onClose={() => {
+            if (discoverySessionKey) {
+              dismissedDiscoveryKeysRef.current.add(discoverySessionKey);
+            }
+            setDiscoveryModalMode(null);
+          }}
+          onSaveSchemaAndRun={(schema) => {
+            if (discoverySessionKey) {
+              dismissedDiscoveryKeysRef.current.add(discoverySessionKey);
+            }
+            setDiscoveryModalMode(null);
+            void handleSaveDraftSchemaAndRun(schema);
+          }}
+        />
       )}
     </div>
   );

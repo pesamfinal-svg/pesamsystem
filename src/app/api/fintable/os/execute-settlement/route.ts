@@ -14,7 +14,9 @@ import {
   normalizeSettlementText,
   runDeterministicSettlement,
 } from '@/lib/fintable/settlementEngine';
+import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
 import type {
+  ContractorTemplate,
   IncomingDocumentRecord,
   SettlementLearnedAlias,
   SettlementSchema,
@@ -82,6 +84,9 @@ export async function POST(req: Request) {
       supplierName?: string;
       invoices?: IncomingDocumentRecord[];
       wzDocs?: IncomingDocumentRecord[];
+      commercialDocs?: IncomingDocumentRecord[];
+      contractDocs?: ContextDocumentRecord[];
+      supplierTemplates?: ContractorTemplate[];
       schema?: SettlementSchema;
       manualPairHints?: SettlementSemanticPairHint[];
     };
@@ -99,6 +104,9 @@ export async function POST(req: Request) {
     const supplierName = String(body.supplierName || body.schema.supplierName || 'Dostawca');
     const invoices = Array.isArray(body.invoices) ? body.invoices : [];
     const wzDocs = Array.isArray(body.wzDocs) ? body.wzDocs : [];
+    const commercialDocs = Array.isArray(body.commercialDocs) ? body.commercialDocs : [];
+    const contractDocs = Array.isArray(body.contractDocs) ? body.contractDocs : [];
+    const supplierTemplates = Array.isArray(body.supplierTemplates) ? body.supplierTemplates : [];
     const schema = body.schema;
     const baseHints = Array.isArray(body.manualPairHints) ? body.manualPairHints : [];
 
@@ -132,6 +140,9 @@ export async function POST(req: Request) {
         supplierName,
         invoices,
         wzDocs,
+        commercialDocs,
+        contractDocs,
+        supplierTemplates,
         schema,
         semanticHints: baseHints,
         executorModel: 'JS Deterministyczny (0 zł)',
@@ -331,6 +342,9 @@ Zwróć wyłącznie JSON:
         supplierName,
         invoices,
         wzDocs,
+        commercialDocs,
+        contractDocs,
+        supplierTemplates,
         schema,
         semanticHints: [...baseHints, ...flashHints],
         executorModel: `JS + ${flashModelUsed}`,

@@ -1296,28 +1296,55 @@ export function addWidgetInstanceToDesktop(
 
 export function resolveUserOsSettings(
   operator: OperatorProfile,
-  storedMap: Record<string, UserOsSettings>
+  storedMap: Record<string, UserOsSettings>,
+  options?: { isAdmin?: boolean }
 ): UserOsSettings {
   const existing = storedMap[operator.id];
+  const isAdminAccount = Boolean(
+    options?.isAdmin || existing?.osRoles?.includes('ADMIN')
+  );
   const defaultPerms = getDefaultPermissionsForRole(operator.role);
-  const defaultVisibleTabs = { settlements: operator.role === 'SZEF' };
+  const adminFallbackPerms: OperatorPermissions = isAdminAccount
+    ? {
+        ...defaultPerms,
+        canUploadDocuments: true,
+        canSignDocuments: true,
+        canApproveSignatures: true,
+        canEditAmounts: true,
+        canApproveCorrections: true,
+        canSendToAccountingReview: true,
+        canManageTemplates: true,
+        canDeleteDocuments: true,
+        canManagePermissions: true,
+        canDecideManagerSignature: true,
+      }
+    : defaultPerms;
+  const defaultVisibleTabs = { settlements: operator.role === 'SZEF' || isAdminAccount };
   if (!existing) {
     return {
       operatorId: operator.id,
       widgets: getDefaultOsWidgetsForRole(operator.role),
-      permissions: defaultPerms,
+      permissions: adminFallbackPerms,
       visibleTabs: defaultVisibleTabs,
       locked: false,
       updatedAtIso: new Date().toISOString(),
     };
   }
+  const mergedPermissions: OperatorPermissions = {
+    ...adminFallbackPerms,
+    ...(existing.permissions ?? {}),
+    ...(isAdminAccount
+      ? {
+          canManageTemplates: true,
+          canDecideManagerSignature: true,
+          canManagePermissions: true,
+        }
+      : {}),
+  };
   return {
     ...existing,
     operatorId: operator.id,
-    permissions: {
-      ...defaultPerms,
-      ...(existing.permissions ?? {}),
-    },
+    permissions: mergedPermissions,
     visibleTabs: existing.visibleTabs ?? defaultVisibleTabs,
     locked: Boolean(existing.locked),
     widgets:

@@ -4,11 +4,13 @@ import {
   DEFAULT_VISIBLE_TABS,
   computePermissionsFromOsRoles,
   deriveInitialOsRolesFromPesam,
+  isFieldOnlyOperator,
   isOsAdmin,
   mapPesamRoleToOperatorRole,
   pesamUserToOperator,
   resolveDefaultUploadSiteId,
 } from './osAccess';
+import { resolveUserOsSettings } from './osDesktopEngine';
 
 test('isOsAdmin returns true for admin roleId, admin roleName, and manageRoles permission', () => {
   assert.equal(isOsAdmin(null), false);
@@ -201,4 +203,30 @@ test('resolveDefaultUploadSiteId auto-selects Kierownik managed site and leaves 
     resolveDefaultUploadSiteId(['missing_site'], sites, false, 'KIEROWNIK'),
     ''
   );
+});
+
+test('isFieldOnlyOperator and resolveUserOsSettings separate Admin from field operators', () => {
+  const driverPerms = computePermissionsFromOsRoles(['KIEROWCA']);
+  const managerPerms = computePermissionsFromOsRoles(['KIEROWNIK']);
+  const biuroPerms = computePermissionsFromOsRoles(['BIURO']);
+  const adminPerms = computePermissionsFromOsRoles(['ADMIN']);
+
+  assert.equal(isFieldOnlyOperator({ id: 'd1', name: 'Kierowca', role: 'PRACOWNIK' }, driverPerms), true);
+  assert.equal(isFieldOnlyOperator({ id: 'k1', name: 'Kierownik', role: 'KIEROWNIK' }, managerPerms), true);
+  assert.equal(isFieldOnlyOperator({ id: 'b1', name: 'Biuro', role: 'BIURO' }, biuroPerms), false);
+  assert.equal(isFieldOnlyOperator({ id: 'a1', name: 'Admin', role: 'SZEF' }, adminPerms), false);
+  assert.equal(
+    isFieldOnlyOperator({ id: 'z1', name: 'Zaop', role: 'ZAOPATRZENIE' }, { canDecideManagerSignature: true }),
+    false
+  );
+
+  // Admin mapped to operator role SZEF gets canDecideManagerSignature: true via resolveUserOsSettings({ isAdmin: true })
+  const adminSettings = resolveUserOsSettings(
+    { id: 'admin_1', name: 'Administrator', role: 'SZEF' },
+    {},
+    { isAdmin: true }
+  );
+  assert.equal(adminSettings.permissions.canDecideManagerSignature, true);
+  assert.equal(adminSettings.permissions.canManageTemplates, true);
+  assert.equal(adminSettings.permissions.canManagePermissions, true);
 });

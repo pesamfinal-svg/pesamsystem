@@ -362,6 +362,70 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   const [attachedSiteName, setAttachedSiteName] = useState('');
   const [attachedDocId, setAttachedDocId] = useState('');
   const [sending, setSending] = useState(false);
+  const [resolvingAliasKey, setResolvingAliasKey] = useState<string | null>(null);
+
+  const canResolveAliasProposals =
+    activeOperator.role === 'BIURO' ||
+    activeOperator.role === 'SZEF' ||
+    activeOperator.role === 'ZAOPATRZENIE';
+
+  const handleResolveSiteAliasProposal = async (
+    proposal: NonNullable<NonNullable<OsMessengerMessage['context']>['siteAliasProposal']>,
+    decision: 'ADD_ALIAS' | 'DISMISS'
+  ) => {
+    setResolvingAliasKey(proposal.proposalKey);
+    setErrorMsg(null);
+    try {
+      const token = getAuthToken ? await getAuthToken() : null;
+      const res = await fetch('/api/fintable/os/sync-documents', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          action: 'RESOLVE_SITE_ALIAS_PROPOSAL',
+          proposalKey: proposal.proposalKey,
+          decision,
+          targetSiteId: proposal.targetSiteId,
+          targetSiteName: proposal.targetSiteName,
+          proposedAlias: proposal.proposedAlias,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        addedAlias?: string | null;
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Nie udało się zapisać decyzji o aliasie.');
+      }
+      setMessages((prev) =>
+        prev.filter((msg) => msg.context?.siteAliasProposal?.proposalKey !== proposal.proposalKey)
+      );
+      setNoticeMsg(
+        decision === 'ADD_ALIAS'
+          ? `Dopisano alias „${proposal.proposedAlias}” do budowy „${proposal.targetSiteName}” i zamknięto powiadomienie u pozostałych księgowych.`
+          : `Odrzucono propozycję aliasu „${proposal.proposedAlias}”.`
+      );
+      setTimeout(() => setNoticeMsg(null), 5000);
+      if (decision === 'ADD_ALIAS' && typeof window !== 'undefined') {
+        window.dispatchEvent(
+          new CustomEvent('pesam-site-alias-added', {
+            detail: {
+              siteId: proposal.targetSiteId,
+              siteName: proposal.targetSiteName,
+              alias: proposal.proposedAlias,
+            },
+          })
+        );
+      }
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Błąd zapisu decyzji o aliasie.');
+    } finally {
+      setResolvingAliasKey(null);
+    }
+  };
 
   // Document preview & signing modal state (Split-View)
   const [docPreviewOpen, setDocPreviewOpen] = useState(false);
@@ -2175,6 +2239,43 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                                 </span>
                               )
                             )}
+                          </div>
+                        )}
+                        {m.context?.siteAliasProposal && canResolveAliasProposals && (
+                          <div className="mt-2 rounded-xl border border-amber-300 bg-amber-50 p-2.5 text-[11px] text-amber-950 space-y-2">
+                            <div className="font-semibold">
+                              Propozycja aliasu: <strong className="font-mono">„{m.context.siteAliasProposal.proposedAlias}”</strong> → budowa <strong>„{m.context.siteAliasProposal.targetSiteName}”</strong>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={resolvingAliasKey === m.context.siteAliasProposal.proposalKey}
+                                onClick={() =>
+                                  void handleResolveSiteAliasProposal(
+                                    m.context!.siteAliasProposal!,
+                                    'ADD_ALIAS'
+                                  )
+                                }
+                                className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white font-bold cursor-pointer"
+                              >
+                                {resolvingAliasKey === m.context.siteAliasProposal.proposalKey
+                                  ? 'Zapisuję…'
+                                  : '+ Dopisz alias do budowy'}
+                              </button>
+                              <button
+                                type="button"
+                                disabled={resolvingAliasKey === m.context.siteAliasProposal.proposalKey}
+                                onClick={() =>
+                                  void handleResolveSiteAliasProposal(
+                                    m.context!.siteAliasProposal!,
+                                    'DISMISS'
+                                  )
+                                }
+                                className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 font-semibold cursor-pointer"
+                              >
+                                Odrzuć
+                              </button>
+                            </div>
                           </div>
                         )}
                       </div>

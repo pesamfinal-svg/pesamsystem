@@ -115,7 +115,7 @@ function statusPill(status: SettlementLineMatch['status']): { label: string; cls
     case 'MISSING_TYPICAL_DISCOUNT':
       return { label: 'Brak rabatu', cls: 'bg-yellow-50 text-yellow-800 border-yellow-300' };
     case 'EXTRA_ON_INVOICE_NO_WZ':
-      return { label: 'Brak na WZ', cls: 'bg-rose-50 text-rose-800 border-rose-300' };
+      return { label: 'Brak pokrycia', cls: 'bg-rose-50 text-rose-800 border-rose-300' };
     case 'TRANSPORT_OR_PALLET':
       return { label: 'Transport/Paleta', cls: 'bg-indigo-50 text-indigo-800 border-indigo-200' };
   }
@@ -810,7 +810,11 @@ export function SettlementStapledDesk({
             >
               <div className="flex items-center justify-between gap-2">
                 <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-600">
-                  Na podpiętych WZ (netto)
+                  {runResult?.lineMatches.some((m) =>
+                    m.wzSources.some((s) => s.sourceDocType && s.sourceDocType !== 'WZ')
+                  )
+                    ? 'Na podpiętych dok. bazowych (netto)'
+                    : 'Na podpiętych WZ (netto)'}
                 </span>
                 <Table2 className="w-3.5 h-3.5 text-slate-400 group-hover:text-slate-700" />
               </div>
@@ -819,9 +823,19 @@ export function SettlementStapledDesk({
               </div>
               <div className="text-[11px] text-slate-500 flex items-center justify-between gap-1">
                 <span>
-                  {settlementOverview.stapledWzCount} WZ · {settlementOverview.matchedOkCount}/{settlementOverview.totalLines} sparowanych
+                  {(() => {
+                    const labels = Array.from(
+                      new Set(
+                        (runResult?.lineMatches ?? []).flatMap((m) =>
+                          m.wzSources.map((s) => s.sourceRoleLabel || 'WZ')
+                        )
+                      )
+                    );
+                    const unit = labels.length > 0 ? labels.join(' / ') : 'dok. bazowych';
+                    return `${settlementOverview.stapledWzCount} ${unit} · ${settlementOverview.matchedOkCount}/${settlementOverview.totalLines} sparowanych`;
+                  })()}
                 </span>
-                <span className="text-[10px] font-semibold text-slate-700">Tabela WZ →</span>
+                <span className="text-[10px] font-semibold text-slate-700">Podgląd →</span>
               </div>
             </button>
 
@@ -943,7 +957,7 @@ export function SettlementStapledDesk({
                           </span>
                           <span className="mx-1.5 text-slate-300">|</span>
                           <span>
-                            WZ: {wzSummary} ={' '}
+                            {m.wzSources[0]?.sourceRoleLabel || 'WZ'}: {wzSummary} ={' '}
                             <strong className="text-slate-900">{fmtPln(m.wzTotalNetMatched)}</strong>
                           </span>
                         </div>

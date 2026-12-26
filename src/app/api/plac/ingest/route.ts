@@ -8,7 +8,11 @@ import { verifyDocumentMath, normalizeNip } from '@/lib/fintable/mathEngine';
 import { synthesizeContractorTemplate } from '@/lib/fintable/templateSynthesizer';
 import { buildDocumentBusinessKey } from '@/lib/fintable/documentDeduplication';
 import { buildIncomingDocumentRecord } from '@/lib/fintable/incomingDocumentBuilder';
-import { notifySiteManagersViaMessenger } from '@/lib/fintable/server/messengerNotify';
+import {
+  notifyAccountantsNewDraftTemplateViaMessenger,
+  notifyAccountantsSiteAliasViaMessenger,
+  notifySiteManagersViaMessenger,
+} from '@/lib/fintable/server/messengerNotify';
 import { getTodayWarsaw, getYearMonth } from '@/lib/shared/date-utils';
 import { createPendingSiteExpense, detectRepairIntentFromNote } from '@/lib/shared/site-expense-sync';
 import {
@@ -637,6 +641,66 @@ async function persistDocuments(opts: {
         senderRole: 'Kierowca',
       }).catch((err) => {
         console.warn('[plac/ingest] auto notify site manager warning:', err);
+      });
+    }
+
+    // Automatyczne powiadomienie Księgowości (Messenger) o nowym aliasie budowy wykrytym na dokumencie
+    const printedSiteHint = String(
+      syntheticDoc.siteMatch?.rawText || p.document.printed_site_hint || ''
+    ).trim();
+    if (!reusedExistingFtId && effectiveSiteId && effectiveSiteName && printedSiteHint) {
+      const sitesForAliasCheck = await loadActiveSites().catch(() => []);
+      const targetSiteMeta = sitesForAliasCheck.find((s) => s.id === effectiveSiteId);
+      if (targetSiteMeta) {
+        const knownLower = new Set(
+          [targetSiteMeta.name, ...(targetSiteMeta.aliases ?? [])]
+            .map((x) => x.trim().toLowerCase())
+            .filter(Boolean)
+        );
+        if (!knownLower.has(printedSiteHint.toLowerCase())) {
+          await notifyAccountantsSiteAliasViaMessenger({
+            targetSiteId: effectiveSiteId,
+            targetSiteName: effectiveSiteName,
+            proposedAlias: printedSiteHint,
+            aiSuggestedSiteId: syntheticDoc.siteMatch?.matchedSiteId,
+            aiSuggestedSiteName: syntheticDoc.siteMatch?.matchedSiteName,
+            documentId: effectiveFtId,
+            documentNumber: docNum,
+            documentType: record.dokument?.typ || 'WZ',
+            supplierName: record.dostawca?.nazwa || undefined,
+            senderUid: uploader.uid || 'driver',
+            senderName: uploader.fullName,
+            senderRole: uploader.isAssignedSiteManager ? 'Kierownik' : 'Kierowca',
+            sourceChannel: 'Android',
+          }).catch((err) => {
+            console.warn('[plac/ingest] auto notify site alias warning:', err);
+          });
+        }
+      }
+    }
+
+    // Automatyczne powiadomienie Księgowości (Messenger) gdy wgranie przez Kierownika/Kierowcę tworzy nowy wzorzec DRAFT
+    const isDraftTplAndroid =
+      isDeferredSchema ||
+      agentRes?.routingPath === 'FIRST_SCAN_HEAVY' ||
+      agentRes?.generatedTemplate?.extractionRules?.versioning?.lifecycleStatus === 'DRAFT';
+    if (!reusedExistingFtId && isDraftTplAndroid && template?.id) {
+      await notifyAccountantsNewDraftTemplateViaMessenger({
+        templateId: template.id,
+        templateName: template.templateName || `${record.dostawca?.nazwa || 'Dostawca'} (${record.dokument?.typ || 'WZ'})`,
+        documentType: record.dokument?.typ || 'WZ',
+        supplierName: record.dostawca?.nazwa || 'Nieznany dostawca',
+        schemaVersion: template.extractionRules?.versioning?.schemaVersion ?? 1,
+        documentId: effectiveFtId,
+        documentNumber: docNum,
+        reason: isDeferredSchema
+          ? 'Nowy wzór dokumentu wgrany z aplikacji Android — wymaga zatwierdzenia przez Biuro.'
+          : 'Nowy wzorzec DRAFT z wgrania mobilnego.',
+        senderUid: uploader.uid || 'driver',
+        senderName: uploader.fullName,
+        senderRole: uploader.isAssignedSiteManager ? 'Kierownik' : 'Kierowca',
+      }).catch((err) => {
+        console.warn('[plac/ingest] auto notify draft template warning:', err);
       });
     }
 

@@ -18,8 +18,11 @@ import {
   resolveDocumentDateKey,
   resolveDocumentMonthKey,
 } from '../shared/date-utils';
+import type { ContextDocumentRecord } from './contextDocumentTypes';
 import type {
   BoundingBox,
+  ContractorTemplate,
+  DocumentType,
   IncomingDocumentLineRow,
   IncomingDocumentRecord,
   SettlementApprovalStage,
@@ -34,11 +37,211 @@ import type {
   SettlementRunResult,
   SettlementSchema,
   SettlementSemanticPairHint,
+  SettlementStreamKind,
+  SettlementStreamRule,
   SettlementTraceStep,
   SettlementUnmatchedWzSummary,
   SettlementVirtualStamp,
   SettlementWzSourceRef,
 } from './types';
+
+export function isSettlementInvoiceDoc(rec: IncomingDocumentRecord): boolean {
+  return (
+    rec.dokument.typ === 'FAKTURA_VAT' ||
+    rec.dokument.typ === 'FAKTURA_ZALICZKOWA' ||
+    rec.dokument.typ === 'KOREKTA' ||
+    rec.dokument.typ === 'RACHUNEK'
+  );
+}
+
+export function isSettlementWzDoc(rec: IncomingDocumentRecord): boolean {
+  return rec.dokument.typ === 'WZ';
+}
+
+export function isSettlementCommercialDoc(rec: IncomingDocumentRecord): boolean {
+  return (
+    rec.dokument.typ === 'INNY' ||
+    rec.dokument.typ === 'PROFORMA' ||
+    rec.dokument.typ === 'PARAGON'
+  );
+}
+
+export function inferCommercialSubtypeLabel(
+  rec: IncomingDocumentRecord,
+  templates?: ContractorTemplate[]
+): string {
+  if (rec.dokument.typ === 'WZ') return 'WZ';
+  if (rec.dokument.typ === 'PROFORMA') return 'Proforma';
+  if (rec.dokument.typ === 'PARAGON') return 'Paragon';
+
+  const matchedTpl = templates?.find((t) => t.id === rec.meta.templateId);
+  const haystack = normalizeSettlementText(
+    [
+      rec.dokument.numer,
+      rec.meta.templateName,
+      matchedTpl?.templateName,
+      matchedTpl?.extractionRules?.classificationProfile?.documentSubtype,
+      ...(matchedTpl?.extractionRules?.classificationProfile?.evidencePhrases ?? []),
+      matchedTpl?.verbalDescription,
+      String(rec.polaDodatkowe?.tytulDokumentu ?? ''),
+      String(rec.polaDodatkowe?.opisSkrótowyJs ?? ''),
+    ]
+      .filter(Boolean)
+      .join(' ')
+  );
+
+  if (/\brez\b|rezerwacj/.test(haystack)) return 'Rezerwacja towaru';
+  if (/\bzam\b|zamowien/.test(haystack)) return 'Zamówienie';
+  if (/oferta|wycena/.test(haystack)) return 'Oferta / wycena';
+  if (/protokol/.test(haystack)) return 'Protokół';
+  if (/umow/.test(haystack)) return 'Umowa';
+  if (/zleceni/.test(haystack)) return 'Zlecenie';
+  return rec.dokument.typ === 'INNY' ? 'Dokument wspierający' : rec.dokument.typ;
+}
+
+export function convertContextContractToVirtualRecord(
+  ctx: ContextDocumentRecord
+): IncomingDocumentRecord {
+  const virtualId = `ctx_${ctx.meta.documentId}`;
+  const items = Array.isArray(ctx.tabelaPozycjiUmownych) ? ctx.tabelaPozycjiUmownych : [];
+  const rows: IncomingDocumentLineRow[] =
+    items.length > 0
+      ? items.map((it, idx) => ({
+          lp: it.lp || idx + 1,
+          zWydruku: {
+            'Nazwa towaru/usługi': it.opis,
+            Ilość: it.ilosc ?? 1,
+            'J.m.': it.jm ?? 'kpl.',
+            'Cena netto': it.cenaJednNetto ?? it.wartoscNetto ?? null,
+            'Wartość netto': it.wartoscNetto ?? null,
+          },
+          wirtualneWyliczone: {},
+          ...(it.bbox ? { bbox: it.bbox } : {}),
+        }))
+      : ctx.warunkiFinansowe?.limitKwotyNetto !== null &&
+          ctx.warunkiFinansowe?.limitKwotyNetto !== undefined
+        ? [
+            {
+              lp: 1,
+              zWydruku: {
+                'Nazwa towaru/usługi': `Rozliczenie umowy ${ctx.dokument.numer}`,
+                Ilość: 1,
+                'J.m.': 'kpl.',
+                'Cena netto': ctx.warunkiFinansowe.limitKwotyNetto,
+                'Wartość netto': ctx.warunkiFinansowe.limitKwotyNetto,
+              },
+              wirtualneWyliczone: {},
+            },
+          ]
+        : [];
+
+  return {
+    meta: {
+      documentId: virtualId,
+      processedAtIso: ctx.meta.processedAtIso,
+      templateId: `ctx_tpl_${ctx.dokument.typ.toLowerCase()}`,
+      templateName: `${ctx.dokument.typ} (${ctx.dostawca.nazwa})`,
+      templateVersion: 1,
+      templateLifecycleStatus: 'ACTIVE',
+      routingPath: 'FAST_PATH',
+      modelStrategy: ctx.meta.modelUsed || 'context-document',
+      matcherDiagnostics: {
+        nipMatched: true,
+        matchedNip: ctx.dostawca.nip,
+        supplierSource: 'NIP_EXACT',
+        docTypeStatus: 'MATCHED',
+        headerFingerprintMatched: true,
+      },
+    },
+    dostawca: {
+      nazwa: ctx.dostawca.nazwa,
+      nip: normalizeNip(ctx.dostawca.nip) || ctx.dostawca.nip,
+      ...(ctx.dostawca.adres ? { adres: ctx.dostawca.adres } : {}),
+    },
+    nabywca: {
+      nazwa: ctx.nabywca.nazwa,
+      nip: normalizeNip(ctx.nabywca.nip) || ctx.nabywca.nip,
+      ...(ctx.nabywca.adres ? { adres: ctx.nabywca.adres } : {}),
+    },
+    dokument: {
+      typ: 'INNY',
+      numer: ctx.dokument.numer,
+      dataWystawienia: ctx.dokument.dataWystawienia,
+      waluta: ctx.dokument.waluta || 'PLN',
+    },
+    tabelaPozycji: rows,
+    podsumowanie: {
+      razemNetto:
+        ctx.warunkiFinansowe?.limitKwotyNetto ??
+        ctx.audytMatematycznyKontraktu?.sumaPozycjiNetto ??
+        null,
+      razemVat: null,
+      razemBrutto: ctx.warunkiFinansowe?.limitKwotyBrutto ?? null,
+      koszykiVat: [],
+    },
+    audytMatematyczny: {
+      status: 'SPÓJNY_MATEMATYCZNIE',
+      zdaneTesty: 1,
+      wszystkieTesty: 1,
+      uzyteSkille: [],
+      podsumowanie: ctx.audytMatematycznyKontraktu?.podsumowanie || 'Kontrakt / Umowa',
+    },
+    obiegPodpisow: {
+      status: 'NIE_WYMAGA_PODPISU',
+      wprowadzil: {
+        osoba: ctx.meta.actorName || 'System',
+        rola: 'BIURO',
+        czasIso: ctx.meta.processedAtIso,
+      },
+      powodStatusu: 'Dokument kontekstowy (Umowa / Zlecenie).',
+    },
+    kontrolaZasadBudowy: {
+      maNaruszenia: false,
+      liczbaOstrzezen: 0,
+      liczbaBlokad: 0,
+      naruszenia: [],
+    },
+    polaDodatkowe: {
+      przypisanaBudowa: ctx.budowa.przypisanaBudowa || '',
+      ...(ctx.budowa.budowaId ? { budowaId: ctx.budowa.budowaId } : {}),
+      contextDocType: ctx.dokument.typ,
+      isVirtualContractDoc: true,
+    },
+  };
+}
+
+export function getEffectiveSchemaStreams(schema: SettlementSchema): SettlementStreamRule[] {
+  if (Array.isArray(schema.streams) && schema.streams.length > 0) {
+    return schema.streams.filter((s) => s.enabled);
+  }
+  return [
+    {
+      id: `stream_wz_${schema.id}`,
+      kind: 'WZ_DELIVERY',
+      label: 'Dostawy WZ ↔ Faktury',
+      enabled: true,
+      supportingDocTypes: ['WZ'],
+      linkingMode:
+        schema.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS'
+          ? 'BY_EXPLICIT_REFS'
+          : schema.documentLinking === 'HYBRID'
+            ? 'HYBRID'
+            : 'BY_SITE_POOL',
+      allowPartialConsumption: schema.completenessPolicy.allowPartialWzSettlement,
+      pricePolicyMode:
+        schema.pricePolicy.mode === 'STRICT_1_TO_1'
+          ? 'STRICT_1_TO_1'
+          : schema.pricePolicy.mode === 'ALLOW_VARIANCE_PCT'
+            ? 'ALLOW_VARIANCE_PCT'
+            : 'BASE_CAN_BE_HIGHER',
+      ...(schema.pricePolicy.maxVariancePct !== undefined
+        ? { maxVariancePct: schema.pricePolicy.maxVariancePct }
+        : {}),
+      createdAtIso: schema.createdAtIso,
+      verbalRulePl: schema.verbalGuidelines,
+    },
+  ];
+}
 
 export const DEFAULT_TRANSPORT_KEYWORDS = [
   'transport',
@@ -415,6 +618,9 @@ export function runDeterministicSettlement(params: {
   supplierName: string;
   invoices: IncomingDocumentRecord[];
   wzDocs: IncomingDocumentRecord[];
+  commercialDocs?: IncomingDocumentRecord[];
+  contractDocs?: ContextDocumentRecord[];
+  supplierTemplates?: ContractorTemplate[];
   schema: SettlementSchema;
   semanticHints?: SettlementSemanticPairHint[];
   executorModel?: string;
@@ -423,6 +629,10 @@ export function runDeterministicSettlement(params: {
   const { siteName, supplierNip, supplierName, schema } = params;
   const invoices = deduplicateIncomingDocuments(params.invoices);
   const wzDocs = deduplicateIncomingDocuments(params.wzDocs);
+  const commercialDocs = deduplicateIncomingDocuments(params.commercialDocs ?? []);
+  const contractDocs = params.contractDocs ?? [];
+  const supplierTemplates = params.supplierTemplates ?? [];
+  const effectiveStreams = getEffectiveSchemaStreams(schema);
   const semanticHints = params.semanticHints || [];
   const trace: SettlementTraceStep[] = [];
   let stepNo = 1;
@@ -438,73 +648,186 @@ export function runDeterministicSettlement(params: {
     trace.push({ stepNo: stepNo++, engine, functionName, title, detail, status, durationMs });
   };
 
-  // Step 1: Select open candidate WZ documents
+  // Track source doc type & human role label for every supporting document
+  const sourceMetaByDocId = new Map<string, { sourceDocType: string; sourceRoleLabel: string }>();
+
+  // Step 1: Select open candidate supporting documents across ALL active streams
   const t0 = Date.now();
+  const missingWzAlerts: SettlementMissingWzAlert[] = [];
+  const selectedWzMap = new Map<string, IncomingDocumentRecord>();
+
+  const wzStream = effectiveStreams.find((s) => s.kind === 'WZ_DELIVERY');
+  const commercialStream = effectiveStreams.find((s) => s.kind === 'COMMERCIAL_POOL');
+  const contractStream = effectiveStreams.find((s) => s.kind === 'CONTRACT_SERVICE');
+
   const openWzPool = wzDocs.filter((w) => w.stanRozliczenia?.status !== 'ROZLICZONA');
+  for (const w of openWzPool) {
+    sourceMetaByDocId.set(w.meta.documentId, {
+      sourceDocType: 'WZ',
+      sourceRoleLabel: 'WZ',
+    });
+  }
+
   const wzByNormNumber = new Map<string, IncomingDocumentRecord>();
   for (const w of openWzPool) {
     wzByNormNumber.set(normalizeDocNumberKey(w.dokument.numer), w);
   }
 
-  const missingWzAlerts: SettlementMissingWzAlert[] = [];
-  const selectedWzMap = new Map<string, IncomingDocumentRecord>();
-
-  if (schema.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS' || schema.documentLinking === 'HYBRID') {
-    let totalRefsFound = 0;
-    for (const inv of invoices) {
-      const refs = extractWzNumbersFromDocument(inv, schema);
-      totalRefsFound += refs.length;
-      for (const refNo of refs) {
-        const hit = wzByNormNumber.get(refNo);
-        if (hit) {
-          selectedWzMap.set(hit.meta.documentId, hit);
-        } else {
-          // Check if it was already settled earlier
-          const settledHit = wzDocs.find(
-            (w) => normalizeDocNumberKey(w.dokument.numer) === refNo && w.stanRozliczenia?.status === 'ROZLICZONA'
-          );
-          if (!settledHit) {
-            missingWzAlerts.push({
-              invoiceDocumentId: inv.meta.documentId,
-              invoiceNumber: inv.dokument.numer,
-              missingWzNumber: refNo,
-              messagePl: `Faktura ${inv.dokument.numer} powołuje się na dokument ${refNo}, którego brakuje w bazie WZ — sprawdź czy kierowca go wgrał!`,
-            });
+  if (wzStream) {
+    if (schema.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS' || schema.documentLinking === 'HYBRID') {
+      let totalRefsFound = 0;
+      for (const inv of invoices) {
+        const refs = extractWzNumbersFromDocument(inv, schema);
+        totalRefsFound += refs.length;
+        for (const refNo of refs) {
+          const hit = wzByNormNumber.get(refNo);
+          if (hit) {
+            selectedWzMap.set(hit.meta.documentId, hit);
+          } else {
+            const settledHit = wzDocs.find(
+              (w) => normalizeDocNumberKey(w.dokument.numer) === refNo && w.stanRozliczenia?.status === 'ROZLICZONA'
+            );
+            if (!settledHit) {
+              missingWzAlerts.push({
+                invoiceDocumentId: inv.meta.documentId,
+                invoiceNumber: inv.dokument.numer,
+                missingWzNumber: refNo,
+                messagePl: `Faktura ${inv.dokument.numer} powołuje się na dokument ${refNo}, którego brakuje w bazie WZ — sprawdź czy kierowca go wgrał!`,
+              });
+            }
           }
         }
       }
-    }
 
-    if (selectedWzMap.size === 0 && schema.documentLinking === 'HYBRID') {
-      for (const w of openWzPool) selectedWzMap.set(w.meta.documentId, w);
-    }
+      if (selectedWzMap.size === 0 && schema.documentLinking === 'HYBRID') {
+        for (const w of openWzPool) selectedWzMap.set(w.meta.documentId, w);
+      }
 
-    pushTrace(
-      'JS_DETERMINISTIC',
-      'LINK_BY_EXPLICIT_WZ_REFS',
-      'Łączenie dokumentów po numerach WZ z faktury',
-      `Odczytano ${totalRefsFound} referencji WZ z ${invoices.length} faktur; dopasowano ${selectedWzMap.size} WZ w bazie${
-        missingWzAlerts.length > 0 ? `, wykryto ${missingWzAlerts.length} brakujących WZ!` : '.'
-      }`,
-      missingWzAlerts.length > 0 ? 'warning' : 'done',
-      Math.max(1, Date.now() - t0)
+      pushTrace(
+        'JS_DETERMINISTIC',
+        'LINK_BY_EXPLICIT_WZ_REFS',
+        'Łączenie dokumentów po numerach WZ z faktury',
+        `Odczytano ${totalRefsFound} referencji WZ z ${invoices.length} faktur; dopasowano ${selectedWzMap.size} WZ w bazie${
+          missingWzAlerts.length > 0 ? `, wykryto ${missingWzAlerts.length} brakujących WZ!` : '.'
+        }`,
+        missingWzAlerts.length > 0 ? 'warning' : 'done',
+        Math.max(1, Date.now() - t0)
+      );
+    } else {
+      const normSite = normalizeSettlementText(siteName);
+      for (const w of openWzPool) {
+        const wSite = normalizeSettlementText(extractSiteLabel(w));
+        if (!normSite || wSite === normSite || wSite.includes(normSite) || normSite.includes(wSite)) {
+          selectedWzMap.set(w.meta.documentId, w);
+        }
+      }
+      pushTrace(
+        'JS_DETERMINISTIC',
+        'LINK_BY_SITE_POOL',
+        'Zebranie puli otwartych WZ dla budowy',
+        `Dla budowy „${siteName}” (NIP ${supplierNip}) dobrano ${selectedWzMap.size} otwartych WZ oraz ${invoices.length} faktur do porównania 1:1 / zbiorczo.`,
+        selectedWzMap.size === 0 && !commercialStream && !contractStream ? 'warning' : 'done',
+        Math.max(1, Date.now() - t0)
+      );
+    }
+  }
+
+  // COMMERCIAL_POOL stream: Rezerwacje towaru, Proformy, Zamówienia, Paragony
+  if (commercialStream) {
+    const allowedTypes = new Set<DocumentType>(
+      commercialStream.supportingDocTypes?.length
+        ? commercialStream.supportingDocTypes
+        : ['INNY', 'PROFORMA', 'PARAGON']
     );
-  } else {
-    // BY_SITE_POOL (e.g. Ogrodnik)
+    const kwList = (commercialStream.supportingSubtypeKeywords ?? [])
+      .map((k) => normalizeSettlementText(k))
+      .filter(Boolean);
     const normSite = normalizeSettlementText(siteName);
-    for (const w of openWzPool) {
-      const wSite = normalizeSettlementText(extractSiteLabel(w));
-      if (!normSite || wSite === normSite || wSite.includes(normSite) || normSite.includes(wSite)) {
-        selectedWzMap.set(w.meta.documentId, w);
+    let addedCommercial = 0;
+
+    for (const cDoc of commercialDocs) {
+      if (cDoc.stanRozliczenia?.status === 'ROZLICZONA') continue;
+      if (!allowedTypes.has(cDoc.dokument.typ)) continue;
+      const roleLabel = inferCommercialSubtypeLabel(cDoc, supplierTemplates);
+      if (kwList.length > 0) {
+        const hay = normalizeSettlementText(`${roleLabel} ${cDoc.dokument.numer} ${cDoc.meta.templateName}`);
+        if (!kwList.some((kw) => hay.includes(kw))) continue;
+      }
+      const cSite = normalizeSettlementText(extractSiteLabel(cDoc));
+      if (!normSite || !cSite || cSite === normSite || cSite.includes(normSite) || normSite.includes(cSite)) {
+        selectedWzMap.set(cDoc.meta.documentId, cDoc);
+        sourceMetaByDocId.set(cDoc.meta.documentId, {
+          sourceDocType: cDoc.dokument.typ,
+          sourceRoleLabel: roleLabel,
+        });
+        addedCommercial += 1;
       }
     }
+
     pushTrace(
       'JS_DETERMINISTIC',
       'LINK_BY_SITE_POOL',
-      'Zebranie puli otwartych WZ dla budowy',
-      `Dla budowy „${siteName}” (NIP ${supplierNip}) dobrano ${selectedWzMap.size} otwartych WZ oraz ${invoices.length} faktur do porównania 1:1 / zbiorczo.`,
-      selectedWzMap.size === 0 ? 'warning' : 'done',
-      Math.max(1, Date.now() - t0)
+      'Pula dokumentów handlowych (Rezerwacje / Proformy / Inne)',
+      `Ścieżka „${commercialStream.label}”: dołączono ${addedCommercial} otwartych dokumentów bazowych.`,
+      addedCommercial === 0 ? 'warning' : 'done',
+      1
+    );
+  }
+
+  // CONTRACT_SERVICE stream: Umowy, Aneksy, Zlecenia + weryfikacja Protokołów Odbioru
+  if (contractStream) {
+    const hasProtocol =
+      contractDocs.some((c) => c.dokument.typ === 'PROTOKOL_ODBIORU') ||
+      commercialDocs.some((d) => /protokol/i.test(inferCommercialSubtypeLabel(d, supplierTemplates)));
+    const allowedCtxTypes = new Set(
+      contractStream.contextDocTypes?.length
+        ? contractStream.contextDocTypes
+        : ['UMOWA', 'ANEKS', 'ZLECENIE', 'OFERTA_WARUNKI']
+    );
+    let addedContracts = 0;
+
+    for (const ctx of contractDocs) {
+      if (!allowedCtxTypes.has(ctx.dokument.typ as 'UMOWA' | 'ANEKS' | 'ZLECENIE' | 'OFERTA_WARUNKI')) {
+        continue;
+      }
+      const virtualRec = convertContextContractToVirtualRecord(ctx);
+      if (virtualRec.tabelaPozycji.length === 0) continue;
+      selectedWzMap.set(virtualRec.meta.documentId, virtualRec);
+      sourceMetaByDocId.set(virtualRec.meta.documentId, {
+        sourceDocType: ctx.dokument.typ,
+        sourceRoleLabel:
+          ctx.dokument.typ === 'UMOWA'
+            ? 'Umowa'
+            : ctx.dokument.typ === 'ZLECENIE'
+              ? 'Zlecenie'
+              : ctx.dokument.typ === 'ANEKS'
+                ? 'Aneks'
+                : 'Oferta',
+      });
+      addedContracts += 1;
+
+      const reqProtocol =
+        Boolean(contractStream.requireSignedProtocol) ||
+        (ctx.warunkiFinansowe?.wymaganeDokumentyPrzedFaktura ?? []).some((d) =>
+          /protok/i.test(String(d))
+        );
+      if (reqProtocol && !hasProtocol && invoices.length > 0) {
+        missingWzAlerts.push({
+          invoiceDocumentId: invoices[0].meta.documentId,
+          invoiceNumber: invoices[0].dokument.numer,
+          missingWzNumber: `PROTOKÓŁ ODBIORU (${ctx.dokument.numer})`,
+          messagePl: `Umowa ${ctx.dokument.numer} wymaga Protokołu Odbioru przed rozliczeniem faktury — nie znaleziono protokołu na tej budowie.`,
+        });
+      }
+    }
+
+    pushTrace(
+      'JS_DETERMINISTIC',
+      'LINK_BY_SITE_POOL',
+      'Kontrakty i umowy wykonawcy',
+      `Ścieżka „${contractStream.label}”: wczytano ${addedContracts} dokumentów umownych${hasProtocol ? ' (protokół odbioru obecny).' : '.'}`,
+      addedContracts === 0 ? 'warning' : 'done',
+      1
     );
   }
 
@@ -656,6 +979,35 @@ export function runDeterministicSettlement(params: {
         candidates.sort((a, b) => b.confidence - a.confidence);
       }
 
+      // 2f. CONTRACT_SERVICE amount-based fallback (lump-sum / stage match against synthetic ctx_ contract records)
+      if (candidates.length === 0 && contractStream) {
+        const invNet = invLine.netValue;
+        if (invNet !== null && invNet > 0) {
+          for (const w of wzLinesPool) {
+            if (!w.documentId.startsWith('ctx_') || w.remainingQuantity <= 0.0001) continue;
+            const contractLineTotal = w.netValue ?? w.unitNetPrice;
+            if (contractLineTotal === null || contractLineTotal <= 0) continue;
+            const exactOrNearTotal =
+              Math.abs(invNet - contractLineTotal) <= Math.max(tolPln, contractLineTotal * 0.05);
+            const partialWithinRemaining =
+              contractStream.allowPartialConsumption &&
+              invNet <= (w.unitNetPrice ?? contractLineTotal) * w.remainingQuantity + tolPln;
+            if (exactOrNearTotal || partialWithinRemaining) {
+              candidates.push({
+                wzLine: w,
+                method: 'NAME_TOKENS',
+                confidence: exactOrNearTotal ? 0.92 : 0.85,
+                unitMultiplier: 1,
+                reasonPl: exactOrNearTotal
+                  ? 'Dopasowano do kwoty/limitu pozycji umowy'
+                  : 'Częściowe rozliczenie względem limitu umowy',
+              });
+            }
+          }
+          candidates.sort((a, b) => b.confidence - a.confidence);
+        }
+      }
+
       // Allocate quantities from candidates (1:1 or aggregated across multiple WZ)
       const wzSources: SettlementWzSourceRef[] = [];
       let qtyStillNeeded = invLine.quantity;
@@ -706,6 +1058,7 @@ export function runDeterministicSettlement(params: {
               ? round2(cand.wzLine.unitNetPrice * allocInWzUnits)
               : null;
 
+        const meta = sourceMetaByDocId.get(cand.wzLine.documentId);
         wzSources.push({
           wzDocumentId: cand.wzLine.documentId,
           wzNumber: cand.wzLine.documentNumber,
@@ -718,6 +1071,8 @@ export function runDeterministicSettlement(params: {
           wzUnitNetPrice: cand.wzLine.unitNetPrice,
           wzNetAllocated: wzNetAlloc,
           wzBbox: cand.wzLine.bbox,
+          sourceDocType: meta?.sourceDocType ?? 'WZ',
+          sourceRoleLabel: meta?.sourceRoleLabel ?? 'WZ',
         });
 
         if (primaryMethod === 'UNMATCHED') {
@@ -744,15 +1099,16 @@ export function runDeterministicSettlement(params: {
       let discountPct: number | null = null;
       let explanationPl = '';
 
+      const primarySourceLabel = wzSources[0]?.sourceRoleLabel || 'WZ';
       if (wzSources.length === 0) {
         status = 'EXTRA_ON_INVOICE_NO_WZ';
         explanationPl =
-          'Pozycja z faktury nie ma pokrycia w żadnej otwartej WZ z tej budowy/puli.';
+          'Pozycja z faktury nie ma pokrycia w żadnym otwartym dokumencie bazowym (WZ / Rezerwacja / Umowa) w aktywnym schemacie.';
       } else if (qtyStillNeeded > 0.01) {
         status = 'QTY_MISMATCH';
-        explanationPl = `Faktura ma ${invLine.quantity} ${invLine.unit}, a na WZ znaleziono tylko ${matchedQtyTotal} ${invLine.unit} (brakuje ${qtyStillNeeded}).`;
+        explanationPl = `Faktura ma ${invLine.quantity} ${invLine.unit}, a na ${primarySourceLabel} znaleziono tylko ${matchedQtyTotal} ${invLine.unit} (brakuje ${qtyStillNeeded}).`;
       } else if (wzTotalNetMatched !== null && invLine.netValue !== null) {
-        // Positive diff = WZ was higher than FV (savings / discount)
+        // Positive diff = base doc (WZ/Reservation/Contract) was higher than FV (savings / discount)
         const diffNet = round2(wzTotalNetMatched - invLine.netValue);
         discountNetPln = diffNet;
         discountPct = wzTotalNetMatched > 0 ? round2((diffNet / wzTotalNetMatched) * 100) : 0;
@@ -760,21 +1116,21 @@ export function runDeterministicSettlement(params: {
         if (schema.pricePolicy.mode === 'WZ_CAN_BE_HIGHER') {
           if (diffNet < -tolPln) {
             status = 'PRICE_ALERT_HIGHER_ON_INVOICE';
-            explanationPl = `ALARM CENOWY: na fakturze jest drożej o ${Math.abs(diffNet).toFixed(2)} zł netto niż na WZ (WZ: ${wzTotalNetMatched.toFixed(2)} zł → FV: ${invLine.netValue.toFixed(2)} zł).`;
+            explanationPl = `ALARM CENOWY: na fakturze jest drożej o ${Math.abs(diffNet).toFixed(2)} zł netto niż na ${primarySourceLabel} (${primarySourceLabel}: ${wzTotalNetMatched.toFixed(2)} zł → FV: ${invLine.netValue.toFixed(2)} zł).`;
           } else if (diffNet > tolPln) {
             status = 'MATCHED_WITH_DISCOUNT';
-            explanationPl = `Zgodne 1:1 z rabatem na fakturze: oszczędność ${diffNet.toFixed(2)} zł netto (-${discountPct.toFixed(1)}%).`;
+            explanationPl = `Sparowano z ${primarySourceLabel} (${wzSources[0].wzNumber}) z rabatem na fakturze: oszczędność ${diffNet.toFixed(2)} zł netto (-${discountPct.toFixed(1)}%).`;
           } else {
             status = 'MATCHED_OK';
-            explanationPl = 'Zgodne 1:1 co do ilości i ceny netto.';
+            explanationPl = `Zgodne 1:1 z ${primarySourceLabel} (${wzSources[0].wzNumber}) co do ilości i ceny netto.`;
           }
         } else if (schema.pricePolicy.mode === 'STRICT_1_TO_1') {
           if (Math.abs(diffNet) > tolPln) {
             status = 'PRICE_ALERT_HIGHER_ON_INVOICE';
-            explanationPl = `Różnica ceny netto względem WZ: ${diffNet > 0 ? '-' : '+'}${Math.abs(diffNet).toFixed(2)} zł (schemat wymaga 1:1).`;
+            explanationPl = `Różnica ceny netto względem ${primarySourceLabel}: ${diffNet > 0 ? '-' : '+'}${Math.abs(diffNet).toFixed(2)} zł (schemat wymaga 1:1).`;
           } else {
             status = 'MATCHED_OK';
-            explanationPl = 'Zgodne ściśle 1:1 (ilość i cena).';
+            explanationPl = `Zgodne ściśle 1:1 z ${primarySourceLabel} (ilość i cena).`;
           }
         } else {
           const maxPct = schema.pricePolicy.maxVariancePct ?? 5;
@@ -783,12 +1139,12 @@ export function runDeterministicSettlement(params: {
             explanationPl = `Odchylenie ceny ${Math.abs(discountPct).toFixed(1)}% przekracza próg schematu (${maxPct}%).`;
           } else {
             status = diffNet > tolPln ? 'MATCHED_WITH_DISCOUNT' : 'MATCHED_OK';
-            explanationPl = `Zgodne w progu tolerancji (${discountPct.toFixed(1)}%).`;
+            explanationPl = `Zgodne z ${primarySourceLabel} w progu tolerancji (${discountPct.toFixed(1)}%).`;
           }
         }
       } else {
         status = 'MATCHED_OK';
-        explanationPl = 'Sparowano ilościowo z WZ (brak pełnych cen jednostkowych na WZ do porównania).';
+        explanationPl = `Sparowano ilościowo z ${primarySourceLabel} (brak pełnych cen jednostkowych do porównania).`;
       }
 
       if (semanticReason) {
@@ -1509,4 +1865,579 @@ export function detectSettlementSchemaDrift(
   }
 
   return { hasDrift: false, severity: 'NONE', reasonPl: '', unmatchedRatio };
+}
+
+// ============================================================================
+// LEKKI SKANER STRUKTURY DOKUMENTÓW DOSTAWCY NA BUDOWIE (0 zł AI)
+// ============================================================================
+
+export interface SupplierLandscapeInput {
+  siteName: string;
+  supplierNip: string;
+  supplierName: string;
+  invoices: IncomingDocumentRecord[];
+  wzDocs: IncomingDocumentRecord[];
+  commercialDocs: IncomingDocumentRecord[];
+  contractDocs?: ContextDocumentRecord[];
+  supplierTemplates?: ContractorTemplate[];
+  existingSchema?: SettlementSchema | null;
+}
+
+export interface LandscapePairPreview {
+  id: string;
+  streamKind: SettlementStreamKind;
+  invoiceId: string;
+  invoiceNumber: string;
+  baseDocId: string;
+  baseDocNumber: string;
+  baseDocType: string;
+  baseDocRoleLabel: string;
+  matchedItemsCount: number;
+  sampleProductName: string;
+  invoiceQty: number;
+  baseQty: number;
+  unit: string;
+  invoiceUnitNet: number | null;
+  baseUnitNet: number | null;
+  invoiceNetTotal: number | null;
+  baseNetTotal: number | null;
+  priceDiffNet: number | null; // dodatnie = rabat na FV (bazowy > FV)
+  isDiscountOnInvoice: boolean;
+  confidenceNotePl: string;
+}
+
+export interface SupplierDocumentLandscape {
+  counts: {
+    invoices: number;
+    wz: number;
+    commercial: number;
+    contracts: number;
+  };
+  templatesOverview: Array<{
+    templateId: string;
+    templateName: string;
+    documentType: DocumentType;
+    inferredRoleLabel: string;
+    columnHeaders: string[];
+    customMetadataKeys: string[];
+    hasSignaturePolicy: boolean;
+  }>;
+  contractsOverview: Array<{
+    documentId: string;
+    typ: string;
+    numer: string;
+    modelRozliczenia: string;
+    limitKwotyNetto: number | null;
+    wymaganeDokumentyPrzedFaktura: string[];
+    itemsCount: number;
+  }>;
+  detectedPairPreviews: LandscapePairPreview[];
+  activeStreamKindsInSchema: SettlementStreamKind[];
+  unhandledCandidateStreams: SettlementStreamKind[];
+  needsDiscoveryWizard: boolean;
+  triggerReason: 'NONE' | 'FIRST_TIME_SUPPLIER' | 'NEW_UNHANDLED_DOCUMENT_STREAM';
+  summaryPl: string;
+}
+
+export function probeSupplierDocumentLandscape(
+  input: SupplierLandscapeInput
+): SupplierDocumentLandscape {
+  const invoices = deduplicateIncomingDocuments(input.invoices).filter(
+    (d) => d.stanRozliczenia?.status !== 'ROZLICZONA'
+  );
+  const wzDocs = deduplicateIncomingDocuments(input.wzDocs).filter(
+    (d) => d.stanRozliczenia?.status !== 'ROZLICZONA'
+  );
+  const commercialDocs = deduplicateIncomingDocuments(input.commercialDocs).filter(
+    (d) => d.stanRozliczenia?.status !== 'ROZLICZONA'
+  );
+  const contractDocs = input.contractDocs ?? [];
+  const supplierTemplates = input.supplierTemplates ?? [];
+
+  const activeStreamKindsInSchema: SettlementStreamKind[] = input.existingSchema
+    ? getEffectiveSchemaStreams(input.existingSchema).map((s) => s.kind)
+    : [];
+
+  const templatesOverview = supplierTemplates.map((tpl) => {
+    const rawHeader = [
+      tpl.extractionRules?.classificationProfile?.documentSubtype || '',
+      ...(tpl.extractionRules?.classificationProfile?.evidencePhrases ?? []),
+    ].join(' ');
+    const normTitle = normalizeSettlementText(`${tpl.templateName} ${rawHeader}`);
+    const inferredRoleLabel =
+      tpl.documentType === 'WZ'
+        ? 'WZ'
+        : tpl.documentType === 'FAKTURA_VAT'
+          ? 'Faktura VAT'
+          : tpl.documentType === 'FAKTURA_ZALICZKOWA'
+            ? 'Faktura zaliczkowa'
+            : tpl.documentType === 'PROFORMA'
+              ? 'Proforma'
+              : tpl.documentType === 'PARAGON'
+                ? 'Paragon'
+                : /\brez\b|rezerwacj/.test(normTitle)
+                  ? 'Rezerwacja towaru'
+                  : /\bzam\b|zamowien/.test(normTitle)
+                    ? 'Zamówienie'
+                    : tpl.documentType;
+    return {
+      templateId: tpl.id,
+      templateName: tpl.templateName,
+      documentType: tpl.documentType,
+      inferredRoleLabel,
+      columnHeaders: (tpl.columns ?? [])
+        .filter((c) => c.columnSource !== 'VIRTUAL')
+        .map((c) => c.sourceHeader)
+        .slice(0, 12),
+      customMetadataKeys: (tpl.extractionRules?.customMetadataRules ?? [])
+        .map((r) => r.fieldKey)
+        .slice(0, 10),
+      hasSignaturePolicy: Boolean(
+        tpl.signaturePolicy ?? tpl.extractionRules?.versioning?.signaturePolicy
+      ),
+    };
+  });
+
+  const contractsOverview = contractDocs.map((c) => ({
+    documentId: c.meta.documentId,
+    typ: c.dokument.typ,
+    numer: c.dokument.numer,
+    modelRozliczenia: c.warunkiFinansowe?.modelRozliczenia || 'NIEOKRESLONY',
+    limitKwotyNetto: c.warunkiFinansowe?.limitKwotyNetto ?? null,
+    wymaganeDokumentyPrzedFaktura: c.warunkiFinansowe?.wymaganeDokumentyPrzedFaktura ?? [],
+    itemsCount: Array.isArray(c.tabelaPozycjiUmownych) ? c.tabelaPozycjiUmownych.length : 0,
+  }));
+
+  const detectedPairPreviews: LandscapePairPreview[] = [];
+
+  const scanStreamCandidates = (
+    streamKind: SettlementStreamKind,
+    baseDocs: Array<{ doc: IncomingDocumentRecord; baseDocType: string; roleLabel: string }>
+  ) => {
+    for (const inv of invoices) {
+      const invLines = extractLineDescriptors(inv, false);
+      if (invLines.length === 0) continue;
+
+      for (const { doc: baseDoc, baseDocType, roleLabel } of baseDocs) {
+        const baseLines = extractLineDescriptors(baseDoc, true);
+        if (baseLines.length === 0) continue;
+
+        let matchedItemsCount = 0;
+        let firstMatch: {
+          invL: NormalizedLineDescriptor;
+          baseL: NormalizedLineDescriptor;
+          reason: string;
+        } | null = null;
+
+        const usedBaseLps = new Set<number>();
+        for (const invL of invLines) {
+          let bestBase: NormalizedLineDescriptor | null = null;
+          let bestScore = 0;
+          let bestReason = '';
+
+          for (const bL of baseLines) {
+            if (usedBaseLps.has(bL.lp)) continue;
+            if (invL.code && bL.code && invL.code === bL.code) {
+              bestBase = bL;
+              bestScore = 1;
+              bestReason = 'zgodny kod towaru';
+              break;
+            }
+            const sim = tokenJaccardSimilarity(invL.tokens, bL.tokens);
+            const qtyEq = Math.abs(invL.quantity - bL.quantity) < 0.01;
+            const netClose =
+              invL.netValue !== null &&
+              bL.netValue !== null &&
+              Math.max(invL.netValue, bL.netValue) > 0 &&
+              Math.abs(invL.netValue - bL.netValue) / Math.max(invL.netValue, bL.netValue) <= 0.25;
+            if (sim > bestScore && (sim >= 0.35 || (qtyEq && netClose && sim >= 0.15))) {
+              bestBase = bL;
+              bestScore = sim;
+              bestReason = qtyEq ? 'zbieżna nazwa i ilość' : 'zbieżna nazwa pozycji';
+            }
+          }
+
+          if (!bestBase && streamKind === 'CONTRACT_SERVICE') {
+            const invNet = inv.podsumowanie.razemNetto ?? invL.netValue;
+            const baseNet = baseDoc.podsumowanie.razemNetto ?? baseLines[0]?.netValue ?? null;
+            if (
+              invNet !== null &&
+              baseNet !== null &&
+              baseNet > 0 &&
+              Math.abs(invNet - baseNet) / baseNet <= 0.05
+            ) {
+              bestBase = baseLines[0];
+              bestScore = 0.9;
+              bestReason = 'zgodna kwota z limitem/pozycją umowy';
+            }
+          }
+
+          if (bestBase) {
+            usedBaseLps.add(bestBase.lp);
+            matchedItemsCount += 1;
+            if (!firstMatch) {
+              firstMatch = { invL, baseL: bestBase, reason: bestReason };
+            }
+          }
+        }
+
+        if (matchedItemsCount > 0 && firstMatch) {
+          const invNet = firstMatch.invL.netValue ?? inv.podsumowanie.razemNetto ?? null;
+          const baseNet = firstMatch.baseL.netValue ?? baseDoc.podsumowanie.razemNetto ?? null;
+          const priceDiffNet =
+            invNet !== null && baseNet !== null ? round2(baseNet - invNet) : null;
+          detectedPairPreviews.push({
+            id: `${streamKind}::${inv.meta.documentId}::${baseDoc.meta.documentId}`,
+            streamKind,
+            invoiceId: inv.meta.documentId,
+            invoiceNumber: inv.dokument.numer,
+            baseDocId: baseDoc.meta.documentId,
+            baseDocNumber: baseDoc.dokument.numer,
+            baseDocType,
+            baseDocRoleLabel: roleLabel,
+            matchedItemsCount,
+            sampleProductName: firstMatch.invL.productName,
+            invoiceQty: firstMatch.invL.quantity,
+            baseQty: firstMatch.baseL.quantity,
+            unit: firstMatch.invL.unit,
+            invoiceUnitNet: firstMatch.invL.unitNetPrice,
+            baseUnitNet: firstMatch.baseL.unitNetPrice,
+            invoiceNetTotal: invNet,
+            baseNetTotal: baseNet,
+            priceDiffNet,
+            isDiscountOnInvoice: priceDiffNet !== null && priceDiffNet > 0.05,
+            confidenceNotePl: firstMatch.reason,
+          });
+        }
+      }
+    }
+  };
+
+  if (wzDocs.length > 0) {
+    scanStreamCandidates(
+      'WZ_DELIVERY',
+      wzDocs.map((w) => ({ doc: w, baseDocType: 'WZ', roleLabel: 'WZ' }))
+    );
+  }
+  if (commercialDocs.length > 0) {
+    scanStreamCandidates(
+      'COMMERCIAL_POOL',
+      commercialDocs.map((c) => ({
+        doc: c,
+        baseDocType: c.dokument.typ,
+        roleLabel: inferCommercialSubtypeLabel(c, supplierTemplates),
+      }))
+    );
+  }
+  if (contractDocs.length > 0) {
+    const virtualContracts = contractDocs
+      .filter((c) => c.dokument.typ !== 'PROTOKOL_ODBIORU')
+      .map((c) => ({
+        doc: convertContextContractToVirtualRecord(c),
+        baseDocType: c.dokument.typ,
+        roleLabel:
+          c.dokument.typ === 'UMOWA'
+            ? 'Umowa'
+            : c.dokument.typ === 'ZLECENIE'
+              ? 'Zlecenie'
+              : c.dokument.typ === 'ANEKS'
+                ? 'Aneks'
+                : 'Oferta',
+      }));
+    scanStreamCandidates('CONTRACT_SERVICE', virtualContracts);
+  }
+
+  // Detect streams that have real candidate pairs (or open docs) NOT covered by existingSchema
+  const candidateStreamSet = new Set<SettlementStreamKind>();
+  for (const p of detectedPairPreviews) {
+    candidateStreamSet.add(p.streamKind);
+  }
+  if (invoices.length > 0) {
+    if (wzDocs.length > 0 && detectedPairPreviews.some((p) => p.streamKind === 'WZ_DELIVERY')) {
+      candidateStreamSet.add('WZ_DELIVERY');
+    }
+    if (commercialDocs.length > 0) {
+      // Only flag commercial if not covered AND has a match preview OR there are invoices not covered by WZ
+      const hasCommercialPreview = detectedPairPreviews.some((p) => p.streamKind === 'COMMERCIAL_POOL');
+      if (hasCommercialPreview) {
+        candidateStreamSet.add('COMMERCIAL_POOL');
+      }
+    }
+    if (contractDocs.length > 0 && detectedPairPreviews.some((p) => p.streamKind === 'CONTRACT_SERVICE')) {
+      candidateStreamSet.add('CONTRACT_SERVICE');
+    }
+  }
+
+  const activeSet = new Set<SettlementStreamKind>(activeStreamKindsInSchema);
+  const unhandledCandidateStreams = Array.from(candidateStreamSet).filter(
+    (k) => !activeSet.has(k)
+  );
+
+  let triggerReason: SupplierDocumentLandscape['triggerReason'] = 'NONE';
+  if (!input.existingSchema) {
+    triggerReason = 'FIRST_TIME_SUPPLIER';
+  } else if (unhandledCandidateStreams.length > 0) {
+    triggerReason = 'NEW_UNHANDLED_DOCUMENT_STREAM';
+  }
+
+  const summaryParts: string[] = [];
+  if (invoices.length > 0) summaryParts.push(`${invoices.length} FV`);
+  if (wzDocs.length > 0) summaryParts.push(`${wzDocs.length} WZ`);
+  if (commercialDocs.length > 0) {
+    const roles = Array.from(
+      new Set(commercialDocs.map((c) => inferCommercialSubtypeLabel(c, supplierTemplates)))
+    );
+    summaryParts.push(`${commercialDocs.length} dok. (${roles.join(', ')})`);
+  }
+  if (contractDocs.length > 0) summaryParts.push(`${contractDocs.length} umów/protokołów`);
+
+  const summaryPl =
+    detectedPairPreviews.length > 0
+      ? `Na budowie „${input.siteName}” znalazłem: ${summaryParts.join(' · ')}. Wykryłem ${detectedPairPreviews.length} wstępnych powiązań pozycji/kwot.`
+      : `Na budowie „${input.siteName}” znalazłem: ${summaryParts.join(' · ') || 'brak dokumentów'}.`;
+
+  return {
+    counts: {
+      invoices: invoices.length,
+      wz: wzDocs.length,
+      commercial: commercialDocs.length,
+      contracts: contractDocs.length,
+    },
+    templatesOverview,
+    contractsOverview,
+    detectedPairPreviews,
+    activeStreamKindsInSchema,
+    unhandledCandidateStreams,
+    needsDiscoveryWizard: triggerReason !== 'NONE',
+    triggerReason,
+    summaryPl,
+  };
+}
+
+/**
+ * Tworzy deterministyczne pytania kreatora i domyślny schemat wielościeżkowy (fallback 0 zł AI).
+ */
+export function buildFallbackDiscoveryPlan(input: {
+  siteName: string;
+  supplierNip: string;
+  supplierName: string;
+  landscape: SupplierDocumentLandscape;
+  existingSchema?: SettlementSchema | null;
+  wizardAnswers?: Record<string, string>;
+}): {
+  proposedSchema: SettlementSchema;
+  wizardQuestions: Array<{
+    id: string;
+    title: string;
+    explanationPl: string;
+    options: Array<{ label: string; value: string; recommended?: boolean }>;
+  }>;
+  replyPl: string;
+} {
+  const nowIso = new Date().toISOString();
+  const normNip = normalizeNip(input.supplierNip) || input.supplierNip;
+  const hasWz = input.landscape.counts.wz > 0;
+  const hasCommercial = input.landscape.counts.commercial > 0;
+  const hasContracts = input.landscape.counts.contracts > 0;
+  const answers = input.wizardAnswers ?? {};
+
+  const primaryLinking = hasWz ? 'BY_SITE_POOL' : 'BY_SITE_POOL';
+  const existingStreams = input.existingSchema
+    ? getEffectiveSchemaStreams(input.existingSchema)
+    : [];
+  const nextStreamsMap = new Map<SettlementStreamKind, SettlementStreamRule>(
+    existingStreams.map((s) => [s.kind, s])
+  );
+
+  const priceModeChoice =
+    answers['price_policy'] === 'STRICT_1_TO_1'
+      ? 'STRICT_1_TO_1'
+      : answers['price_policy'] === 'ALLOW_VARIANCE_PCT'
+        ? 'ALLOW_VARIANCE_PCT'
+        : 'BASE_CAN_BE_HIGHER';
+
+  if (hasWz && !nextStreamsMap.has('WZ_DELIVERY')) {
+    nextStreamsMap.set('WZ_DELIVERY', {
+      id: `stream_wz_${normNip || 'sup'}_${Date.now().toString(36)}`,
+      kind: 'WZ_DELIVERY',
+      label: 'Dostawy WZ ↔ Faktury',
+      enabled: true,
+      supportingDocTypes: ['WZ'],
+      linkingMode: primaryLinking,
+      allowPartialConsumption: answers['partial_consumption'] !== 'FULL_ONLY',
+      pricePolicyMode: priceModeChoice,
+      createdAtIso: nowIso,
+      verbalRulePl: 'Paruj faktury z otwartymi dokumentami WZ na tej budowie.',
+    });
+  }
+
+  if (hasCommercial && !nextStreamsMap.has('COMMERCIAL_POOL')) {
+    const firstComm = input.landscape.detectedPairPreviews.find(
+      (p) => p.streamKind === 'COMMERCIAL_POOL'
+    );
+    const labelName = firstComm?.baseDocRoleLabel || 'Rezerwacje / Proformy / Inne';
+    nextStreamsMap.set('COMMERCIAL_POOL', {
+      id: `stream_comm_${normNip || 'sup'}_${Date.now().toString(36)}`,
+      kind: 'COMMERCIAL_POOL',
+      label: `${labelName} ↔ Faktury`,
+      enabled: true,
+      supportingDocTypes: ['INNY', 'PROFORMA', 'PARAGON'],
+      linkingMode: 'BY_SITE_POOL',
+      allowPartialConsumption: answers['partial_consumption'] !== 'FULL_ONLY',
+      pricePolicyMode: priceModeChoice,
+      createdAtIso: nowIso,
+      verbalRulePl: `Paruj faktury z dokumentami bazowymi (${labelName}) na tej budowie.`,
+    });
+  }
+
+  if (hasContracts && !nextStreamsMap.has('CONTRACT_SERVICE')) {
+    nextStreamsMap.set('CONTRACT_SERVICE', {
+      id: `stream_ctx_${normNip || 'sup'}_${Date.now().toString(36)}`,
+      kind: 'CONTRACT_SERVICE',
+      label: 'Umowy / Zlecenia ↔ Faktury',
+      enabled: true,
+      supportingDocTypes: [],
+      contextDocTypes: ['UMOWA', 'ANEKS', 'ZLECENIE', 'OFERTA_WARUNKI'],
+      linkingMode: 'BY_SITE_POOL',
+      allowPartialConsumption: true,
+      requireSignedProtocol: answers['require_protocol'] !== 'NO_PROTOCOL',
+      pricePolicyMode: priceModeChoice,
+      createdAtIso: nowIso,
+      verbalRulePl: 'Weryfikuj faktury względem limitu/pozycji umowy oraz wymaganego protokołu odbioru.',
+    });
+  }
+
+  if (nextStreamsMap.size === 0) {
+    nextStreamsMap.set('WZ_DELIVERY', {
+      id: `stream_wz_${normNip || 'sup'}_${Date.now().toString(36)}`,
+      kind: 'WZ_DELIVERY',
+      label: 'Dostawy WZ ↔ Faktury',
+      enabled: true,
+      supportingDocTypes: ['WZ'],
+      linkingMode: 'BY_SITE_POOL',
+      allowPartialConsumption: true,
+      pricePolicyMode: 'BASE_CAN_BE_HIGHER',
+      createdAtIso: nowIso,
+      verbalRulePl: 'Domyślna ścieżka parowania FV ↔ WZ.',
+    });
+  }
+
+  const wizardQuestions: Array<{
+    id: string;
+    title: string;
+    explanationPl: string;
+    options: Array<{ label: string; value: string; recommended?: boolean }>;
+  }> = [];
+
+  if (hasCommercial) {
+    const commPreview = input.landscape.detectedPairPreviews.find(
+      (p) => p.streamKind === 'COMMERCIAL_POOL'
+    );
+    wizardQuestions.push({
+      id: 'commercial_linking',
+      title: `Jak rozliczać dokumenty „${commPreview?.baseDocRoleLabel || 'Rezerwacje / Inne'}” z fakturami?`,
+      explanationPl: commPreview
+        ? `Wykryłem zbieżność między ${commPreview.baseDocRoleLabel} ${commPreview.baseDocNumber} a fakturą ${commPreview.invoiceNumber} (${commPreview.sampleProductName}).`
+        : 'Na budowie znajdują się dokumenty wspierające spoza standardowego WZ.',
+      options: [
+        {
+          label: 'Spinaj bezpośrednio z Fakturą (pula budowy)',
+          value: 'DIRECT_POOL',
+          recommended: !hasWz,
+        },
+        {
+          label: 'Kaskadowo (Rezerwacja → WZ → Faktura)',
+          value: 'CASCADE_VIA_WZ',
+          recommended: hasWz,
+        },
+      ],
+    });
+  }
+
+  if (hasContracts) {
+    wizardQuestions.push({
+      id: 'require_protocol',
+      title: 'Czy do rozliczenia faktury z Umowy wymagać Protokołu Odbioru?',
+      explanationPl:
+        'Na budowie znaleziono dokumenty umowne wykonawcy — system może kontrolować brak protokołu przed wypłatą.',
+      options: [
+        { label: 'Tak — ostrzegaj o braku Protokołu Odbioru', value: 'REQUIRE_PROTOCOL', recommended: true },
+        { label: 'Nie — wystarczy zgodność z limitem/stawkami Umowy', value: 'NO_PROTOCOL' },
+      ],
+    });
+  }
+
+  wizardQuestions.push({
+    id: 'price_policy',
+    title: 'Jak traktować różnice cen między dokumentem bazowym a fakturą?',
+    explanationPl: (() => {
+      const sample = input.landscape.detectedPairPreviews.find(
+        (p) => p.priceDiffNet !== null && Math.abs(p.priceDiffNet) > 0.05
+      );
+      if (sample) {
+        return `Na próbce wykryto różnicę: ${sample.baseDocRoleLabel} ${sample.baseNetTotal?.toFixed(2)} zł → FV ${sample.invoiceNetTotal?.toFixed(2)} zł (${sample.isDiscountOnInvoice ? `taniej o ${sample.priceDiffNet?.toFixed(2)} zł` : `drożej o ${Math.abs(sample.priceDiffNet ?? 0).toFixed(2)} zł`}).`;
+      }
+      return 'Określ czy niższa cena na fakturze (rabat) ma być akceptowana automatycznie.';
+    })(),
+    options: [
+      {
+        label: 'Faktura może być tańsza (Rabat = OK, drożej = alert)',
+        value: 'WZ_CAN_BE_HIGHER',
+        recommended: true,
+      },
+      { label: 'Ceny muszą być dokładnie 1:1', value: 'STRICT_1_TO_1' },
+      { label: 'Tolerancja niewielkiej różnicy (%)', value: 'ALLOW_VARIANCE_PCT' },
+    ],
+  });
+
+  wizardQuestions.push({
+    id: 'partial_consumption',
+    title: 'Czy jeden dokument bazowy (np. Rezerwacja / Umowa / WZ) może rozliczać kilka faktur częściowo?',
+    explanationPl:
+      'Przy rozliczeniu częściowym system zapamięta pozostałą ilość na kolejną fakturę.',
+    options: [
+      { label: 'Tak — pozwól schodzić częściowo (saldo pozostałe)', value: 'ALLOW_PARTIAL', recommended: true },
+      { label: 'Nie — zawsze pełne zamknięcie 1:1', value: 'FULL_ONLY' },
+    ],
+  });
+
+  const baseSchema =
+    input.existingSchema ??
+    buildDefaultPresetSchema({
+      supplierNip: input.supplierNip,
+      supplierName: input.supplierName,
+      preset: 'OGRODNIK_SITE_POOL',
+    });
+
+  const streamsList = Array.from(nextStreamsMap.values());
+  const nextVersion = input.existingSchema ? input.existingSchema.version + 1 : 1;
+
+  const proposedSchema: SettlementSchema = {
+    ...baseSchema,
+    id:
+      input.existingSchema?.id ||
+      `schema_${(normNip || 'supplier').replace(/[^a-zA-Z0-9]/g, '')}_${Date.now().toString(36)}`,
+    supplierNip: normNip,
+    supplierName: input.supplierName,
+    schemaName: `${input.supplierName} — ${streamsList.map((s) => s.label.split(' ')[0]).join(' + ')}`,
+    verbalGuidelines: streamsList.map((s) => s.verbalRulePl).join(' '),
+    version: nextVersion,
+    updatedAtIso: nowIso,
+    pricePolicy: {
+      ...baseSchema.pricePolicy,
+      mode:
+        priceModeChoice === 'STRICT_1_TO_1'
+          ? 'STRICT_1_TO_1'
+          : priceModeChoice === 'ALLOW_VARIANCE_PCT'
+            ? 'ALLOW_VARIANCE_PCT'
+            : 'WZ_CAN_BE_HIGHER',
+    },
+    streams: streamsList,
+  };
+
+  return {
+    proposedSchema,
+    wizardQuestions,
+    replyPl: input.landscape.summaryPl,
+  };
 }

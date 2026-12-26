@@ -600,3 +600,189 @@ export async function resolveDuplicateAlertsViaMessenger(
     return { deletedCount: 0 };
   }
 }
+
+export interface NotifySiteAliasProposalParams {
+  targetSiteId: string;
+  targetSiteName: string;
+  proposedAlias: string;
+  aiSuggestedSiteId?: string;
+  aiSuggestedSiteName?: string;
+  documentId?: string;
+  documentNumber?: string;
+  documentType?: string;
+  supplierName?: string;
+  senderUid?: string;
+  senderName: string;
+  senderRole: string;
+  sourceChannel?: 'Android' | 'WWW';
+  includeSelf?: boolean;
+}
+
+/**
+ * Powiadamia Księgowość / Biuro / Admina na OS Messenger o nowej nazwie/adresie budowy (propozycji aliasu)
+ * wykrytym na dokumencie wgranym przez Kierownika budowy lub Kierowcę (Android lub WWW).
+ */
+export async function notifyAccountantsSiteAliasViaMessenger(
+  params: NotifySiteAliasProposalParams
+): Promise<{ notifiedCount: number; pushSent: number; proposalKey: string; skippedDuplicate?: boolean }> {
+  const cleanAlias = String(params.proposedAlias || '').trim().slice(0, 120);
+  const proposalKey = `alias::${params.targetSiteId}::${cleanAlias.toLowerCase()}`;
+  const result = { notifiedCount: 0, pushSent: 0, proposalKey, skippedDuplicate: false };
+  if (!params.targetSiteId || !cleanAlias) return result;
+
+  try {
+    // Deduplikacja: jeśli otwarte zapytanie o ten sam alias dla tej samej budowy już istnieje, nie spamujemy Księgowości
+    const existingSnap = await adminDb
+      .collection('os_messenger_messages')
+      .where('context.siteAliasProposal.proposalKey', '==', proposalKey)
+      .limit(1)
+      .get()
+      .catch(() => null);
+    if (existingSnap && !existingSnap.empty) {
+      result.skippedDuplicate = true;
+      return result;
+    }
+
+    const usersSnap = await adminDb.collection('users').limit(100).get().catch(() => null);
+    if (!usersSnap || usersSnap.empty) return result;
+
+    const senderUid = String(params.senderUid || 'system').trim() || 'system';
+    const includeSelf = params.includeSelf !== false;
+    const roleMatchRe = /biuro|ksi[eę]gow|admin|szef|dyrektor/i;
+    const recipients = usersSnap.docs
+      .filter((d) => {
+        if (!includeSelf && d.id === senderUid) return false;
+        const data = d.data() as Record<string, unknown>;
+        const roleCombined = [data.role, data.roleId, data.roleName]
+          .filter((v): v is string => typeof v === 'string')
+          .join(' ');
+        return roleMatchRe.test(roleCombined);
+      })
+      .slice(0, 12);
+
+    if (recipients.length === 0) return result;
+
+    const nowIso = new Date().toISOString();
+    const channelLabel = params.sourceChannel ? ` (${params.sourceChannel})` : '';
+    const docLabel = params.documentNumber ? ` ${params.documentNumber}` : '';
+    const supplierLabel = params.supplierName ? ` (${params.supplierName})` : '';
+    const conflictNote =
+      params.aiSuggestedSiteName &&
+      params.aiSuggestedSiteName.toLowerCase() !== params.targetSiteName.toLowerCase()
+        ? ` Uwaga: AI skojarzyło tę nazwę z budową „${params.aiSuggestedSiteName}”.`
+        : '';
+    const text = `Nowy alias budowy: na dokumencie${docLabel}${supplierLabel} przypisanym przez ${params.senderName}${channelLabel} do budowy „${params.targetSiteName}” wykryto nazwę/adres „${cleanAlias}”.${conflictNote} Czy dopisać „${cleanAlias}” jako alias budowy „${params.targetSiteName}”?`;
+
+    for (const uDoc of recipients) {
+      const recipientUid = uDoc.id;
+      const u = uDoc.data() as Record<string, unknown>;
+      const uFn = typeof u.firstName === 'string' ? u.firstName.trim() : '';
+      const uLn = typeof u.lastName === 'string' ? u.lastName.trim() : '';
+      const recipientName =
+        [uFn, uLn].filter(Boolean).join(' ').trim() ||
+        (typeof u.email === 'string' ? u.email.trim() : 'Księgowość / Biuro');
+      const recipientTokens = extractFcmTokens(u.fcmTokens);
+      const threadId = buildMessengerThreadId(senderUid, recipientUid);
+      const msgId = `msg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+
+      const message: OsMessengerMessage = {
+        id: msgId,
+        threadId,
+        senderUid,
+        senderName: params.senderName,
+        senderRole: params.senderRole,
+        recipientUid,
+        recipientName,
+        recipientRole: 'Biuro',
+        kind: 'DOC_QUESTION',
+        category: 'SITE_ASSIGNMENT',
+        text,
+        context: {
+          siteName: params.targetSiteName,
+          ...(params.documentId ? { documentId: params.documentId } : {}),
+          ...(params.documentNumber ? { documentNumber: params.documentNumber } : {}),
+          ...(params.documentType ? { documentType: params.documentType } : {}),
+          siteAliasProposal: {
+            proposalKey,
+            targetSiteId: params.targetSiteId,
+            targetSiteName: params.targetSiteName,
+            proposedAlias: cleanAlias,
+            ...(params.aiSuggestedSiteId ? { aiSuggestedSiteId: params.aiSuggestedSiteId } : {}),
+            ...(params.aiSuggestedSiteName ? { aiSuggestedSiteName: params.aiSuggestedSiteName } : {}),
+          },
+        },
+        readAtIso: null,
+        createdAtIso: nowIso,
+      };
+
+      const uniqueTokens = Array.from(new Set(recipientTokens.map((t) => t.token.trim())));
+      if (uniqueTokens.length > 0) {
+        try {
+          const pushRes = await adminMessaging.sendEachForMulticast({
+            tokens: uniqueTokens,
+            notification: {
+              title: `Nowy alias budowy: ${params.targetSiteName}`,
+              body: text.slice(0, 180),
+            },
+            data: {
+              type: 'OS_MESSENGER',
+              threadId,
+              messageId: msgId,
+              kind: 'DOC_QUESTION',
+              category: 'SITE_ASSIGNMENT',
+              proposalKey,
+              title: `Nowy alias budowy: ${params.targetSiteName}`,
+              body: text.slice(0, 180),
+              ...(params.documentId ? { documentId: params.documentId } : {}),
+              ...(params.documentNumber ? { documentNumber: params.documentNumber } : {}),
+            },
+          });
+          message.pushDelivery = {
+            requested: true,
+            attemptedTokens: uniqueTokens.length,
+            sentCount: pushRes.successCount,
+            failedCount: pushRes.failureCount,
+          };
+          result.pushSent += pushRes.successCount;
+        } catch (pushErr) {
+          console.warn('[messengerNotify] site alias FCM push warning:', pushErr);
+        }
+      }
+
+      await adminDb.collection('os_messenger_messages').doc(msgId).set(message);
+      result.notifiedCount += 1;
+    }
+  } catch (err) {
+    console.warn('[messengerNotify] notifyAccountantsSiteAlias fail-soft warning:', err);
+  }
+
+  return result;
+}
+
+/**
+ * Usuwa powiadomienia o propozycji aliasu budowy u wszystkich księgowych
+ * w momencie, gdy dowolna z nich podejmie decyzję (Dopisz / Odrzuć).
+ */
+export async function resolveSiteAliasAlertsViaMessenger(
+  proposalKey: string
+): Promise<{ deletedCount: number }> {
+  try {
+    const snap = await adminDb
+      .collection('os_messenger_messages')
+      .where('context.siteAliasProposal.proposalKey', '==', proposalKey)
+      .limit(50)
+      .get()
+      .catch(() => null);
+    if (!snap || snap.empty) return { deletedCount: 0 };
+
+    const batch = adminDb.batch();
+    for (const d of snap.docs) {
+      batch.delete(d.ref);
+    }
+    await batch.commit();
+    return { deletedCount: snap.size };
+  } catch (err) {
+    console.warn('[messengerNotify] resolveSiteAliasAlerts fail-soft warning:', err);
+    return { deletedCount: 0 };
+  }
+}

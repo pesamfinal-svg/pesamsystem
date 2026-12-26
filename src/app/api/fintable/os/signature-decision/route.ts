@@ -25,13 +25,32 @@ function sanitizeId(raw: string): string {
   return raw.replace(/[^a-zA-Z0-9_-]/g, '_').slice(0, 140);
 }
 
+function stripUndefinedDeep<T>(value: T): T {
+  if (Array.isArray(value)) {
+    return value.map((item) => stripUndefinedDeep(item)) as unknown as T;
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      if (v !== undefined) {
+        out[k] = stripUndefinedDeep(v);
+      }
+    }
+    return out as T;
+  }
+  return value;
+}
+
 async function canActorDecideSignature(uid: string, role?: string): Promise<boolean> {
   const lowRole = String(role || '').toLowerCase();
-  if (lowRole.includes('admin')) return true;
+  if (lowRole.includes('admin') || lowRole.includes('szef') || lowRole.includes('dyrektor')) return true;
   try {
     const deskSnap = await adminDb.collection('qdlaty_os_desktops').doc(uid).get();
     if (deskSnap.exists) {
       const desk = deskSnap.data() as StoredOsDesktop;
+      if (Array.isArray(desk.osRoles) && desk.osRoles.includes('ADMIN')) {
+        return true;
+      }
       if (typeof desk.permissions?.canDecideManagerSignature === 'boolean') {
         return desk.permissions.canDecideManagerSignature;
       }
@@ -76,6 +95,9 @@ export async function POST(req: Request) {
       reason?: string;
       paperSignerName?: string;
       saveToTemplateId?: string;
+      templateManagerSignature?: 'REQUIRED' | 'NOT_REQUIRED';
+      templateSnapshot?: ContractorTemplate;
+      approveTemplateActive?: boolean;
       // SAVE_TEMPLATE_SIGNATURE_POLICY
       templateId?: string;
       managerSignature?: 'REQUIRED' | 'NOT_REQUIRED';
@@ -240,34 +262,76 @@ export async function POST(req: Request) {
       }
 
       let templatePolicySaved = false;
-      if (body.saveToTemplateId && decision !== 'PAPER_SIGNED') {
-        const tplRef = adminDb.collection('fintable_templates').doc(sanitizeId(body.saveToTemplateId));
-        const tplSnap = await tplRef.get();
-        if (tplSnap.exists) {
-          const tpl = tplSnap.data() as ContractorTemplate;
+      let savedPolicy: TemplateSignaturePolicy | null = null;
+      const shouldSaveTemplatePolicy = Boolean(
+        body.saveToTemplateId &&
+          (body.templateManagerSignature || decision !== 'PAPER_SIGNED')
+      );
+      if (shouldSaveTemplatePolicy && body.saveToTemplateId) {
+        const rawTplId = body.saveToTemplateId;
+        const safeTplId = sanitizeId(rawTplId);
+        let tplRef = adminDb.collection('contractorTemplates').doc(safeTplId);
+        let tplSnap = await tplRef.get();
+        if (!tplSnap.exists && safeTplId !== rawTplId) {
+          const altRef = adminDb.collection('contractorTemplates').doc(rawTplId);
+          const altSnap = await altRef.get();
+          if (altSnap.exists) {
+            tplRef = altRef;
+            tplSnap = altSnap;
+          }
+        }
+        const tpl: ContractorTemplate | null = tplSnap.exists
+          ? (tplSnap.data() as ContractorTemplate)
+          : body.templateSnapshot ?? null;
+        if (tpl) {
+          const managerSignatureChoice: 'REQUIRED' | 'NOT_REQUIRED' =
+            body.templateManagerSignature ??
+            (decision === 'NOT_REQUIRED' ? 'NOT_REQUIRED' : 'REQUIRED');
           const policy: TemplateSignaturePolicy = {
-            managerSignature: decision === 'NOT_REQUIRED' ? 'NOT_REQUIRED' : 'REQUIRED',
-            ...(decision === 'NOT_REQUIRED' && reason ? { reason } : {}),
+            managerSignature: managerSignatureChoice,
+            ...(managerSignatureChoice === 'NOT_REQUIRED' && reason ? { reason } : {}),
             decidedByName: actorName,
             decidedByUid: actorUid,
             decidedAtIso: nowIso,
             decidedOnVersion: tpl.extractionRules?.versioning?.schemaVersion ?? 1,
           };
-          await tplRef.set(
-            {
-              signaturePolicy: policy,
-              extractionRules: {
-                ...(tpl.extractionRules ?? {}),
-                versioning: {
-                  ...(tpl.extractionRules?.versioning ?? {}),
+          const nextVersioning = tpl.extractionRules?.versioning
+            ? {
+                ...tpl.extractionRules.versioning,
+                signaturePolicy: policy,
+                ...(body.approveTemplateActive
+                  ? { lifecycleStatus: 'ACTIVE' as const, approvedByHuman: true }
+                  : {}),
+              }
+            : body.approveTemplateActive
+              ? {
+                  schemaVersion: 1,
+                  lifecycleStatus: 'ACTIVE' as const,
+                  approvedByHuman: true,
+                  verifiedDocumentCount: tpl.sampleCount ?? 1,
+                  headerFingerprint: '',
+                  documentSignature: {
+                    docType: tpl.documentType,
+                    titleKeywords: [],
+                    hasVatBreakdown: tpl.vatAggregationMode !== 'EXEMPT',
+                    hasMoneyColumns: tpl.mathMode !== 'QUANTITY_ONLY',
+                  },
                   signaturePolicy: policy,
-                },
-              },
-              updatedAt: nowIso,
+                }
+              : { signaturePolicy: policy };
+
+          const updatePayload = stripUndefinedDeep({
+            ...(tplSnap.exists ? {} : { ...tpl, id: safeTplId, ownerId: actorUid }),
+            signaturePolicy: policy,
+            extractionRules: {
+              ...(tpl.extractionRules ?? {}),
+              versioning: nextVersioning,
             },
-            { merge: true }
-          );
+            updatedAt: nowIso,
+          });
+          await tplRef.set(updatePayload, { merge: true });
           templatePolicySaved = true;
+          savedPolicy = policy;
         }
       }
 
@@ -277,6 +341,7 @@ export async function POST(req: Request) {
           updatedDocIds,
           blockedDriverDocs,
           templatePolicySaved,
+          savedPolicy,
         },
         { headers: NO_STORE_HEADERS }
       );
@@ -290,15 +355,26 @@ export async function POST(req: Request) {
           { status: 400, headers: NO_STORE_HEADERS }
         );
       }
-      const tplRef = adminDb.collection('fintable_templates').doc(sanitizeId(templateId));
-      const tplSnap = await tplRef.get();
-      if (!tplSnap.exists) {
+      const safeTplId = sanitizeId(templateId);
+      let tplRef = adminDb.collection('contractorTemplates').doc(safeTplId);
+      let tplSnap = await tplRef.get();
+      if (!tplSnap.exists && safeTplId !== templateId) {
+        const altRef = adminDb.collection('contractorTemplates').doc(templateId);
+        const altSnap = await altRef.get();
+        if (altSnap.exists) {
+          tplRef = altRef;
+          tplSnap = altSnap;
+        }
+      }
+      const tpl: ContractorTemplate | null = tplSnap.exists
+        ? (tplSnap.data() as ContractorTemplate)
+        : body.templateSnapshot ?? null;
+      if (!tpl) {
         return NextResponse.json(
-          { success: false, error: 'Nie znaleziono szablonu.' },
+          { success: false, error: 'Nie znaleziono szablonu w contractorTemplates.' },
           { status: 404, headers: NO_STORE_HEADERS }
         );
       }
-      const tpl = tplSnap.data() as ContractorTemplate;
       const reason = String(body.reason || '').trim().slice(0, 260);
       const policy: TemplateSignaturePolicy = {
         managerSignature: body.managerSignature,
@@ -308,20 +384,22 @@ export async function POST(req: Request) {
         decidedAtIso: nowIso,
         decidedOnVersion: tpl.extractionRules?.versioning?.schemaVersion ?? 1,
       };
-      await tplRef.set(
-        {
-          signaturePolicy: policy,
-          extractionRules: {
-            ...(tpl.extractionRules ?? {}),
-            versioning: {
-              ...(tpl.extractionRules?.versioning ?? {}),
-              signaturePolicy: policy,
-            },
+      const updatePayload = stripUndefinedDeep({
+        ...(tplSnap.exists ? {} : { ...tpl, id: safeTplId, ownerId: actorUid }),
+        signaturePolicy: policy,
+        extractionRules: {
+          ...(tpl.extractionRules ?? {}),
+          versioning: {
+            ...(tpl.extractionRules?.versioning ?? {}),
+            signaturePolicy: policy,
+            ...(body.approveTemplateActive
+              ? { lifecycleStatus: 'ACTIVE' as const, approvedByHuman: true }
+              : {}),
           },
-          updatedAt: nowIso,
         },
-        { merge: true }
-      );
+        updatedAt: nowIso,
+      });
+      await tplRef.set(updatePayload, { merge: true });
       return NextResponse.json({ success: true, policy }, { headers: NO_STORE_HEADERS });
     }
 

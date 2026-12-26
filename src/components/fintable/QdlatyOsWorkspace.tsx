@@ -50,6 +50,7 @@ import {
   toggleWidgetColSpan,
   toggleWidgetTileMode,
 } from '@/lib/fintable/osDesktopEngine';
+import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
 import type {
   ColumnInterpretationRule,
   ConstructionSite,
@@ -197,6 +198,7 @@ interface QdlatyOsWorkspaceProps {
   ) => EmployeeProfile;
   onNavigateDatabase: () => void;
   settlementSchemas?: SettlementSchema[];
+  contextDocuments?: ContextDocumentRecord[];
   getAuthToken?: () => Promise<string | null>;
   onSaveSettlementSchema?: (schema: SettlementSchema) => void;
   onDeleteSettlementSchema?: (schemaId: string) => void;
@@ -385,6 +387,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   onQuickAddEmployee,
   onNavigateDatabase,
   settlementSchemas = [],
+  contextDocuments,
   getAuthToken,
   onSaveSettlementSchema,
   onDeleteSettlementSchema,
@@ -1749,6 +1752,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
             records={records}
             constructionSites={constructionSites}
             settlementSchemas={settlementSchemas}
+            templates={templates}
+            contextDocuments={contextDocuments}
             activeOperator={activeOperator}
             initialSiteName={settlementInitialSite}
             getAuthToken={getAuthToken || (async () => null)}
@@ -3068,6 +3073,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
               records={records}
               constructionSites={constructionSites}
               settlementSchemas={settlementSchemas}
+              templates={templates}
+              contextDocuments={contextDocuments}
               activeOperator={activeOperator}
               initialSiteName={settlementInitialSite}
               getAuthToken={getAuthToken || (async () => null)}

@@ -23,18 +23,25 @@ import {
   DEFAULT_TRANSPORT_KEYWORDS,
   DEFAULT_WZ_REF_PATTERNS,
   buildDefaultPresetSchema,
+  buildFallbackDiscoveryPlan,
   extractLineDescriptors,
   extractWzNumbersFromDocument,
+  getEffectiveSchemaStreams,
   normalizeSettlementText,
+  probeSupplierDocumentLandscape,
   runDeterministicSettlement,
 } from '@/lib/fintable/settlementEngine';
 import { normalizeNip } from '@/lib/fintable/mathEngine';
 import type {
+  ContractorTemplate,
   IncomingDocumentRecord,
   SettlementChatMessage,
   SettlementRunResult,
   SettlementSchema,
   SettlementSemanticPairHint,
+  SettlementStreamKind,
+  SettlementStreamRule,
+  SettlementWizardQuestion,
 } from '@/lib/fintable/types';
 
 export const runtime = 'nodejs';
@@ -197,6 +204,9 @@ interface ArchitectToolContext {
   supplierName: string;
   invoices: IncomingDocumentRecord[];
   wzDocs: IncomingDocumentRecord[];
+  commercialDocs: IncomingDocumentRecord[];
+  contractDocs: ContextDocumentRecord[];
+  supplierTemplates: ContractorTemplate[];
   existingSchema?: SettlementSchema | null;
 }
 
@@ -277,6 +287,9 @@ async function runArchitectToolCall(
         supplierName: ctx.supplierName,
         invoices: ctx.invoices,
         wzDocs: ctx.wzDocs,
+        commercialDocs: ctx.commercialDocs,
+        contractDocs: ctx.contractDocs,
+        supplierTemplates: ctx.supplierTemplates,
         schema: simSchema,
         executorModel: 'JS Dry-Run (0 zł)',
       });
@@ -712,6 +725,82 @@ function sanitizeCompiledSchema(
             : DEFAULT_TRANSPORT_KEYWORDS,
     },
     learnedItemAliases: existingSchema?.learnedItemAliases || [],
+    ...(Array.isArray(raw.streams) && raw.streams.length > 0
+      ? {
+          streams: (() => {
+            const existingList = existingSchema ? getEffectiveSchemaStreams(existingSchema) : [];
+            const merged = new Map<SettlementStreamKind, SettlementStreamRule>(
+              existingList.map((s) => [s.kind, s])
+            );
+            for (const item of raw.streams as Array<Record<string, unknown>>) {
+              if (!item || typeof item !== 'object') continue;
+              const kindRaw = String(item.kind || '');
+              if (
+                kindRaw !== 'WZ_DELIVERY' &&
+                kindRaw !== 'COMMERCIAL_POOL' &&
+                kindRaw !== 'CONTRACT_SERVICE'
+              ) {
+                continue;
+              }
+              const kind = kindRaw as SettlementStreamKind;
+              const rule: SettlementStreamRule = {
+                id:
+                  typeof item.id === 'string' && item.id.trim()
+                    ? item.id.trim()
+                    : `stream_${kind.toLowerCase()}_${normNip || 'sup'}`,
+                kind,
+                label:
+                  typeof item.label === 'string' && item.label.trim()
+                    ? item.label.trim().slice(0, 120)
+                    : kind === 'WZ_DELIVERY'
+                      ? 'Dostawy WZ ↔ Faktury'
+                      : kind === 'COMMERCIAL_POOL'
+                        ? 'Rezerwacje / Proformy / Inne ↔ Faktury'
+                        : 'Umowy / Zlecenia ↔ Faktury',
+                enabled: item.enabled !== false,
+                supportingDocTypes: Array.isArray(item.supportingDocTypes)
+                  ? (item.supportingDocTypes.map(String) as SettlementStreamRule['supportingDocTypes'])
+                  : kind === 'WZ_DELIVERY'
+                    ? ['WZ']
+                    : kind === 'COMMERCIAL_POOL'
+                      ? ['INNY', 'PROFORMA', 'PARAGON']
+                      : [],
+                ...(Array.isArray(item.contextDocTypes)
+                  ? {
+                      contextDocTypes: item.contextDocTypes.map(
+                        String
+                      ) as SettlementStreamRule['contextDocTypes'],
+                    }
+                  : {}),
+                linkingMode:
+                  item.linkingMode === 'BY_EXPLICIT_REFS' ||
+                  item.linkingMode === 'HYBRID' ||
+                  item.linkingMode === 'CASCADE_VIA_WZ'
+                    ? item.linkingMode
+                    : 'BY_SITE_POOL',
+                allowPartialConsumption: item.allowPartialConsumption !== false,
+                ...(typeof item.requireSignedProtocol === 'boolean'
+                  ? { requireSignedProtocol: item.requireSignedProtocol }
+                  : {}),
+                pricePolicyMode:
+                  item.pricePolicyMode === 'STRICT_1_TO_1' ||
+                  item.pricePolicyMode === 'ALLOW_VARIANCE_PCT'
+                    ? item.pricePolicyMode
+                    : 'BASE_CAN_BE_HIGHER',
+                createdAtIso: now,
+                verbalRulePl:
+                  typeof item.verbalRulePl === 'string' && item.verbalRulePl.trim()
+                    ? item.verbalRulePl.trim().slice(0, 400)
+                    : '',
+              };
+              merged.set(kind, rule);
+            }
+            return Array.from(merged.values());
+          })(),
+        }
+      : existingSchema?.streams
+        ? { streams: existingSchema.streams }
+        : {}),
   };
 }
 
@@ -721,7 +810,7 @@ export async function POST(req: Request) {
 
   try {
     const body = (await req.json()) as {
-      mode?: 'DESIGN_SCHEMA' | 'ASK_EXPERT';
+      mode?: 'DESIGN_SCHEMA' | 'EXTEND_NEW_STREAM' | 'ASK_EXPERT';
       stream?: boolean;
       siteName?: string;
       supplierNip?: string;
@@ -729,12 +818,21 @@ export async function POST(req: Request) {
       userPrompt?: string;
       invoices?: IncomingDocumentRecord[];
       wzDocs?: IncomingDocumentRecord[];
+      commercialDocs?: IncomingDocumentRecord[];
+      contractDocs?: ContextDocumentRecord[];
+      supplierTemplates?: ContractorTemplate[];
+      wizardAnswers?: Record<string, string>;
       existingSchema?: SettlementSchema | null;
       lastRunResult?: SettlementRunResult | null;
       chatHistory?: SettlementChatMessage[];
     };
 
-    const mode = body.mode === 'ASK_EXPERT' ? 'ASK_EXPERT' : 'DESIGN_SCHEMA';
+    const mode =
+      body.mode === 'ASK_EXPERT'
+        ? 'ASK_EXPERT'
+        : body.mode === 'EXTEND_NEW_STREAM'
+          ? 'EXTEND_NEW_STREAM'
+          : 'DESIGN_SCHEMA';
     const wantStream = body.stream === true;
     const siteName = String(body.siteName || 'Budowa').trim();
     const supplierNip = normalizeNip(String(body.supplierNip || '')) || String(body.supplierNip || '');
@@ -742,44 +840,93 @@ export async function POST(req: Request) {
     const userPrompt = String(body.userPrompt || '').trim();
     const invoices = Array.isArray(body.invoices) ? body.invoices : [];
     const wzDocs = Array.isArray(body.wzDocs) ? body.wzDocs : [];
+    const commercialDocs = Array.isArray(body.commercialDocs) ? body.commercialDocs : [];
+    const clientContractDocs = Array.isArray(body.contractDocs) ? body.contractDocs : [];
+    const clientTemplates = Array.isArray(body.supplierTemplates) ? body.supplierTemplates : [];
+    const wizardAnswers =
+      body.wizardAnswers && typeof body.wizardAnswers === 'object' ? body.wizardAnswers : {};
 
     const executePipeline = async (emitStep: (step: BrainStepEvent) => void) => {
       const tContext = Date.now();
       const invSummary = summarizeDocsForPrompt(invoices, 5);
       const wzSummary = summarizeDocsForPrompt(wzDocs, 8);
+      const commercialSummary = summarizeDocsForPrompt(commercialDocs, 8);
       const totalInvItems = invoices.reduce((acc, d) => acc + extractLineDescriptors(d, false).length, 0);
       const totalWzItems = wzDocs.reduce((acc, d) => acc + extractLineDescriptors(d, false).length, 0);
 
       const normSupplierNip = normalizeNip(supplierNip || '');
-      let contextDocs: ContextDocumentRecord[] = [];
-      if (normSupplierNip.length === 10) {
-        const ctxSnap = await adminDb
-          .collection(CONTEXT_DOCUMENTS_COLLECTION)
-          .where('dostawca.nip', '==', normSupplierNip)
-          .limit(10)
-          .get()
-          .catch(() => null);
+      let contextDocs: ContextDocumentRecord[] = [...clientContractDocs];
+      let supplierTemplates: ContractorTemplate[] = [...clientTemplates];
+      if (normSupplierNip.length >= 6) {
+        const [ctxSnap, tplSnap] = await Promise.all([
+          clientContractDocs.length === 0
+            ? adminDb
+                .collection(CONTEXT_DOCUMENTS_COLLECTION)
+                .where('dostawca.nip', '==', normSupplierNip)
+                .limit(10)
+                .get()
+                .catch(() => null)
+            : Promise.resolve(null),
+          adminDb
+            .collection('contractorTemplates')
+            .where('contractorNip', '==', normSupplierNip)
+            .limit(20)
+            .get()
+            .catch(() => null),
+        ]);
         if (ctxSnap) {
           contextDocs = ctxSnap.docs.map((d) => d.data() as ContextDocumentRecord);
         }
+        if (tplSnap && !tplSnap.empty) {
+          const byId = new Map<string, ContractorTemplate>(
+            supplierTemplates.map((t) => [t.id, t])
+          );
+          for (const d of tplSnap.docs) {
+            byId.set(d.id, { ...(d.data() as ContractorTemplate), id: d.id });
+          }
+          supplierTemplates = Array.from(byId.values());
+        }
       }
       const contextSummary = summarizeContextDocsForSettlement(contextDocs, 5);
+      const landscape = probeSupplierDocumentLandscape({
+        siteName,
+        supplierNip,
+        supplierName,
+        invoices,
+        wzDocs,
+        commercialDocs,
+        contractDocs: contextDocs,
+        supplierTemplates,
+        existingSchema: body.existingSchema,
+      });
+      const fallbackPlan = buildFallbackDiscoveryPlan({
+        siteName,
+        supplierNip,
+        supplierName,
+        landscape,
+        existingSchema: body.existingSchema,
+        wizardAnswers,
+      });
 
       emitStep({
         id: 'load_context',
         tool: 'load_settlement_context',
         category: 'DATA',
-        title: `Pobrano kontekst dostawcy: ${supplierName}`,
-        detail: `Budowa: ${siteName} · NIP: ${supplierNip || 'brak'} · Faktury: ${invoices.length} (${totalInvItems} poz.) · WZ: ${wzDocs.length} (${totalWzItems} poz.)${contextDocs.length > 0 ? ` · Umowy/Protokoły: ${contextDocs.length}` : ''}${body.existingSchema ? ` · Aktywny schemat v${body.existingSchema.version}` : ' · Brak zapisanego schematu'}`,
+        title: `Pobrano kontekst budowy i dostawcy: ${supplierName}`,
+        detail: `Budowa: ${siteName} · NIP: ${supplierNip || 'brak'} · FV: ${invoices.length} (${totalInvItems} poz.) · WZ: ${wzDocs.length} (${totalWzItems} poz.) · Rezerwacje/Inne: ${commercialDocs.length} · Umowy/Prot.: ${contextDocs.length} · Wzorce JSON: ${supplierTemplates.length}`,
         status: 'done',
         durationMs: Math.max(1, Date.now() - tContext),
         payload: {
           tryb: mode,
           budowa: siteName,
           dostawca: { nazwa: supplierName, nip: supplierNip },
-          wskazowkaUzytkownika: userPrompt || '(automatyczna analiza pierwszego uruchomienia)',
+          wskazowkaUzytkownika: userPrompt || '(automatyczna analiza struktury budowy)',
+          odpowiedziKreatora: wizardAnswers,
           faktury: invSummary,
           dokumentyWz: wzSummary,
+          dokumentyHandloweInne: commercialSummary,
+          wzorceJsonDostawcy: landscape.templatesOverview,
+          wykrytePowiazania: landscape.detectedPairPreviews.slice(0, 8),
           aktywnySchemat: body.existingSchema || null,
         },
         timestampIso: new Date().toISOString(),
@@ -815,14 +962,21 @@ export async function POST(req: Request) {
         timestampIso: new Date().toISOString(),
       });
 
-      const prompt = `Jesteś Głównym Architektem Rozliczeń Budowlanych (WZ ↔ Faktura) w systemie QDŁATY OS (firma PESAM).
-Tryb pracy: ${mode}
+      const prompt = `Jesteś Głównym Architektem Rozliczeń Budowlanych (WZ / Rezerwacja / Proforma / Umowa ↔ Faktura) w systemie QDŁATY OS (firma PESAM).
+Tryb pracy: ${mode} (${mode === 'EXTEND_NEW_STREAM' ? 'DOPISANIE NOWEJ ŚCIEŻKI do istniejącego schematu — zachowaj poprzednie ścieżki w streams!' : mode === 'DESIGN_SCHEMA' ? 'NOWY WIELOŚCIEŻKOWY SCHEMAT' : 'KONSULTACJA EKSPERTA'})
 Budowa: ${siteName}
 Dostawca: ${supplierName} (NIP: ${supplierNip})
-Liczba faktur do rozliczenia: ${invoices.length}, liczba otwartych WZ: ${wzDocs.length}
+Struktura dokumentów na budowie: FV=${invoices.length}, WZ=${wzDocs.length}, Rezerwacje/Proformy/Inne=${commercialDocs.length}, Umowy/Protokoły=${contextDocs.length}
 Wykryte automatycznie numery WZ w JSON-ach faktur: ${JSON.stringify(detectedWzRefsOnInvoices)}
+Odpowiedzi użytkownika z kreatora: ${JSON.stringify(wizardAnswers)}
 
-AKTUALNY SCHEMAT DOSTAWCY (jeśli istnieje):
+WZORCE JSON DOSTAWCY (kolekcja contractorTemplates — struktura kolumn i ról):
+${JSON.stringify(landscape.templatesOverview)}
+
+WSTĘPNA MAPA POWIĄZAŃ POZYCJI I KWOT (0 zł JS):
+${JSON.stringify(landscape.detectedPairPreviews.slice(0, 10))}
+
+AKTUALNY SCHEMAT DOSTAWCY (jeśli istnieje — NIE USUWAJ istniejących ścieżek w EXTEND_NEW_STREAM):
 ${JSON.stringify(body.existingSchema || null)}
 
 PRÓBKA FAKTUR (JSON):
@@ -830,10 +984,13 @@ ${JSON.stringify(invSummary)}
 
 PRÓBKA WZ (JSON):
 ${JSON.stringify(wzSummary)}
+
+PRÓBKA DOKUMENTÓW HANDLOWYCH (Rezerwacje towaru / Proformy / Inne / Paragony):
+${JSON.stringify(commercialSummary)}
 ${
   contextSummary.length > 0
     ? `
-UMOWY, ANEKSY I PROTOKOŁY DOSTAWCY (ksiegujJakoKoszt: false — wykorzystaj uzgodnione stawki, limity, kaucje i wymagane protokoły przy kompilacji SettlementSchema):
+UMOWY, ANEKSY I PROTOKOŁY DOSTAWCY (ksiegujJakoKoszt: false — wykorzystaj uzgodnione stawki, limity, kaucje i wymagane protokoły przy kompilacji ścieżki CONTRACT_SERVICE):
 ${JSON.stringify(contextSummary)}
 `
     : ''
@@ -857,25 +1014,37 @@ HISTORIA ROZMOWY:
 ${JSON.stringify((body.chatHistory || []).slice(-6).map((m) => ({ role: m.role, text: m.text })))}
 
 WIADOMOŚĆ / WSKAZÓWKA UŻYTKOWNIKA:
-${userPrompt || '(Użytkownik właśnie kliknął Rozlicz po raz pierwszy dla tego dostawcy — przeanalizuj dokumenty i zaproponuj schemat lub zadaj krótkie pytania doprecyzowujące!)'}
+${userPrompt || '(Przeanalizuj dokładnie strukturę wszystkich dokumentów na tej budowie, wzorców JSON i kontraktów. NIE zakładaj z góry WZ jeśli WZ nie ma!)'}
 
 ZADANIE:
 Masz do dyspozycji narzędzia (Function Calling):
-- \`simulate_settlement_schema\` — ZALECANE: zanim oddasz końcowy schemat, uruchom symulację w JS (0 zł), aby zweryfikować czy Twój schemat spina pozycje i poprawić go jeśli wykryjesz braki!
-- \`search_documents_across_sites\` — użyj, jeśli na fakturze są pozycje bez WZ (sprawdź czy brakująca WZ nie leży na MAGAZYN lub innej budowie).
-- \`get_full_document_json\` — użyj, jeśli dokument ma > 8 pozycji i potrzebujesz pełnej listy.
-- \`inspect_supplier_price_history\` — użyj, jeśli chcesz sprawdzić historyczne rabaty tego dostawcy.
+- \`simulate_settlement_schema\` — ZALECANE: przetestuj schemat w JS (0 zł).
+- \`search_documents_across_sites\` — użyj, jeśli brakuje dokumentu bazowego na tej budowie.
+- \`get_full_document_json\` — użyj, jeśli dokument ma > 8 pozycji.
+- \`inspect_supplier_price_history\` — użyj, jeśli chcesz sprawdzić historię rabatów dostawcy.
 
-Gdy zakończysz sprawdzanie narzędziami, zwróć wyłącznie poprawny obiekt JSON o następującej strukturze:
+Gdy zakończysz sprawdzanie, zwróć WYŁĄCZNIE poprawny obiekt JSON:
 {
-  "replyPl": "Krótka, konkretna odpowiedź po polsku dla użytkownika. Jeśli brakuje wskazówek, zadaj 1-2 celne pytania (np. czy faktura zawiera numery WZ, czy cena na WZ może być wyższa niż na FV). Jeśli użytkownik podał wytyczne — potwierdź jak skompilowano schemat i jakie funkcje uruchomi Flash.",
+  "landscapeSummaryPl": "1-2 zdania po polsku wprost opisujące CO znalazłeś na tej budowie i CO z czym się łączy (wymień konkretne numery dokumentów, typy i różnice cen jeśli są!).",
+  "replyPl": "Konkretna odpowiedź po polsku dla użytkownika.",
   "needsClarification": true/false,
-  "clarificationChips": ["Opcja 1 do kliknięcia", "Opcja 2 do kliknięcia", "Opcja 3"],
+  "clarificationChips": ["Opcja 1", "Opcja 2"],
+  "wizardQuestions": [
+    {
+      "id": "unikalny_id_pytania",
+      "title": "Krótkie pytanie dopasowane do TEGO zestawu dokumentów",
+      "explanationPl": "Dlaczego o to pytasz (z odniesieniem do konkretnego dokumentu/wzorca)",
+      "options": [
+        { "label": "Konkretna opcja A", "value": "VAL_A", "recommended": true },
+        { "label": "Konkretna opcja B", "value": "VAL_B" }
+      ]
+    }
+  ],
   "proposedSchema": {
     "scope": "SUPPLIER_GLOBAL",
     "schemaName": "Nazwa schematu dostawcy",
-    "verbalGuidelines": "Zwięzły opis reguł rozliczania tego dostawcy na każdej budowie",
-    "aiRationale": "Dlaczego wybrano ten zestaw funkcji",
+    "verbalGuidelines": "Zwięzły opis reguł rozliczania tego dostawcy",
+    "aiRationale": "Dlaczego dobrano te ścieżki",
     "documentLinking": "BY_SITE_POOL" | "BY_EXPLICIT_WZ_NUMBERS" | "HYBRID",
     "wzRefPatterns": ["..."],
     "wzRefFieldKeys": ["powiazaneWz", "uwagi"],
@@ -896,42 +1065,65 @@ Gdy zakończysz sprawdzanie narzędziami, zwróć wyłącznie poprawny obiekt JS
       "allowPartialWzSettlement": true,
       "separateTransportAndPallets": true,
       "transportKeywords": ["transport", "hds", "paleta", "kaucja", "dowoz"]
-    }
+    },
+    "streams": [
+      {
+        "kind": "WZ_DELIVERY" | "COMMERCIAL_POOL" | "CONTRACT_SERVICE",
+        "label": "Czytelna nazwa ścieżki (np. Rezerwacje towaru ↔ Faktury)",
+        "enabled": true,
+        "supportingDocTypes": ["INNY", "PROFORMA"],
+        "linkingMode": "BY_SITE_POOL" | "BY_EXPLICIT_REFS" | "HYBRID" | "CASCADE_VIA_WZ",
+        "allowPartialConsumption": true,
+        "requireSignedProtocol": false,
+        "pricePolicyMode": "BASE_CAN_BE_HIGHER" | "STRICT_1_TO_1" | "ALLOW_VARIANCE_PCT",
+        "verbalRulePl": "Krótki opis działania tej ścieżki"
+      }
+    ]
   },
-  "overridePairHints": [
-    {
-      "invoiceDocumentId": "...",
-      "invoiceLineLp": 1,
-      "wzDocumentId": "...",
-      "wzLineLp": 1,
-      "confidence": 0.99,
-      "unitMultiplier": 1,
-      "reasonPl": "Wyjaśnienie powiązania"
-    }
-  ]
-}
-Uwaga: pole "overridePairHints" dołącz tylko w trybie ASK_EXPERT, jeśli użytkownik prosi o konkretne ręczne sparowanie spornych pozycji. Pole "proposedSchema" dołącz zawsze w DESIGN_SCHEMA (lub w ASK_EXPERT gdy użytkownik zmienia zasadę dostawcy).`;
+  "overridePairHints": []
+}`;
 
-      const { text, modelUsed } = await generateWithHydrogenFallback(
-        prompt,
-        {
-          siteName,
-          supplierNip,
-          supplierName,
-          invoices,
-          wzDocs,
-          existingSchema: body.existingSchema,
-        },
-        emitStep
-      );
-
-      const tParse = Date.now();
-      const parsed = extractJsonObject(text);
-      if (!parsed) {
-        throw new Error('Model nie zwrócił poprawnego JSON ze schematem rozliczenia.');
+      let text = '';
+      let modelUsed = 'deterministic-fallback';
+      let parsed: Record<string, unknown> | null = null;
+      try {
+        const resModel = await generateWithHydrogenFallback(
+          prompt,
+          {
+            siteName,
+            supplierNip,
+            supplierName,
+            invoices,
+            wzDocs,
+            commercialDocs,
+            contractDocs: contextDocs,
+            supplierTemplates,
+            existingSchema: body.existingSchema,
+          },
+          emitStep
+        );
+        text = resModel.text;
+        modelUsed = resModel.modelUsed;
+        parsed = extractJsonObject(text);
+      } catch (modelErr) {
+        emitStep({
+          id: 'model_fallback_det',
+          tool: 'buildFallbackDiscoveryPlan',
+          category: 'SCHEMA',
+          title: 'Użyto deterministycznego analizatora struktury (fallback 0 zł)',
+          detail:
+            modelErr instanceof Error
+              ? `Model AI chwilowo niedostępny (${modelErr.message.slice(0, 120)}) — wygenerowano pytania i schemat z analizy wzorców JS.`
+              : 'Model AI chwilowo niedostępny — użyto deterministycznego planu JS.',
+          status: 'warning',
+          durationMs: 1,
+          timestampIso: new Date().toISOString(),
+        });
       }
 
-      const proposedSchema = parsed.proposedSchema
+      const tParse = Date.now();
+
+      const proposedSchema = parsed?.proposedSchema
         ? sanitizeCompiledSchema(
             parsed.proposedSchema as Record<string, unknown>,
             supplierNip,
@@ -939,9 +1131,36 @@ Uwaga: pole "overridePairHints" dołącz tylko w trybie ASK_EXPERT, jeśli użyt
             body.existingSchema,
             modelUsed
           )
-        : undefined;
+        : fallbackPlan.proposedSchema;
 
-      const overridePairHints: SettlementSemanticPairHint[] = Array.isArray(parsed.overridePairHints)
+      // Ensure fallback streams are never dropped if the model omitted streams while commercial/contract docs exist
+      if (
+        (!proposedSchema.streams || proposedSchema.streams.length === 0) &&
+        fallbackPlan.proposedSchema.streams?.length
+      ) {
+        proposedSchema.streams = fallbackPlan.proposedSchema.streams;
+      }
+
+      const wizardQuestions: SettlementWizardQuestion[] =
+        Array.isArray(parsed?.wizardQuestions) && parsed.wizardQuestions.length > 0
+          ? (parsed.wizardQuestions as SettlementWizardQuestion[])
+              .filter(
+                (q) =>
+                  q &&
+                  typeof q.id === 'string' &&
+                  typeof q.title === 'string' &&
+                  Array.isArray(q.options) &&
+                  q.options.length > 0
+              )
+              .slice(0, 4)
+          : fallbackPlan.wizardQuestions;
+
+      const landscapeSummaryPl =
+        typeof parsed?.landscapeSummaryPl === 'string' && parsed.landscapeSummaryPl.trim()
+          ? parsed.landscapeSummaryPl.trim()
+          : landscape.summaryPl;
+
+      const overridePairHints: SettlementSemanticPairHint[] = Array.isArray(parsed?.overridePairHints)
         ? (parsed.overridePairHints as SettlementSemanticPairHint[]).filter(
             (h) =>
               h &&
@@ -956,18 +1175,16 @@ Uwaga: pole "overridePairHints" dołącz tylko w trybie ASK_EXPERT, jeśli użyt
         id: 'compile_schema',
         tool: 'sanitizeCompiledSchema',
         category: 'SCHEMA',
-        title: proposedSchema
-          ? `Skompilowano schemat: ${proposedSchema.schemaName}`
-          : 'Zakończono analizę odpowiedzi eksperta',
-        detail: proposedSchema
-          ? `Łączenie: ${proposedSchema.documentLinking} · Ceny: ${proposedSchema.pricePolicy.mode} · Okno dat: ${proposedSchema.dateWindowDays} dni · Transport osobno: ${proposedSchema.completenessPolicy.separateTransportAndPallets ? 'TAK' : 'NIE'}${overridePairHints.length > 0 ? ` · Ręczne pary: ${overridePairHints.length}` : ''}`
-          : `Odpowiedź gotowa${overridePairHints.length > 0 ? ` · Wygenerowano ${overridePairHints.length} podpowiedzi parowania` : ''}.`,
+        title: `Skompilowano plan: ${proposedSchema.schemaName} (v${proposedSchema.version})`,
+        detail: `Ścieżki: ${(proposedSchema.streams ?? []).map((s) => s.label).join(' · ') || proposedSchema.documentLinking} · Pytania kreatora: ${wizardQuestions.length}`,
         status: 'done',
         model: modelUsed,
         durationMs: Math.max(1, Date.now() - tParse),
         payload: {
-          odpowiedzPl: parsed.replyPl,
-          proponowanySchemat: proposedSchema || null,
+          mapaStruktury: landscapeSummaryPl,
+          odpowiedzPl: parsed?.replyPl || fallbackPlan.replyPl,
+          pytaniaKreatora: wizardQuestions,
+          proponowanySchemat: proposedSchema,
           podpowiedziParowania: overridePairHints,
         },
         timestampIso: new Date().toISOString(),
@@ -976,14 +1193,16 @@ Uwaga: pole "overridePairHints" dołącz tylko w trybie ASK_EXPERT, jeśli użyt
       return {
         success: true,
         modelUsed,
+        landscapeSummaryPl,
         replyPl:
-          typeof parsed.replyPl === 'string' && parsed.replyPl.trim()
+          typeof parsed?.replyPl === 'string' && parsed.replyPl.trim()
             ? parsed.replyPl.trim()
-            : 'Przygotowałem propozycję schematu rozliczenia dla tego dostawcy.',
-        needsClarification: Boolean(parsed.needsClarification),
-        clarificationChips: Array.isArray(parsed.clarificationChips)
+            : fallbackPlan.replyPl,
+        needsClarification: Boolean(parsed?.needsClarification ?? wizardQuestions.length > 0),
+        clarificationChips: Array.isArray(parsed?.clarificationChips)
           ? parsed.clarificationChips.map(String).slice(0, 4)
           : [],
+        wizardQuestions,
         proposedSchema,
         overridePairHints,
       };

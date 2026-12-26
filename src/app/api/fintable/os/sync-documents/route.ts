@@ -25,8 +25,10 @@ import {
 import {
   notifyAccountantsDuplicateViaMessenger,
   notifyAccountantsNewDraftTemplateViaMessenger,
+  notifyAccountantsSiteAliasViaMessenger,
   notifySiteManagersViaMessenger,
   resolveDuplicateAlertsViaMessenger,
+  resolveSiteAliasAlertsViaMessenger,
 } from '@/lib/fintable/server/messengerNotify';
 import {
   UNREADABLE_DOCUMENT_DATE_LABEL,
@@ -231,12 +233,13 @@ export async function GET(req: Request) {
   if (!auth.ok) return auth.response;
 
   try {
-    const [sitesSnap, ftDocsSnap, auditsSnap, delSnap, schemasSnap] = await Promise.all([
+    const [sitesSnap, ftDocsSnap, auditsSnap, delSnap, schemasSnap, contextDocsSnap] = await Promise.all([
       adminDb.collection('sites').limit(200).get().catch(() => null),
       adminDb.collection('fintable_documents').limit(400).get().catch(() => null),
       adminDb.collection('documentAudits').limit(300).get().catch(() => null),
       adminDb.collection('reconciled_deliveries').limit(300).get().catch(() => null),
       adminDb.collection('settlement_schemas').limit(200).get().catch(() => null),
+      adminDb.collection('fintable_context_documents').limit(150).get().catch(() => null),
     ]);
 
     const siteNameMap = new Map<string, string>();
@@ -317,12 +320,17 @@ export async function GET(req: Request) {
       )
     );
 
+    const contextDocuments = contextDocsSnap
+      ? contextDocsSnap.docs.map((d) => d.data())
+      : [];
+
     return NextResponse.json(
       {
         success: true,
         documents,
         settlementSchemas,
         sites: sitesList,
+        contextDocuments,
       },
       { headers: NO_STORE_HEADERS }
     );
@@ -352,9 +360,19 @@ export async function POST(req: Request) {
         | 'ROLLBACK_SETTLEMENT'
         | 'REASSIGN_DOCUMENT_SITE'
         | 'NOTIFY_DRAFT_TEMPLATE'
+        | 'NOTIFY_SITE_ALIAS_PROPOSAL'
+        | 'RESOLVE_SITE_ALIAS_PROPOSAL'
         | 'RESOLVE_DUPLICATE_ALERT'
         | 'UPLOAD_ORIGINAL_SCAN'
         | 'REQUEST_SITE_MANAGER_SIGNATURE';
+      proposalKey?: string;
+      decision?: 'ADD_ALIAS' | 'DISMISS';
+      proposedAlias?: string;
+      aiSuggestedSiteId?: string;
+      aiSuggestedSiteName?: string;
+      supplierName?: string;
+      documentNumber?: string;
+      documentType?: string;
       reportId?: string;
       resetSchemaToo?: boolean;
       document?: IncomingDocumentRecord;
@@ -894,6 +912,61 @@ export async function POST(req: Request) {
           nextSiteName,
           addedAlias,
         },
+        { headers: NO_STORE_HEADERS }
+      );
+    }
+
+    if (body.action === 'NOTIFY_SITE_ALIAS_PROPOSAL') {
+      const targetSiteId = String(body.targetSiteId || '').trim();
+      const targetSiteName = String(body.targetSiteName || '').trim();
+      const proposedAlias = String(body.proposedAlias || '').trim();
+      if (!targetSiteId || !targetSiteName || !proposedAlias) {
+        return NextResponse.json(
+          { success: false, error: 'Brak targetSiteId, targetSiteName lub proposedAlias.' },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      const res = await notifyAccountantsSiteAliasViaMessenger({
+        targetSiteId,
+        targetSiteName,
+        proposedAlias,
+        aiSuggestedSiteId: body.aiSuggestedSiteId,
+        aiSuggestedSiteName: body.aiSuggestedSiteName,
+        documentId: body.documentId,
+        documentNumber: body.documentNumber,
+        documentType: body.documentType,
+        supplierName: body.supplierName,
+        senderUid: auth.actor.uid || 'system',
+        senderName: auth.actor.name || auth.actor.email || 'Użytkownik',
+        senderRole: auth.actor.role || 'PRACOWNIK',
+        sourceChannel: body.sourceChannel === 'Android' ? 'Android' : 'WWW',
+      });
+      return NextResponse.json({ success: true, ...res }, { headers: NO_STORE_HEADERS });
+    }
+
+    if (body.action === 'RESOLVE_SITE_ALIAS_PROPOSAL') {
+      const proposalKey = String(body.proposalKey || '').trim();
+      const decision = body.decision === 'ADD_ALIAS' ? 'ADD_ALIAS' : 'DISMISS';
+      const targetSiteId = String(body.targetSiteId || '').trim();
+      const proposedAlias = String(body.proposedAlias || '').trim();
+      let addedAlias: string | null = null;
+      if (decision === 'ADD_ALIAS' && targetSiteId && proposedAlias) {
+        const siteRef = adminDb.collection('sites').doc(targetSiteId);
+        const siteSnap = await siteRef.get().catch(() => null);
+        if (siteSnap?.exists) {
+          const siteData = siteSnap.data() as { aliases?: string[] };
+          const curAliases = Array.isArray(siteData.aliases) ? siteData.aliases.map(String) : [];
+          if (!curAliases.some((a) => a.trim().toLowerCase() === proposedAlias.toLowerCase())) {
+            await siteRef.set({ aliases: [...curAliases, proposedAlias] }, { merge: true }).catch(() => {});
+            addedAlias = proposedAlias;
+          }
+        }
+      }
+      const resolved = proposalKey
+        ? await resolveSiteAliasAlertsViaMessenger(proposalKey)
+        : { deletedCount: 0 };
+      return NextResponse.json(
+        { success: true, decision, addedAlias, ...resolved },
         { headers: NO_STORE_HEADERS }
       );
     }

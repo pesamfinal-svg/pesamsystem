@@ -1465,6 +1465,41 @@ export interface SettlementSchema {
   };
   enabledFunctions: SettlementFunctionId[];
   learnedItemAliases: SettlementLearnedAlias[];
+  /** Wielościeżkowy plan rozliczeń dostawcy (v2+) — kompatybilny wstecz z legacy polami powyżej. */
+  streams?: SettlementStreamRule[];
+}
+
+export type SettlementStreamKind =
+  | 'WZ_DELIVERY'
+  | 'COMMERCIAL_POOL'
+  | 'CONTRACT_SERVICE';
+
+export interface SettlementStreamRule {
+  id: string;
+  kind: SettlementStreamKind;
+  label: string;
+  enabled: boolean;
+  supportingDocTypes: DocumentType[];
+  supportingSubtypeKeywords?: string[];
+  contextDocTypes?: Array<'UMOWA' | 'ANEKS' | 'ZLECENIE' | 'PROTOKOL_ODBIORU' | 'OFERTA_WARUNKI'>;
+  linkingMode: 'BY_SITE_POOL' | 'BY_EXPLICIT_REFS' | 'HYBRID' | 'CASCADE_VIA_WZ';
+  allowPartialConsumption: boolean;
+  requireSignedProtocol?: boolean;
+  pricePolicyMode: 'BASE_CAN_BE_HIGHER' | 'STRICT_1_TO_1' | 'ALLOW_VARIANCE_PCT';
+  maxVariancePct?: number;
+  createdAtIso: string;
+  verbalRulePl: string;
+}
+
+export interface SettlementWizardQuestion {
+  id: string;
+  title: string;
+  explanationPl: string;
+  options: Array<{
+    label: string;
+    value: string;
+    recommended?: boolean;
+  }>;
 }
 
 export interface SettlementWzSourceRef {
@@ -1479,6 +1514,10 @@ export interface SettlementWzSourceRef {
   wzUnitNetPrice: number | null;
   wzNetAllocated: number | null;
   wzBbox?: BoundingBox;
+  /** Typ źródłowego dokumentu bazowego (np. 'WZ' | 'INNY' | 'PROFORMA' | 'UMOWA'). */
+  sourceDocType?: string;
+  /** Czytelna rola dokumentu bazowego w UI (np. 'WZ' | 'Rezerwacja towaru' | 'Proforma' | 'Umowa'). */
+  sourceRoleLabel?: string;
 }
 
 export type SettlementLineStatus =
@@ -2404,6 +2443,14 @@ export interface OsMessengerMessage {
     lineQuestionId?: string;
     productName?: string;
     duplicateConflictKey?: string;
+    siteAliasProposal?: {
+      proposalKey: string;
+      targetSiteId: string;
+      targetSiteName: string;
+      proposedAlias: string;
+      aiSuggestedSiteId?: string;
+      aiSuggestedSiteName?: string;
+    };
   };
   replyToMessageId?: string;
   pushDelivery?: {
