@@ -26,9 +26,12 @@ import {
   type ContractSettlementModel,
 } from '@/lib/fintable/contextDocumentTypes';
 import type { AgentTraceStep, ConstructionSite } from '@/lib/fintable/types';
+import { ContractComparatorModal } from './ContractComparatorModal';
 
 interface ContextDocumentWorkspaceCardProps {
   record: ContextDocumentRecord;
+  previewDataUrl?: string | null;
+  previewMimeType?: string | null;
   constructionSites: ConstructionSite[];
   canManageTemplates: boolean;
   isFieldOnly: boolean;
@@ -74,6 +77,8 @@ function parsePlNumber(raw: string): number | null {
 
 export function ContextDocumentWorkspaceCard({
   record,
+  previewDataUrl = null,
+  previewMimeType = null,
   constructionSites,
   canManageTemplates,
   isFieldOnly,
@@ -156,6 +161,16 @@ export function ContextDocumentWorkspaceCard({
     () => constructionSites.find((s) => s.id === selectedSiteId) ?? null,
     [constructionSites, selectedSiteId]
   );
+
+  const rawAliasCandidate = (record.budowa.surowyTekstZBudowy || '').trim();
+  const aliasAlreadyExists = useMemo(() => {
+    if (!rawAliasCandidate || !selectedSiteObj) return false;
+    const norm = rawAliasCandidate.toLowerCase();
+    if ((selectedSiteObj.name || '').trim().toLowerCase() === norm) return true;
+    return (selectedSiteObj.aliases ?? []).some(
+      (a) => String(a || '').trim().toLowerCase() === norm
+    );
+  }, [rawAliasCandidate, selectedSiteObj]);
 
   const applyUnitRateToAllStages = (rawRate: string) => {
     const rate = parsePlNumber(rawRate);
@@ -267,9 +282,10 @@ export function ContextDocumentWorkspaceCard({
 
       const wantAlias = Boolean(
         addAliasChecked &&
+          !aliasAlreadyExists &&
           canManageTemplates &&
           !isFieldOnly &&
-          record.budowa.surowyTekstZBudowy?.trim()
+          rawAliasCandidate
       );
       const token = await getAuthToken();
       const res = await fetch('/api/fintable/os/context-documents', {
@@ -708,328 +724,29 @@ export function ContextDocumentWorkspaceCard({
         </div>
       </div>
 
-      {/* 3-Step Fixed-Height Modal Wizard (ALL blank fields in one place, zero page scroll) */}
-      {wizardOpen && (
-        <div
-          className="fixed inset-0 z-[120] bg-slate-950/60 backdrop-blur-[2px] flex items-center justify-center p-4"
-          role="dialog"
-          aria-modal="true"
-        >
-          <div className="w-full max-w-2xl h-[82vh] max-h-[680px] rounded-2xl bg-white shadow-2xl border border-slate-200 flex flex-col overflow-hidden">
-            {/* Wizard header + stepper */}
-            <header className="px-5 py-3.5 bg-slate-900 text-white shrink-0 space-y-2.5">
-              <div className="flex items-center justify-between gap-3">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-xl bg-amber-400/20 border border-amber-300/40 flex items-center justify-center shrink-0">
-                    <FileText className="w-4 h-4 text-amber-200" />
-                  </div>
-                  <div className="min-w-0">
-                    <h3 className="text-sm font-black truncate">
-                      Kreator wprowadzenia: {record.dokument.typ}
-                    </h3>
-                    <p className="text-[11px] text-slate-300 truncate">
-                      {record.dostawca.nazwa} · Uzupełniono {filledBlanksCount}/{blankFields.length} pól
-                    </p>
-                  </div>
-                </div>
-                {selectedSiteId && (
-                  <button
-                    type="button"
-                    onClick={() => setWizardOpen(false)}
-                    className="p-1.5 rounded-lg text-slate-300 hover:bg-slate-800 cursor-pointer"
-                  >
-                    <X className="w-4 h-4" />
-                  </button>
-                )}
-              </div>
-
-              <div className="grid grid-cols-3 gap-1.5 text-[11px]">
-                {[
-                  { n: 1 as const, label: '1. Budowa' },
-                  { n: 2 as const, label: `2. Pola ze wzoru (${blankFields.length})` },
-                  { n: 3 as const, label: '3. Etapy i protokół' },
-                ].map((s) => (
-                  <button
-                    key={s.n}
-                    type="button"
-                    onClick={() => setWizardStep(s.n)}
-                    className={`px-2.5 py-1.5 rounded-lg font-bold text-left truncate cursor-pointer transition ${
-                      wizardStep === s.n
-                        ? 'bg-amber-400 text-amber-950'
-                        : 'bg-white/10 text-slate-200 hover:bg-white/20'
-                    }`}
-                  >
-                    {s.label}
-                  </button>
-                ))}
-              </div>
-            </header>
-
-            <div className="flex-1 min-h-0 overflow-y-auto p-5 space-y-4 text-xs">
-              {wizardStep === 1 && (
-                <div className="space-y-4">
-                  {record.meta.updatedExistingDuplicate && (
-                    <div className="rounded-xl border border-emerald-300 bg-emerald-50 p-3 text-emerald-950 flex items-start gap-2">
-                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                      <div>
-                        <div className="font-bold">Wykryto i połączono istniejącą umowę</div>
-                        <p className="text-[11px] text-emerald-800">
-                          Zaktualizowano poprzedni wpis w systemie zamiast tworzyć duplikat.
-                        </p>
-                      </div>
-                    </div>
-                  )}
-
-                  <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 p-3 space-y-1">
-                    <div className="font-bold text-indigo-950">
-                      {MODEL_LABELS[settlementModel]} ({items.length} etapów/poz.)
-                    </div>
-                    <p className="text-[11px] text-slate-700 leading-relaxed">{record.streszczeniePl}</p>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <label className="block text-[11px] font-extrabold text-slate-900">
-                      Przypisz umowę do budowy (wymagane)
-                    </label>
-                    <select
-                      value={selectedSiteId}
-                      onChange={(e) => setSelectedSiteId(e.target.value)}
-                      className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-bold text-slate-900"
-                    >
-                      <option value="">— Wybierz budowę —</option>
-                      {constructionSites.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.name}
-                        </option>
-                      ))}
-                    </select>
-                    {record.budowa.surowyTekstZBudowy && !isFieldOnly && canManageTemplates && (
-                      <label className="flex items-start gap-2 pt-1 cursor-pointer text-[11px] text-slate-700">
-                        <input
-                          type="checkbox"
-                          checked={addAliasChecked}
-                          onChange={(e) => setAddAliasChecked(e.target.checked)}
-                          className="mt-0.5 h-4 w-4 rounded border-slate-300 text-indigo-600"
-                        />
-                        <span>
-                          Dopisz odczytaną z umowy nazwę obiektu{' '}
-                          <strong>„{record.budowa.surowyTekstZBudowy}”</strong> jako alias wybranej budowy
-                        </span>
-                      </label>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {wizardStep === 2 && (
-                <div className="space-y-3">
-                  <div className="flex items-center justify-between gap-2">
-                    <span className="font-bold text-slate-900">
-                      Wszystkie wykropkowane miejsca z umowy ({filledBlanksCount}/{blankFields.length} uzupełnionych)
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setWizardStep(3)}
-                      className="text-[11px] font-semibold text-indigo-700 hover:underline cursor-pointer"
-                    >
-                      Zostaw puste na później →
-                    </button>
-                  </div>
-
-                  {settlementBlanks.length > 0 && (
-                    <div className="rounded-xl border border-amber-300 bg-amber-50/70 p-3 space-y-2">
-                      <div className="text-[10px] font-extrabold uppercase text-amber-950">
-                        Kluczowe do rozliczania faktur
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                        {settlementBlanks.map((field) => (
-                          <div key={field.id}>
-                            <label className="block text-[10px] font-bold text-amber-900 mb-1">
-                              {field.label}{' '}
-                              {field.paragraf && <span className="font-normal">({field.paragraf})</span>}
-                            </label>
-                            <input
-                              type="text"
-                              value={field.value ?? ''}
-                              onChange={(e) => handleBlankFieldChange(field, e.target.value)}
-                              placeholder={
-                                field.target === 'CONTRACT_NUMBER'
-                                  ? 'np. UM/01/11/2026'
-                                  : field.target === 'UNIT_RATE_NET'
-                                    ? 'np. 12,50'
-                                    : field.target === 'PAYMENT_DAYS'
-                                      ? 'np. 30'
-                                      : 'Wpisz…'
-                              }
-                              className="w-full rounded-lg border border-amber-300 bg-white px-2.5 py-1.5 text-xs font-mono"
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {formalBlanks.length > 0 && (
-                    <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-3 space-y-2">
-                      <div className="text-[10px] font-extrabold uppercase text-slate-600">
-                        Pozostałe pola formalne ({formalBlanks.length}) — opcjonalne teraz
-                      </div>
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        {formalBlanks.map((field) => (
-                          <div key={field.id}>
-                            <label className="block text-[10px] font-bold text-slate-700 mb-0.5">
-                              {field.label}{' '}
-                              {field.paragraf && (
-                                <span className="font-normal text-slate-400">({field.paragraf})</span>
-                              )}
-                            </label>
-                            <input
-                              type="text"
-                              value={field.value ?? ''}
-                              onChange={(e) => handleBlankFieldChange(field, e.target.value)}
-                              placeholder="—"
-                              className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs"
-                            />
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {blankFields.length === 0 && (
-                    <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3 text-emerald-900">
-                      Wszystkie pola w umowie są już uzupełnione.
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {wizardStep === 3 && (
-                <div className="space-y-4">
-                  <div className="space-y-1.5">
-                    <div className="font-extrabold text-slate-900">
-                      Czy wymagać protokołów odbioru przy rozliczaniu faktur z tej umowy?
-                    </div>
-                    <div className="grid grid-cols-1 gap-2">
-                      {(
-                        [
-                          {
-                            code: 'WARN' as const,
-                            title: 'Przypominaj informacyjnie (zalecane)',
-                            desc: 'Nie blokuje rozliczenia — Biuro może zatwierdzić spięcie bez protokołu jednym kliknięciem.',
-                          },
-                          {
-                            code: 'NONE' as const,
-                            title: 'Nie wymagaj protokołów dla tej umowy',
-                            desc: 'Rozliczaj faktury bezpośrednio z etapami umowy, bez przypomnień.',
-                          },
-                          {
-                            code: 'REQUIRED' as const,
-                            title: 'Wymagaj wgrania skanu protokołu odbioru',
-                            desc: 'Blokuje zamknięcie spięcia dopóki protokół nie zostanie wgrany na budowę.',
-                          },
-                        ]
-                      ).map((opt) => (
-                        <label
-                          key={opt.code}
-                          className={`rounded-xl border p-2.5 flex items-start gap-2.5 cursor-pointer ${
-                            protocolPolicy === opt.code
-                              ? 'border-indigo-500 bg-indigo-50'
-                              : 'border-slate-200 bg-white hover:bg-slate-50'
-                          }`}
-                        >
-                          <input
-                            type="radio"
-                            checked={protocolPolicy === opt.code}
-                            onChange={() => setProtocolPolicy(opt.code)}
-                            className="mt-0.5"
-                          />
-                          <div>
-                            <div className="font-bold text-slate-900">{opt.title}</div>
-                            <div className="text-[11px] text-slate-600">{opt.desc}</div>
-                          </div>
-                        </label>
-                      ))}
-                    </div>
-                  </div>
-
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <span className="font-extrabold text-slate-900">
-                        Podgląd etapów ({items.length})
-                      </span>
-                      <span className="font-mono text-[11px] font-bold text-slate-700">
-                        Suma: {fmtPln(parsedLimit ?? liveAudit.sumaPozycjiNetto)}
-                      </span>
-                    </div>
-                    <div className="rounded-xl border border-slate-200 divide-y divide-slate-100 max-h-40 overflow-y-auto">
-                      {items.map((it, idx) => (
-                        <div key={`prev-${idx}`} className="px-3 py-1.5 flex items-center justify-between gap-2 text-[11px]">
-                          <span className="truncate font-medium text-slate-800">
-                            {it.lp || idx + 1}. {it.opis}
-                          </span>
-                          <span className="font-mono shrink-0 text-slate-600">
-                            {it.ilosc ?? '—'} {it.jm ?? ''} · {fmtPln(it.wartoscNetto)}
-                          </span>
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                </div>
-              )}
-            </div>
-
-            <footer className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex items-center justify-between gap-2 shrink-0">
-              <div className="flex items-center gap-2">
-                {wizardStep > 1 && (
-                  <button
-                    type="button"
-                    onClick={() => setWizardStep((s) => (s === 3 ? 2 : 1))}
-                    className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-bold cursor-pointer"
-                  >
-                    <ArrowLeft className="w-3.5 h-3.5" />
-                    Wstecz
-                  </button>
-                )}
-                <button
-                  type="button"
-                  onClick={() => {
-                    const next = [...items, { lp: items.length + 1, opis: `Etap ${items.length + 1}`, ilosc: null, jm: null, cenaJednNetto: null, wartoscNetto: null }];
-                    setItems(next);
-                  }}
-                  className="hidden"
-                >
-                  <Plus className="w-3 h-3" />
-                </button>
-              </div>
-
-              <div className="flex items-center gap-2">
-                {wizardStep < 3 ? (
-                  <button
-                    type="button"
-                    disabled={wizardStep === 1 && !selectedSiteId}
-                    onClick={() => setWizardStep((s) => (s === 1 ? 2 : 3))}
-                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer"
-                  >
-                    Dalej
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    disabled={saving || !selectedSiteId}
-                    onClick={() => void handleSave(true)}
-                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer"
-                  >
-                    {saving ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <CheckCircle2 className="w-3.5 h-3.5" />}
-                    Zatwierdź i zapisz umowę
-                  </button>
-                )}
-              </div>
-            </footer>
-          </div>
-        </div>
-      )}
+      <ContractComparatorModal
+        open={wizardOpen}
+        onClose={() => setWizardOpen(false)}
+        record={record}
+        effectiveStoragePath={record.meta.storagePath ?? null}
+        previewDataUrl={previewDataUrl}
+        previewMimeType={previewMimeType}
+        constructionSites={constructionSites}
+        canManageTemplates={canManageTemplates}
+        isFieldOnly={isFieldOnly}
+        getAuthToken={getAuthToken}
+        onRecordUpdated={(updated, addedAlias) => {
+          setSelectedSiteId(updated.budowa.budowaId || '');
+          setDocNumber(updated.dokument.numer || '');
+          setLimitNetInput(updated.warunkiFinansowe.limitKwotyNetto !== null ? String(updated.warunkiFinansowe.limitKwotyNetto) : '');
+          setPaymentDaysInput(updated.warunkiFinansowe.terminPlatnosciDni !== null ? String(updated.warunkiFinansowe.terminPlatnosciDni) : '');
+          setProtocolPolicy(getContractProtocolPolicy(updated));
+          setItems(updated.tabelaPozycjiUmownych ?? []);
+          setBlankFields(normalizeContractBlankFields(updated));
+          onRecordUpdated(updated, addedAlias);
+        }}
+        onRecordDeleted={onRecordDeleted}
+      />
     </>
   );
 }

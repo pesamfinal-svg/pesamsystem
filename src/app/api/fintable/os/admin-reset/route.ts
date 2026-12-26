@@ -9,7 +9,7 @@
 
 import { NextResponse } from 'next/server';
 import { FieldValue } from 'firebase-admin/firestore';
-import { adminDb } from '@/lib/firebase/admin';
+import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { resolveServerOsActor } from '@/lib/fintable/server/osAuthServer';
 import {
   SITE_DOSSIER_LEDGER_SUBCOL,
@@ -38,6 +38,9 @@ const ALLOWED_TARGETS = [
   'executive_ai_reports',
   'fintable_documents',
   'fintable_context_documents',
+  'document_links',
+  'biuro_originals_storage',
+  'contractorTemplates',
   'documentAudits',
   'reconciled_deliveries',
   'executive_report_schemas',
@@ -214,7 +217,23 @@ export async function GET(req: Request) {
   }
 
   try {
-    const [msg, tasks, sr, sd, ai, docs, audits, ctxDocs, deliveries, schemas, settlementSchemasSnap, tax] = await Promise.all([
+    const [
+      msg,
+      tasks,
+      sr,
+      sd,
+      ai,
+      docs,
+      audits,
+      ctxDocs,
+      deliveries,
+      schemas,
+      settlementSchemasSnap,
+      tax,
+      linksSnap,
+      templatesSnap,
+      storageFilesArr,
+    ] = await Promise.all([
       adminDb.collection('os_messenger_messages').select().limit(1000).get().catch(() => null),
       adminDb.collection('ingest_tasks').select().limit(1000).get().catch(() => null),
       adminDb.collection('settlement_reports').select().limit(1000).get().catch(() => null),
@@ -240,6 +259,12 @@ export async function GET(req: Request) {
       adminDb.collection('executive_report_schemas').select().limit(500).get().catch(() => null),
       adminDb.collection('settlement_schemas').select().limit(500).get().catch(() => null),
       adminDb.collection(SITE_TAXONOMY_COLLECTION).select().limit(50).get().catch(() => null),
+      adminDb.collection('document_links').select().limit(1000).get().catch(() => null),
+      adminDb.collection('contractorTemplates').select().limit(500).get().catch(() => null),
+      adminStorage
+        .bucket(process.env.STORAGE_BUCKET || 'pesam-system-81165.firebasestorage.app')
+        .getFiles({ prefix: 'biuro_originals/', maxResults: 500 })
+        .catch(() => null),
     ]);
 
     let docsWithNotes = 0;
@@ -282,6 +307,9 @@ export async function GET(req: Request) {
       executive_ai_reports: ai?.size ?? 0,
       fintable_documents: docs?.size ?? 0,
       fintable_context_documents: ctxDocs?.size ?? 0,
+      document_links: linksSnap?.size ?? 0,
+      biuro_originals_storage: storageFilesArr?.[0]?.length ?? 0,
+      contractorTemplates: templatesSnap?.size ?? 0,
       documentAudits: audits?.size ?? 0,
       reconciled_deliveries: deliveries?.size ?? 0,
       executive_report_schemas: schemas?.size ?? 0,
@@ -347,6 +375,17 @@ export async function POST(req: Request) {
         deletedCounts.doc_messenger_notes = await clearDocumentFieldInFintable('messenger_notes');
       } else if (target === 'doc_signatures') {
         deletedCounts.doc_signatures = await clearDocumentFieldInFintable('signatures');
+      } else if (target === 'biuro_originals_storage') {
+        const bucket = adminStorage.bucket(
+          process.env.STORAGE_BUCKET || 'pesam-system-81165.firebasestorage.app'
+        );
+        let removedFiles = 0;
+        const [files] = await bucket.getFiles({ prefix: 'biuro_originals/', maxResults: 1000 });
+        for (const f of files) {
+          await f.delete({ ignoreNotFound: true }).catch(() => {});
+          removedFiles += 1;
+        }
+        deletedCounts.biuro_originals_storage = removedFiles;
       } else {
         deletedCounts[target] = await deleteCollectionBatched(target);
       }

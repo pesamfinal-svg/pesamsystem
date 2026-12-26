@@ -118,6 +118,27 @@ const RESET_TARGETS: ResetTargetMeta[] = [
     defaultChecked: false,
   },
   {
+    id: 'document_links',
+    label: 'Powiązania między dokumentami (document_links)',
+    description: 'Czyści zapisane relacje i linki parujące faktury, WZ oraz rezerwacje.',
+    dangerLevel: 'NORMAL',
+    defaultChecked: false,
+  },
+  {
+    id: 'biuro_originals_storage',
+    label: 'Pliki skanów PDF/JPG/PNG w chmurze (Firebase Storage: biuro_originals/*)',
+    description: 'UWAGA: usuwa fizyczne pliki wgranych skanów faktur, WZ, rezerwacji i umów z Firebase Storage.',
+    dangerLevel: 'HIGH',
+    defaultChecked: false,
+  },
+  {
+    id: 'contractorTemplates',
+    label: 'Testowe wzorce OCR dostawców (contractorTemplates + lokalna pamięć kategorii)',
+    description: 'UWAGA: usuwa wyuczone wzorce dostawców (np. fikcyjne firmy testowe) oraz pamięć kategorii/zakładek Lupy w przeglądarce.',
+    dangerLevel: 'HIGH',
+    defaultChecked: false,
+  },
+  {
     id: 'documentAudits',
     label: 'Dokumenty / WZ z aplikacji kierowców (documentAudits)',
     description: 'UWAGA: usuwa dokumenty i WZ wgrane przez kierowców z aplikacji PESAM PLAC, widoczne w Dokumenty i Obieg oraz Koszty i Raporty!',
@@ -222,6 +243,22 @@ export const AdminDataResetModal: React.FC<AdminDataResetModalProps> = ({
           }
           void clearAllDocumentOriginalFiles().catch(() => {});
         }
+        if (activeTargets.includes('contractorTemplates')) {
+          try {
+            localStorage.removeItem('fintable_saved_templates_v2');
+            localStorage.removeItem('fintable_category_memory_v1');
+            localStorage.removeItem('fintable_visual_bookmarks_v1');
+          } catch {
+            // ignore
+          }
+        }
+        if (activeTargets.includes('settlement_schemas')) {
+          try {
+            localStorage.removeItem('fintable_settlement_schemas_v1');
+          } catch {
+            // ignore
+          }
+        }
         window.dispatchEvent(
           new CustomEvent('pesam-admin-data-reset', { detail: { targets: activeTargets } })
         );
@@ -272,8 +309,45 @@ export const AdminDataResetModal: React.FC<AdminDataResetModalProps> = ({
 
           <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-3.5 py-2.5 text-xs text-emerald-950">
             <strong>🛡️ Zawsze chronione (NIGDY nie usuwane):</strong> Użytkownicy, Role, Budowy,
-            Szablony dostawców (<code>fintable_templates</code>), Schematy rozliczeń (<code>settlement_schemas</code>),
-            Podpisy pracowników oraz Ustawienia systemu.
+            Pracownicy oraz Ustawienia systemu.
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setSelected((prev) => ({
+                  ...prev,
+                  ingest_tasks: true,
+                  os_messenger_messages: true,
+                  settlement_reports: true,
+                  site_dossiers: true,
+                  executive_ai_reports: true,
+                  fintable_documents: true,
+                  fintable_context_documents: true,
+                  document_links: true,
+                  biuro_originals_storage: true,
+                  documentAudits: true,
+                  reconciled_deliveries: true,
+                }));
+              }}
+              className="px-3 py-1.5 rounded-xl bg-rose-700 hover:bg-rose-800 text-white text-[11px] font-bold cursor-pointer"
+            >
+              Przygotuj czysty start (wszystkie dok., umowy, rezerwacje, skany i rozliczenia)
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setSelected((prev) => ({
+                  ...prev,
+                  contractorTemplates: !prev.contractorTemplates,
+                  settlement_schemas: !prev.settlement_schemas,
+                }));
+              }}
+              className="px-3 py-1.5 rounded-xl border border-rose-300 bg-white hover:bg-rose-50 text-rose-900 text-[11px] font-bold cursor-pointer"
+            >
+              + Zaznacz / odznacz wzorce OCR i schematy
+            </button>
           </div>
 
           <div className="space-y-2">

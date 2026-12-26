@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   findDuplicateContextDocument,
+  groupContextDocumentsForExplorer,
   normalizeContractBlankFields,
   shouldHandoffToContextDocumentSpecialist,
   summarizeContextDocsForSettlement,
@@ -227,4 +228,60 @@ test('findDuplicateContextDocument detects re-uploaded template contract for sam
   };
   const hit = findDuplicateContextDocument(reupload, [base]);
   assert.equal(hit?.meta.documentId, 'ctx_umowa_old');
+});
+
+test('groupContextDocumentsForExplorer collapses 5 Testbud contract copies into 1 dossier with inherited scan and attached protocol', () => {
+  const mk = (
+    id: string,
+    typ: 'UMOWA' | 'PROTOKOL_ODBIORU',
+    numer: string,
+    name: string,
+    opts?: { limit?: number | null; storagePath?: string }
+  ): ContextDocumentRecord => ({
+    meta: {
+      documentId: id,
+      rodzinaDokumentu: 'KONTRAKTY_I_KONTEKST',
+      ksiegujJakoKoszt: false,
+      processedAtIso: '2026-12-26T20:00:00Z',
+      modelUsed: 'gemini-4-hydrogen',
+      ...(opts?.storagePath ? { storagePath: opts.storagePath } : {}),
+    },
+    dostawca: { nazwa: name, nip: '1111111111' },
+    nabywca: { nazwa: 'PESAM', nip: '8720004013' },
+    dokument: { typ, numer, dataWystawienia: '2026-11-01', waluta: 'PLN' },
+    budowa: { przypisanaBudowa: 'SIM RYGLICE', budowaId: 's1', statusDopasowania: 'AUTO_MATCHED', surowyTekstZBudowy: 'Ryglice' },
+    warunkiFinansowe: {
+      modelRozliczenia: 'ETAPOWY',
+      limitKwotyNetto: opts?.limit ?? null,
+      limitKwotyBrutto: null,
+      terminPlatnosciDni: null,
+      formaPlatnosci: null,
+      wymaganeDokumentyPrzedFaktura: [],
+      kaucjaGwarancyjna: null,
+    },
+    tabelaPozycjiUmownych: [
+      { lp: 1, opis: 'Etap I', ilosc: 500, jm: 'm2', cenaJednNetto: opts?.limit ? 12.5 : null, wartoscNetto: opts?.limit ? 6250 : null },
+    ],
+    audytMatematycznyKontraktu: { status: 'BEZ_TABELI_KWOTOWEJ', sumaPozycjiNetto: null, limitDeklarowanyNetto: null, roznicaNetto: null, bledneWierszeLp: [], podsumowanie: '' },
+    zobowiazaniaIAlertyDlaRozliczenia: [],
+    streszczeniePl: '',
+  });
+
+  const docs: ContextDocumentRecord[] = [
+    mk('c1', 'UMOWA', 'DO UZUPEŁNIENIA (wzór)', 'Przykładowa Firma Murarska Testbud', { storagePath: 'biuro_originals/c1.png' }),
+    mk('c2', 'UMOWA', 'DO UZUPEŁNIENIA (wzór)', 'Przykładowa Firma Murarska Testbud', { storagePath: 'biuro_originals/c2.png' }),
+    mk('c3', 'UMOWA', 'DO UZUPEŁNIENIA (wzór)', 'Przykładowa Firma Murarska Testbud (dane fikcyjne)'),
+    mk('c4', 'UMOWA', '23123131', 'Przykładowa Firma Murarska Testbud', { limit: 25000 }),
+    mk('c5', 'UMOWA', 'DO UZUPEŁNIENIA (wzór)', 'Przykładowa Firma Murarska Testbud'),
+    mk('p1', 'PROTOKOL_ODBIORU', 'PROT/1/2026', 'Przykładowa Firma Murarska Testbud'),
+  ];
+
+  const dossiers = groupContextDocumentsForExplorer(docs);
+  assert.equal(dossiers.length, 1);
+  assert.equal(dossiers[0].primary.meta.documentId, 'c4');
+  assert.equal(dossiers[0].primary.dokument.numer, '23123131');
+  assert.equal(dossiers[0].effectiveStoragePath, 'biuro_originals/c1.png');
+  assert.equal(dossiers[0].duplicateRecords.length, 4);
+  assert.equal(dossiers[0].relatedDocs.length, 1);
+  assert.equal(dossiers[0].relatedDocs[0].meta.documentId, 'p1');
 });

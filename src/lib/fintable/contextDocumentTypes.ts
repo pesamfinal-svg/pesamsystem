@@ -70,6 +70,10 @@ export interface ContractBlankField {
   stageLp?: number;
   value: string | null;
   requiredForSettlement: boolean;
+  /** Opcjonalne współrzędne podświetlenia w Porównywarce UI (0..1000). */
+  bbox?: BoundingBox;
+  /** Numer strony dokumentu (1-indeksowany). */
+  pageNumber?: number;
 }
 
 export interface ContextDocumentRecord {
@@ -501,4 +505,165 @@ export function getContractProtocolPolicy(
     /protok/i.test(String(d))
   );
   return mentionsProtocol ? 'WARN' : 'NONE';
+}
+
+export interface GroupedContractDossier {
+  groupKey: string;
+  primary: ContextDocumentRecord;
+  /** Najlepsza dostępna ścieżka skanu (dziedziczona z kopii, jeśli główny rekord nie ma skanu). */
+  effectiveStoragePath: string | null;
+  /** Pozostałe ścieżki skanów znalezione w grupie. */
+  extraScanPaths: string[];
+  /** Zduplikowane rekordy tej samej umowy (do scalenia/usunięcia 1 kliknięciem). */
+  duplicateRecords: ContextDocumentRecord[];
+  /** Podpięte dokumenty podrzędne (ANEKS, PROTOKOL_ODBIORU). */
+  relatedDocs: ContextDocumentRecord[];
+}
+
+function normalizeDateKeyForGroup(raw: string): string {
+  const s = String(raw || '').trim();
+  const iso = /^(\d{4})-(\d{2})-(\d{2})/.exec(s);
+  if (iso) return `${iso[1]}-${iso[2]}-${iso[3]}`;
+  const dmy = /^(\d{1,2})[./-](\d{1,2})[./-](\d{4})/.exec(s);
+  if (dmy) return `${dmy[3]}-${dmy[2].padStart(2, '0')}-${dmy[1].padStart(2, '0')}`;
+  return s.toLowerCase();
+}
+
+function normalizeContractorKeyForGroup(doc: ContextDocumentRecord): string {
+  const nipDigits = String(doc.dostawca?.nip || '').replace(/\D+/g, '');
+  if (nipDigits.length >= 6) return `nip:${nipDigits}`;
+  const cleanName = String(doc.dostawca?.nazwa || '')
+    .replace(/\([^)]*\)/g, '')
+    .replace(/\s+/g, ' ')
+    .trim()
+    .toLowerCase();
+  return `name:${cleanName || 'nieznany'}`;
+}
+
+function scoreContractCompleteness(doc: ContextDocumentRecord): number {
+  let score = 0;
+  if (!isPlaceholderContractNumber(doc.dokument?.numer || '')) score += 20;
+  if (typeof doc.warunkiFinansowe?.limitKwotyNetto === 'number' && doc.warunkiFinansowe.limitKwotyNetto > 0) {
+    score += 15;
+  }
+  const blanks = normalizeContractBlankFields(doc);
+  score += blanks.filter((b) => Boolean(b.value && String(b.value).trim())).length * 3;
+  score += (doc.tabelaPozycjiUmownych ?? []).filter((it) => typeof it.cenaJednNetto === 'number').length * 10;
+  if (doc.meta?.storagePath) score += 5;
+  if (doc.protocolPolicy) score += 2;
+  return score;
+}
+
+/**
+ * Grupuje dokumenty kontekstowe dla widoku „Dokumenty i Obieg → Umowy i protokoły”
+ * w czytelne Teczki Umów (1 karta zamiast wielu rozbitych kopii tej samej umowy),
+ * dziedzicząc najlepszy dostępny skan `storagePath` oraz podpinając aneksy/protokoły.
+ */
+export function groupContextDocumentsForExplorer(
+  docs: ContextDocumentRecord[]
+): GroupedContractDossier[] {
+  const baseContracts: ContextDocumentRecord[] = [];
+  const childDocs: ContextDocumentRecord[] = [];
+
+  for (const d of docs) {
+    if (d.dokument?.typ === 'ANEKS' || d.dokument?.typ === 'PROTOKOL_ODBIORU') {
+      childDocs.push(d);
+    } else {
+      baseContracts.push(d);
+    }
+  }
+
+  // Group base contracts by contractor + type + site + normalized date (or same non-placeholder number)
+  const groups = new Map<string, ContextDocumentRecord[]>();
+  const keyByRealNumber = new Map<string, string>();
+
+  for (const d of baseContracts) {
+    const cKey = normalizeContractorKeyForGroup(d);
+    const typ = d.dokument?.typ || 'UMOWA';
+    const siteKey = String(d.budowa?.przypisanaBudowa || d.budowa?.surowyTekstZBudowy || '')
+      .trim()
+      .toLowerCase();
+    const dateKey = normalizeDateKeyForGroup(d.dokument?.dataWystawienia || '');
+    const docNum = String(d.dokument?.numer || '').trim().toLowerCase();
+
+    const realNumKey = !isPlaceholderContractNumber(docNum) ? `${cKey}::${typ}::num:${docNum}` : null;
+    const baseKey = `${cKey}::${typ}::${siteKey}::${dateKey}`;
+
+    let targetKey = (realNumKey && keyByRealNumber.get(realNumKey)) || (groups.has(baseKey) ? baseKey : null);
+    if (!targetKey) {
+      targetKey = baseKey;
+      if (realNumKey) keyByRealNumber.set(realNumKey, targetKey);
+    } else if (realNumKey && !keyByRealNumber.has(realNumKey)) {
+      keyByRealNumber.set(realNumKey, targetKey);
+    }
+
+    const arr = groups.get(targetKey) ?? [];
+    arr.push(d);
+    groups.set(targetKey, arr);
+  }
+
+  const dossiers: GroupedContractDossier[] = [];
+  for (const [groupKey, records] of groups.entries()) {
+    const sorted = [...records].sort((a, b) => {
+      const diff = scoreContractCompleteness(b) - scoreContractCompleteness(a);
+      if (diff !== 0) return diff;
+      return String(b.meta?.processedAtIso || '').localeCompare(String(a.meta?.processedAtIso || ''));
+    });
+    const primary = sorted[0];
+    const duplicateRecords = sorted.slice(1);
+    const allPaths = Array.from(
+      new Set(sorted.map((r) => r.meta?.storagePath).filter((p): p is string => Boolean(p)))
+    );
+    const effectiveStoragePath = primary.meta?.storagePath || allPaths[0] || null;
+    const extraScanPaths = allPaths.filter((p) => p !== effectiveStoragePath);
+    dossiers.push({
+      groupKey,
+      primary,
+      effectiveStoragePath,
+      extraScanPaths,
+      duplicateRecords,
+      relatedDocs: [],
+    });
+  }
+
+  // Attach child ANEKS / PROTOKOL_ODBIORU docs to matching dossier
+  for (const child of childDocs) {
+    const childContractor = normalizeContractorKeyForGroup(child);
+    const childSite = String(child.budowa?.przypisanaBudowa || child.budowa?.surowyTekstZBudowy || '')
+      .trim()
+      .toLowerCase();
+    const parentNum = String(child.dokument?.nadrzednyDokumentNumer || '').trim().toLowerCase();
+
+    let match = dossiers.find((dos) => {
+      const pContractor = normalizeContractorKeyForGroup(dos.primary);
+      if (pContractor !== childContractor) return false;
+      if (parentNum && String(dos.primary.dokument?.numer || '').trim().toLowerCase() === parentNum) {
+        return true;
+      }
+      const pSite = String(dos.primary.budowa?.przypisanaBudowa || dos.primary.budowa?.surowyTekstZBudowy || '')
+        .trim()
+        .toLowerCase();
+      return Boolean(childSite && pSite && childSite === pSite);
+    });
+    if (!match) {
+      match = dossiers.find((dos) => normalizeContractorKeyForGroup(dos.primary) === childContractor);
+    }
+
+    if (match) {
+      match.relatedDocs.push(child);
+    } else {
+      dossiers.push({
+        groupKey: `orphan_${child.meta.documentId}`,
+        primary: child,
+        effectiveStoragePath: child.meta?.storagePath || null,
+        extraScanPaths: [],
+        duplicateRecords: [],
+        relatedDocs: [],
+      });
+    }
+  }
+
+  return dossiers.sort((a, b) =>
+    String(b.primary.meta?.processedAtIso || '').localeCompare(String(a.primary.meta?.processedAtIso || ''))
+  );
 }

@@ -39,7 +39,18 @@ import {
 } from '@/lib/fintable/documentEnrichmentJs';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import { resolveSignatureStatus } from '@/lib/fintable/documentDecisions';
-import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
+import {
+  getContractProtocolPolicy,
+  groupContextDocumentsForExplorer,
+  normalizeContractBlankFields,
+  type ContextDocumentRecord,
+  type GroupedContractDossier,
+} from '@/lib/fintable/contextDocumentTypes';
+import {
+  inferCommercialSubtypeLabel,
+  isSettlementCommercialDoc,
+} from '@/lib/fintable/settlementEngine';
+import { ContractComparatorModal } from './ContractComparatorModal';
 import { fmtMoney } from '@/lib/fintable/mathEngine';
 import type { SemanticSearchHit } from '@/lib/fintable/semanticSearchEngine';
 import {
@@ -68,7 +79,8 @@ export type ExplorerFolderFilter =
   | 'DRIVER_WAITING_MANAGER'
   | 'DISPUTES'
   | 'BIURO_REVIEW'
-  | 'OPEN_WZ';
+  | 'OPEN_WZ'
+  | 'COMMERCIAL_OPEN';
 
 export type ExplorerGroupBy =
   | 'NONE'
@@ -172,10 +184,21 @@ export function DocumentExplorerWorkspace({
   const [sidebarSearch, setSidebarSearch] = useState('');
   const [workspaceMode, setWorkspaceMode] = useState<'documents' | 'materials' | 'signatures' | 'contracts'>('documents');
   const [deletedContractIds, setDeletedContractIds] = useState<Set<string>>(() => new Set());
+  const [contractOverrides, setContractOverrides] = useState<Record<string, ContextDocumentRecord>>({});
   const [deletingContractId, setDeletingContractId] = useState<string | null>(null);
+  const [selectedContractIds, setSelectedContractIds] = useState<Set<string>>(() => new Set());
+  const [contractSearch, setContractSearch] = useState('');
+  const [activeComparatorDossier, setActiveComparatorDossier] = useState<GroupedContractDossier | null>(null);
   const visibleContextDocs = useMemo(
-    () => contextDocuments.filter((c) => !deletedContractIds.has(c.meta.documentId)),
-    [contextDocuments, deletedContractIds]
+    () =>
+      contextDocuments
+        .filter((c) => !deletedContractIds.has(c.meta.documentId))
+        .map((c) => contractOverrides[c.meta.documentId] ?? c),
+    [contextDocuments, deletedContractIds, contractOverrides]
+  );
+  const groupedContracts = useMemo(
+    () => groupContextDocumentsForExplorer(visibleContextDocs),
+    [visibleContextDocs]
   );
   const [materialSearch, setMaterialSearch] = useState('');
   const [activeFolder, setActiveFolder] = useState<ExplorerFolderFilter>(initialFolder);
@@ -445,6 +468,9 @@ export function DocumentExplorerWorkspace({
       OPEN_WZ: enrichedRecords.filter(
         (x) => x.rec.dokument.typ === 'WZ' && x.rec.stanRozliczenia?.status !== 'ROZLICZONA'
       ).length,
+      COMMERCIAL_OPEN: enrichedRecords.filter(
+        (x) => isSettlementCommercialDoc(x.rec) && x.rec.stanRozliczenia?.status !== 'ROZLICZONA'
+      ).length,
       UNSIGNED: enrichedRecords.filter((x) => x.sigStatus.status === 'REQUIRED_MISSING').length,
       OCR_CHECK: enrichedRecords.filter((x) => !x.mathVerified).length,
     };
@@ -460,6 +486,12 @@ export function DocumentExplorerWorkspace({
       if (
         activeFolder === 'OPEN_WZ' &&
         !(item.rec.dokument.typ === 'WZ' && item.rec.stanRozliczenia?.status !== 'ROZLICZONA')
+      ) {
+        return false;
+      }
+      if (
+        activeFolder === 'COMMERCIAL_OPEN' &&
+        !(isSettlementCommercialDoc(item.rec) && item.rec.stanRozliczenia?.status !== 'ROZLICZONA')
       ) {
         return false;
       }
@@ -886,6 +918,12 @@ export function DocumentExplorerWorkspace({
     },
     { id: 'DISPUTES', label: 'Uwagi i spory', count: folderCounts.DISPUTES, dot: 'bg-rose-500' },
     { id: 'OPEN_WZ', label: 'Otwarte WZ bez FV', count: folderCounts.OPEN_WZ, dot: 'bg-indigo-500' },
+    {
+      id: 'COMMERCIAL_OPEN',
+      label: 'Rezerwacje, proformy i inne',
+      count: folderCounts.COMMERCIAL_OPEN,
+      dot: 'bg-teal-500',
+    },
   ];
 
   const activeAdvancedFilterCount = [
@@ -1041,13 +1079,17 @@ export function DocumentExplorerWorkspace({
               <div className="space-y-0.5">
                 {queueFolders.map((f) => {
                   const isActive =
-                    activeFolder === f.id && selectedSite === 'ALL' && selectedContractorKey === 'ALL';
+                    workspaceMode !== 'contracts' &&
+                    activeFolder === f.id &&
+                    selectedSite === 'ALL' &&
+                    selectedContractorKey === 'ALL';
                   const isDropOver = f.droppable && dragOverTarget === `folder:${f.id}`;
                   return (
                     <button
                       key={f.id}
                       type="button"
                       onClick={() => {
+                        setWorkspaceMode('documents');
                         setActiveFolder(f.id);
                         setQuickChip('ALL');
                         setSelectedSite('ALL');
@@ -1085,6 +1127,40 @@ export function DocumentExplorerWorkspace({
                     </button>
                   );
                 })}
+
+                <div className="pt-2 mt-2 border-t border-slate-200/80">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWorkspaceMode('contracts');
+                      setSelectedSite('ALL');
+                      setSelectedContractorKey('ALL');
+                    }}
+                    className={`w-full px-2.5 py-2 rounded-lg border flex items-center justify-between gap-2 transition cursor-pointer ${
+                      workspaceMode === 'contracts'
+                        ? 'bg-amber-500 text-white border-amber-600 font-bold shadow-xs'
+                        : 'bg-white text-amber-900 border-amber-300 hover:bg-amber-50 font-semibold'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0 truncate">
+                      <FileText
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          workspaceMode === 'contracts' ? 'text-white' : 'text-amber-600'
+                        }`}
+                      />
+                      <span className="truncate">Umowy i protokoły</span>
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.2 rounded-full font-mono text-[10px] font-bold tabular-nums shrink-0 ${
+                        workspaceMode === 'contracts'
+                          ? 'bg-white/25 text-white'
+                          : 'bg-amber-100 text-amber-900'
+                      }`}
+                    >
+                      {groupedContracts.length}
+                    </span>
+                  </button>
+                </div>
               </div>
             )}
 
@@ -1277,22 +1353,6 @@ export function DocumentExplorerWorkspace({
                 )}
               </button>
             )}
-
-            <button
-              type="button"
-              onClick={() => setWorkspaceMode('contracts')}
-              className={`inline-flex items-center gap-1.5 px-3 py-1.5 border-b-2 transition cursor-pointer ${
-                workspaceMode === 'contracts'
-                  ? 'border-amber-500 text-amber-800 bg-white rounded-t-lg'
-                  : 'border-transparent text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              <FileText className="w-3.5 h-3.5 text-amber-600" />
-              Umowy i protokoły
-              <span className="px-1.5 py-0.2 rounded-full bg-amber-100 text-amber-900 font-mono text-[10px] font-bold">
-                {visibleContextDocs.length}
-              </span>
-            </button>
           </div>
 
           <span className="hidden lg:inline text-[10px] text-slate-400 pb-1">
@@ -1300,135 +1360,340 @@ export function DocumentExplorerWorkspace({
           </span>
         </div>
 
-        {workspaceMode === 'contracts' && (
-          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5 text-xs">
-            <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-950 flex flex-wrap items-center justify-between gap-2">
-              <span>
-                <strong>Dokumenty niekosztowe (kontekst budowy):</strong> umowy, aneksy, zlecenia i protokoły odbioru są przechowywane osobno od faktur i WZ.
-              </span>
-              <span className="font-mono font-bold">{visibleContextDocs.length} szt.</span>
-            </div>
-            {visibleContextDocs.length === 0 ? (
-              <div className="py-16 text-center text-slate-500">
-                Brak wgranych umów, aneksów ani protokołów odbioru.
+        {workspaceMode === 'contracts' && (() => {
+          const q = contractSearch.trim().toLowerCase();
+          const filteredDossiers = groupedContracts.filter((dos) => {
+            const p = dos.primary;
+            if (selectedSite !== 'ALL') {
+              const sName = (p.budowa?.przypisanaBudowa || '').trim();
+              if (selectedSite === 'UNASSIGNED') {
+                if (sName) return false;
+              } else if (sName !== selectedSite) {
+                return false;
+              }
+            }
+            if (selectedContractorKey !== 'ALL') {
+              const nip = (p.dostawca?.nip || '').replace(/\D+/g, '');
+              if (
+                !selectedContractorKey.includes(nip) &&
+                selectedContractorKey !== p.dostawca?.nazwa
+              ) {
+                return false;
+              }
+            }
+            if (q) {
+              const hay = [
+                p.dokument.numer,
+                p.dostawca.nazwa,
+                p.dostawca.nip,
+                p.budowa.przypisanaBudowa,
+                p.streszczeniePl,
+              ]
+                .join(' ')
+                .toLowerCase();
+              if (!hay.includes(q)) return false;
+            }
+            return true;
+          });
+
+          const handleMergeDuplicates = async (dos: GroupedContractDossier) => {
+            if (!getAuthToken || dos.duplicateRecords.length === 0) return;
+            setDeletingContractId(dos.primary.meta.documentId);
+            try {
+              const token = await getAuthToken();
+              // Inherit best scan onto primary before deleting duplicates
+              if (!dos.primary.meta.storagePath && dos.effectiveStoragePath) {
+                const mergedPrimary: ContextDocumentRecord = {
+                  ...dos.primary,
+                  meta: { ...dos.primary.meta, storagePath: dos.effectiveStoragePath },
+                };
+                await fetch('/api/fintable/os/context-documents', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                  },
+                  body: JSON.stringify({ action: 'UPDATE_RECORD', record: mergedPrimary }),
+                });
+                setContractOverrides((prev) => ({ ...prev, [mergedPrimary.meta.documentId]: mergedPrimary }));
+              }
+              const deletedIds: string[] = [];
+              for (const dup of dos.duplicateRecords) {
+                const r = await fetch('/api/fintable/os/context-documents', {
+                  method: 'POST',
+                  headers: {
+                    'Content-Type': 'application/json',
+                    ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                  },
+                  body: JSON.stringify({ action: 'DELETE', documentId: dup.meta.documentId }),
+                });
+                if (r.ok) deletedIds.push(dup.meta.documentId);
+              }
+              if (deletedIds.length > 0) {
+                setDeletedContractIds((prev) => {
+                  const next = new Set(prev);
+                  for (const id of deletedIds) next.add(id);
+                  return next;
+                });
+                showToast(`Scalono umowę — usunięto ${deletedIds.length} starych kopii roboczych.`);
+                window.dispatchEvent(new Event('pesam-acceptances-updated'));
+              }
+            } finally {
+              setDeletingContractId(null);
+            }
+          };
+
+          const handleDeleteSelectedContracts = async () => {
+            if (!getAuthToken || selectedContractIds.size === 0) return;
+            if (!window.confirm(`Usunąć zaznaczone umowy wraz z ich duplikatami (${selectedContractIds.size} teczek)?`)) return;
+            const idsToDelete: string[] = [];
+            for (const dos of groupedContracts) {
+              if (selectedContractIds.has(dos.primary.meta.documentId)) {
+                idsToDelete.push(dos.primary.meta.documentId);
+                for (const d of dos.duplicateRecords) idsToDelete.push(d.meta.documentId);
+              }
+            }
+            const token = await getAuthToken();
+            const deleted: string[] = [];
+            for (const id of idsToDelete) {
+              const r = await fetch('/api/fintable/os/context-documents', {
+                method: 'POST',
+                headers: {
+                  'Content-Type': 'application/json',
+                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                },
+                body: JSON.stringify({ action: 'DELETE', documentId: id }),
+              });
+              if (r.ok) deleted.push(id);
+            }
+            if (deleted.length > 0) {
+              setDeletedContractIds((prev) => {
+                const next = new Set(prev);
+                for (const id of deleted) next.add(id);
+                return next;
+              });
+              setSelectedContractIds(new Set());
+              showToast(`Usunięto ${deleted.length} rekordów umów.`);
+              window.dispatchEvent(new Event('pesam-acceptances-updated'));
+            }
+          };
+
+          return (
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+              <div className="shrink-0 px-3 py-2.5 border-b border-slate-200 bg-amber-50/40 flex flex-wrap items-center justify-between gap-2 text-xs">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={contractSearch}
+                    onChange={(e) => setContractSearch(e.target.value)}
+                    placeholder="Szukaj umowy, wykonawcy, NIP, budowy..."
+                    className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-amber-200 bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-amber-400/40"
+                  />
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {selectedContractIds.size > 0 && getAuthToken && (
+                    <button
+                      type="button"
+                      onClick={() => void handleDeleteSelectedContracts()}
+                      className="px-2.5 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-bold cursor-pointer"
+                    >
+                      Usuń zaznaczone ({selectedContractIds.size})
+                    </button>
+                  )}
+                  <span className="text-[11px] font-bold text-amber-950 bg-amber-100 border border-amber-300 px-2.5 py-1 rounded-full">
+                    {filteredDossiers.length} {filteredDossiers.length === 1 ? 'teczka umowy' : 'teczek umów'}
+                  </span>
+                </div>
               </div>
-            ) : (
-              <div className="rounded-xl border border-slate-200 overflow-hidden">
-                <table className="w-full text-[11px] border-collapse">
-                  <thead className="bg-slate-100 text-slate-600">
-                    <tr>
-                      <th className="px-3 py-2 text-left">Dokument i wykonawca</th>
-                      <th className="px-2.5 py-2 text-left">Budowa</th>
-                      <th className="px-2.5 py-2 text-left">Etapy / limit</th>
-                      <th className="px-2.5 py-2 text-left">Protokół</th>
-                      <th className="px-2.5 py-2 text-right">Akcje</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {visibleContextDocs.map((ctx) => {
-                      const pol = ctx.protocolPolicy || 'WARN';
-                      return (
-                        <tr key={ctx.meta.documentId} className="hover:bg-slate-50">
-                          <td className="px-3 py-2">
-                            <div className="flex items-center gap-1.5">
-                              <span className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-950 text-[10px] font-black">
-                                {ctx.dokument.typ}
-                              </span>
-                              <span className="font-bold text-slate-900">{ctx.dokument.numer}</span>
+
+              <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-3 text-xs">
+                {filteredDossiers.length === 0 ? (
+                  <div className="py-16 text-center text-slate-500 space-y-1">
+                    <FileText className="w-8 h-8 text-slate-300 mx-auto" />
+                    <div>Brak umów, aneksów ani protokołów spełniających wybrane filtry.</div>
+                  </div>
+                ) : (
+                  filteredDossiers.map((dos) => {
+                    const ctx = dos.primary;
+                    const blanks = normalizeContractBlankFields(ctx);
+                    const filledCount = blanks.filter((b) => Boolean(b.value && b.value.trim())).length;
+                    const pct = blanks.length > 0 ? Math.round((filledCount / blanks.length) * 100) : 100;
+                    const pol = getContractProtocolPolicy(ctx);
+                    const isChecked = selectedContractIds.has(ctx.meta.documentId);
+                    const isBusy = deletingContractId === ctx.meta.documentId;
+
+                    return (
+                      <div
+                        key={dos.groupKey}
+                        className={`rounded-2xl border bg-white p-3.5 space-y-2.5 transition shadow-2xs ${
+                          isChecked ? 'border-amber-500 ring-2 ring-amber-400/30' : 'border-slate-200 hover:border-amber-300'
+                        }`}
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                            <input
+                              type="checkbox"
+                              checked={isChecked}
+                              onChange={() =>
+                                setSelectedContractIds((prev) => {
+                                  const next = new Set(prev);
+                                  if (next.has(ctx.meta.documentId)) next.delete(ctx.meta.documentId);
+                                  else next.add(ctx.meta.documentId);
+                                  return next;
+                                })
+                              }
+                              className="mt-1 h-4 w-4 rounded border-slate-300 accent-amber-600 cursor-pointer shrink-0"
+                            />
+                            <div className="min-w-0 space-y-1">
+                              <div className="flex flex-wrap items-center gap-1.5">
+                                <span className="px-2 py-0.5 rounded bg-amber-400 text-amber-950 text-[10px] font-black">
+                                  {ctx.dokument.typ}
+                                </span>
+                                <span className="text-sm font-black text-slate-900 truncate">
+                                  {ctx.dokument.numer}
+                                </span>
+                                <span className="px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-900 text-[10px] font-bold">
+                                  {ctx.budowa.przypisanaBudowa || 'Brak budowy'}
+                                </span>
+                                <span
+                                  className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${
+                                    pol === 'NONE'
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : pol === 'REQUIRED'
+                                        ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                        : 'bg-amber-50 text-amber-900 border-amber-200'
+                                  }`}
+                                >
+                                  Protokół: {pol === 'NONE' ? 'niewymagany' : pol === 'REQUIRED' ? 'wymagany' : 'przypominaj'}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-600">
+                                <strong className="text-slate-800">{ctx.dostawca.nazwa}</strong> · NIP: {ctx.dostawca.nip} · {ctx.dokument.dataWystawienia || '—'}
+                              </div>
                             </div>
-                            <div className="text-[10px] text-slate-600 mt-0.5">
-                              {ctx.dostawca.nazwa} · NIP: {ctx.dostawca.nip} · {ctx.dokument.dataWystawienia || '—'}
-                            </div>
-                          </td>
-                          <td className="px-2.5 py-2 font-semibold text-slate-800">
-                            {ctx.budowa.przypisanaBudowa || 'Nieprzypisana'}
-                          </td>
-                          <td className="px-2.5 py-2 text-slate-700">
-                            {ctx.tabelaPozycjiUmownych?.length ?? 0} poz.
-                            {ctx.warunkiFinansowe?.limitKwotyNetto
-                              ? ` · ${ctx.warunkiFinansowe.limitKwotyNetto.toLocaleString('pl-PL', { minimumFractionDigits: 2 })} zł netto`
-                              : ''}
-                          </td>
-                          <td className="px-2.5 py-2">
-                            <span
-                              className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${
-                                pol === 'NONE'
-                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                                  : pol === 'REQUIRED'
-                                    ? 'bg-rose-50 text-rose-800 border-rose-200'
-                                    : 'bg-amber-50 text-amber-900 border-amber-200'
-                              }`}
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-1.5 shrink-0">
+                            <button
+                              type="button"
+                              onClick={() => setActiveComparatorDossier(dos)}
+                              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-extrabold cursor-pointer"
                             >
-                              {pol === 'NONE' ? 'Niewymagany' : pol === 'REQUIRED' ? 'Wymagany' : 'Przypominaj'}
-                            </span>
-                          </td>
-                          <td className="px-2.5 py-2 text-right whitespace-nowrap space-x-1.5">
-                            {ctx.meta.storagePath && getAuthToken && (
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  void (async () => {
-                                    const token = await getAuthToken();
-                                    const r = await fetch(
-                                      `/api/shared/document-preview?path=${encodeURIComponent(ctx.meta.storagePath!)}`,
-                                      { headers: token ? { Authorization: `Bearer ${token}` } : {} }
-                                    );
-                                    if (!r.ok) return;
-                                    const blob = await r.blob();
-                                    window.open(URL.createObjectURL(blob), '_blank', 'noopener,noreferrer');
-                                  })();
-                                }}
-                                className="px-2 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[10px] font-bold cursor-pointer"
-                              >
-                                Skan
-                              </button>
-                            )}
+                              <FileText className="w-3.5 h-3.5 text-amber-300" />
+                              Otwórz Porównywarkę i Kreator
+                            </button>
                             {getAuthToken && (
                               <button
                                 type="button"
-                                disabled={deletingContractId === ctx.meta.documentId}
+                                disabled={isBusy}
                                 onClick={() => {
-                                  if (!window.confirm(`Usunąć „${ctx.dokument.numer}” (${ctx.dostawca.nazwa})?`)) return;
+                                  if (!window.confirm(`Usunąć umowę „${ctx.dokument.numer}” (${ctx.dostawca.nazwa})?`)) return;
                                   setDeletingContractId(ctx.meta.documentId);
                                   void (async () => {
                                     try {
                                       const token = await getAuthToken();
-                                      const res = await fetch('/api/fintable/os/context-documents', {
-                                        method: 'POST',
-                                        headers: {
-                                          'Content-Type': 'application/json',
-                                          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                                        },
-                                        body: JSON.stringify({
-                                          action: 'DELETE',
-                                          documentId: ctx.meta.documentId,
-                                        }),
-                                      });
-                                      if (res.ok) {
-                                        setDeletedContractIds((prev) => new Set(prev).add(ctx.meta.documentId));
-                                        window.dispatchEvent(new Event('pesam-acceptances-updated'));
+                                      const ids = [ctx.meta.documentId, ...dos.duplicateRecords.map((d) => d.meta.documentId)];
+                                      for (const id of ids) {
+                                        await fetch('/api/fintable/os/context-documents', {
+                                          method: 'POST',
+                                          headers: {
+                                            'Content-Type': 'application/json',
+                                            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                                          },
+                                          body: JSON.stringify({ action: 'DELETE', documentId: id }),
+                                        });
                                       }
+                                      setDeletedContractIds((prev) => {
+                                        const next = new Set(prev);
+                                        for (const id of ids) next.add(id);
+                                        return next;
+                                      });
+                                      window.dispatchEvent(new Event('pesam-acceptances-updated'));
                                     } finally {
                                       setDeletingContractId(null);
                                     }
                                   })();
                                 }}
-                                className="px-2 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                                className="px-2.5 py-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 text-[11px] font-bold cursor-pointer disabled:opacity-50"
                               >
                                 Usuń
                               </button>
                             )}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        )}
+                          </div>
+                        </div>
 
+                        {/* Progress + stages summary */}
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+                          <div className="rounded-xl border border-slate-100 bg-slate-50 px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
+                            <span className="text-slate-600">
+                              Zakres: <strong className="text-slate-900">{ctx.tabelaPozycjiUmownych?.length ?? 0} etapów/poz.</strong>
+                            </span>
+                            <span className="font-mono font-bold text-slate-900">
+                              {ctx.warunkiFinansowe?.limitKwotyNetto
+                                ? `${ctx.warunkiFinansowe.limitKwotyNetto.toLocaleString('pl-PL', { minimumFractionDigits: 2 })} zł netto`
+                                : 'Do uzupełnienia'}
+                            </span>
+                          </div>
+
+                          <div className="rounded-xl border border-slate-100 bg-slate-50 px-3 py-2 space-y-1">
+                            <div className="flex items-center justify-between text-[10px] font-bold">
+                              <span className="text-slate-600">
+                                Uzupełnienie wzoru: {filledCount}/{blanks.length} pól
+                              </span>
+                              <span className={pct === 100 ? 'text-emerald-700' : 'text-amber-700'}>
+                                {pct}%
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-slate-200 overflow-hidden">
+                              <div
+                                style={{ width: `${pct}%` }}
+                                className={`h-full rounded-full transition-all ${
+                                  pct === 100 ? 'bg-emerald-500' : 'bg-amber-500'
+                                }`}
+                              />
+                            </div>
+                          </div>
+                        </div>
+
+                        {dos.relatedDocs.length > 0 && (
+                          <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[10px]">
+                            <span className="font-bold text-slate-500">Podpięte:</span>
+                            {dos.relatedDocs.map((rel) => (
+                              <span
+                                key={rel.meta.documentId}
+                                className="px-2 py-0.5 rounded-full bg-slate-100 border border-slate-200 font-semibold text-slate-700"
+                              >
+                                {rel.dokument.typ}: {rel.dokument.numer}
+                              </span>
+                            ))}
+                          </div>
+                        )}
+
+                        {dos.duplicateRecords.length > 0 && (
+                          <div className="rounded-xl border border-amber-300 bg-amber-50 px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <span className="text-amber-950">
+                              W bazie wykryto <strong>{dos.duplicateRecords.length}</strong>{' '}
+                              {dos.duplicateRecords.length === 1 ? 'starszą kopię roboczą' : 'starszych kopii roboczych'} tej samej umowy.
+                            </span>
+                            <button
+                              type="button"
+                              disabled={isBusy}
+                              onClick={() => void handleMergeDuplicates(dos)}
+                              className="px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer disabled:opacity-50"
+                            >
+                              {isBusy ? 'Scalam…' : `Scal i usuń duplikaty (${dos.duplicateRecords.length})`}
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          );
+        })()}
         {workspaceMode === 'materials' && (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <div className="shrink-0 px-3 py-2.5 border-b border-slate-200 flex items-center gap-2">
@@ -1677,6 +1942,9 @@ export function DocumentExplorerWorkspace({
                           <option value="WZ">WZ</option>
                           <option value="FAKTURA_VAT">Faktura VAT</option>
                           <option value="FAKTURA_ZALICZKOWA">Zaliczkowa</option>
+                          <option value="INNY">Rezerwacja / Inny</option>
+                          <option value="PROFORMA">Proforma</option>
+                          <option value="RACHUNEK">Rachunek</option>
                           <option value="PARAGON">Paragon</option>
                           <option value="KOREKTA">Korekta</option>
                         </select>
@@ -1861,6 +2129,37 @@ export function DocumentExplorerWorkspace({
 
         {/* File Rows */}
         <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100 pb-16">
+          {groupedContracts.length > 0 && (() => {
+            const matchingCtxCount = groupedContracts.filter((dos) => {
+              const p = dos.primary;
+              if (selectedSite !== 'ALL') {
+                const s = (p.budowa?.przypisanaBudowa || '').trim();
+                if (selectedSite === 'UNASSIGNED') {
+                  if (s) return false;
+                } else if (s !== selectedSite) return false;
+              }
+              if (selectedContractorKey !== 'ALL') {
+                const nip = (p.dostawca?.nip || '').replace(/\D+/g, '');
+                if (!selectedContractorKey.includes(nip) && selectedContractorKey !== p.dostawca?.nazwa) return false;
+              }
+              return true;
+            }).length;
+            if (matchingCtxCount === 0) return null;
+            return (
+              <div className="px-3 py-2 bg-amber-50/80 border-b border-amber-200 flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                <span className="text-amber-950 font-semibold">
+                  W kartotece zapisano też <strong>{matchingCtxCount}</strong> {matchingCtxCount === 1 ? 'teczkę umowy / protokołu' : 'teczki umów / protokołów'} (dokumenty niekosztowe)
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceMode('contracts')}
+                  className="px-2.5 py-1 rounded-lg bg-amber-500 hover:bg-amber-600 text-white font-bold cursor-pointer"
+                >
+                  Otwórz Umowy i protokoły →
+                </button>
+              </div>
+            );
+          })()}
           {filteredList.length === 0 ? (
             <div className="p-12 text-center text-xs text-slate-500 space-y-2">
               <FileText className="w-8 h-8 text-slate-300 mx-auto" />
@@ -1953,11 +2252,29 @@ export function DocumentExplorerWorkspace({
                             </div>
                             <div className="min-w-0 flex-1">
                               <div className="flex items-center gap-1.5 flex-wrap">
-                                <span className="px-1.5 py-0.2 rounded bg-slate-900 text-white font-mono text-[10px] font-bold shrink-0">
-                                  {item.rec.dokument.typ === 'FAKTURA_VAT'
-                                    ? 'FV'
-                                    : item.rec.dokument.typ}
-                                </span>
+                                {(() => {
+                                  const isComm = isSettlementCommercialDoc(item.rec);
+                                  const commLabel = isComm
+                                    ? inferCommercialSubtypeLabel(item.rec, templates)
+                                    : null;
+                                  const badgeText =
+                                    item.rec.dokument.typ === 'FAKTURA_VAT'
+                                      ? 'FV'
+                                      : commLabel
+                                        ? commLabel.toUpperCase()
+                                        : item.rec.dokument.typ;
+                                  return (
+                                    <span
+                                      className={`px-1.5 py-0.2 rounded font-mono text-[10px] font-bold shrink-0 ${
+                                        isComm
+                                          ? 'bg-teal-600 text-white'
+                                          : 'bg-slate-900 text-white'
+                                      }`}
+                                    >
+                                      {badgeText}
+                                    </span>
+                                  );
+                                })()}
                                 <span className="text-xs font-extrabold text-slate-900 truncate">
                                   {item.rec.dokument.numer}
                                 </span>
@@ -2297,6 +2614,32 @@ export function DocumentExplorerWorkspace({
           onApproveCorrection={onApproveCorrection}
           onDeleteDocument={onDeleteDocument}
           onReassignDocumentSite={onReassignDocumentSite}
+        />
+      )}
+
+      {activeComparatorDossier && getAuthToken && (
+        <ContractComparatorModal
+          open={Boolean(activeComparatorDossier)}
+          onClose={() => setActiveComparatorDossier(null)}
+          record={activeComparatorDossier.primary}
+          effectiveStoragePath={activeComparatorDossier.effectiveStoragePath}
+          constructionSites={constructionSites}
+          canManageTemplates={Boolean(permissions.canManageTemplates)}
+          isFieldOnly={false}
+          duplicateCount={activeComparatorDossier.duplicateRecords.length}
+          getAuthToken={getAuthToken}
+          onRecordUpdated={(updated) => {
+            setContractOverrides((prev) => ({ ...prev, [updated.meta.documentId]: updated }));
+            setActiveComparatorDossier((prev) =>
+              prev ? { ...prev, primary: updated, effectiveStoragePath: updated.meta.storagePath || prev.effectiveStoragePath } : null
+            );
+            window.dispatchEvent(new Event('pesam-acceptances-updated'));
+          }}
+          onRecordDeleted={(deletedId) => {
+            setDeletedContractIds((prev) => new Set(prev).add(deletedId));
+            setActiveComparatorDossier(null);
+            window.dispatchEvent(new Event('pesam-acceptances-updated'));
+          }}
         />
       )}
     </div>

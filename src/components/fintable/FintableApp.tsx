@@ -990,6 +990,18 @@ function FinTableWorkspace() {
         setContextDocuments([]);
         setActiveContextDoc(null);
       }
+      if (targets.includes('contractorTemplates')) {
+        setTemplates([]);
+        setProductCategoryMemory([]);
+        setVisualBookmarks([]);
+        try {
+          localStorage.removeItem(LOCAL_TEMPLATES_KEY);
+          localStorage.removeItem(LOCAL_CATEGORY_MEMORY_KEY);
+          localStorage.removeItem(LOCAL_VISUAL_BOOKMARKS_KEY);
+        } catch {
+          // ignore
+        }
+      }
       if (targets.includes('settlement_schemas')) {
         setSettlementSchemas([]);
         try {
@@ -998,7 +1010,7 @@ function FinTableWorkspace() {
           // ignore
         }
       }
-      if (touchedDocs || targets.includes('settlement_schemas')) {
+      if (touchedDocs || targets.includes('settlement_schemas') || targets.includes('contractorTemplates')) {
         void handleSyncFromFirestore({ replaceLocal: true });
       }
     };
@@ -4594,6 +4606,8 @@ function FinTableWorkspace() {
             <ContextDocumentWorkspaceCard
               key={activeContextDoc.meta.documentId}
               record={activeContextDoc}
+              previewDataUrl={uploadedFileData?.base64 ?? uploadedPreviewUrl ?? null}
+              previewMimeType={uploadedFileData?.mimeType ?? uploadedMimeType ?? null}
               constructionSites={constructionSites}
               canManageTemplates={Boolean(activePermissions.canManageTemplates)}
               isFieldOnly={isFieldOnlyOperator(activeOperator, activePermissions)}
