@@ -606,6 +606,8 @@ export function SiteSettlementStatusWidget({
     resetSchemaToo: boolean;
   } | null>(null);
   const [rollingBackId, setRollingBackId] = useState<string | null>(null);
+  const [reopeningSite, setReopeningSite] = useState(false);
+  const [confirmReopenSite, setConfirmReopenSite] = useState(false);
   const [rollbackNotice, setRollbackNotice] = useState<string | null>(null);
   const [viewingAiReport, setViewingAiReport] = useState<GeneratedExecutiveReport | null>(null);
   const [viewingAiSettlementReport, setViewingAiSettlementReport] =
@@ -654,6 +656,46 @@ export function SiteSettlementStatusWidget({
   useEffect(() => {
     void loadSiteSettlementHistory();
   }, [loadSiteSettlementHistory, records.length]);
+
+  const handleReopenSiteDocuments = async () => {
+    const targetName = activeSite?.name?.trim();
+    if (!targetName || !getAuthToken || reopeningSite) return;
+    setReopeningSite(true);
+    setRollbackNotice(null);
+    try {
+      const token = await getAuthToken();
+      const res = await fetch('/api/fintable/os/settlement-reports', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          action: 'REOPEN_SITE_DOCUMENTS',
+          siteName: targetName,
+        }),
+      });
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        reopenedCount?: number;
+        error?: string;
+      } | null;
+      if (!res.ok || !json?.success) {
+        throw new Error(json?.error || 'Nie udało się cofnąć rozliczenia dokumentów.');
+      }
+      setConfirmReopenSite(false);
+      setRollbackNotice(
+        `✅ Odblokowano ${json.reopenedCount ?? 0} dokumentów budowy „${targetName}” (status: OTWARTA).`
+      );
+      if (onAfterRollback) await onAfterRollback();
+    } catch (err) {
+      setRollbackNotice(
+        `❌ ${err instanceof Error ? err.message : 'Błąd odblokowywania dokumentów.'}`
+      );
+    } finally {
+      setReopeningSite(false);
+    }
+  };
 
   const handleRollback = async (reportId: string, resetSchemaToo: boolean) => {
     if (!getAuthToken) return;
@@ -1528,6 +1570,43 @@ export function SiteSettlementStatusWidget({
             <Clock className="w-3.5 h-3.5 text-indigo-600" />
             <span>Historia rozliczeń</span>
           </button>
+
+          {activeSite?.name && stats.settledCount > 0 && (
+            confirmReopenSite ? (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 p-2.5 space-y-2 text-[11px] text-amber-950">
+                <div className="font-bold leading-snug">
+                  Odblokować {stats.settledCount} rozliczonych dokumentów budowy „{activeSite.name}” do stanu OTWARTA? (Skany i podpisy zostaną zachowane.)
+                </div>
+                <div className="flex items-center gap-1.5">
+                  <button
+                    type="button"
+                    disabled={reopeningSite}
+                    onClick={() => void handleReopenSiteDocuments()}
+                    className="flex-1 py-1.5 px-2 rounded-lg bg-amber-600 hover:bg-amber-700 disabled:opacity-50 text-white font-bold cursor-pointer"
+                  >
+                    {reopeningSite ? 'Odblokowuję…' : 'Tak, cofnij'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={reopeningSite}
+                    onClick={() => setConfirmReopenSite(false)}
+                    className="py-1.5 px-2.5 rounded-lg border border-slate-300 bg-white text-slate-700 font-semibold cursor-pointer"
+                  >
+                    Anuluj
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => setConfirmReopenSite(true)}
+                className="w-full py-2 px-3 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold flex items-center justify-center gap-1.5 transition cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>Cofnij rozliczenie ({stats.settledCount})</span>
+              </button>
+            )
+          )}
 
           <div className="text-[11px] text-center text-slate-500">
             Kierownik: {activeSite?.managerName || 'Brak przypisanego'}

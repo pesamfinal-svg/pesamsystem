@@ -13,6 +13,7 @@ import {
   appendSiteKnowledgeBlockInFirestore,
   refreshSiteDossierInFirestore,
 } from '@/lib/fintable/server/siteDossierServer';
+import { normalizePolishKey } from '@/lib/fintable/siteDossierEngine';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import {
   extractDocSignatureStatus,
@@ -457,6 +458,7 @@ export async function POST(req: Request) {
         | 'ROUTE_TO_RECIPIENT'
         | 'SAVE_DIRECTOR_EDITS'
         | 'SAVE_DIRECTOR_EDITS_BATCH'
+        | 'REOPEN_SITE_DOCUMENTS'
         | 'GENERATE_BOSS_AI_REPORT';
       reportId?: string;
       draftReport?: SettlementReportRecord;
@@ -1061,6 +1063,56 @@ export async function POST(req: Request) {
         await refreshSiteDossierInFirestore(updated.meta.siteName).catch(() => {});
       }
       return NextResponse.json({ success: true, report: updated }, { headers: NO_STORE_HEADERS });
+    }
+
+    if (body.action === 'REOPEN_SITE_DOCUMENTS') {
+      const targetSiteName = String(body.siteName || '').trim();
+      if (!targetSiteName) {
+        return NextResponse.json(
+          { success: false, error: 'Brak nazwy budowy (siteName).' },
+          { status: 400, headers: NO_STORE_HEADERS }
+        );
+      }
+      const targetNorm = normalizePolishKey(targetSiteName);
+      const docsSnap = await adminDb.collection('fintable_documents').limit(450).get();
+      const batch = adminDb.batch();
+      const reopenedIds: string[] = [];
+
+      for (const d of docsSnap.docs) {
+        const data = d.data() as IncomingDocumentRecord;
+        const docSite = String(data.polaDodatkowe?.przypisanaBudowa || '').trim();
+        if (normalizePolishKey(docSite) !== targetNorm) continue;
+        const curStatus = data.stanRozliczenia?.status;
+        if (!curStatus || curStatus === 'OTWARTA') continue;
+
+        reopenedIds.push(data.meta?.documentId || d.id);
+        batch.set(
+          d.ref,
+          {
+            stanRozliczenia: {
+              status: 'OTWARTA',
+              powiazaneDokumenty: [],
+              rabatNetto: null,
+              notatka: `Cofnięto rozliczenie budowy (${new Date().toISOString().slice(0, 10)})`,
+            },
+          },
+          { merge: true }
+        );
+      }
+
+      if (reopenedIds.length > 0) {
+        await batch.commit();
+        await refreshSiteDossierInFirestore(targetSiteName).catch(() => {});
+      }
+
+      return NextResponse.json(
+        {
+          success: true,
+          reopenedCount: reopenedIds.length,
+          documentIds: reopenedIds,
+        },
+        { headers: NO_STORE_HEADERS }
+      );
     }
 
     if (body.action === 'GENERATE_BOSS_AI_REPORT') {
