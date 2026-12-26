@@ -39,6 +39,7 @@ import {
 } from '@/lib/fintable/documentEnrichmentJs';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import { resolveSignatureStatus } from '@/lib/fintable/documentDecisions';
+import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
 import { fmtMoney } from '@/lib/fintable/mathEngine';
 import type { SemanticSearchHit } from '@/lib/fintable/semanticSearchEngine';
 import {
@@ -79,6 +80,7 @@ export type ExplorerGroupBy =
 
 interface DocumentExplorerWorkspaceProps {
   records: IncomingDocumentRecord[];
+  contextDocuments?: ContextDocumentRecord[];
   templates?: ContractorTemplate[];
   constructionSites: ConstructionSite[];
   activeOperator: OperatorProfile;
@@ -141,6 +143,7 @@ type QuickChipFilter = 'ALL' | 'UNSIGNED' | 'OCR_CHECK' | 'OPEN_WZ';
 
 export function DocumentExplorerWorkspace({
   records,
+  contextDocuments = [],
   templates = [],
   constructionSites,
   activeOperator,
@@ -167,7 +170,13 @@ export function DocumentExplorerWorkspace({
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<'folders' | 'sites' | 'contractors'>('folders');
   const [sidebarSearch, setSidebarSearch] = useState('');
-  const [workspaceMode, setWorkspaceMode] = useState<'documents' | 'materials' | 'signatures'>('documents');
+  const [workspaceMode, setWorkspaceMode] = useState<'documents' | 'materials' | 'signatures' | 'contracts'>('documents');
+  const [deletedContractIds, setDeletedContractIds] = useState<Set<string>>(() => new Set());
+  const [deletingContractId, setDeletingContractId] = useState<string | null>(null);
+  const visibleContextDocs = useMemo(
+    () => contextDocuments.filter((c) => !deletedContractIds.has(c.meta.documentId)),
+    [contextDocuments, deletedContractIds]
+  );
   const [materialSearch, setMaterialSearch] = useState('');
   const [activeFolder, setActiveFolder] = useState<ExplorerFolderFilter>(initialFolder);
   const [quickChip, setQuickChip] = useState<QuickChipFilter>('ALL');
@@ -1268,12 +1277,157 @@ export function DocumentExplorerWorkspace({
                 )}
               </button>
             )}
+
+            <button
+              type="button"
+              onClick={() => setWorkspaceMode('contracts')}
+              className={`inline-flex items-center gap-1.5 px-3 py-1.5 border-b-2 transition cursor-pointer ${
+                workspaceMode === 'contracts'
+                  ? 'border-amber-500 text-amber-800 bg-white rounded-t-lg'
+                  : 'border-transparent text-slate-600 hover:text-slate-900'
+              }`}
+            >
+              <FileText className="w-3.5 h-3.5 text-amber-600" />
+              Umowy i protokoły
+              <span className="px-1.5 py-0.2 rounded-full bg-amber-100 text-amber-900 font-mono text-[10px] font-bold">
+                {visibleContextDocs.length}
+              </span>
+            </button>
           </div>
 
           <span className="hidden lg:inline text-[10px] text-slate-400 pb-1">
             Prawy klik = menu pliku · Spacja = podgląd skanu · Przeciągnij na budowę = przypisz
           </span>
         </div>
+
+        {workspaceMode === 'contracts' && (
+          <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5 text-xs">
+            <div className="rounded-xl border border-amber-200 bg-amber-50/70 px-3 py-2 text-[11px] text-amber-950 flex flex-wrap items-center justify-between gap-2">
+              <span>
+                <strong>Dokumenty niekosztowe (kontekst budowy):</strong> umowy, aneksy, zlecenia i protokoły odbioru są przechowywane osobno od faktur i WZ.
+              </span>
+              <span className="font-mono font-bold">{visibleContextDocs.length} szt.</span>
+            </div>
+            {visibleContextDocs.length === 0 ? (
+              <div className="py-16 text-center text-slate-500">
+                Brak wgranych umów, aneksów ani protokołów odbioru.
+              </div>
+            ) : (
+              <div className="rounded-xl border border-slate-200 overflow-hidden">
+                <table className="w-full text-[11px] border-collapse">
+                  <thead className="bg-slate-100 text-slate-600">
+                    <tr>
+                      <th className="px-3 py-2 text-left">Dokument i wykonawca</th>
+                      <th className="px-2.5 py-2 text-left">Budowa</th>
+                      <th className="px-2.5 py-2 text-left">Etapy / limit</th>
+                      <th className="px-2.5 py-2 text-left">Protokół</th>
+                      <th className="px-2.5 py-2 text-right">Akcje</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-slate-100">
+                    {visibleContextDocs.map((ctx) => {
+                      const pol = ctx.protocolPolicy || 'WARN';
+                      return (
+                        <tr key={ctx.meta.documentId} className="hover:bg-slate-50">
+                          <td className="px-3 py-2">
+                            <div className="flex items-center gap-1.5">
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-950 text-[10px] font-black">
+                                {ctx.dokument.typ}
+                              </span>
+                              <span className="font-bold text-slate-900">{ctx.dokument.numer}</span>
+                            </div>
+                            <div className="text-[10px] text-slate-600 mt-0.5">
+                              {ctx.dostawca.nazwa} · NIP: {ctx.dostawca.nip} · {ctx.dokument.dataWystawienia || '—'}
+                            </div>
+                          </td>
+                          <td className="px-2.5 py-2 font-semibold text-slate-800">
+                            {ctx.budowa.przypisanaBudowa || 'Nieprzypisana'}
+                          </td>
+                          <td className="px-2.5 py-2 text-slate-700">
+                            {ctx.tabelaPozycjiUmownych?.length ?? 0} poz.
+                            {ctx.warunkiFinansowe?.limitKwotyNetto
+                              ? ` · ${ctx.warunkiFinansowe.limitKwotyNetto.toLocaleString('pl-PL', { minimumFractionDigits: 2 })} zł netto`
+                              : ''}
+                          </td>
+                          <td className="px-2.5 py-2">
+                            <span
+                              className={`px-2 py-0.5 rounded-full border text-[10px] font-bold ${
+                                pol === 'NONE'
+                                  ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                  : pol === 'REQUIRED'
+                                    ? 'bg-rose-50 text-rose-800 border-rose-200'
+                                    : 'bg-amber-50 text-amber-900 border-amber-200'
+                              }`}
+                            >
+                              {pol === 'NONE' ? 'Niewymagany' : pol === 'REQUIRED' ? 'Wymagany' : 'Przypominaj'}
+                            </span>
+                          </td>
+                          <td className="px-2.5 py-2 text-right whitespace-nowrap space-x-1.5">
+                            {ctx.meta.storagePath && getAuthToken && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  void (async () => {
+                                    const token = await getAuthToken();
+                                    const r = await fetch(
+                                      `/api/shared/document-preview?path=${encodeURIComponent(ctx.meta.storagePath!)}`,
+                                      { headers: token ? { Authorization: `Bearer ${token}` } : {} }
+                                    );
+                                    if (!r.ok) return;
+                                    const blob = await r.blob();
+                                    window.open(URL.createObjectURL(blob), '_blank', 'noopener,noreferrer');
+                                  })();
+                                }}
+                                className="px-2 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[10px] font-bold cursor-pointer"
+                              >
+                                Skan
+                              </button>
+                            )}
+                            {getAuthToken && (
+                              <button
+                                type="button"
+                                disabled={deletingContractId === ctx.meta.documentId}
+                                onClick={() => {
+                                  if (!window.confirm(`Usunąć „${ctx.dokument.numer}” (${ctx.dostawca.nazwa})?`)) return;
+                                  setDeletingContractId(ctx.meta.documentId);
+                                  void (async () => {
+                                    try {
+                                      const token = await getAuthToken();
+                                      const res = await fetch('/api/fintable/os/context-documents', {
+                                        method: 'POST',
+                                        headers: {
+                                          'Content-Type': 'application/json',
+                                          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                                        },
+                                        body: JSON.stringify({
+                                          action: 'DELETE',
+                                          documentId: ctx.meta.documentId,
+                                        }),
+                                      });
+                                      if (res.ok) {
+                                        setDeletedContractIds((prev) => new Set(prev).add(ctx.meta.documentId));
+                                        window.dispatchEvent(new Event('pesam-acceptances-updated'));
+                                      }
+                                    } finally {
+                                      setDeletingContractId(null);
+                                    }
+                                  })();
+                                }}
+                                className="px-2 py-1 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                              >
+                                Usuń
+                              </button>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
 
         {workspaceMode === 'materials' && (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">

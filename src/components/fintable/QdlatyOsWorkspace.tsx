@@ -1811,6 +1811,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
       return (
         <DocumentExplorerWorkspace
           records={records}
+          contextDocuments={contextDocuments}
           templates={templates}
           constructionSites={constructionSites}
           activeOperator={activeOperator}
@@ -2703,6 +2704,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
               {openAppKind === 'APP_DOCUMENT_EXPLORER' && (
                 <DocumentExplorerWorkspace
                   records={records}
+                  contextDocuments={contextDocuments}
                   templates={templates}
                   constructionSites={constructionSites}
                   activeOperator={activeOperator}

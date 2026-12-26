@@ -111,6 +111,13 @@ const RESET_TARGETS: ResetTargetMeta[] = [
     defaultChecked: false,
   },
   {
+    id: 'fintable_context_documents',
+    label: 'Umowy, aneksy i protokoły odbioru (fintable_context_documents)',
+    description: 'UWAGA: usuwa wszystkie wgrane umowy podwykonawców, aneksy, zlecenia i protokoły odbioru (dokumenty niekosztowe z kreatora umów).',
+    dangerLevel: 'HIGH',
+    defaultChecked: false,
+  },
+  {
     id: 'documentAudits',
     label: 'Dokumenty / WZ z aplikacji kierowców (documentAudits)',
     description: 'UWAGA: usuwa dokumenty i WZ wgrane przez kierowców z aplikacji PESAM PLAC, widoczne w Dokumenty i Obieg oraz Koszty i Raporty!',

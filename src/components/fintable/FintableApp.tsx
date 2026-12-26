@@ -967,8 +967,10 @@ function FinTableWorkspace() {
       const detail = (ev as CustomEvent<{ targets?: string[] }>).detail;
       const targets = Array.isArray(detail?.targets) ? detail.targets : [];
       const clearedAllDocs = targets.includes('fintable_documents');
+      const clearedContextDocs = targets.includes('fintable_context_documents');
       const touchedDocs =
         clearedAllDocs ||
+        clearedContextDocs ||
         targets.includes('fintable_exception_documents') ||
         targets.includes('documentAudits') ||
         targets.includes('reconciled_deliveries') ||
@@ -983,6 +985,10 @@ function FinTableWorkspace() {
           // ignore
         }
         void clearAllDocumentOriginalFiles().catch(() => {});
+      }
+      if (clearedContextDocs) {
+        setContextDocuments([]);
+        setActiveContextDoc(null);
       }
       if (targets.includes('settlement_schemas')) {
         setSettlementSchemas([]);
