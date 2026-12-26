@@ -1072,6 +1072,19 @@ export function ContractComparatorModal({
                     </div>
                   )}
 
+                  {blankFields.length === 0 && (
+                    <div className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-xs text-amber-950 space-y-1.5">
+                      <div className="font-extrabold">
+                        Dla tego zapisu nie wyodrębniono pól ze wzoru (0/0).
+                      </div>
+                      <p className="text-[11px] text-amber-900 leading-relaxed">
+                        {record.dokument.typ === 'INNY_KONTEKSTOWY'
+                          ? 'Dokument został zapisany jako pusty lub niepełny odczyt (INNY_KONTEKSTOWY / Nieznany kontrahent). Usuń ten wpis ikoną kosza w górnym rogu i wgraj skan ponownie — poprawiliśmy obsługę fallbacku modeli, żeby nie zapisywał pustego JSON-a.'
+                          : 'Nie wykryto wykropkowanych miejsc do uzupełnienia w tym dokumencie.'}
+                      </p>
+                    </div>
+                  )}
+
                   {settlementBlanks.length > 0 && (
                     <div className="rounded-xl border border-amber-300 bg-amber-50/70 p-3 space-y-2">
                       <div className="text-[10px] font-extrabold uppercase text-amber-950">

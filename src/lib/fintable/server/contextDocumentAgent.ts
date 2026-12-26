@@ -180,6 +180,39 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON o poniższej strukturze:
   let modelName = modelCandidates[0] || 'gemini-4-hydrogen';
   let lastErr: unknown = null;
 
+  function unwrapCandidate(raw: Record<string, unknown>): Record<string, unknown> {
+    if (
+      raw.isActuallyFinancialDocument === true ||
+      raw.typ !== undefined ||
+      raw.dostawca !== undefined ||
+      raw.tabelaPozycjiUmownych !== undefined ||
+      raw.polaDoUzupelnienia !== undefined
+    ) {
+      return raw;
+    }
+    for (const key of ['data', 'result', 'record', 'contract']) {
+      const nested = raw[key];
+      if (nested && typeof nested === 'object' && !Array.isArray(nested)) {
+        return nested as Record<string, unknown>;
+      }
+    }
+    return raw;
+  }
+
+  function isMeaningfulContextResult(obj: Record<string, unknown>): boolean {
+    if (obj.isActuallyFinancialDocument === true) return true;
+    const rawTyp = String(obj.typ || '').trim().toUpperCase() as ContextDocumentType;
+    if (rawTyp && VALID_CONTEXT_TYPES.has(rawTyp) && rawTyp !== 'INNY_KONTEKSTOWY') return true;
+    const sup = obj.dostawca as Record<string, unknown> | undefined;
+    if (sup && typeof sup === 'object' && typeof sup.nazwa === 'string' && sup.nazwa.trim()) {
+      return true;
+    }
+    if (Array.isArray(obj.tabelaPozycjiUmownych) && obj.tabelaPozycjiUmownych.length > 0) return true;
+    if (Array.isArray(obj.polaDoUzupelnienia) && obj.polaDoUzupelnienia.length > 0) return true;
+    if (typeof obj.streszczeniePl === 'string' && obj.streszczeniePl.trim().length >= 15) return true;
+    return false;
+  }
+
   for (const candidateModel of modelCandidates) {
     try {
       const response = await ai.models.generateContent({
@@ -198,13 +231,14 @@ Zwróć WYŁĄCZNIE poprawny obiekt JSON o poniższej strukturze:
           responseMimeType: 'application/json',
         },
       });
-      const obj = extractJsonObject(response.text || '{}');
-      if (obj) {
+      const rawObj = extractJsonObject(response.text || '');
+      const obj = rawObj ? unwrapCandidate(rawObj) : null;
+      if (obj && isMeaningfulContextResult(obj)) {
         parsed = obj;
         modelName = candidateModel;
         break;
       }
-      lastErr = new Error(`Model ${candidateModel} zwrócił niepoprawny JSON.`);
+      lastErr = new Error(`Model ${candidateModel} zwrócił pusty lub niepełny JSON umowy.`);
     } catch (err) {
       lastErr = err;
     }
