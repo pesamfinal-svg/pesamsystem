@@ -90,8 +90,11 @@ export function SiteSettlementWizardModal({
   onSelectSingleSupplier,
   onBatchCompleted,
 }: SiteSettlementWizardModalProps) {
-  const [step, setStep] = useState<1 | 2 | 3>(1);
+  const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [filter, setFilter] = useState<FilterKey>('ALL');
+  const [expandedSupplierKey, setExpandedSupplierKey] = useState<string | null>(null);
+  const [signConfirmed, setSignConfirmed] = useState(true);
+  const [reportFocusPrompt, setReportFocusPrompt] = useState('');
   const [protocolOverrides, setProtocolOverrides] = useState<
     Record<string, ContractProtocolPolicy>
   >({});
@@ -111,6 +114,8 @@ export function SiteSettlementWizardModal({
   useEffect(() => {
     if (!open) return;
     setStep(1);
+    setExpandedSupplierKey(null);
+    setSignConfirmed(true);
     setErrorMsg(null);
     setSubmitStatus(null);
     void (async () => {
@@ -186,11 +191,30 @@ export function SiteSettlementWizardModal({
 
   const includedTotals = useMemo(() => {
     const r = (v: number) => Math.round(v * 100) / 100;
+    let pairedInvoiceNet = 0;
+    let pairedBaseNet = 0;
+    let unpricedInvoiceNet = 0;
+    let unpricedSuppliersCount = 0;
+    for (const s of includedSuppliers) {
+      const invN = s.runResult.summary.totalInvoiceNet;
+      const baseN = s.runResult.summary.totalWzMatchedNet;
+      if (baseN > 0) {
+        pairedInvoiceNet += invN;
+        pairedBaseNet += baseN;
+      } else {
+        unpricedInvoiceNet += invN;
+        if (invN > 0) unpricedSuppliersCount += 1;
+      }
+    }
     return {
       suppliersCount: includedSuppliers.length,
       invoiceNet: r(
         includedSuppliers.reduce((a, s) => a + s.runResult.summary.totalInvoiceNet, 0)
       ),
+      pairedInvoiceNet: r(pairedInvoiceNet),
+      pairedBaseNet: r(pairedBaseNet),
+      unpricedInvoiceNet: r(unpricedInvoiceNet),
+      unpricedSuppliersCount,
       baseNet: r(
         includedSuppliers.reduce((a, s) => a + s.runResult.summary.totalWzMatchedNet, 0)
       ),
@@ -202,6 +226,15 @@ export function SiteSettlementWizardModal({
       contractCount: includedSuppliers.reduce((a, s) => a + s.contextDocIds.length, 0),
     };
   }, [includedSuppliers]);
+
+  const supplierHasUnfilledContract = (s: SiteBatchSupplierItem): boolean =>
+    s.contractDocs.some(
+      (c) =>
+        /do uzupełnienia|wzór/i.test(c.dokument.numer || '') ||
+        (c.tabelaPozycjiUmownych ?? []).some(
+          (it) => it.cenaJednNetto === null && it.wartoscNetto === null
+        )
+    );
 
   if (!open) return null;
 
@@ -369,7 +402,7 @@ export function SiteSettlementWizardModal({
               reportIds: saveJson.reportIds,
               monthKey,
               saveToHistory: true,
-              adHocPrompt: `Zbiorczy raport rozliczenia CAŁEJ BUDOWY „${siteName}” za okres ${monthKey} (${includedSuppliers.length} firm — materiały i usługi, ${includedTotals.fileCount} oryginalnych plików). Podsumuj wydatki według dostawców (materiały vs usługi), rabaty, postęp umów wieloetapowych oraz ewentualne uwagi Biura${biuroNote.trim() ? `: ${biuroNote.trim()}` : ''}.`,
+              adHocPrompt: `Zbiorczy raport rozliczenia CAŁEJ BUDOWY „${siteName}” za okres ${monthKey} (${includedSuppliers.length} firm — materiały i usługi, ${includedTotals.fileCount} oryginalnych plików). Podsumuj wydatki według dostawców (materiały vs usługi), rabaty dla pozycji sparowanych z bazą, kwoty bez wycenionej bazy (np. nieuzupełnione wzory umów), postęp umów wieloetapowych oraz uwagi Biura${biuroNote.trim() ? `: ${biuroNote.trim()}` : ''}.${reportFocusPrompt.trim() ? ` Dodatkowe wytyczne: ${reportFocusPrompt.trim()}` : ''}`,
             }),
           });
           const repJson = (await repRes.json().catch(() => null)) as {
@@ -461,14 +494,15 @@ export function SiteSettlementWizardModal({
             </button>
           </div>
 
-          <div className="grid grid-cols-3 gap-2 text-xs">
+          <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-xs">
             {[
-              { n: 1 as const, label: `1. Przegląd budowy (${batch.totals.suppliersCount} firm)` },
+              { n: 1 as const, label: `1. Firmy i schematy (${batch.totals.suppliersCount})` },
               {
                 n: 2 as const,
-                label: `2. Decyzje Biura (${pendingDecisionsCount} do potwierdzenia)`,
+                label: `2. Decyzje Biura (${pendingDecisionsCount})`,
               },
-              { n: 3 as const, label: '3. 1 zbiorczy raport → Dyrekcja' },
+              { n: 3 as const, label: '3. Podgląd („co widzę”)' },
+              { n: 4 as const, label: '4. Podpis i wysyłka' },
             ].map((s) => (
               <button
                 key={s.n}
@@ -576,83 +610,172 @@ export function SiteSettlementWizardModal({
                       const openDecCount = s.decisions.filter(
                         (d) => !acknowledgedDecisionIds.has(d.id)
                       ).length;
+                      const unfilledContract = supplierHasUnfilledContract(s);
+                      const isExpanded = expandedSupplierKey === s.supplierKey;
                       const diff =
                         Math.round(
                           (s.runResult.summary.totalInvoiceNet -
                             s.runResult.summary.totalWzMatchedNet) *
                             100
                         ) / 100;
+                      const hasPricedBase = s.runResult.summary.totalWzMatchedNet > 0;
                       return (
-                        <tr
-                          key={s.supplierKey}
-                          className={`${excluded ? 'opacity-45 bg-slate-50' : 'hover:bg-slate-50'}`}
-                        >
-                          <td className="px-3 py-2 text-center">
-                            <input
-                              type="checkbox"
-                              checked={!excluded}
-                              onChange={() => toggleExclude(s.supplierKey)}
-                              className="h-3.5 w-3.5 cursor-pointer"
-                            />
-                          </td>
-                          <td className="px-3 py-2">
-                            <div className="font-bold text-slate-900 truncate max-w-[230px]">
-                              {s.supplierName}
-                            </div>
-                            <div className="text-[10px] font-mono text-slate-500">
-                              NIP: {s.supplierNip}
-                            </div>
-                          </td>
-                          <td className="px-2 py-2">{renderCategoryBadge(s)}</td>
-                          <td className="px-2 py-2 font-medium text-slate-700 whitespace-nowrap">
-                            {s.streamLabelPl}
-                          </td>
-                          <td className="px-2.5 py-2 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
-                            {fmtPln(s.runResult.summary.totalInvoiceNet)}
-                          </td>
-                          <td className="px-2.5 py-2 text-right font-mono text-slate-700 whitespace-nowrap">
-                            {fmtPln(s.runResult.summary.totalWzMatchedNet)}
-                          </td>
-                          <td
-                            className={`px-2.5 py-2 text-right font-mono font-bold whitespace-nowrap ${
-                              diff < -0.02
-                                ? 'text-emerald-700'
-                                : diff > 0.02
-                                  ? 'text-rose-700'
-                                  : 'text-slate-500'
-                            }`}
+                        <React.Fragment key={s.supplierKey}>
+                          <tr
+                            className={`${excluded ? 'opacity-45 bg-slate-50' : 'hover:bg-slate-50'}`}
                           >
-                            {diff === 0 ? '0,00 zł' : `${diff > 0 ? '+' : ''}${fmtPln(diff)}`}
-                          </td>
-                          <td className="px-2 py-2 text-center font-mono text-slate-600">
-                            {s.totalFileCount}
-                          </td>
-                          <td className="px-2.5 py-2 whitespace-nowrap">
-                            {openDecCount > 0 ? (
-                              <span className="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-bold">
-                                ⚠ {openDecCount} dec.
-                              </span>
-                            ) : (
-                              <span className="px-2 py-0.5 rounded-full bg-emerald-100 border border-emerald-300 text-emerald-900 text-[10px] font-bold">
-                                ✓ Gotowe
-                              </span>
-                            )}
-                          </td>
-                          <td className="px-2 py-2 text-right">
-                            {onSelectSingleSupplier && (
+                            <td className="px-3 py-2 text-center">
+                              <input
+                                type="checkbox"
+                                checked={!excluded}
+                                onChange={() => toggleExclude(s.supplierKey)}
+                                className="h-3.5 w-3.5 cursor-pointer"
+                              />
+                            </td>
+                            <td className="px-3 py-2">
+                              <div className="font-bold text-slate-900 truncate max-w-[230px]">
+                                {s.supplierName}
+                              </div>
+                              <div className="text-[10px] font-mono text-slate-500 flex flex-wrap items-center gap-1.5">
+                                <span>NIP: {s.supplierNip}</span>
+                                <span className="px-1 py-0.5 rounded bg-slate-100 border border-slate-200 font-sans font-semibold text-slate-700">
+                                  {s.schemaUsed.schemaName} v{s.schemaUsed.version}
+                                </span>
+                              </div>
+                            </td>
+                            <td className="px-2 py-2">{renderCategoryBadge(s)}</td>
+                            <td className="px-2 py-2 font-medium text-slate-700 whitespace-nowrap">
+                              <div>{s.streamLabelPl}</div>
+                              {unfilledContract && (
+                                <div className="text-[10px] font-bold text-amber-800">
+                                  ⚠ Wzór bez stawek
+                                </div>
+                              )}
+                            </td>
+                            <td className="px-2.5 py-2 text-right font-mono font-bold text-slate-900 whitespace-nowrap">
+                              {fmtPln(s.runResult.summary.totalInvoiceNet)}
+                            </td>
+                            <td className="px-2.5 py-2 text-right font-mono text-slate-700 whitespace-nowrap">
+                              {hasPricedBase ? (
+                                fmtPln(s.runResult.summary.totalWzMatchedNet)
+                              ) : (
+                                <span className="text-[10px] font-sans font-bold text-amber-700">
+                                  brak wyceny
+                                </span>
+                              )}
+                            </td>
+                            <td
+                              className={`px-2.5 py-2 text-right font-mono font-bold whitespace-nowrap ${
+                                !hasPricedBase
+                                  ? 'text-slate-400'
+                                  : diff < -0.02
+                                    ? 'text-emerald-700'
+                                    : diff > 0.02
+                                      ? 'text-rose-700'
+                                      : 'text-slate-500'
+                              }`}
+                            >
+                              {!hasPricedBase
+                                ? '—'
+                                : diff === 0
+                                  ? '0,00 zł'
+                                  : `${diff > 0 ? '+' : ''}${fmtPln(diff)}`}
+                            </td>
+                            <td className="px-2 py-2 text-center font-mono text-slate-600">
+                              {s.totalFileCount}
+                            </td>
+                            <td className="px-2.5 py-2 whitespace-nowrap">
+                              {openDecCount > 0 ? (
+                                <span className="px-2 py-0.5 rounded-full bg-amber-100 border border-amber-300 text-amber-900 text-[10px] font-bold">
+                                  ⚠ {openDecCount} dec.
+                                </span>
+                              ) : (
+                                <span className="px-2 py-0.5 rounded-full bg-emerald-100 border border-emerald-300 text-emerald-900 text-[10px] font-bold">
+                                  ✓ Gotowe
+                                </span>
+                              )}
+                            </td>
+                            <td className="px-2 py-2 text-right whitespace-nowrap space-x-2">
                               <button
                                 type="button"
-                                onClick={() => {
-                                  onSelectSingleSupplier(s.supplierKey);
-                                  onClose();
-                                }}
-                                className="text-[10px] font-bold text-indigo-700 hover:underline cursor-pointer"
+                                onClick={() =>
+                                  setExpandedSupplierKey(isExpanded ? null : s.supplierKey)
+                                }
+                                className="text-[10px] font-bold text-slate-700 hover:underline cursor-pointer"
                               >
-                                Szczegóły
+                                {isExpanded ? 'Zwiń' : 'Podgląd'}
                               </button>
-                            )}
-                          </td>
-                        </tr>
+                              {onSelectSingleSupplier && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onSelectSingleSupplier(s.supplierKey);
+                                    onClose();
+                                  }}
+                                  className="text-[10px] font-bold text-indigo-700 hover:underline cursor-pointer"
+                                >
+                                  Schemat →
+                                </button>
+                              )}
+                            </td>
+                          </tr>
+                          {isExpanded && (
+                            <tr className="bg-slate-50/90">
+                              <td colSpan={10} className="px-4 py-3 text-[11px] space-y-2">
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="font-bold text-slate-900">
+                                    Co widzę dla: {s.supplierName} (schemat: {s.schemaUsed.schemaName} v{s.schemaUsed.version}
+                                    {s.isAutoBuiltSchema ? ' · auto-utworzony' : ''})
+                                  </div>
+                                  <div className="text-[10px] text-slate-600">
+                                    FV: <strong>{s.invoices.length}</strong> · WZ/dok. wspierające:{' '}
+                                    <strong>{s.supportingDocs.length}</strong> · Umowy/protokoły:{' '}
+                                    <strong>{s.contractDocs.length}</strong>
+                                  </div>
+                                </div>
+                                {unfilledContract && (
+                                  <div className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-amber-950 font-semibold">
+                                    ⚠ Umowa dla tej firmy jest nieuzupełnionym wzorem (brak stawek jednostkowych lub limitu netto). Dlatego podstawa wynosi „brak wyceny” i kwota {fmtPln(s.runResult.summary.totalInvoiceNet)} nie jest porównywana do rabatu.
+                                  </div>
+                                )}
+                                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                                  <div className="rounded-lg border border-slate-200 bg-white p-2 space-y-1">
+                                    <div className="text-[10px] font-bold uppercase text-slate-500">
+                                      Faktury ({s.invoices.length})
+                                    </div>
+                                    {s.invoices.map((inv) => (
+                                      <div key={inv.meta.documentId} className="flex justify-between gap-2">
+                                        <span className="font-mono font-bold truncate">{inv.dokument.numer}</span>
+                                        <span className="font-mono shrink-0">{fmtPln(inv.podsumowanie?.razemNetto)}</span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                  <div className="rounded-lg border border-slate-200 bg-white p-2 space-y-1">
+                                    <div className="text-[10px] font-bold uppercase text-slate-500">
+                                      Dokumenty bazowe / umowy ({s.supportingDocs.length + s.contractDocs.length})
+                                    </div>
+                                    {s.supportingDocs.slice(0, 5).map((wz) => (
+                                      <div key={wz.meta.documentId} className="flex justify-between gap-2">
+                                        <span className="font-mono truncate">{wz.dokument.typ}: {wz.dokument.numer}</span>
+                                        <span className="font-mono shrink-0">{fmtPln(wz.podsumowanie?.razemNetto)}</span>
+                                      </div>
+                                    ))}
+                                    {s.contractDocs.map((c) => (
+                                      <div key={c.meta.documentId} className="flex justify-between gap-2 text-indigo-900">
+                                        <span className="font-mono truncate">{c.dokument.typ}: {c.dokument.numer}</span>
+                                        <span className="font-mono shrink-0">
+                                          {c.warunkiFinansowe?.limitKwotyNetto != null
+                                            ? fmtPln(c.warunkiFinansowe.limitKwotyNetto)
+                                            : 'brak stawek'}
+                                        </span>
+                                      </div>
+                                    ))}
+                                  </div>
+                                </div>
+                              </td>
+                            </tr>
+                          )}
+                        </React.Fragment>
                       );
                     })}
                   </tbody>
@@ -816,7 +939,7 @@ export function SiteSettlementWizardModal({
             </div>
           )}
 
-          {/* STEP 3: Collective Summary + 1 Report & Full File Bundle to Dyrekcja */}
+          {/* STEP 3: Honest visual preview ("Co widzę") separating priced base vs unpriced contract templates */}
           {step === 3 && (
             <div className="space-y-4">
               <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
@@ -833,34 +956,71 @@ export function SiteSettlementWizardModal({
                 </div>
                 <div className="rounded-xl border border-slate-200 bg-slate-50 p-3">
                   <div className="text-[10px] font-bold uppercase text-slate-500">
-                    Potwierdzone bazą (netto)
+                    Sparowane z bazą (FV vs WZ)
                   </div>
                   <div className="text-lg font-mono font-black text-slate-900 mt-0.5">
-                    {fmtPln(includedTotals.baseNet)}
+                    {fmtPln(includedTotals.pairedInvoiceNet)}
                   </div>
-                  <div className="text-[11px] text-slate-600">WZ + Rezerwacje + Etapy umów</div>
+                  <div className="text-[11px] text-slate-600">
+                    Baza: {fmtPln(includedTotals.pairedBaseNet)}
+                  </div>
                 </div>
                 <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-3">
                   <div className="text-[10px] font-bold uppercase text-emerald-800">
-                    Rabaty / oszczędności
+                    Rabaty (tylko z bazy)
                   </div>
                   <div className="text-lg font-mono font-black text-emerald-900 mt-0.5">
                     {fmtPln(includedTotals.discountNet)}
                   </div>
-                  <div className="text-[11px] text-emerald-800">Różnica względem bazy</div>
+                  <div className="text-[11px] text-emerald-800">
+                    Z {fmtPln(includedTotals.pairedBaseNet)} bazy WZ/etapów
+                  </div>
                 </div>
-                <div className="rounded-xl border border-indigo-200 bg-indigo-50 p-3">
-                  <div className="text-[10px] font-bold uppercase text-indigo-800">
-                    Paczka plików → Dyrekcja
+                <div
+                  className={`rounded-xl border p-3 ${
+                    includedTotals.unpricedInvoiceNet > 0
+                      ? 'border-amber-300 bg-amber-50'
+                      : 'border-indigo-200 bg-indigo-50'
+                  }`}
+                >
+                  <div
+                    className={`text-[10px] font-bold uppercase ${
+                      includedTotals.unpricedInvoiceNet > 0 ? 'text-amber-900' : 'text-indigo-800'
+                    }`}
+                  >
+                    {includedTotals.unpricedInvoiceNet > 0
+                      ? 'Bez wycenionej bazy'
+                      : 'Paczka plików → Dyrekcja'}
                   </div>
-                  <div className="text-lg font-mono font-black text-indigo-950 mt-0.5">
-                    {includedTotals.fileCount} plików
+                  <div
+                    className={`text-lg font-mono font-black mt-0.5 ${
+                      includedTotals.unpricedInvoiceNet > 0 ? 'text-amber-950' : 'text-indigo-950'
+                    }`}
+                  >
+                    {includedTotals.unpricedInvoiceNet > 0
+                      ? fmtPln(includedTotals.unpricedInvoiceNet)
+                      : `${includedTotals.fileCount} plików`}
                   </div>
-                  <div className="text-[11px] text-indigo-800">
-                    w tym {includedTotals.contractCount} umów w chmurze
+                  <div
+                    className={`text-[11px] ${
+                      includedTotals.unpricedInvoiceNet > 0 ? 'text-amber-800' : 'text-indigo-800'
+                    }`}
+                  >
+                    {includedTotals.unpricedInvoiceNet > 0
+                      ? `${includedTotals.unpricedSuppliersCount} firm (np. wzór bez stawek)`
+                      : `w tym ${includedTotals.contractCount} umów w chmurze`}
                   </div>
                 </div>
               </div>
+
+              {includedTotals.unpricedInvoiceNet > 0 && (
+                <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-[11px] text-amber-950 flex items-start gap-2">
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                  <span>
+                    Kwota <strong>{fmtPln(includedTotals.unpricedInvoiceNet)}</strong> nie ma jeszcze wycenionej bazy (np. nieuzupełniony wzór umowy bez stawek za m²), dlatego <strong>nie jest liczona jako rabat ani strata</strong>. Rabat <strong>{fmtPln(includedTotals.discountNet)}</strong> dotyczy wyłącznie faktur sparowanych z wycenioną bazą ({fmtPln(includedTotals.pairedInvoiceNet)} vs {fmtPln(includedTotals.pairedBaseNet)}).
+                  </span>
+                </div>
+              )}
 
               {batch.contractProgress.length > 0 && (
                 <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3.5 space-y-2">
@@ -883,7 +1043,9 @@ export function SiteSettlementWizardModal({
                           etapów
                         </div>
                         <div className="font-mono text-indigo-900 font-bold">
-                          pozostało {cp.remainingStagesCount} etapów ({fmtPln(cp.remainingNet)})
+                          {cp.totalContractNet && cp.totalContractNet > 0
+                            ? `pozostało ${cp.remainingStagesCount} etapów (${fmtPln(cp.remainingNet)})`
+                            : `pozostało ${cp.remainingStagesCount} etapów (brak stawek we wzorze)`}
                         </div>
                       </div>
                     ))}
@@ -891,6 +1053,44 @@ export function SiteSettlementWizardModal({
                 </div>
               )}
 
+              <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
+                <div className="px-3.5 py-2 bg-slate-100 text-[10px] font-extrabold uppercase text-slate-600">
+                  Zestawienie firm w tym rozliczeniu ({includedSuppliers.length})
+                </div>
+                <div className="divide-y divide-slate-100">
+                  {includedSuppliers.map((s) => (
+                    <div
+                      key={s.supplierKey}
+                      className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                    >
+                      <div className="min-w-0">
+                        <span className="font-bold text-slate-900">{s.supplierName}</span>
+                        <span className="ml-2 text-[10px] text-slate-500">
+                          {s.streamLabelPl} · {s.schemaUsed.schemaName} v{s.schemaUsed.version}
+                        </span>
+                      </div>
+                      <div className="font-mono font-bold text-slate-900">
+                        {fmtPln(s.runResult.summary.totalInvoiceNet)}
+                        {s.runResult.summary.totalWzMatchedNet > 0 ? (
+                          <span className="ml-2 text-[10px] text-emerald-700 font-semibold">
+                            (baza {fmtPln(s.runResult.summary.totalWzMatchedNet)})
+                          </span>
+                        ) : (
+                          <span className="ml-2 text-[10px] text-amber-700 font-sans font-semibold">
+                            (bez bazy)
+                          </span>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            </div>
+          )}
+
+          {/* STEP 4: Save, Sign as Biuro & Send 1 Collective Report to Dyrekcja */}
+          {step === 4 && (
+            <div className="space-y-4">
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 rounded-xl border border-slate-200 bg-white p-4">
                 <div className="space-y-1.5">
                   <label className="block text-[11px] font-extrabold text-slate-900">
@@ -921,17 +1121,36 @@ export function SiteSettlementWizardModal({
                     className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
                   />
                 </div>
+                <div className="md:col-span-2 space-y-1.5">
+                  <label className="block text-[11px] font-extrabold text-slate-900">
+                    Na co zwrócić uwagę w raporcie AI dla Dyrekcji? (opcjonalnie)
+                  </label>
+                  <input
+                    type="text"
+                    value={reportFocusPrompt}
+                    onChange={(e) => setReportFocusPrompt(e.target.value)}
+                    placeholder="np. Podkreśl różnice na materiałach i brak stawek we wzorze umowy Testbud"
+                    className="w-full rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs"
+                  />
+                </div>
               </div>
 
-              <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 p-3 text-[11px] text-emerald-950 flex items-start gap-2">
-                <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
-                <span>
-                  Po zatwierdzeniu powstanie <strong>1 zbiorczy raport budowy „{siteName}”</strong> za okres{' '}
-                  <strong>{monthKey}</strong> obejmujący wszystkie {includedSuppliers.length} zaznaczonych firm
-                  (materiały + usługi) wraz z bezpośrednim podglądem wszystkich oryginalnych plików (FV, WZ,
-                  Rezerwacje, Umowy) na pulpicie <strong>DYREKCJA</strong>.
-                </span>
-              </div>
+              <label className="rounded-xl border border-emerald-300 bg-emerald-50 p-3.5 flex items-start gap-2.5 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={signConfirmed}
+                  onChange={(e) => setSignConfirmed(e.target.checked)}
+                  className="mt-0.5 h-4 w-4 cursor-pointer accent-emerald-600"
+                />
+                <div className="text-[11px] text-emerald-950 space-y-0.5">
+                  <div className="font-extrabold">
+                    Podpisuję i zatwierdzam rozliczenie całej budowy jako {activeOperator.name} (BIURO)
+                  </div>
+                  <div className="text-emerald-800">
+                    Zostanie zapisana pieczątka Biura przy wszystkich {includedSuppliers.length} firmach ({includedTotals.fileCount} oryginalnych plików) oraz powstanie 1 zbiorczy raport budowy „{siteName}” za okres {monthKey}.
+                  </div>
+                </div>
+              </label>
             </div>
           )}
         </div>
@@ -943,7 +1162,7 @@ export function SiteSettlementWizardModal({
               <button
                 type="button"
                 disabled={submitting}
-                onClick={() => setStep((s) => (s === 3 ? 2 : 1))}
+                onClick={() => setStep((s) => (s === 4 ? 3 : s === 3 ? 2 : 1))}
                 className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-300 bg-white text-slate-700 text-xs font-bold cursor-pointer"
               >
                 <ArrowLeft className="w-3.5 h-3.5" />
@@ -962,18 +1181,20 @@ export function SiteSettlementWizardModal({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {step < 3 ? (
+            {step < 4 ? (
               <button
                 type="button"
                 disabled={submitting}
-                onClick={() => setStep((s) => (s === 1 ? 2 : 3))}
+                onClick={() => setStep((s) => (s === 1 ? 2 : s === 2 ? 3 : 4))}
                 className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold cursor-pointer"
               >
                 {step === 1
                   ? pendingDecisionsCount > 0
                     ? `Przejdź do decyzji (${pendingDecisionsCount})`
-                    : 'Przejdź do podsumowania'
-                  : 'Podsumowanie i raport'}
+                    : 'Przejdź do podglądu'
+                  : step === 2
+                    ? 'Podgląd („co widzę”)'
+                    : 'Przejdź do podpisu i wysyłki'}
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             ) : (
@@ -989,7 +1210,7 @@ export function SiteSettlementWizardModal({
                 </button>
                 <button
                   type="button"
-                  disabled={submitting || includedSuppliers.length === 0}
+                  disabled={submitting || includedSuppliers.length === 0 || !signConfirmed}
                   onClick={() => void handleSubmit(false)}
                   className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs cursor-pointer"
                 >
@@ -1001,7 +1222,7 @@ export function SiteSettlementWizardModal({
                       <Send className="w-3.5 h-3.5" />
                     </>
                   )}
-                  Wygeneruj 1 zbiorczy raport i wyślij do Dyrekcji
+                  Podpisz, wygeneruj raport i wyślij do Dyrekcji
                 </button>
               </>
             )}

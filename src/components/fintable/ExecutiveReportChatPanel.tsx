@@ -61,6 +61,20 @@ type PreviewOverlay =
       contract: ContextDocumentRecord;
     };
 
+function renderFormattedChatText(text: string): React.ReactNode {
+  const parts = String(text || '').split(/(\*\*[^*]+\*\*)/g);
+  return parts.map((part, idx) => {
+    if (part.startsWith('**') && part.endsWith('**') && part.length > 4) {
+      return (
+        <strong key={idx} className="font-bold">
+          {part.slice(2, -2)}
+        </strong>
+      );
+    }
+    return <React.Fragment key={idx}>{part}</React.Fragment>;
+  });
+}
+
 function fmtNet(val: number | null | undefined): string {
   if (val === null || val === undefined || !Number.isFinite(val)) return '—';
   return `${val.toLocaleString('pl-PL', {
@@ -411,7 +425,9 @@ export function ExecutiveReportChatPanel({
                   <div className="text-[10px] text-indigo-200 font-semibold">{msg.authorName}</div>
                 )}
 
-                <div className="whitespace-pre-wrap leading-relaxed">{msg.text}</div>
+                <div className="whitespace-pre-wrap leading-relaxed">
+                  {renderFormattedChatText(msg.text)}
+                </div>
 
                 {msg.dataSourcesUsed && msg.dataSourcesUsed.length > 0 && (
                   <div className="flex flex-wrap gap-1 pt-0.5">

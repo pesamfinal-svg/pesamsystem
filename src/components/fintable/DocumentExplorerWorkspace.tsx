@@ -47,6 +47,7 @@ import {
   type GroupedContractDossier,
 } from '@/lib/fintable/contextDocumentTypes';
 import {
+  extractLineDescriptors,
   inferCommercialSubtypeLabel,
   isSettlementCommercialDoc,
 } from '@/lib/fintable/settlementEngine';
@@ -1523,6 +1524,47 @@ export function DocumentExplorerWorkspace({
                     const isChecked = selectedContractIds.has(ctx.meta.documentId);
                     const isBusy = deletingContractId === ctx.meta.documentId;
 
+                    // Live execution progress computed from real invoices matching NIP + site
+                    const ctxNipDigits = String(ctx.dostawca.nip || '').replace(/\D/g, '');
+                    const ctxSiteNorm = String(ctx.budowa.przypisanaBudowa || '').trim().toLowerCase();
+                    const totalContractQty = (ctx.tabelaPozycjiUmownych ?? []).reduce(
+                      (sum, it) => sum + (typeof it.ilosc === 'number' && Number.isFinite(it.ilosc) ? it.ilosc : 0),
+                      0
+                    );
+                    const contractUnit =
+                      (ctx.tabelaPozycjiUmownych ?? []).find((it) => typeof it.jm === 'string' && it.jm.trim())?.jm?.trim() ||
+                      'j.';
+                    const matchedInvoices = records.filter((rec) => {
+                      const t = rec.dokument?.typ;
+                      if (t !== 'FAKTURA_VAT' && t !== 'FAKTURA_ZALICZKOWA') return false;
+                      const recNip = String(rec.dostawca?.nip || '').replace(/\D/g, '');
+                      const recSite = String(rec.polaDodatkowe?.przypisanaBudowa || '').trim().toLowerCase();
+                      if (ctxNipDigits && ctxNipDigits !== '0' && recNip !== ctxNipDigits) return false;
+                      if (ctxSiteNorm && recSite && recSite !== ctxSiteNorm) return false;
+                      return Boolean(ctxNipDigits || (ctxSiteNorm && recSite === ctxSiteNorm));
+                    });
+                    const invoicedNet = matchedInvoices.reduce(
+                      (sum, inv) => sum + Number(inv.podsumowanie?.razemNetto ?? 0),
+                      0
+                    );
+                    const invoicedQty = matchedInvoices.reduce(
+                      (sum, inv) =>
+                        sum +
+                        extractLineDescriptors(inv, true).reduce(
+                          (ls, line) =>
+                            ls + (typeof line.quantity === 'number' && Number.isFinite(line.quantity) ? line.quantity : 0),
+                          0
+                        ),
+                      0
+                    );
+                    const contractLimitNet = ctx.warunkiFinansowe?.limitKwotyNetto ?? null;
+                    const execPct =
+                      totalContractQty > 0
+                        ? Math.min(100, Math.round((invoicedQty / totalContractQty) * 100))
+                        : contractLimitNet && contractLimitNet > 0
+                          ? Math.min(100, Math.round((invoicedNet / contractLimitNet) * 100))
+                          : 0;
+
                     return (
                       <div
                         key={dos.groupKey}
@@ -1624,15 +1666,17 @@ export function DocumentExplorerWorkspace({
                         </div>
 
                         {/* Progress + stages summary */}
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 pt-1">
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 pt-1">
                           <div className="rounded-xl border border-slate-100 bg-slate-50 px-3 py-2 flex items-center justify-between gap-2 text-[11px]">
                             <span className="text-slate-600">
                               Zakres: <strong className="text-slate-900">{ctx.tabelaPozycjiUmownych?.length ?? 0} etapów/poz.</strong>
                             </span>
                             <span className="font-mono font-bold text-slate-900">
-                              {ctx.warunkiFinansowe?.limitKwotyNetto
-                                ? `${ctx.warunkiFinansowe.limitKwotyNetto.toLocaleString('pl-PL', { minimumFractionDigits: 2 })} zł netto`
-                                : 'Do uzupełnienia'}
+                              {contractLimitNet
+                                ? `${contractLimitNet.toLocaleString('pl-PL', { minimumFractionDigits: 2 })} zł netto`
+                                : totalContractQty > 0
+                                  ? `${totalContractQty.toLocaleString('pl-PL')} ${contractUnit}`
+                                  : 'Do uzupełnienia'}
                             </span>
                           </div>
 
@@ -1653,6 +1697,35 @@ export function DocumentExplorerWorkspace({
                                 }`}
                               />
                             </div>
+                          </div>
+
+                          <div className="rounded-xl border border-indigo-100 bg-indigo-50/50 px-3 py-2 space-y-1">
+                            <div className="flex items-center justify-between text-[10px] font-bold gap-1">
+                              <span className="text-indigo-900 truncate">
+                                Realizacja z FV:{' '}
+                                {totalContractQty > 0
+                                  ? `${invoicedQty.toLocaleString('pl-PL')} / ${totalContractQty.toLocaleString('pl-PL')} ${contractUnit}`
+                                  : `${matchedInvoices.length} FV`}
+                              </span>
+                              <span className="text-indigo-700 font-mono shrink-0">
+                                {totalContractQty > 0 || (contractLimitNet && contractLimitNet > 0)
+                                  ? `${execPct}%`
+                                  : fmtMoney(invoicedNet)}
+                              </span>
+                            </div>
+                            <div className="h-1.5 rounded-full bg-indigo-200/70 overflow-hidden">
+                              <div
+                                style={{ width: `${execPct}%` }}
+                                className={`h-full rounded-full transition-all ${
+                                  execPct >= 100 ? 'bg-emerald-500' : 'bg-indigo-600'
+                                }`}
+                              />
+                            </div>
+                            {matchedInvoices.length > 0 && (
+                              <div className="text-[10px] text-indigo-800 font-mono">
+                                Zafakturowano: {fmtMoney(invoicedNet)} ({matchedInvoices.length} FV)
+                              </div>
+                            )}
                           </div>
                         </div>
 

@@ -150,7 +150,12 @@ export function DirectorReportDocumentCard({
   const sigStyle = getSignatureBadgeStyle(sig?.verdict ?? 'MISSING');
   const attachedWzIds = report.meta.wzIdsMatched ?? [];
   const linkedDocs = sig?.linkedSupportingDocs ?? [];
+  const matchedContractIds = report.meta.contextDocIdsMatched ?? [];
+  const contractCount = matchedContractIds.length;
   const totalSupportDocs = attachedWzIds.length + linkedDocs.length;
+  const hasContractOnly = totalSupportDocs === 0 && contractCount > 0;
+  const isUnpricedContractBase =
+    hasContractOnly && (report.bilans?.sumaSparowanychWzNetto ?? 0) === 0;
 
   const netTotal = report.bilans?.sumaFakturNetto;
   const grossTotal = sig?.sumaFakturBrutto ?? null;
@@ -171,7 +176,13 @@ export function DirectorReportDocumentCard({
       cls: 'bg-rose-50 text-rose-900 border-rose-300',
     });
   }
-  if (Math.abs(diffNet) > 0.01) {
+  if (isUnpricedContractBase) {
+    alerts.push({
+      key: 'contract_base',
+      label: 'FV ↔ Umowa (bez stawek)',
+      cls: 'bg-amber-50 text-amber-900 border-amber-300',
+    });
+  } else if (Math.abs(diffNet) > 0.01) {
     alerts.push({
       key: 'diff',
       label: `Różnica ${diffNet > 0 ? '+' : ''}${fmtPln(diffNet)}`,
@@ -238,7 +249,9 @@ export function DirectorReportDocumentCard({
             <span>{formatMonthLabelPl(report.meta.monthKey)}</span>
             <span>·</span>
             <span className="font-mono font-semibold text-slate-600">
-              {totalSupportDocs} {linkedDocs.length > 0 ? 'dok.' : 'WZ'}
+              {hasContractOnly
+                ? `${contractCount} ${contractCount === 1 ? 'UMOWA' : 'umów'}`
+                : `${totalSupportDocs} ${linkedDocs.length > 0 ? 'dok.' : 'WZ'}`}
             </span>
           </div>
 
@@ -377,12 +390,27 @@ export function DirectorReportDocumentCard({
           {/* Attached WZ docs with ✓/✗ */}
           <div className="space-y-0.5 border-t border-slate-100 pt-1.5">
             <div className="flex items-center justify-between text-[9px] font-extrabold uppercase text-slate-500">
-              <span>Podpięte WZ ({attachedWzIds.length})</span>
+              <span>
+                {hasContractOnly
+                  ? `Podpięte umowy (${contractCount})`
+                  : `Podpięte WZ (${attachedWzIds.length})`}
+              </span>
               {loadingIncomingRecords && incomingRecords.length === 0 && (
                 <Loader2 className="w-2.5 h-2.5 animate-spin text-blue-600" />
               )}
             </div>
-            {attachedWzIds.length === 0 ? (
+            {attachedWzIds.length === 0 && contractCount > 0 ? (
+              <div className="text-indigo-800 font-semibold text-[10px]">
+                {(report.postepUmow ?? []).length > 0
+                  ? (report.postepUmow ?? [])
+                      .map(
+                        (cp) =>
+                          `${cp.contractNumber}: ${cp.settledStagesCount}/${cp.totalStagesCount} etapów`
+                      )
+                      .join(' · ')
+                  : `Spięto z umową (${contractCount} dok. kontekstowy)`}
+              </div>
+            ) : attachedWzIds.length === 0 ? (
               <div className="text-slate-400">Brak podpiętych WZ.</div>
             ) : (
               <div className="max-h-36 overflow-y-auto space-y-0.5">

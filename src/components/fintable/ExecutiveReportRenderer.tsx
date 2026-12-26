@@ -399,6 +399,9 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
   const [downloadingPdf, setDownloadingPdf] = useState(false);
   const [pdfError, setPdfError] = useState<string | null>(null);
   const [removingBlockId, setRemovingBlockId] = useState<string | null>(null);
+  const [commentOpen, setCommentOpen] = useState(false);
+  const [commentText, setCommentText] = useState('');
+  const [savingComment, setSavingComment] = useState(false);
 
   useEffect(() => {
     setCurrentReport(report);
@@ -440,6 +443,50 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
       setPdfError(err instanceof Error ? err.message : 'Błąd usuwania bloku.');
     } finally {
       setRemovingBlockId(null);
+    }
+  };
+
+  const handleAddDirectorComment = async () => {
+    const clean = commentText.trim();
+    if (!clean || savingComment) return;
+    setSavingComment(true);
+    setPdfError(null);
+    try {
+      const token = getAuthToken ? await getAuthToken() : null;
+      const newBlock: ExecutiveReportBlock = {
+        id: `chat_note_${Date.now().toString(36)}`,
+        type: 'CALLOUT_ALERT',
+        title: 'Komentarz / potwierdzenie do raportu',
+        severity: 'SUCCESS',
+        message: clean,
+      };
+      const res = await fetch('/api/fintable/os/executive-report-chat', {
+        method: 'PATCH',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          reportId: currentReport.id,
+          operation: 'ADD_BLOCK',
+          block: newBlock,
+        }),
+      });
+      const data = (await res.json()) as {
+        success?: boolean;
+        error?: string;
+        report?: GeneratedExecutiveReport;
+      };
+      if (!res.ok || !data.success || !data.report) {
+        throw new Error(data.error || 'Nie udało się zapisać komentarza.');
+      }
+      setCommentText('');
+      setCommentOpen(false);
+      handleReportUpdated(data.report);
+    } catch (err) {
+      setPdfError(err instanceof Error ? err.message : 'Błąd zapisu komentarza.');
+    } finally {
+      setSavingComment(false);
     }
   };
 
@@ -655,7 +702,42 @@ export const ExecutiveReportRenderer: React.FC<ExecutiveReportRendererProps> = (
             </button>
           );
         })}
+        <button
+          type="button"
+          onClick={() => setCommentOpen((v) => !v)}
+          className="ml-auto inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-900 text-[11px] font-bold cursor-pointer"
+        >
+          + Dodaj komentarz
+        </button>
       </div>
+
+      {commentOpen && (
+        <div className="px-4 py-3 bg-emerald-50/70 border-b border-emerald-200 flex flex-wrap items-center gap-2 print:hidden">
+          <input
+            type="text"
+            value={commentText}
+            onChange={(e) => setCommentText(e.target.value)}
+            placeholder="Np. Potwierdzam wykonanie etapu I (500 m²) mimo braku skanu protokołu…"
+            className="flex-1 min-w-[240px] rounded-lg border border-emerald-300 bg-white px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-emerald-500"
+          />
+          <button
+            type="button"
+            disabled={savingComment || !commentText.trim()}
+            onClick={() => void handleAddDirectorComment()}
+            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-bold cursor-pointer"
+          >
+            {savingComment ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+            Zapisz w raporcie
+          </button>
+          <button
+            type="button"
+            onClick={() => setCommentOpen(false)}
+            className="px-2.5 py-1.5 rounded-lg border border-slate-300 bg-white text-slate-700 text-xs font-semibold cursor-pointer"
+          >
+            Anuluj
+          </button>
+        </div>
+      )}
 
       {/* Bloki wizualne wg zakładki */}
       <div className="p-4 space-y-4">

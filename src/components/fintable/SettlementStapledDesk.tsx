@@ -2187,9 +2187,35 @@ export function SettlementStapledDesk({
                               {isOpen && (
                                 <div className="border-t border-slate-200 bg-slate-50/80 px-4 py-3 space-y-2.5 text-[11px]">
                                   {m.wzSources.length === 0 ? (
-                                    <div className="text-rose-700 font-bold">
-                                      Brak podpiętych WZ do tej pozycji faktury.
-                                    </div>
+                                    (liveReportRecord?.meta?.contextDocIdsMatched?.length ?? 0) > 0 ||
+                                    (liveReportRecord?.postepUmow?.length ?? 0) > 0 ? (
+                                      <div className="rounded-lg border border-indigo-200 bg-indigo-50/70 p-2.5 space-y-1 text-indigo-950">
+                                        <div className="font-bold flex items-center gap-1.5">
+                                          <FileText className="w-3.5 h-3.5 text-indigo-600 shrink-0" />
+                                          Rozliczono względem umowy / zlecenia (bez dokumentów WZ)
+                                        </div>
+                                        {(liveReportRecord?.postepUmow ?? []).map((cp) => (
+                                          <div key={cp.contractDocumentId} className="text-[11px] text-indigo-900">
+                                            Umowa <strong className="font-mono">{cp.contractNumber}</strong> · etapy:{' '}
+                                            <strong>
+                                              {cp.settledStagesCount}/{cp.totalStagesCount}
+                                            </strong>{' '}
+                                            {cp.totalContractNet && cp.totalContractNet > 0
+                                              ? `(rozliczono ${fmtPln(cp.settledNet)} / ${fmtPln(cp.totalContractNet)})`
+                                              : '— brak wpisanych stawek we wzorze umowy (wartość przyjęta z FV)'}
+                                          </div>
+                                        ))}
+                                        {(liveReportRecord?.postepUmow?.length ?? 0) === 0 && (
+                                          <div className="text-[11px] text-indigo-900">
+                                            Faktura powiązana z umową kontekstową (podgląd oryginału umowy w nagłówku powyżej).
+                                          </div>
+                                        )}
+                                      </div>
+                                    ) : (
+                                      <div className="text-rose-700 font-bold">
+                                        Brak podpiętych WZ do tej pozycji faktury.
+                                      </div>
+                                    )
                                   ) : (
                                     <div className="space-y-1.5">
                                       <div className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500">
