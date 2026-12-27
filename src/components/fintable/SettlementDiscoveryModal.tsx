@@ -316,7 +316,7 @@ export function SettlementDiscoveryModal({
 
   return (
     <div
-      className="fixed inset-0 z-[95] bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-3"
+      className="fixed inset-0 z-[150] bg-slate-900/65 backdrop-blur-xs flex items-center justify-center p-3"
       onClick={(e) => {
         if (e.target === e.currentTarget) onClose();
       }}

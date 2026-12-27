@@ -56,6 +56,12 @@ interface SiteSettlementWizardModalProps {
   getAuthToken: () => Promise<string | null>;
   onSelectSingleSupplier?: (supplierKey: string) => void;
   onSaveSchema?: (schema: SettlementSchema) => void;
+  renderFullDesk?: (supplier: SiteBatchSupplierItem) => React.ReactNode;
+  renderSchemaDiscoveryModal?: (params: {
+    supplier: SiteBatchSupplierItem;
+    onCloseModal: () => void;
+    onSaved: (schema: SettlementSchema) => void;
+  }) => React.ReactNode;
   onBatchCompleted: (params: {
     siteBatchId: string;
     reportIds: string[];
@@ -90,12 +96,16 @@ export function SiteSettlementWizardModal({
   getAuthToken,
   onSelectSingleSupplier,
   onSaveSchema,
+  renderFullDesk,
+  renderSchemaDiscoveryModal,
   onBatchCompleted,
 }: SiteSettlementWizardModalProps) {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [filter, setFilter] = useState<FilterKey>('ALL');
   const [expandedSupplierKey, setExpandedSupplierKey] = useState<string | null>(null);
   const [previewSupplierKey, setPreviewSupplierKey] = useState<string | null>(null);
+  const [fullDeskSupplierKey, setFullDeskSupplierKey] = useState<string | null>(null);
+  const [discoverySupplierKey, setDiscoverySupplierKey] = useState<string | null>(null);
   const [signConfirmed, setSignConfirmed] = useState(false);
   const [reportFocusPrompt, setReportFocusPrompt] = useState('');
   const [schemaHintsByKey, setSchemaHintsByKey] = useState<Record<string, string>>({});
@@ -273,6 +283,8 @@ export function SiteSettlementWizardModal({
       setTimeout(() => setSubmitStatus(null), 5000);
       if (advanceToStep) {
         setStep(advanceToStep);
+      } else if (newSchemaSuppliers[0]) {
+        setExpandedSupplierKey(newSchemaSuppliers[0].supplierKey);
       }
     } catch (err) {
       setErrorMsg(
@@ -814,9 +826,19 @@ export function SiteSettlementWizardModal({
                               </div>
                               <div className="text-[10px] font-mono text-slate-500 flex flex-wrap items-center gap-1.5">
                                 <span>NIP: {s.supplierNip}</span>
-                                <span className="px-1 py-0.5 rounded bg-slate-100 border border-slate-200 font-sans font-semibold text-slate-700">
+                                <span className="px-1.5 py-0.5 rounded bg-purple-50 border border-purple-200 font-sans font-semibold text-purple-900">
                                   {s.schemaUsed.schemaName} v{s.schemaUsed.version}
                                 </span>
+                              </div>
+                              <div className="text-[10px] text-slate-600 mt-0.5">
+                                {s.schemaUsed.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS'
+                                  ? 'Łączenie: po numerach WZ z faktury'
+                                  : s.schemaUsed.documentLinking === 'HYBRID'
+                                    ? 'Łączenie: nr WZ z FV + pula budowy (hybryda)'
+                                    : 'Łączenie: pula budowy (zliczanie razem)'}
+                                {s.schemaUsed.pricePolicy?.mode === 'WZ_CAN_BE_HIGHER'
+                                  ? ' · rabat na FV'
+                                  : ''}
                               </div>
                             </td>
                             <td className="px-2 py-2">{renderCategoryBadge(s)}</td>
@@ -857,8 +879,27 @@ export function SiteSettlementWizardModal({
                                   ? '0,00 zł'
                                   : `${diff > 0 ? '+' : ''}${fmtPln(diff)}`}
                             </td>
-                            <td className="px-2 py-2 text-center font-mono text-slate-600">
-                              {s.totalFileCount}
+                            <td className="px-2 py-2 text-center">
+                              <div className="inline-flex flex-wrap items-center justify-center gap-1">
+                                <span className="px-1.5 py-0.5 rounded bg-orange-100 border border-orange-200 text-orange-950 font-mono text-[10px] font-black">
+                                  {s.invoices.length} FV
+                                </span>
+                                {s.supportingDocs.filter((d) => d.dokument.typ === 'WZ').length > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-blue-100 border border-blue-200 text-blue-950 font-mono text-[10px] font-black">
+                                    {s.supportingDocs.filter((d) => d.dokument.typ === 'WZ').length} WZ
+                                  </span>
+                                )}
+                                {s.contractDocs.length > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-100 border border-amber-300 text-amber-950 font-mono text-[10px] font-black">
+                                    {s.contractDocs.length} UM
+                                  </span>
+                                )}
+                                {s.supportingDocs.filter((d) => d.dokument.typ !== 'WZ').length > 0 && (
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-100 border border-slate-300 text-slate-800 font-mono text-[10px] font-black">
+                                    {s.supportingDocs.filter((d) => d.dokument.typ !== 'WZ').length} IN
+                                  </span>
+                                )}
+                              </div>
                             </td>
                             <td className="px-2.5 py-2 whitespace-nowrap">
                               {openDecCount > 0 ? (
@@ -897,12 +938,16 @@ export function SiteSettlementWizardModal({
                               >
                                 {isExpanded ? 'Zwiń' : 'Podgląd'}
                               </button>
-                              {onSelectSingleSupplier && (
+                              {(renderSchemaDiscoveryModal || onSelectSingleSupplier) && (
                                 <button
                                   type="button"
                                   onClick={() => {
-                                    onSelectSingleSupplier(s.supplierKey);
-                                    onClose();
+                                    if (renderSchemaDiscoveryModal) {
+                                      setDiscoverySupplierKey(s.supplierKey);
+                                    } else if (onSelectSingleSupplier) {
+                                      onSelectSingleSupplier(s.supplierKey);
+                                      onClose();
+                                    }
                                   }}
                                   className="text-[10px] font-bold text-indigo-700 hover:underline cursor-pointer"
                                 >
@@ -1355,12 +1400,16 @@ export function SiteSettlementWizardModal({
                             {activeSup.schemaUsed.version}
                           </span>
                         </div>
-                        {onSelectSingleSupplier && (
+                        {(renderFullDesk || onSelectSingleSupplier) && (
                           <button
                             type="button"
                             onClick={() => {
-                              onSelectSingleSupplier(activeSup.supplierKey);
-                              onClose();
+                              if (renderFullDesk) {
+                                setFullDeskSupplierKey(activeSup.supplierKey);
+                              } else if (onSelectSingleSupplier) {
+                                onSelectSingleSupplier(activeSup.supplierKey);
+                                onClose();
+                              }
                             }}
                             className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-[10px] font-bold cursor-pointer"
                           >
@@ -1643,6 +1692,61 @@ export function SiteSettlementWizardModal({
           </div>
         </footer>
       </div>
+
+      {/* In-wizard friendly 3-step AI schema creator modal */}
+      {discoverySupplierKey && renderSchemaDiscoveryModal && (() => {
+        const targetSup = batch.suppliers.find((s) => s.supplierKey === discoverySupplierKey);
+        if (!targetSup) return null;
+        return renderSchemaDiscoveryModal({
+          supplier: targetSup,
+          onCloseModal: () => setDiscoverySupplierKey(null),
+          onSaved: (schema) => {
+            setCompiledSchemas((prev) => ({ ...prev, [targetSup.supplierKey]: schema }));
+            onSaveSchema?.(schema);
+            setDiscoverySupplierKey(null);
+            setSubmitStatus(`✅ Zapisano schemat AI dla: ${targetSup.supplierName}.`);
+            setTimeout(() => setSubmitStatus(null), 4000);
+          },
+        });
+      })()}
+
+      {/* In-wizard full desk overlay so opening scans never closes the wizard! */}
+      {fullDeskSupplierKey && renderFullDesk && (() => {
+        const targetSup = batch.suppliers.find((s) => s.supplierKey === fullDeskSupplierKey);
+        if (!targetSup) return null;
+        return (
+          <div
+            className="fixed inset-0 z-[150] bg-slate-950/65 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4"
+            onClick={(e) => {
+              if (e.target === e.currentTarget) setFullDeskSupplierKey(null);
+            }}
+          >
+            <div className="bg-white w-full max-w-6xl max-h-[92vh] rounded-2xl border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
+              <header className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2 shrink-0">
+                <div className="min-w-0">
+                  <div className="text-xs sm:text-sm font-black text-slate-900 truncate">
+                    Pełny stół ze skanami: {targetSup.supplierName}
+                  </div>
+                  <div className="text-[10px] text-slate-500">
+                    Po zamknięciu wrócisz dokładnie do tego samego kroku kreatora budowy.
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setFullDeskSupplierKey(null)}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                  Wróć do kreatora
+                </button>
+              </header>
+              <div className="flex-1 overflow-y-auto p-3 sm:p-4">
+                {renderFullDesk(targetSup)}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Friendly confirmation dialog so new users never accidentally skip AI schemas */}
       {askCreateSchemasTargetStep !== null && (

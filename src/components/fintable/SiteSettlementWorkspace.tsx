@@ -2947,6 +2947,96 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
           getAuthToken={getAuthToken}
           onSaveSchema={onSaveSchema}
           onSelectSingleSupplier={(supKey) => setSelectedSupplierKey(supKey)}
+          renderSchemaDiscoveryModal={({ supplier, onCloseModal, onSaved }) => {
+            const supWzDocs = supplier.supportingDocs.filter((d) => d.dokument.typ === 'WZ');
+            const supCommDocs = supplier.supportingDocs.filter((d) => d.dokument.typ !== 'WZ');
+            const supTemplates = templates.filter(
+              (t) =>
+                String(t.contractorNip || '').replace(/\D/g, '') ===
+                String(supplier.supplierNip || '').replace(/\D/g, '')
+            );
+            const supLandscape = probeSupplierDocumentLandscape({
+              siteName: activeSiteBucket.siteName,
+              supplierNip: supplier.supplierNip,
+              supplierName: supplier.supplierName,
+              invoices: supplier.invoices,
+              wzDocs: supWzDocs,
+              commercialDocs: supCommDocs,
+              contractDocs: supplier.contractDocs,
+              supplierTemplates: supTemplates,
+              existingSchema: supplier.isAutoBuiltSchema ? null : supplier.schemaUsed,
+            });
+            return (
+              <SettlementDiscoveryModal
+                open
+                mode={supplier.isAutoBuiltSchema ? 'DESIGN_SCHEMA' : 'EXTEND_NEW_STREAM'}
+                siteName={activeSiteBucket.siteName}
+                supplierNip={supplier.supplierNip}
+                supplierName={supplier.supplierName}
+                invoices={supplier.invoices}
+                wzDocs={supWzDocs}
+                commercialDocs={supCommDocs}
+                contractDocs={supplier.contractDocs}
+                supplierTemplates={supTemplates}
+                landscape={supLandscape}
+                existingSchema={supplier.isAutoBuiltSchema ? null : supplier.schemaUsed}
+                getAuthToken={getAuthToken}
+                onClose={onCloseModal}
+                onSaveSchemaAndRun={onSaved}
+              />
+            );
+          }}
+          renderFullDesk={(sup) => {
+            const tempReport = buildSettlementReportRecord({
+              run: sup.runResult,
+              schema: sup.schemaUsed,
+              invoices: sup.invoices,
+              allSupplierWzDocs: sup.supportingDocs,
+              monthKey: settlementMonthKey,
+            });
+            return (
+              <ReportSettlementDeskTab
+                reportRecord={tempReport}
+                records={[...sup.invoices, ...sup.supportingDocs]}
+                contextDocs={sup.contractDocs}
+                getAuthToken={getAuthToken}
+                onOpenOriginalModal={onOpenOriginalModal}
+                renderDualScanPane={({
+                  leftDoc,
+                  rightDoc,
+                  highlightInvLp,
+                  highlightWzLp,
+                  highlightInvLps,
+                  highlightWzLps,
+                  onSelectInvLp,
+                  onSelectWzLp,
+                }) => (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <DocumentQuickPreviewPane
+                      doc={leftDoc}
+                      roleLabel="FAKTURA"
+                      highlightLp={highlightInvLp}
+                      highlightLps={highlightInvLps}
+                      onSelectLine={onSelectInvLp}
+                      getAuthToken={getAuthToken}
+                      onOpenFullModal={onOpenOriginalModal}
+                      tall
+                    />
+                    <DocumentQuickPreviewPane
+                      doc={rightDoc}
+                      roleLabel="DOKUMENT WZ"
+                      highlightLp={highlightWzLp}
+                      highlightLps={highlightWzLps}
+                      onSelectLine={onSelectWzLp}
+                      getAuthToken={getAuthToken}
+                      onOpenFullModal={onOpenOriginalModal}
+                      tall
+                    />
+                  </div>
+                )}
+              />
+            );
+          }}
           onBatchCompleted={(res) => {
             if (Object.keys(res.updatedProtocolPolicies).length > 0) {
               setFallbackContextDocs((prev) =>
