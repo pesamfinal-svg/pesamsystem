@@ -55,6 +55,7 @@ interface SiteSettlementWizardModalProps {
   activeOperator: OperatorProfile;
   getAuthToken: () => Promise<string | null>;
   onSelectSingleSupplier?: (supplierKey: string) => void;
+  onSaveSchema?: (schema: SettlementSchema) => void;
   onBatchCompleted: (params: {
     siteBatchId: string;
     reportIds: string[];
@@ -88,6 +89,7 @@ export function SiteSettlementWizardModal({
   activeOperator,
   getAuthToken,
   onSelectSingleSupplier,
+  onSaveSchema,
   onBatchCompleted,
 }: SiteSettlementWizardModalProps) {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
@@ -95,6 +97,14 @@ export function SiteSettlementWizardModal({
   const [expandedSupplierKey, setExpandedSupplierKey] = useState<string | null>(null);
   const [signConfirmed, setSignConfirmed] = useState(true);
   const [reportFocusPrompt, setReportFocusPrompt] = useState('');
+  const [compiledSchemas, setCompiledSchemas] = useState<Record<string, SettlementSchema>>({});
+  const [buildingSchemas, setBuildingSchemas] = useState(false);
+  const [buildingSingleKey, setBuildingSingleKey] = useState<string | null>(null);
+  const [buildingProgress, setBuildingProgress] = useState<{
+    current: number;
+    total: number;
+    supplierName: string;
+  } | null>(null);
   const [protocolOverrides, setProtocolOverrides] = useState<
     Record<string, ContractProtocolPolicy>
   >({});
@@ -141,6 +151,16 @@ export function SiteSettlementWizardModal({
     })();
   }, [open, getAuthToken, selectedRecipientUid]);
 
+  const effectiveSchemas = useMemo(() => {
+    const extras = Object.values(compiledSchemas);
+    if (extras.length === 0) return schemas;
+    const byId = new Map<string, SettlementSchema>(schemas.map((s) => [s.id, s]));
+    for (const ex of extras) {
+      byId.set(ex.id, ex);
+    }
+    return Array.from(byId.values());
+  }, [schemas, compiledSchemas]);
+
   // Pure 0ms JS computation for ALL suppliers on the site (~20 firms instantaneously!)
   const batch = useMemo(
     () =>
@@ -148,13 +168,110 @@ export function SiteSettlementWizardModal({
         siteName,
         siteRecords,
         siteContextDocs,
-        schemas,
+        schemas: effectiveSchemas,
         templates,
         monthKey,
         protocolPolicyOverrides: protocolOverrides,
       }),
-    [siteName, siteRecords, siteContextDocs, schemas, templates, monthKey, protocolOverrides]
+    [siteName, siteRecords, siteContextDocs, effectiveSchemas, templates, monthKey, protocolOverrides]
   );
+
+  const newSchemaSuppliers = useMemo(
+    () => batch.suppliers.filter((s) => s.isAutoBuiltSchema && !compiledSchemas[s.supplierKey]),
+    [batch.suppliers, compiledSchemas]
+  );
+
+  const compileSchemaForSupplier = async (s: SiteBatchSupplierItem) => {
+    const token = await getAuthToken();
+    const res = await fetch('/api/fintable/os/compile-settlement-schema', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+      },
+      body: JSON.stringify({
+        mode: 'DESIGN_SCHEMA',
+        stream: false,
+        siteName,
+        supplierNip: s.supplierNip,
+        supplierName: s.supplierName,
+        invoices: s.invoices,
+        wzDocs: s.supportingDocs.filter((d) => d.dokument.typ === 'WZ'),
+        commercialDocs: s.supportingDocs.filter((d) => d.dokument.typ !== 'WZ'),
+        contractDocs: s.contractDocs,
+        supplierTemplates: templates.filter(
+          (t) =>
+            String(t.contractorNip || '').replace(/\D/g, '') ===
+            String(s.supplierNip || '').replace(/\D/g, '')
+        ),
+      }),
+    });
+    const json = (await res.json().catch(() => null)) as {
+      success?: boolean;
+      proposedSchema?: SettlementSchema;
+      error?: string;
+    } | null;
+    if (!res.ok || !json?.success || !json.proposedSchema) {
+      throw new Error(json?.error || `Nie udało się utworzyć schematu AI dla ${s.supplierName}.`);
+    }
+    const schema = json.proposedSchema;
+    setCompiledSchemas((prev) => ({ ...prev, [s.supplierKey]: schema }));
+    onSaveSchema?.(schema);
+    return schema;
+  };
+
+  const handleCompileSingleSupplier = async (s: SiteBatchSupplierItem) => {
+    if (buildingSchemas) return;
+    setBuildingSchemas(true);
+    setBuildingSingleKey(s.supplierKey);
+    setErrorMsg(null);
+    setBuildingProgress({ current: 1, total: 1, supplierName: s.supplierName });
+    try {
+      await compileSchemaForSupplier(s);
+      setSubmitStatus(`✅ Utworzono i zapisano schemat AI dla: ${s.supplierName}.`);
+      setTimeout(() => setSubmitStatus(null), 4000);
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Błąd tworzenia schematu AI.');
+    } finally {
+      setBuildingSchemas(false);
+      setBuildingSingleKey(null);
+      setBuildingProgress(null);
+    }
+  };
+
+  const handleCompileAllNewSchemas = async () => {
+    if (buildingSchemas || newSchemaSuppliers.length === 0) return;
+    setBuildingSchemas(true);
+    setErrorMsg(null);
+    let createdCount = 0;
+    try {
+      for (let i = 0; i < newSchemaSuppliers.length; i++) {
+        const s = newSchemaSuppliers[i];
+        setBuildingSingleKey(s.supplierKey);
+        setBuildingProgress({
+          current: i + 1,
+          total: newSchemaSuppliers.length,
+          supplierName: s.supplierName,
+        });
+        await compileSchemaForSupplier(s);
+        createdCount += 1;
+      }
+      setSubmitStatus(
+        `✅ Utworzono i zapisano osobne schematy AI dla ${createdCount} dostawców na budowie „${siteName}”.`
+      );
+      setTimeout(() => setSubmitStatus(null), 5000);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? `${err.message} (utworzono dotąd: ${createdCount}/${newSchemaSuppliers.length})`
+          : 'Błąd podczas tworzenia schematów AI.'
+      );
+    } finally {
+      setBuildingSchemas(false);
+      setBuildingSingleKey(null);
+      setBuildingProgress(null);
+    }
+  };
 
   const includedSuppliers = useMemo(
     () => batch.suppliers.filter((s) => !excludedSupplierKeys.has(s.supplierKey)),
@@ -538,6 +655,37 @@ export function SiteSettlementWizardModal({
           {/* STEP 1: All suppliers table (handles 20+ firms smoothly) */}
           {step === 1 && (
             <div className="space-y-3">
+              {newSchemaSuppliers.length > 0 && (
+                <div className="rounded-xl border border-purple-300 bg-purple-50 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-[11px] text-purple-950">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-extrabold flex items-center gap-1.5">
+                      <Sparkles className="w-4 h-4 text-purple-700 shrink-0" />
+                      {buildingSchemas && buildingProgress
+                        ? `Tworzę schemat AI (${buildingProgress.current}/${buildingProgress.total}): ${buildingProgress.supplierName}…`
+                        : `${newSchemaSuppliers.length} ${newSchemaSuppliers.length === 1 ? 'firma nie ma' : 'firmy nie mają'} jeszcze zapisanego schematu AI`}
+                    </div>
+                    <div className="text-purple-800">
+                      AI przeanalizuje osobno każdą firmę (manifest + 7 narzędzi + umowy) i zapisze gotowe schematy do rozliczenia.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={buildingSchemas || submitting}
+                    onClick={() => void handleCompileAllNewSchemas()}
+                    className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-purple-700 hover:bg-purple-800 disabled:opacity-50 text-white font-bold cursor-pointer shrink-0"
+                  >
+                    {buildingSchemas ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    {buildingSchemas
+                      ? 'Tworzę schematy…'
+                      : `Utwórz schematy AI dla nowych (${newSchemaSuppliers.length})`}
+                  </button>
+                </div>
+              )}
+
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="flex flex-wrap items-center gap-1.5">
                   {(
@@ -696,6 +844,22 @@ export function SiteSettlementWizardModal({
                               )}
                             </td>
                             <td className="px-2 py-2 text-right whitespace-nowrap space-x-2">
+                              {s.isAutoBuiltSchema && !compiledSchemas[s.supplierKey] && (
+                                <button
+                                  type="button"
+                                  disabled={buildingSchemas}
+                                  onClick={() => void handleCompileSingleSupplier(s)}
+                                  className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-purple-100 hover:bg-purple-200 border border-purple-300 text-purple-900 text-[10px] font-bold cursor-pointer disabled:opacity-50"
+                                  title="Utwórz osobny schemat AI dla tej firmy"
+                                >
+                                  {buildingSingleKey === s.supplierKey ? (
+                                    <Loader2 className="w-2.5 h-2.5 animate-spin" />
+                                  ) : (
+                                    <Sparkles className="w-2.5 h-2.5" />
+                                  )}
+                                  AI
+                                </button>
+                              )}
                               <button
                                 type="button"
                                 onClick={() =>

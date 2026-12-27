@@ -1932,16 +1932,11 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
 
             {activeSiteBucket && (
               <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
-                <button
-                  type="button"
-                  onClick={() => setSiteWizardOpen(true)}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-extrabold shadow-xs cursor-pointer"
-                >
-                  <Sparkles className="w-3.5 h-3.5 shrink-0" />
-                  <span>Rozlicz całą budowę ({supplierGroups.length})</span>
-                </button>
-                <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 px-1 pt-0.5">
+                <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 px-1">
                   2. Dostawcy na budowie ({supplierGroups.length})
+                </div>
+                <div className="text-[10px] text-slate-500 px-1 -mt-1">
+                  Kliknij firmę, aby rozliczyć ją osobno:
                 </div>
                 <div className="space-y-1.5">
                   {supplierGroups.map((g) => {
@@ -2947,6 +2942,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
           templates={templates}
           activeOperator={activeOperator}
           getAuthToken={getAuthToken}
+          onSaveSchema={onSaveSchema}
           onSelectSingleSupplier={(supKey) => setSelectedSupplierKey(supKey)}
           onBatchCompleted={(res) => {
             if (Object.keys(res.updatedProtocolPolicies).length > 0) {

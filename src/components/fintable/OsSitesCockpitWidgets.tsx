@@ -36,6 +36,7 @@ import {
 import { ExecutiveReportRenderer } from './ExecutiveReportRenderer';
 import { ReportSettlementDeskTab } from './SettlementStapledDesk';
 import { DocumentQuickPreviewPane } from './SiteSettlementWorkspace';
+import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
 import type {
   ConstructionSite,
   GeneratedExecutiveReport,
@@ -600,6 +601,7 @@ export function SiteSettlementStatusWidget({
   const [openDocsTab, setOpenDocsTab] = useState<'WZ' | 'FV' | 'OTHER'>('WZ');
   const [siteSettlementReports, setSiteSettlementReports] = useState<SettlementReportRecord[]>([]);
   const [aiReports, setAiReports] = useState<GeneratedExecutiveReport[]>([]);
+  const [contextDocs, setContextDocs] = useState<ContextDocumentRecord[]>([]);
   const [loadingReports, setLoadingReports] = useState(false);
   const [confirmRollback, setConfirmRollback] = useState<{
     reportId: string;
@@ -628,9 +630,10 @@ export function SiteSettlementStatusWidget({
     try {
       const token = await getAuthToken();
       const headers: Record<string, string> = token ? { Authorization: `Bearer ${token}` } : {};
-      const [srRes, aiRes] = await Promise.all([
+      const [srRes, aiRes, ctxRes] = await Promise.all([
         fetch('/api/fintable/os/settlement-reports', { headers, cache: 'no-store' }),
         fetch('/api/fintable/os/report-agent', { headers, cache: 'no-store' }),
+        fetch('/api/fintable/os/context-documents', { headers, cache: 'no-store' }),
       ]);
       if (srRes.ok) {
         const srJson = (await srRes.json()) as {
@@ -645,6 +648,13 @@ export function SiteSettlementStatusWidget({
           reports?: GeneratedExecutiveReport[];
         };
         if (aiJson.success) setAiReports(aiJson.reports ?? []);
+      }
+      if (ctxRes.ok) {
+        const ctxJson = (await ctxRes.json()) as {
+          success?: boolean;
+          documents?: ContextDocumentRecord[];
+        };
+        if (ctxJson.success) setContextDocs(ctxJson.documents ?? []);
       }
     } catch {
       // non-blocking
@@ -1229,18 +1239,24 @@ export function SiteSettlementStatusWidget({
           );
         })()}
 
-        {/* Lista otwartych dokumentów (przełącznik: WZ | FV | Inne + sumy netto/brutto) */}
+        {/* Lista otwartych dokumentów (przełącznik: WZ | FV | Inne/Umowy + sumy netto/brutto) */}
         {(() => {
+          const activeNameLow = activeSite?.name.trim().toLowerCase() ?? '';
+          const siteContextDocs = contextDocs.filter((cd) => {
+            if (!activeNameLow) return true;
+            return String(cd.budowa?.przypisanaBudowa || '').trim().toLowerCase() === activeNameLow;
+          });
           const activeList =
             openDocsTab === 'FV'
               ? stats.openFvDocs
               : openDocsTab === 'OTHER'
                 ? stats.openOtherDocs
                 : stats.openWzDocs;
+          const otherTotalCount = stats.openOtherDocs.length + siteContextDocs.length;
           const tabNet = activeList.reduce((s, r) => s + (r.podsumowanie.razemNetto ?? 0), 0);
           const tabGross = activeList.reduce((s, r) => s + (r.podsumowanie.razemBrutto ?? 0), 0);
           const anyOpenAtAll =
-            stats.openWzDocs.length + stats.openFvDocs.length + stats.openOtherDocs.length > 0;
+            stats.openWzDocs.length + stats.openFvDocs.length + otherTotalCount > 0;
 
           if (!anyOpenAtAll) {
             return (
@@ -1263,7 +1279,7 @@ export function SiteSettlementStatusWidget({
                     [
                       { id: 'WZ', label: `WZ (${stats.openWzDocs.length})` },
                       { id: 'FV', label: `FV (${stats.openFvDocs.length})` },
-                      { id: 'OTHER', label: `Inne (${stats.openOtherDocs.length})` },
+                      { id: 'OTHER', label: `Inne / Umowy (${otherTotalCount})` },
                     ] as const
                   ).map((t) => (
                     <button
@@ -1285,12 +1301,38 @@ export function SiteSettlementStatusWidget({
                 </span>
               </div>
 
-              {activeList.length === 0 ? (
+              {activeList.length === 0 && !(openDocsTab === 'OTHER' && siteContextDocs.length > 0) ? (
                 <div className="px-3 py-4 text-center text-[11px] text-slate-500">
                   Brak otwartych dokumentów w tej zakładce.
                 </div>
               ) : (
                 <div className="divide-y divide-slate-100 max-h-40 overflow-y-auto">
+                  {openDocsTab === 'OTHER' &&
+                    siteContextDocs.map((cd) => (
+                      <div key={cd.meta.documentId} className="flex items-center justify-between gap-2 px-3 py-2 bg-amber-50/40">
+                        <div className="min-w-0">
+                          <div className="flex items-center gap-1.5">
+                            <span className="px-1.5 py-0.2 rounded bg-amber-200 text-amber-950 font-mono text-[9px] font-bold">
+                              {cd.dokument.typ}
+                            </span>
+                            <span className="font-mono font-semibold text-slate-900 truncate">
+                              {cd.dokument.numer}
+                            </span>
+                            <span className="text-[10px] text-slate-500 font-mono">
+                              {cd.dokument.dataWystawienia || '—'}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-600 truncate">
+                            {cd.dostawca.nazwa} · {cd.tabelaPozycjiUmownych?.length ?? 0} etapów/poz. · dokument kontekstowy (niekosztowy)
+                          </div>
+                        </div>
+                        <span className="text-[10px] font-mono font-bold text-amber-900 shrink-0">
+                          {cd.warunkiFinansowe?.limitKwotyNetto != null
+                            ? fmtPln(cd.warunkiFinansowe.limitKwotyNetto)
+                            : 'Wzór'}
+                        </span>
+                      </div>
+                    ))}
                   {activeList.map((r) => (
                     <div key={r.meta.documentId} className="flex items-center justify-between gap-2 px-3 py-2">
                       <div className="min-w-0">
