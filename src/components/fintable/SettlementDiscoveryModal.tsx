@@ -404,6 +404,43 @@ export function SettlementDiscoveryModal({
           {/* STEP 1: LANDSCAPE */}
           {step === 1 && (
             <div className="space-y-4">
+              {existingSchema && (
+                <div className="rounded-xl border border-emerald-300 bg-emerald-50/70 px-4 py-3 text-xs text-emerald-950 space-y-1.5">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="font-extrabold">
+                      ✓ Zapisany schemat rozliczeń: {existingSchema.schemaName} (v{existingSchema.version})
+                    </div>
+                    <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                      <span className="px-1.5 py-0.5 rounded bg-white border border-emerald-200 font-mono font-semibold text-emerald-900">
+                        {existingSchema.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS'
+                          ? 'po nr WZ z FV'
+                          : existingSchema.documentLinking === 'HYBRID'
+                            ? 'nr WZ + pula budowy'
+                            : 'pula budowy'}
+                      </span>
+                      <span className="px-1.5 py-0.5 rounded bg-white border border-emerald-200 font-mono font-semibold text-emerald-900">
+                        {existingSchema.pricePolicy.mode}
+                      </span>
+                      {(existingSchema.streams ?? [])
+                        .filter((st) => st.enabled !== false)
+                        .map((st) => (
+                          <span
+                            key={st.id}
+                            className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-900 font-semibold"
+                          >
+                            {st.label}
+                          </span>
+                        ))}
+                    </div>
+                  </div>
+                  {(existingSchema.verbalGuidelines || existingSchema.aiRationale) && (
+                    <p className="text-[11px] text-emerald-900 leading-relaxed">
+                      {existingSchema.verbalGuidelines || existingSchema.aiRationale}
+                    </p>
+                  )}
+                </div>
+              )}
+
               <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 px-4 py-3 text-xs text-indigo-950 flex items-start gap-2.5">
                 <Bot className="w-4 h-4 text-indigo-700 shrink-0 mt-0.5" />
                 <div>
