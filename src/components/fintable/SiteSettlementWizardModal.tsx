@@ -100,6 +100,8 @@ export function SiteSettlementWizardModal({
   const [compiledSchemas, setCompiledSchemas] = useState<Record<string, SettlementSchema>>({});
   const [buildingSchemas, setBuildingSchemas] = useState(false);
   const [buildingSingleKey, setBuildingSingleKey] = useState<string | null>(null);
+  const [askCreateSchemasTargetStep, setAskCreateSchemasTargetStep] = useState<2 | 3 | 4 | null>(null);
+  const [skippedSchemaPrompt, setSkippedSchemaPrompt] = useState(false);
   const [buildingProgress, setBuildingProgress] = useState<{
     current: number;
     total: number;
@@ -125,6 +127,8 @@ export function SiteSettlementWizardModal({
     if (!open) return;
     setStep(1);
     setExpandedSupplierKey(null);
+    setAskCreateSchemasTargetStep(null);
+    setSkippedSchemaPrompt(false);
     setSignConfirmed(true);
     setErrorMsg(null);
     setSubmitStatus(null);
@@ -239,8 +243,9 @@ export function SiteSettlementWizardModal({
     }
   };
 
-  const handleCompileAllNewSchemas = async () => {
+  const handleCompileAllNewSchemas = async (advanceToStep?: 2 | 3 | 4 | null) => {
     if (buildingSchemas || newSchemaSuppliers.length === 0) return;
+    setAskCreateSchemasTargetStep(null);
     setBuildingSchemas(true);
     setErrorMsg(null);
     let createdCount = 0;
@@ -260,6 +265,9 @@ export function SiteSettlementWizardModal({
         `✅ Utworzono i zapisano osobne schematy AI dla ${createdCount} dostawców na budowie „${siteName}”.`
       );
       setTimeout(() => setSubmitStatus(null), 5000);
+      if (advanceToStep) {
+        setStep(advanceToStep);
+      }
     } catch (err) {
       setErrorMsg(
         err instanceof Error
@@ -271,6 +279,20 @@ export function SiteSettlementWizardModal({
       setBuildingSingleKey(null);
       setBuildingProgress(null);
     }
+  };
+
+  const requestGoToStep = (target: 1 | 2 | 3 | 4) => {
+    if (
+      target > 1 &&
+      step === 1 &&
+      newSchemaSuppliers.length > 0 &&
+      !skippedSchemaPrompt &&
+      !buildingSchemas
+    ) {
+      setAskCreateSchemasTargetStep(target as 2 | 3 | 4);
+      return;
+    }
+    setStep(target);
   };
 
   const includedSuppliers = useMemo(
@@ -624,7 +646,7 @@ export function SiteSettlementWizardModal({
               <button
                 key={s.n}
                 type="button"
-                onClick={() => setStep(s.n)}
+                onClick={() => requestGoToStep(s.n)}
                 className={`px-3 py-1.5 rounded-lg font-bold text-left truncate transition cursor-pointer ${
                   step === s.n
                     ? 'bg-emerald-400 text-emerald-950'
@@ -665,7 +687,7 @@ export function SiteSettlementWizardModal({
                         : `${newSchemaSuppliers.length} ${newSchemaSuppliers.length === 1 ? 'firma nie ma' : 'firmy nie mają'} jeszcze zapisanego schematu AI`}
                     </div>
                     <div className="text-purple-800">
-                      AI przeanalizuje osobno każdą firmę (manifest + 7 narzędzi + umowy) i zapisze gotowe schematy do rozliczenia.
+                      AI przeanalizuje osobno dokumenty każdej firmy i zapisze stałe zasady rozliczania na kolejne miesiące.
                     </div>
                   </div>
                   <button
@@ -1348,9 +1370,9 @@ export function SiteSettlementWizardModal({
             {step < 4 ? (
               <button
                 type="button"
-                disabled={submitting}
-                onClick={() => setStep((s) => (s === 1 ? 2 : s === 2 ? 3 : 4))}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold cursor-pointer"
+                disabled={submitting || buildingSchemas}
+                onClick={() => requestGoToStep(step === 1 ? 2 : step === 2 ? 3 : 4)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer"
               >
                 {step === 1
                   ? pendingDecisionsCount > 0
@@ -1393,6 +1415,53 @@ export function SiteSettlementWizardModal({
           </div>
         </footer>
       </div>
+
+      {/* Friendly confirmation dialog so new users never accidentally skip AI schemas */}
+      {askCreateSchemasTargetStep !== null && (
+        <div className="fixed inset-0 z-[140] bg-slate-950/50 backdrop-blur-[1px] flex items-center justify-center p-4">
+          <div className="w-full max-w-md rounded-2xl bg-white border border-purple-200 shadow-2xl p-5 space-y-4">
+            <div className="flex items-start gap-3">
+              <span className="p-2 rounded-xl bg-purple-100 text-purple-700 shrink-0">
+                <Sparkles className="w-5 h-5" />
+              </span>
+              <div className="space-y-1">
+                <h4 className="text-sm font-black text-slate-900">
+                  {newSchemaSuppliers.length}{' '}
+                  {newSchemaSuppliers.length === 1
+                    ? 'nowa firma nie ma'
+                    : 'nowe firmy nie mają'}{' '}
+                  jeszcze schematu AI
+                </h4>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Utworzenie schematów AI pozwala dokładniej powiązać dokumenty i zapisuje się na stałe dla kolejnych miesięcy. Czy chcesz utworzyć je teraz przed przejściem dalej?
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-wrap items-center justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const target = askCreateSchemasTargetStep;
+                  setSkippedSchemaPrompt(true);
+                  setAskCreateSchemasTargetStep(null);
+                  setStep(target);
+                }}
+                className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Pomiń (użyj wstępnego)
+              </button>
+              <button
+                type="button"
+                onClick={() => void handleCompileAllNewSchemas(askCreateSchemasTargetStep)}
+                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-xs font-bold cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Utwórz schematy AI teraz
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
