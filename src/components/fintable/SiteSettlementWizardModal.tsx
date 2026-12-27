@@ -251,6 +251,59 @@ export function SiteSettlementWizardModal({
     return schema;
   };
 
+  const applyInlineSchemaRule = (
+    s: SiteBatchSupplierItem,
+    patch: {
+      documentLinking?: SettlementSchema['documentLinking'];
+      priceMode?: SettlementSchema['pricePolicy']['mode'];
+      protocolPolicy?: ContractProtocolPolicy;
+    }
+  ) => {
+    const base = s.schemaUsed;
+    const nextLinking = patch.documentLinking ?? base.documentLinking;
+    const nextPriceMode = patch.priceMode ?? base.pricePolicy.mode;
+    const streamLinking: NonNullable<SettlementSchema['streams']>[number]['linkingMode'] | undefined =
+      patch.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS'
+        ? 'BY_EXPLICIT_REFS'
+        : patch.documentLinking;
+    const streamPriceMode: NonNullable<SettlementSchema['streams']>[number]['pricePolicyMode'] | undefined =
+      patch.priceMode === 'WZ_CAN_BE_HIGHER' ? 'BASE_CAN_BE_HIGHER' : patch.priceMode;
+    const nextStreams = (base.streams ?? []).map((st) => ({
+      ...st,
+      linkingMode: streamLinking ?? st.linkingMode,
+      pricePolicyMode: streamPriceMode ?? st.pricePolicyMode,
+      ...(st.kind === 'CONTRACT_SERVICE' && patch.protocolPolicy
+        ? {
+            protocolPolicy: patch.protocolPolicy,
+            requireSignedProtocol: patch.protocolPolicy === 'REQUIRED',
+          }
+        : {}),
+    }));
+    const updated: SettlementSchema = {
+      ...base,
+      documentLinking: nextLinking,
+      pricePolicy: {
+        ...base.pricePolicy,
+        mode: nextPriceMode,
+        ...(nextPriceMode === 'ALLOW_VARIANCE_PCT' && !base.pricePolicy.maxVariancePct
+          ? { maxVariancePct: 5 }
+          : {}),
+      },
+      ...(nextStreams.length > 0 ? { streams: nextStreams } : {}),
+    };
+    setCompiledSchemas((prev) => ({ ...prev, [s.supplierKey]: updated }));
+    onSaveSchema?.(updated);
+    if (patch.protocolPolicy && s.contractDocs.length > 0) {
+      setProtocolOverrides((prev) => {
+        const next = { ...prev };
+        for (const cd of s.contractDocs) {
+          next[cd.meta.documentId] = patch.protocolPolicy!;
+        }
+        return next;
+      });
+    }
+  };
+
   const handleCompileSingleSupplier = async (s: SiteBatchSupplierItem, userPromptOverride?: string) => {
     if (buildingSchemas) return;
     setBuildingSchemas(true);
@@ -988,27 +1041,13 @@ export function SiteSettlementWizardModal({
                                   </div>
                                 )}
 
-                                <div className="rounded-lg border border-purple-200 bg-purple-50/60 p-2.5 space-y-2">
+                                <div className="rounded-xl border border-purple-200 bg-purple-50/50 p-3 space-y-3">
                                   <div className="flex flex-wrap items-center justify-between gap-2">
-                                    <div className="font-bold text-purple-950 flex items-center gap-1.5">
+                                    <div className="font-extrabold text-purple-950 flex items-center gap-1.5">
                                       <Sparkles className="w-3.5 h-3.5 text-purple-700" />
-                                      Jak AI chce spiąć tę firmę: {s.schemaUsed.schemaName} v{s.schemaUsed.version}
+                                      Zasady rozliczania: {s.schemaUsed.schemaName} (v{s.schemaUsed.version})
                                     </div>
                                     <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                                      <span className="px-1.5 py-0.5 rounded bg-white border border-purple-200 font-semibold text-purple-900">
-                                        {s.schemaUsed.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS'
-                                          ? 'Łączenie: po nr WZ z faktury'
-                                          : s.schemaUsed.documentLinking === 'HYBRID'
-                                            ? 'Łączenie: nr WZ + pula budowy'
-                                            : 'Łączenie: pula całej budowy'}
-                                      </span>
-                                      <span className="px-1.5 py-0.5 rounded bg-white border border-purple-200 font-semibold text-purple-900">
-                                        {s.schemaUsed.pricePolicy.mode === 'STRICT_1_TO_1'
-                                          ? 'Ceny: muszą się zgadzać 1:1'
-                                          : s.schemaUsed.pricePolicy.mode === 'ALLOW_VARIANCE_PCT'
-                                            ? `Ceny: tolerancja ${s.schemaUsed.pricePolicy.maxVariancePct ?? 5}%`
-                                            : 'Ceny: rabat OK, drożej = alert'}
-                                      </span>
                                       {(s.schemaUsed.streams ?? [])
                                         .filter((st) => st.enabled !== false)
                                         .map((st) => (
@@ -1019,20 +1058,123 @@ export function SiteSettlementWizardModal({
                                             {st.label}
                                           </span>
                                         ))}
-                                      {renderSchemaDiscoveryModal && (
-                                        <button
-                                          type="button"
-                                          onClick={() => setDiscoverySupplierKey(s.supplierKey)}
-                                          className="px-2 py-0.5 rounded bg-purple-600 hover:bg-purple-700 text-white font-bold cursor-pointer"
-                                        >
-                                          Wybierz zasady (kreator) →
-                                        </button>
-                                      )}
                                     </div>
                                   </div>
                                   <div className="text-[11px] text-purple-900 leading-relaxed">
-                                    {s.schemaUsed.aiRationale || s.schemaUsed.verbalGuidelines || 'Domyślne zasady łączenia dokumentów dla tej firmy.'}
+                                    {s.schemaUsed.aiRationale || s.schemaUsed.verbalGuidelines || 'Wybierz poniżej zasady łączenia dokumentów dla tej firmy (zapisują się natychmiast).'}
                                   </div>
+
+                                  {/* Klikalne zasady wprost w kreatorze (bez otwierania drugiego okna) */}
+                                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                                    <div className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-1.5">
+                                      <div className="text-[10px] font-extrabold text-slate-800">
+                                        1. Jak łączyć dokumenty tej firmy?
+                                      </div>
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {(
+                                          [
+                                            { value: 'BY_SITE_POOL', label: 'Pula całej budowy' },
+                                            { value: 'BY_EXPLICIT_WZ_NUMBERS', label: 'Po nr WZ z faktury' },
+                                            { value: 'HYBRID', label: 'Nr WZ + pula budowy' },
+                                          ] as const
+                                        ).map((opt) => {
+                                          const active = s.schemaUsed.documentLinking === opt.value;
+                                          return (
+                                            <button
+                                              key={opt.value}
+                                              type="button"
+                                              onClick={() =>
+                                                applyInlineSchemaRule(s, { documentLinking: opt.value })
+                                              }
+                                              className={`px-2 py-1 rounded-lg border text-[10px] font-bold cursor-pointer transition ${
+                                                active
+                                                  ? 'border-purple-600 bg-purple-600 text-white shadow-2xs'
+                                                  : 'border-slate-200 bg-slate-50 hover:border-purple-300 text-slate-700'
+                                              }`}
+                                            >
+                                              {opt.label}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+
+                                    <div className="rounded-lg border border-slate-200 bg-white p-2.5 space-y-1.5">
+                                      <div className="text-[10px] font-extrabold text-slate-800">
+                                        2. Jak traktować różnice cen na fakturze?
+                                      </div>
+                                      <div className="flex flex-wrap gap-1.5">
+                                        {(
+                                          [
+                                            { value: 'WZ_CAN_BE_HIGHER', label: 'Rabat OK, drożej = alert' },
+                                            { value: 'STRICT_1_TO_1', label: 'Ceny dokładnie 1:1' },
+                                            { value: 'ALLOW_VARIANCE_PCT', label: 'Tolerancja 5%' },
+                                          ] as const
+                                        ).map((opt) => {
+                                          const active = s.schemaUsed.pricePolicy.mode === opt.value;
+                                          return (
+                                            <button
+                                              key={opt.value}
+                                              type="button"
+                                              onClick={() =>
+                                                applyInlineSchemaRule(s, { priceMode: opt.value })
+                                              }
+                                              className={`px-2 py-1 rounded-lg border text-[10px] font-bold cursor-pointer transition ${
+                                                active
+                                                  ? 'border-purple-600 bg-purple-600 text-white shadow-2xs'
+                                                  : 'border-slate-200 bg-slate-50 hover:border-purple-300 text-slate-700'
+                                              }`}
+                                            >
+                                              {opt.label}
+                                            </button>
+                                          );
+                                        })}
+                                      </div>
+                                    </div>
+
+                                    {s.contractDocs.length > 0 && (() => {
+                                      const firstCd = s.contractDocs[0];
+                                      const currentProto: ContractProtocolPolicy =
+                                        protocolOverrides[firstCd.meta.documentId] ??
+                                        firstCd.protocolPolicy ??
+                                        'WARN';
+                                      return (
+                                        <div className="md:col-span-2 rounded-lg border border-amber-200 bg-white p-2.5 space-y-1.5">
+                                          <div className="text-[10px] font-extrabold text-slate-800">
+                                            3. Czy do rozliczenia faktury z Umowy wymagać Protokołu Odbioru?
+                                          </div>
+                                          <div className="flex flex-wrap gap-1.5">
+                                            {(
+                                              [
+                                                { value: 'NONE', label: 'Nie — wystarczy sama Umowa i FV' },
+                                                { value: 'WARN', label: 'Przypominaj (nie blokuj wypłaty)' },
+                                                { value: 'REQUIRED', label: 'Tak — wymagaj skanu Protokołu' },
+                                              ] as const
+                                            ).map((opt) => {
+                                              const active = currentProto === opt.value;
+                                              return (
+                                                <button
+                                                  key={opt.value}
+                                                  type="button"
+                                                  onClick={() =>
+                                                    applyInlineSchemaRule(s, { protocolPolicy: opt.value })
+                                                  }
+                                                  className={`px-2.5 py-1 rounded-lg border text-[10px] font-bold cursor-pointer transition ${
+                                                    active
+                                                      ? 'border-amber-600 bg-amber-600 text-white shadow-2xs'
+                                                      : 'border-slate-200 bg-slate-50 hover:border-amber-300 text-slate-700'
+                                                  }`}
+                                                >
+                                                  {opt.label}
+                                                </button>
+                                              );
+                                            })}
+                                          </div>
+                                        </div>
+                                      );
+                                    })()}
+                                  </div>
+
                                   <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
                                     <input
                                       type="text"
@@ -1043,7 +1185,7 @@ export function SiteSettlementWizardModal({
                                           [s.supplierKey]: e.target.value,
                                         }))
                                       }
-                                      placeholder="Podpowiedz AI (np. łącz po nazwie, wymagaj protokołu, ignoruj transport)…"
+                                      placeholder="Dodatkowa podpowiedź dla AI (opcjonalnie, np. ignoruj transport)…"
                                       className="flex-1 min-w-[200px] rounded-lg border border-purple-300 bg-white px-2.5 py-1.5 text-[11px] focus:outline-none focus:ring-2 focus:ring-purple-500"
                                     />
                                     <button
@@ -1057,7 +1199,7 @@ export function SiteSettlementWizardModal({
                                       ) : (
                                         <Sparkles className="w-3 h-3" />
                                       )}
-                                      Przelicz schemat z podpowiedzią
+                                      Przelicz z AI
                                     </button>
                                   </div>
                                 </div>
