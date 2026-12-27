@@ -135,6 +135,7 @@ export function SiteSettlementWizardModal({
   const [submitStatus, setSubmitStatus] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
+  // Reset wizard ONLY when opening
   useEffect(() => {
     if (!open) return;
     setStep(1);
@@ -144,6 +145,12 @@ export function SiteSettlementWizardModal({
     setSignConfirmed(false);
     setErrorMsg(null);
     setSubmitStatus(null);
+  }, [open]);
+
+  // Fetch recipients once when opening (never reset step when recipient changes!)
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
     void (async () => {
       try {
         const token = await getAuthToken();
@@ -153,19 +160,24 @@ export function SiteSettlementWizardModal({
         const json = (await res.json().catch(() => null)) as {
           users?: RecipientOption[];
         } | null;
-        if (Array.isArray(json?.users) && json.users.length > 0) {
+        if (!cancelled && Array.isArray(json?.users) && json.users.length > 0) {
           setRecipients(json.users);
           const preferred =
             json.users.find((u) =>
               /dyrektor|szef|prezes|zarz/i.test(`${u.roleName || ''} ${u.operatorRole || ''}`)
             ) || json.users[0];
-          if (preferred && !selectedRecipientUid) setSelectedRecipientUid(preferred.uid);
+          if (preferred) {
+            setSelectedRecipientUid((prev) => prev || preferred.uid);
+          }
         }
       } catch {
         // fail-soft
       }
     })();
-  }, [open, getAuthToken, selectedRecipientUid]);
+    return () => {
+      cancelled = true;
+    };
+  }, [open, getAuthToken]);
 
   const effectiveSchemas = useMemo(() => {
     const extras = Object.values(compiledSchemas);
@@ -659,7 +671,7 @@ export function SiteSettlementWizardModal({
                 label: `2. Decyzje Biura (${pendingDecisionsCount})`,
               },
               { n: 3 as const, label: '3. Stół i podgląd' },
-              { n: 4 as const, label: '4. Podpis i wysyłka' },
+              { n: 4 as const, label: '4. Zapis i podpis' },
             ].map((s) => (
               <button
                 key={s.n}
@@ -1657,7 +1669,7 @@ export function SiteSettlementWizardModal({
                     Podpisuję i zatwierdzam rozliczenie całej budowy jako {activeOperator.name} (BIURO)
                   </div>
                   <div className="text-emerald-800">
-                    Zostanie zapisana pieczątka Biura przy wszystkich {includedSuppliers.length} firmach ({includedTotals.fileCount} oryginalnych plików) oraz powstanie 1 zbiorczy raport budowy „{siteName}” za okres {monthKey}.
+                    Zaznacz tylko jeśli chcesz <strong>od razu</strong> wysłać paczkę do Dyrekcji z raportem AI. Aby najpierw przejrzeć dokumenty na stole i później uruchomić generator raportu AI (z własnymi uwagami), kliknij poniżej <strong>„Zapisz i przejdź do stołu dokumentów”</strong>.
                   </div>
                 </div>
               </label>
@@ -1704,7 +1716,7 @@ export function SiteSettlementWizardModal({
                     : 'Przejdź do podglądu'
                   : step === 2
                     ? 'Podgląd („co widzę”)'
-                    : 'Przejdź do podpisu i wysyłki'}
+                    : 'Przejdź do zapisu i podpisu'}
                 <ArrowRight className="w-3.5 h-3.5" />
               </button>
             ) : (
@@ -1713,16 +1725,21 @@ export function SiteSettlementWizardModal({
                   type="button"
                   disabled={submitting || includedSuppliers.length === 0}
                   onClick={() => void handleSubmit(true)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-indigo-300 bg-white hover:bg-indigo-50 disabled:opacity-50 text-indigo-800 text-xs font-bold cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs cursor-pointer"
                 >
-                  <Save className="w-3.5 h-3.5" />
-                  Zapisz roboczo
+                  {submitting ? (
+                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                  ) : (
+                    <Save className="w-3.5 h-3.5" />
+                  )}
+                  Zapisz i przejdź do stołu dokumentów
                 </button>
                 <button
                   type="button"
                   disabled={submitting || includedSuppliers.length === 0 || !signConfirmed}
                   onClick={() => void handleSubmit(false)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs cursor-pointer"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-45 text-emerald-900 text-xs font-bold cursor-pointer"
+                  title="Wymaga zaznaczenia podpisu Biura powyżej"
                 >
                   {submitting ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
@@ -1732,7 +1749,7 @@ export function SiteSettlementWizardModal({
                       <Send className="w-3.5 h-3.5" />
                     </>
                   )}
-                  Podpisz, wygeneruj raport i wyślij do Dyrekcji
+                  Podpisz i wyślij od razu (z raportem AI)
                 </button>
               </>
             )}

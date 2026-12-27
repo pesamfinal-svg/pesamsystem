@@ -220,6 +220,7 @@ export function DocumentExplorerWorkspace({
   const [settlementFilter, setSettlementFilter] = useState<'ALL' | 'OTWARTA' | 'ROZLICZONA'>('ALL');
   const [groupBy, setGroupBy] = useState<ExplorerGroupBy>(initialGroupBy);
   const [collapsedGroups, setCollapsedGroups] = useState<Record<string, boolean>>({});
+  const [collapsedTreeParents, setCollapsedTreeParents] = useState<Record<string, boolean>>({});
   const [filtersOpen, setFiltersOpen] = useState(false);
 
   // Active focus row (keyboard), multi-select, Quick Look, Desk Drawer, Context Menu
@@ -2300,14 +2301,96 @@ export function DocumentExplorerWorkspace({
                     </button>
                   )}
 
-                  {!isCollapsed &&
-                    group.items.map((item) => {
+                  {!isCollapsed && (() => {
+                    const normTxt = (v?: string | null) =>
+                      String(v || '')
+                        .toLowerCase()
+                        .normalize('NFD')
+                        .replace(/[\u0300-\u036f]/g, '')
+                        .replace(/\s+/g, ' ')
+                        .trim();
+                    const digitsOnly = (v?: string | null) => String(v || '').replace(/\D+/g, '');
+
+                    const byId = new Map(group.items.map((it) => [it.rec.meta.documentId, it]));
+                    const fvItems = group.items.filter((it) => it.rec.dokument.typ === 'FAKTURA_VAT');
+                    const fvIds = new Set(fvItems.map((it) => it.rec.meta.documentId));
+
+                    const childDocIdsByFv = new Map<string, string[]>();
+                    const nestedDocIds = new Set<string>();
+                    const addChild = (fvId: string, childId: string) => {
+                      if (fvId === childId || !byId.has(childId) || fvIds.has(childId)) return;
+                      const list = childDocIdsByFv.get(fvId) ?? [];
+                      if (!list.includes(childId)) {
+                        list.push(childId);
+                        childDocIdsByFv.set(fvId, list);
+                        nestedDocIds.add(childId);
+                      }
+                    };
+
+                    for (const fv of fvItems) {
+                      const fvId = fv.rec.meta.documentId;
+                      for (const refId of fv.rec.stanRozliczenia?.powiazaneDokumenty ?? []) {
+                        addChild(fvId, refId);
+                      }
+                    }
+                    for (const it of group.items) {
+                      const id = it.rec.meta.documentId;
+                      if (fvIds.has(id) || nestedDocIds.has(id)) continue;
+                      for (const refId of it.rec.stanRozliczenia?.powiazaneDokumenty ?? []) {
+                        if (fvIds.has(refId)) {
+                          addChild(refId, id);
+                          break;
+                        }
+                      }
+                    }
+
+                    const findLinkedContextDocs = (fvRec: IncomingDocumentRecord): ContextDocumentRecord[] => {
+                      const fvSiteId = (fvRec.polaDodatkowe as { budowaId?: string } | undefined)?.budowaId || '';
+                      const fvSiteNorm = normTxt(String(fvRec.polaDodatkowe?.przypisanaBudowa || ''));
+                      const fvNip = digitsOnly(fvRec.dostawca?.nip);
+                      const fvNameNorm = normTxt(fvRec.dostawca?.nazwa);
+                      return visibleContextDocs.filter((cd) => {
+                        const cdSiteId = cd.budowa?.budowaId || '';
+                        const cdSiteNorm = normTxt(cd.budowa?.przypisanaBudowa);
+                        const siteOk =
+                          (fvSiteId && cdSiteId && fvSiteId === cdSiteId) ||
+                          (fvSiteNorm && cdSiteNorm && (fvSiteNorm === cdSiteNorm || fvSiteNorm.includes(cdSiteNorm) || cdSiteNorm.includes(fvSiteNorm)));
+                        if (!siteOk) return false;
+                        const cdNip = digitsOnly(cd.dostawca?.nip);
+                        const cdNameNorm = normTxt(cd.dostawca?.nazwa);
+                        if (fvNip && cdNip && fvNip === cdNip) return true;
+                        if (fvNameNorm && cdNameNorm) {
+                          return (
+                            fvNameNorm === cdNameNorm ||
+                            fvNameNorm.includes(cdNameNorm) ||
+                            cdNameNorm.includes(fvNameNorm)
+                          );
+                        }
+                        return false;
+                      });
+                    };
+
+                    const rootItems = group.items.filter((it) => !nestedDocIds.has(it.rec.meta.documentId));
+
+                    const renderDocRow = (
+                      item: typeof group.items[number],
+                      opts?: {
+                        isTreeChild?: boolean;
+                        isLastChild?: boolean;
+                        childDocs?: typeof group.items;
+                        linkedContracts?: ContextDocumentRecord[];
+                      }
+                    ) => {
                       const docId = item.rec.meta.documentId;
                       const isChecked = selectedIds.has(docId);
                       const isFocused = focusedDocId === docId;
+                      const childDocs = opts?.childDocs ?? [];
+                      const linkedContracts = opts?.linkedContracts ?? [];
+                      const totalChildren = childDocs.length + linkedContracts.length;
+                      const isTreeCollapsed = Boolean(collapsedTreeParents[docId]);
                       return (
+                        <React.Fragment key={docId}>
                         <div
-                          key={docId}
                           draggable
                           onDragStart={(e) => handleRowDragStart(e, docId)}
                           onDragEnd={handleRowDragEnd}
@@ -2333,6 +2416,8 @@ export function DocumentExplorerWorkspace({
                             });
                           }}
                           className={`group px-3 py-2.5 grid grid-cols-1 md:grid-cols-12 gap-2 items-center transition cursor-pointer select-none ${
+                            opts?.isTreeChild ? 'pl-9 bg-indigo-50/20 border-l-2 border-indigo-200' : ''
+                          } ${
                             isChecked
                               ? 'bg-blue-50/90'
                               : isFocused
@@ -2346,7 +2431,31 @@ export function DocumentExplorerWorkspace({
                               className="flex items-center gap-1 pt-0.5 shrink-0"
                               onClick={(e) => e.stopPropagation()}
                             >
-                              <GripVertical className="w-3.5 h-3.5 text-slate-300 group-hover:text-slate-500 cursor-grab hidden sm:block" />
+                              {opts?.isTreeChild ? (
+                                <span className="font-mono text-[11px] text-indigo-400 w-3.5 text-center select-none">
+                                  {opts.isLastChild ? '└' : '├'}
+                                </span>
+                              ) : totalChildren > 0 ? (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setCollapsedTreeParents((prev) => ({
+                                      ...prev,
+                                      [docId]: !prev[docId],
+                                    }))
+                                  }
+                                  className="p-0.5 rounded hover:bg-indigo-100 text-indigo-600 cursor-pointer"
+                                  title={isTreeCollapsed ? 'Rozwiń powiązane dokumenty' : 'Zwiń powiązane dokumenty'}
+                                >
+                                  {isTreeCollapsed ? (
+                                    <ChevronRight className="w-3.5 h-3.5" />
+                                  ) : (
+                                    <ChevronDown className="w-3.5 h-3.5" />
+                                  )}
+                                </button>
+                              ) : (
+                                <GripVertical className="w-3.5 h-3.5 text-slate-300 group-hover:text-slate-500 cursor-grab hidden sm:block" />
+                              )}
                               <input
                                 type="checkbox"
                                 checked={isChecked}
@@ -2386,6 +2495,15 @@ export function DocumentExplorerWorkspace({
                                 {item.series && (
                                   <span className="px-1 py-0.2 rounded bg-slate-100 border border-slate-200 font-mono text-[9px] font-semibold text-slate-600">
                                     {item.series}
+                                  </span>
+                                )}
+                                {!opts?.isTreeChild && totalChildren > 0 && (
+                                  <span className="px-1.5 py-0.2 rounded bg-indigo-50 border border-indigo-200 text-[9px] font-bold text-indigo-700">
+                                    {childDocs.length > 0 ? `${childDocs.length} WZ` : ''}
+                                    {childDocs.length > 0 && linkedContracts.length > 0 ? ' · ' : ''}
+                                    {linkedContracts.length > 0
+                                      ? `${linkedContracts.length} ${linkedContracts.length === 1 ? 'umowa' : 'umowy'}`
+                                      : ''}
                                   </span>
                                 )}
                               </div>
@@ -2462,12 +2580,15 @@ export function DocumentExplorerWorkspace({
                               </span>
                             )}
                             {(item.rec.stanRozliczenia?.status === 'ROZLICZONA' ||
-                              (item.rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0) && (
+                              (item.rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0 ||
+                              linkedContracts.length > 0) && (
                               <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px] font-semibold">
                                 Spięty
-                                {(item.rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0
-                                  ? ` (${item.rec.stanRozliczenia!.powiazaneDokumenty!.length})`
-                                  : ''}
+                                {totalChildren > 0
+                                  ? ` (${totalChildren})`
+                                  : (item.rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0
+                                    ? ` (${item.rec.stanRozliczenia!.powiazaneDokumenty!.length})`
+                                    : ''}
                               </span>
                             )}
                           </div>
@@ -2523,8 +2644,82 @@ export function DocumentExplorerWorkspace({
                             </button>
                           </div>
                         </div>
+                        {!opts?.isTreeChild && !isTreeCollapsed && (
+                          <>
+                            {childDocs.map((child, idx) =>
+                              renderDocRow(child, {
+                                isTreeChild: true,
+                                isLastChild: idx === childDocs.length - 1 && linkedContracts.length === 0,
+                              })
+                            )}
+                            {linkedContracts.map((cd, idx) => {
+                              const isLast = idx === linkedContracts.length - 1;
+                              const matchingDossier = groupedContracts.find(
+                                (g) =>
+                                  g.primary.meta.documentId === cd.meta.documentId ||
+                                  g.relatedDocs.some((x) => x.meta.documentId === cd.meta.documentId) ||
+                                  g.duplicateRecords.some((x) => x.meta.documentId === cd.meta.documentId)
+                              );
+                              return (
+                                <div
+                                  key={`${docId}::ctx::${cd.meta.documentId}`}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (matchingDossier) {
+                                      setActiveComparatorDossier(matchingDossier);
+                                    } else {
+                                      setWorkspaceMode('contracts');
+                                    }
+                                  }}
+                                  className="pl-9 pr-3 py-2 grid grid-cols-1 md:grid-cols-12 gap-2 items-center bg-amber-50/40 hover:bg-amber-50 border-l-2 border-amber-300 border-b border-slate-100 cursor-pointer transition text-[11px]"
+                                >
+                                  <div className="md:col-span-6 flex items-center gap-2 min-w-0">
+                                    <span className="font-mono text-[11px] text-amber-500 w-3.5 text-center select-none">
+                                      {isLast ? '└' : '├'}
+                                    </span>
+                                    <span className="px-1.5 py-0.5 rounded bg-amber-500 text-white font-mono text-[9px] font-bold shrink-0">
+                                      {cd.dokument.typ === 'PROTOKOL_ODBIORU' ? 'PROTOKÓŁ' : cd.dokument.typ}
+                                    </span>
+                                    <span className="font-bold text-slate-900 truncate">
+                                      {cd.dokument.numer || 'Dokument umowny'}
+                                    </span>
+                                    <span className="text-[10px] text-slate-500 truncate">
+                                      · {cd.dostawca.nazwa}
+                                    </span>
+                                  </div>
+                                  <div className="md:col-span-4 text-[10px] text-amber-900 font-semibold truncate">
+                                    {(cd.polaDoUzupelnienia?.length ?? 0) > 0 ||
+                                    (cd.polaWykropkowane ?? []).some((f) => !String(f.value || '').trim())
+                                      ? 'Wzór do uzupełnienia — kliknij, aby otworzyć i porównać'
+                                      : 'Podpięta umowa / załącznik — kliknij, aby otworzyć'}
+                                  </div>
+                                  <div className="md:col-span-2 flex items-center md:justify-end">
+                                    <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg border border-amber-300 bg-white text-amber-900 text-[10px] font-bold">
+                                      <Eye className="w-3 h-3" />
+                                      Otwórz
+                                    </span>
+                                  </div>
+                                </div>
+                              );
+                            })}
+                          </>
+                        )}
+                        </React.Fragment>
                       );
-                    })}
+                    };
+
+                    return rootItems.map((item) => {
+                      const docId = item.rec.meta.documentId;
+                      const isFv = item.rec.dokument.typ === 'FAKTURA_VAT';
+                      const childDocs = isFv
+                        ? (childDocIdsByFv.get(docId) ?? [])
+                            .map((cid) => byId.get(cid))
+                            .filter((x): x is typeof group.items[number] => Boolean(x))
+                        : [];
+                      const linkedContracts = isFv ? findLinkedContextDocs(item.rec) : [];
+                      return renderDocRow(item, { childDocs, linkedContracts });
+                    });
+                  })()}
                 </div>
               );
             })

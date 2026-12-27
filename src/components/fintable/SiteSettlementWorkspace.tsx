@@ -2185,7 +2185,18 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                         {activeSupplier.supplierName}
                       </h3>
                       <p className="text-xs text-slate-500">
-                        Dokumenty są jeszcze <strong>OTWARTE</strong> — nic nie zostało jeszcze rozliczone ani wysłane.
+                        {activeSupplier.openInvoices.length === 0 &&
+                        activeSupplier.openWzDocs.length === 0 &&
+                        activeSupplier.openCommercialDocs.length === 0 ? (
+                          <>
+                            Brak otwartych dokumentów — wszystko dla tej firmy zostało już rozliczone. (Historię znajdziesz w{' '}
+                            <strong>Rozliczenia → Historia rozliczeń</strong> lub na pulpicie <strong>DYREKCJA</strong>.)
+                          </>
+                        ) : (
+                          <>
+                            Dokumenty są jeszcze <strong>OTWARTE</strong> — nic nie zostało jeszcze rozliczone ani wysłane.
+                          </>
+                        )}
                       </p>
                     </div>
 
@@ -2613,6 +2624,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     <ReportSettlementDeskTab
                       reportRecord={reportAgentModal.settlementReport}
                       records={records}
+                      contextDocs={effectiveContextDocs}
                       onOpenOriginalModal={onOpenOriginalModal}
                       renderDualScanPane={({
                         leftDoc,
@@ -3228,9 +3240,9 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
             }
             if (res.isDraft) {
               setNoticeMsg(
-                `Zapisano roboczą paczkę budowy „${activeSiteBucket.siteName}” (${res.reports.length} firm).`
+                `Zapisano rozliczenie budowy „${activeSiteBucket.siteName}” (${res.reports.length} firm) do stołu dokumentów i Historii rozliczeń — bez wysyłki i bez raportu AI.`
               );
-              setTimeout(() => setNoticeMsg(null), 6000);
+              setTimeout(() => setNoticeMsg(null), 7000);
             } else {
               void onSyncFromFirestore();
               setNoticeMsg(

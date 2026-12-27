@@ -2555,39 +2555,143 @@ export function SettlementStapledDesk({
                         </div>
                       </div>
 
-                      {renderDualScanPane({
-                        leftDoc: selectedInv,
-                        rightDoc: activeRightWz,
-                        highlightInvLp: explorerScanLine.invLp,
-                        highlightWzLp: explorerScanLine.wzLp,
-                        highlightInvLps,
-                        highlightWzLps,
-                        onSelectInvLp: (lp) => {
-                          const match = pairMatches.find((m) => m.invoiceLineLp === lp);
-                          const wzSrc = activeRightWzId
-                            ? match?.wzSources.find((s) => s.wzDocumentId === activeRightWzId)
-                            : undefined;
-                          setExplorerScanLine({
-                            active: true,
-                            invLp: lp,
-                            wzLp: wzSrc?.wzLineLp ?? null,
-                          });
-                        },
-                        onSelectWzLp: (lp) => {
-                          const match = activeRightWzId
-                            ? pairMatches.find((m) =>
-                                m.wzSources.some(
-                                  (s) => s.wzDocumentId === activeRightWzId && s.wzLineLp === lp
+                      {!activeRightWz && contextDocs.length > 0 ? (
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <div>
+                            {renderDualScanPane({
+                              leftDoc: selectedInv,
+                              rightDoc: null,
+                              highlightInvLp: explorerScanLine.invLp,
+                              highlightWzLp: null,
+                              highlightInvLps,
+                              highlightWzLps: [],
+                              onSelectInvLp: (lp) => {
+                                setExplorerScanLine({
+                                  active: true,
+                                  invLp: lp,
+                                  wzLp: null,
+                                });
+                              },
+                            })}
+                          </div>
+                          <div className="rounded-xl border border-amber-200 bg-white overflow-hidden flex flex-col h-[calc(100vh-175px)] min-h-[520px]">
+                            <div className="px-3 py-2 bg-amber-900 text-white flex items-center justify-between gap-2 text-xs shrink-0">
+                              <div className="min-w-0 truncate">
+                                <span className="text-[10px] uppercase tracking-wider text-amber-200 mr-1.5">
+                                  Dokument bazowy ({contextDocs.length})
+                                </span>
+                                <span className="font-bold">
+                                  {contextDocs[0].dokument.typ === 'PROTOKOL_ODBIORU'
+                                    ? 'PROTOKÓŁ ODBIORU'
+                                    : contextDocs[0].dokument.typ}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="p-4 space-y-3 overflow-y-auto flex-1 bg-amber-50/30">
+                              {contextDocs.map((cd) => {
+                                const blankCount = (cd.polaWykropkowane ?? []).filter(
+                                  (f) => !String(f.value || '').trim()
+                                ).length;
+                                const isTemplate =
+                                  blankCount > 0 || (cd.polaDoUzupelnienia?.length ?? 0) > 0;
+                                const stages = cd.tabelaPozycjiUmownych ?? [];
+                                return (
+                                  <div
+                                    key={cd.meta.documentId}
+                                    className="rounded-xl border border-amber-200 bg-white p-3.5 space-y-2.5 shadow-xs"
+                                  >
+                                    <div className="flex flex-wrap items-start justify-between gap-2">
+                                      <div className="min-w-0">
+                                        <div className="flex items-center gap-1.5 flex-wrap">
+                                          <span className="px-1.5 py-0.5 rounded bg-amber-500 text-white font-mono text-[9px] font-bold">
+                                            {cd.dokument.typ === 'PROTOKOL_ODBIORU'
+                                              ? 'PROTOKÓŁ'
+                                              : cd.dokument.typ}
+                                          </span>
+                                          <span className="text-xs font-extrabold text-slate-900">
+                                            {cd.dokument.numer || 'Dokument umowny'}
+                                          </span>
+                                        </div>
+                                        <div className="text-[11px] text-slate-600 mt-0.5">
+                                          {cd.dostawca.nazwa}
+                                          {cd.dokument.dataWystawienia
+                                            ? ` · ${cd.dokument.dataWystawienia}`
+                                            : ''}
+                                        </div>
+                                      </div>
+                                      <button
+                                        type="button"
+                                        onClick={() => void openContextDocPreview(cd)}
+                                        className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[11px] font-bold cursor-pointer shrink-0"
+                                      >
+                                        <Eye className="w-3.5 h-3.5" />
+                                        Otwórz skan
+                                      </button>
+                                    </div>
+                                    {isTemplate && (
+                                      <div className="rounded-lg border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-950 font-semibold">
+                                        Wzór do uzupełnienia
+                                        {blankCount > 0 ? ` — brakuje ${blankCount} pól (np. stawek lub limitu).` : '.'}
+                                      </div>
+                                    )}
+                                    {stages.length > 0 && (
+                                      <div className="text-[11px] text-slate-700">
+                                        <strong>Pozycje / etapy umowy ({stages.length}):</strong>{' '}
+                                        {stages
+                                          .slice(0, 4)
+                                          .map((st) => st.opis || `Poz. ${st.lp}`)
+                                          .join(', ')}
+                                      </div>
+                                    )}
+                                    {cd.streszczeniePl && (
+                                      <div className="text-[11px] text-slate-600 leading-relaxed">
+                                        {cd.streszczeniePl}
+                                      </div>
+                                    )}
+                                    <div className="text-[10px] text-slate-400">
+                                      Ta faktura jest powiązana z powyższym dokumentem bazowym zamiast WZ.
+                                    </div>
+                                  </div>
+                                );
+                              })}
+                            </div>
+                          </div>
+                        </div>
+                      ) : (
+                        renderDualScanPane({
+                          leftDoc: selectedInv,
+                          rightDoc: activeRightWz,
+                          highlightInvLp: explorerScanLine.invLp,
+                          highlightWzLp: explorerScanLine.wzLp,
+                          highlightInvLps,
+                          highlightWzLps,
+                          onSelectInvLp: (lp) => {
+                            const match = pairMatches.find((m) => m.invoiceLineLp === lp);
+                            const wzSrc = activeRightWzId
+                              ? match?.wzSources.find((s) => s.wzDocumentId === activeRightWzId)
+                              : undefined;
+                            setExplorerScanLine({
+                              active: true,
+                              invLp: lp,
+                              wzLp: wzSrc?.wzLineLp ?? null,
+                            });
+                          },
+                          onSelectWzLp: (lp) => {
+                            const match = activeRightWzId
+                              ? pairMatches.find((m) =>
+                                  m.wzSources.some(
+                                    (s) => s.wzDocumentId === activeRightWzId && s.wzLineLp === lp
+                                  )
                                 )
-                              )
-                            : undefined;
-                          setExplorerScanLine({
-                            active: true,
-                            invLp: match?.invoiceLineLp ?? null,
-                            wzLp: lp,
-                          });
-                        },
-                      })}
+                              : undefined;
+                            setExplorerScanLine({
+                              active: true,
+                              invLp: match?.invoiceLineLp ?? null,
+                              wzLp: lp,
+                            });
+                          },
+                        })
+                      )}
                     </div>
                   );
                 })()}
