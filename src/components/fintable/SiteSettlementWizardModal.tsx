@@ -71,6 +71,26 @@ interface SiteSettlementWizardModalProps {
     updatedRecords: IncomingDocumentRecord[];
     updatedProtocolPolicies: Record<string, ContractProtocolPolicy>;
     isDraft: boolean;
+    pendingApprovePayload?: {
+      siteName: string;
+      monthKey: string;
+      reports: SettlementReportRecord[];
+      updatedDocuments: Array<{
+        documentId: string;
+        stanRozliczenia: IncomingDocumentRecord['stanRozliczenia'];
+      }>;
+      updatedContextDocs: Array<{
+        documentId: string;
+        protocolPolicy: ContractProtocolPolicy;
+      }>;
+      updatedSchemas: SettlementSchema[];
+      assignedToUid?: string;
+      assignedToName?: string;
+      assignedToRole?: string;
+      assignedToEmail?: string;
+      operatorName: string;
+      note?: string;
+    } | null;
   }) => void;
 }
 
@@ -639,6 +659,16 @@ export function SiteSettlementWizardModal({
         .map((s) => s.schemaUsed);
 
       const token = await getAuthToken();
+      // Always save as DRAFT first here — even when generating the AI report preview,
+      // so the user can review/comment on the report BEFORE clicking "Wyślij do Dyrekcji i zakończ".
+      const draftReportsForSave: SettlementReportRecord[] = reports.map((r) => ({
+        ...r,
+        obiegAkceptacji: {
+          ...r.obiegAkceptacji,
+          etap: 'ROBOCZE',
+          pieczatki: [],
+        },
+      }));
       const saveRes = await fetch('/api/fintable/os/settlement-reports', {
         method: 'POST',
         headers: {
@@ -646,11 +676,11 @@ export function SiteSettlementWizardModal({
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
         },
         body: JSON.stringify({
-          action: isDraft ? 'SAVE_SITE_BATCH_DRAFT' : 'APPROVE_SITE_BATCH',
+          action: 'SAVE_SITE_BATCH_DRAFT',
           siteName,
           monthKey,
-          reports,
-          updatedDocuments: Array.from(updatedDocsMap.values()),
+          reports: draftReportsForSave,
+          updatedDocuments: [],
           updatedContextDocs,
           updatedSchemas,
           assignedToUid: recipient?.uid,
@@ -702,14 +732,39 @@ export function SiteSettlementWizardModal({
         }
       }
 
+      const stampedReportsWithIds = reports.map((r, idx) => ({
+        ...r,
+        id: saveJson.reportIds?.[idx] || r.id,
+        meta: {
+          ...r.meta,
+          ...(saveJson.siteBatchId ? { siteBatchId: saveJson.siteBatchId } : {}),
+        },
+      }));
+
       onBatchCompleted({
         siteBatchId: saveJson.siteBatchId || '',
         reportIds: saveJson.reportIds,
-        reports,
+        reports: stampedReportsWithIds,
         aiReport,
         updatedRecords: nextRecords,
         updatedProtocolPolicies: protocolOverrides,
         isDraft,
+        pendingApprovePayload: isDraft
+          ? null
+          : {
+              siteName,
+              monthKey,
+              reports: stampedReportsWithIds,
+              updatedDocuments: Array.from(updatedDocsMap.values()),
+              updatedContextDocs,
+              updatedSchemas,
+              assignedToUid: recipient?.uid,
+              assignedToName: recipient?.displayName,
+              assignedToRole: recipient?.roleName || recipient?.operatorRole || 'DYREKTOR',
+              assignedToEmail: recipient?.email,
+              operatorName: activeOperator.name,
+              note: biuroNote.trim() || undefined,
+            },
       });
       onClose();
     } catch (err) {
@@ -1965,7 +2020,7 @@ export function SiteSettlementWizardModal({
                     Podpisuję i zatwierdzam rozliczenie całej budowy jako {activeOperator.name} (BIURO)
                   </div>
                   <div className="text-emerald-800">
-                    Zaznacz tylko jeśli chcesz <strong>od razu</strong> wysłać paczkę do Dyrekcji z raportem AI. Aby najpierw przejrzeć dokumenty na stole i później uruchomić generator raportu AI (z własnymi uwagami), kliknij poniżej <strong>„Zapisz i przejdź do stołu dokumentów”</strong>.
+                    Po zaznaczeniu wygenerujemy <strong>podgląd zbiorczego raportu AI</strong> — będziesz mógł go przejrzeć, dopisać uwagi/komentarze i dopiero kliknąć <strong>„Wyślij do Dyrekcji i zakończ”</strong>.
                   </div>
                 </div>
               </label>
@@ -2068,12 +2123,9 @@ export function SiteSettlementWizardModal({
                   {submitting ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <>
-                      <Sparkles className="w-3.5 h-3.5" />
-                      <Send className="w-3.5 h-3.5" />
-                    </>
+                    <Sparkles className="w-3.5 h-3.5" />
                   )}
-                  Podpisz i wyślij od razu (z raportem AI)
+                  Wygeneruj raport AI do podglądu →
                 </button>
               </>
             )}

@@ -353,9 +353,8 @@ export function DocumentQuickPreviewPane({
 
   return (
     <div
-      className={`rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col ${
-        tall ? 'h-[calc(100vh-175px)] min-h-[520px]' : 'h-[520px]'
-      }`}
+      className={`rounded-xl border border-slate-200 bg-white overflow-hidden flex flex-col ${tall ? 'h-[calc(100vh-175px)] min-h-[520px]' : 'h-[520px]'
+        }`}
     >
       {/* Górny pasek dokumentu */}
       <div className="px-3 py-2 bg-slate-900 text-white flex items-center justify-between gap-2 text-xs shrink-0">
@@ -370,18 +369,16 @@ export function DocumentQuickPreviewPane({
           <button
             type="button"
             onClick={() => setTab('scan')}
-            className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer ${
-              tab === 'scan' ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-300'
-            }`}
+            className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer ${tab === 'scan' ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-300'
+              }`}
           >
             Skan
           </button>
           <button
             type="button"
             onClick={() => setTab('json')}
-            className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer ${
-              tab === 'json' ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-300'
-            }`}
+            className={`px-2 py-0.5 rounded text-[11px] font-semibold cursor-pointer ${tab === 'json' ? 'bg-blue-600 text-white' : 'bg-slate-800 text-slate-300'
+              }`}
           >
             Pozycje JSON ({lines.length})
           </button>
@@ -441,9 +438,8 @@ export function DocumentQuickPreviewPane({
         onMouseMove={handleMouseMove}
         onMouseUp={stopPanning}
         onMouseLeave={stopPanning}
-        className={`flex-1 overflow-auto bg-slate-50 p-2 ${
-          tab === 'scan' && zoom > 100 ? (isPanning ? 'cursor-grabbing select-none' : 'cursor-grab') : ''
-        }`}
+        className={`flex-1 overflow-auto bg-slate-50 p-2 ${tab === 'scan' && zoom > 100 ? (isPanning ? 'cursor-grabbing select-none' : 'cursor-grab') : ''
+          }`}
       >
         {tab === 'scan' ? (
           loadingPreview ? (
@@ -511,20 +507,18 @@ export function DocumentQuickPreviewPane({
                   <tr
                     key={`${doc.meta.documentId}-${l.lp}`}
                     onClick={() => onSelectLine?.(l.lp)}
-                    className={`${onSelectLine ? 'cursor-pointer hover:bg-blue-50/70' : ''} transition-colors ${
-                      isActive
-                        ? 'bg-blue-100/90 ring-1 ring-inset ring-blue-400 font-bold'
-                        : isPaired
-                          ? 'bg-emerald-50 border-l-4 border-l-emerald-500 font-semibold'
-                          : ''
-                    }`}
+                    className={`${onSelectLine ? 'cursor-pointer hover:bg-blue-50/70' : ''} transition-colors ${isActive
+                      ? 'bg-blue-100/90 ring-1 ring-inset ring-blue-400 font-bold'
+                      : isPaired
+                        ? 'bg-emerald-50 border-l-4 border-l-emerald-500 font-semibold'
+                        : ''
+                      }`}
                   >
                     <td className="p-1.5 font-mono text-slate-500 whitespace-nowrap">
                       {isPaired && (
                         <span
-                          className={`inline-block w-1.5 h-1.5 rounded-full mr-1 align-middle ${
-                            isActive ? 'bg-blue-600' : 'bg-emerald-500'
-                          }`}
+                          className={`inline-block w-1.5 h-1.5 rounded-full mr-1 align-middle ${isActive ? 'bg-blue-600' : 'bg-emerald-500'
+                            }`}
                         />
                       )}
                       {l.lp}
@@ -943,8 +937,32 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
     supplierName: string;
     focusPrompt: string;
     settlementReport: SettlementReportRecord;
+    settlementReports?: SettlementReportRecord[];
+    activeDeskReportId?: string;
     report: GeneratedExecutiveReport | null;
     errorMsg: string | null;
+    pendingSendPayload?: {
+      siteName: string;
+      monthKey: string;
+      reports: SettlementReportRecord[];
+      updatedDocuments: Array<{
+        documentId: string;
+        stanRozliczenia: IncomingDocumentRecord['stanRozliczenia'];
+      }>;
+      updatedContextDocs: Array<{
+        documentId: string;
+        protocolPolicy: NonNullable<ContextDocumentRecord['protocolPolicy']>;
+      }>;
+      updatedSchemas: SettlementSchema[];
+      assignedToUid?: string;
+      assignedToName?: string;
+      assignedToRole?: string;
+      assignedToEmail?: string;
+      operatorName: string;
+      note?: string;
+    } | null;
+    sentToDirector?: boolean;
+    sendingNow?: boolean;
   } | null>(null);
 
   useEffect(() => {
@@ -1155,16 +1173,16 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
     () =>
       activeSiteBucket && activeSupplier
         ? probeSupplierDocumentLandscape({
-            siteName: activeSiteBucket.siteName,
-            supplierNip: activeSupplier.supplierNip,
-            supplierName: activeSupplier.supplierName,
-            invoices: activeSupplier.openInvoices,
-            wzDocs: activeSupplierWzDocs,
-            commercialDocs: activeSupplierCommercialDocs,
-            contractDocs: activeSupplier.contractDocs,
-            supplierTemplates,
-            existingSchema: activeSchema,
-          })
+          siteName: activeSiteBucket.siteName,
+          supplierNip: activeSupplier.supplierNip,
+          supplierName: activeSupplier.supplierName,
+          invoices: activeSupplier.openInvoices,
+          wzDocs: activeSupplierWzDocs,
+          commercialDocs: activeSupplierCommercialDocs,
+          contractDocs: activeSupplier.contractDocs,
+          supplierTemplates,
+          existingSchema: activeSchema,
+        })
         : null,
     [
       activeSiteBucket,
@@ -1503,18 +1521,18 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
       const nowIso = new Date().toISOString();
       const routing: SettlementRoutingInfo | null = selectedRecipient
         ? {
-            assignedToUid: selectedRecipient.uid,
-            assignedToName: selectedRecipient.displayName,
-            assignedToRole: selectedRecipient.roleName || selectedRecipient.operatorRole || 'DYREKTOR',
-            ...(selectedRecipient.email ? { assignedToEmail: selectedRecipient.email } : {}),
-            routedByUid: activeOperator.id || 'biuro',
-            routedByName: activeOperator.name,
-            routedAtIso: nowIso,
-            visibleToBoss: true,
-            visibleToUids: [selectedRecipient.uid, activeOperator.id].filter(Boolean),
-            ...(biuroNote.trim() ? { note: biuroNote.trim() } : {}),
-            emailSent: false,
-          }
+          assignedToUid: selectedRecipient.uid,
+          assignedToName: selectedRecipient.displayName,
+          assignedToRole: selectedRecipient.roleName || selectedRecipient.operatorRole || 'DYREKTOR',
+          ...(selectedRecipient.email ? { assignedToEmail: selectedRecipient.email } : {}),
+          routedByUid: activeOperator.id || 'biuro',
+          routedByName: activeOperator.name,
+          routedAtIso: nowIso,
+          visibleToBoss: true,
+          visibleToUids: [selectedRecipient.uid, activeOperator.id].filter(Boolean),
+          ...(biuroNote.trim() ? { note: biuroNote.trim() } : {}),
+          emailSent: false,
+        }
         : null;
 
       const reportWithStamp = buildSettlementReportRecord({
@@ -1578,10 +1596,10 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
             setReportAgentModal((prev) =>
               prev
                 ? {
-                    ...prev,
-                    status: 'error',
-                    errorMsg: data.error || `Błąd serwera (${res.status})`,
-                  }
+                  ...prev,
+                  status: 'error',
+                  errorMsg: data.error || `Błąd serwera (${res.status})`,
+                }
                 : null
             );
             return;
@@ -1589,20 +1607,20 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
           setReportAgentModal((prev) =>
             prev
               ? {
-                  ...prev,
-                  status: 'done',
-                  report: data.report ?? null,
-                }
+                ...prev,
+                status: 'done',
+                report: data.report ?? null,
+              }
               : null
           );
         } catch (err) {
           setReportAgentModal((prev) =>
             prev
               ? {
-                  ...prev,
-                  status: 'error',
-                  errorMsg: err instanceof Error ? err.message : 'Błąd połączenia z Agentem Raportowcem',
-                }
+                ...prev,
+                status: 'error',
+                errorMsg: err instanceof Error ? err.message : 'Błąd połączenia z Agentem Raportowcem',
+              }
               : null
           );
         }
@@ -1796,14 +1814,14 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
       unmatchedRows.length > 0
         ? unmatchedRows
         : [
-            {
-              Typ: 'OK',
-              Dokument: '—',
-              Pozycja: 'Brak niepołączonych WZ i braków',
-              'Wartość netto (zł)': 0,
-              Ocena: 'Kompletne spięcie 100%',
-            },
-          ];
+          {
+            Typ: 'OK',
+            Dokument: '—',
+            Pozycja: 'Brak niepołączonych WZ i braków',
+            'Wartość netto (zł)': 0,
+            Ocena: 'Kompletne spięcie 100%',
+          },
+        ];
     const wsUnmatched = XLSX.utils.json_to_sheet(finalUnmatched);
     wsUnmatched['!cols'] = autoFitSheetCols(finalUnmatched);
     XLSX.utils.book_append_sheet(wb, wsUnmatched, 'Pozostale i Braki');
@@ -1897,11 +1915,10 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
           <button
             type="button"
             onClick={() => setWorkspaceView('SETTLE')}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-black border cursor-pointer transition-colors ${
-              workspaceView === 'SETTLE'
-                ? 'bg-slate-900 text-white border-slate-900'
-                : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-            }`}
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl text-xs font-black border cursor-pointer transition-colors ${workspaceView === 'SETTLE'
+              ? 'bg-slate-900 text-white border-slate-900'
+              : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
+              }`}
           >
             <Scale className="h-3.5 w-3.5" />
             <span>Rozliczenia (Biuro)</span>
@@ -1934,11 +1951,10 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                 <button
                   type="button"
                   onClick={() => setBrainModalOpen(true)}
-                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold cursor-pointer transition-colors ${
-                    brainSessionStatus === 'running'
-                      ? 'bg-purple-600 text-white border-purple-600 shadow-sm'
-                      : 'bg-purple-50 text-purple-900 border-purple-200 hover:bg-purple-100'
-                  }`}
+                  className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold cursor-pointer transition-colors ${brainSessionStatus === 'running'
+                    ? 'bg-purple-600 text-white border-purple-600 shadow-sm'
+                    : 'bg-purple-50 text-purple-900 border-purple-200 hover:bg-purple-100'
+                    }`}
                 >
                   <Brain className={`h-3.5 w-3.5 ${brainSessionStatus === 'running' ? 'animate-pulse' : ''}`} />
                   <span>
@@ -1954,11 +1970,10 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
             type="button"
             onClick={() => setWorkspaceFullscreen((v) => !v)}
             title={workspaceFullscreen ? 'Wyjdź z pełnego ekranu' : 'Powiększ cały moduł na pełny ekran'}
-            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold cursor-pointer ${
-              workspaceFullscreen
-                ? 'bg-slate-900 text-white border-slate-900'
-                : 'bg-slate-100 text-slate-800 border-slate-300 hover:bg-slate-200'
-            }`}
+            className={`inline-flex items-center gap-1.5 rounded-xl border px-3 py-1.5 text-xs font-bold cursor-pointer ${workspaceFullscreen
+              ? 'bg-slate-900 text-white border-slate-900'
+              : 'bg-slate-100 text-slate-800 border-slate-300 hover:bg-slate-200'
+              }`}
           >
             {workspaceFullscreen ? (
               <>
@@ -1983,708 +1998,698 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
           initialFocusReportId={initialFocusReportId}
         />
       ) : (
-      <>
+        <>
 
-      {noticeMsg && (
-        <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-900 flex items-center justify-between gap-2">
-          <span>{noticeMsg}</span>
-          <button type="button" onClick={() => setNoticeMsg(null)} className="cursor-pointer">
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-      )}
-
-      {errorMsg && (
-        <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-800 flex items-center justify-between gap-2">
-          <span>❌ {errorMsg}</span>
-          <button type="button" onClick={() => setErrorMsg(null)} className="cursor-pointer">
-            <X className="h-4 w-4" />
-          </button>
-        </div>
-      )}
-
-      {siteBuckets.length === 0 ? (
-        <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center space-y-2">
-          <Building2 className="h-9 w-9 text-slate-300 mx-auto" />
-          <div className="text-sm font-bold text-slate-800">Brak dokumentów JSON do rozliczenia</div>
-          <p className="text-xs text-slate-500 max-w-md mx-auto">
-            Wgraj faktury lub kliknij „Pobierz WZ z Firestore / Placu”, aby zaciągnąć dokumenty WZ wgrane przez kierowców.
-          </p>
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
-          {/* LEWY PANEL: Wybór budowy i dostawcy */}
-          <div className="lg:col-span-3 space-y-3">
-            <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
-              <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 px-1">
-                1. Wybierz budowę ({siteBuckets.length})
-              </div>
-              <div className="space-y-1 max-h-60 overflow-y-auto">
-                {siteBuckets.map((b) => {
-                  const active = b.siteName === activeSiteBucket?.siteName;
-                  return (
-                    <button
-                      key={b.siteName}
-                      type="button"
-                      onClick={() => setSelectedSiteName(b.siteName)}
-                      className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition cursor-pointer ${
-                        active
-                          ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
-                          : 'bg-slate-50/70 text-slate-800 border-slate-200 hover:border-blue-300'
-                      }`}
-                    >
-                      <div className="font-bold truncate">📍 {b.siteName}</div>
-                      <div
-                        className={`text-[10px] mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 ${
-                          active ? 'text-blue-100' : 'text-slate-500'
-                        }`}
-                      >
-                        <span>📦 WZ: {b.openWzCount}</span>
-                        <span>🧾 FV: {b.openInvCount}</span>
-                        {b.openCommercialCount > 0 && <span>📋 Inne/Rez: {b.openCommercialCount}</span>}
-                        {b.contractsCount > 0 && <span>📜 Umowy: {b.contractsCount}</span>}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
+          {noticeMsg && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-2.5 text-xs font-semibold text-emerald-900 flex items-center justify-between gap-2">
+              <span>{noticeMsg}</span>
+              <button type="button" onClick={() => setNoticeMsg(null)} className="cursor-pointer">
+                <X className="h-4 w-4" />
+              </button>
             </div>
+          )}
 
-            {activeSiteBucket && (() => {
-              const openSupplierGroups = supplierGroups.filter(
-                (g) =>
-                  g.openInvoices.length > 0 ||
-                  g.openWzDocs.length > 0 ||
-                  g.openCommercialDocs.length > 0
-              );
-              return (
-              <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
-                <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 px-1">
-                  2. Do rozliczenia na budowie ({openSupplierGroups.length})
-                </div>
-                {openSupplierGroups.length === 0 ? (
-                  <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-2.5 py-2 text-[11px] text-emerald-900 leading-relaxed">
-                    Wszystkie bieżące dokumenty są już w zapisanej paczce poniżej lub rozliczone. Gdy dojdą nowe dokumenty, firma pojawi się tu automatycznie.
-                  </div>
-                ) : (
-                  <>
-                <div className="text-[10px] text-slate-500 px-1 -mt-1">
-                  Kliknij firmę, aby rozliczyć ją osobno:
-                </div>
-                <div className="space-y-1.5">
-                  {openSupplierGroups.map((g) => {
-                    const active = g.supplierKey === activeSupplier?.supplierKey;
-                    const normNip = normalizeNip(g.supplierNip);
-                    const hasSchema = settlementSchemas.some(
-                      (s) =>
-                        (normNip && normalizeNip(s.supplierNip) === normNip) ||
-                        s.supplierName.trim().toLowerCase() === g.supplierName.trim().toLowerCase()
-                    );
-                    return (
-                      <button
-                        key={g.supplierKey}
-                        type="button"
-                        onClick={() => setSelectedSupplierKey(g.supplierKey)}
-                        className={`w-full text-left p-2.5 rounded-xl border text-xs transition cursor-pointer ${
-                          active
-                            ? 'bg-slate-900 text-white border-slate-900'
-                            : 'bg-white text-slate-800 border-slate-200 hover:border-slate-400'
-                        }`}
-                      >
-                        <div className="font-bold truncate">{g.supplierName}</div>
-                        <div
-                          className={`text-[10px] mt-1 flex flex-wrap items-center gap-1.5 ${
-                            active ? 'text-slate-300' : 'text-slate-500'
-                          }`}
-                        >
-                          <span>WZ: {g.openWzDocs.length}</span>
-                          <span>·</span>
-                          <span>FV: {g.openInvoices.length}</span>
-                          {g.openCommercialDocs.length > 0 && (
-                            <>
-                              <span>·</span>
-                              <span>REZ/INNE: {g.openCommercialDocs.length}</span>
-                            </>
-                          )}
-                          {g.contractDocs.length > 0 && (
-                            <>
-                              <span>·</span>
-                              <span>UMOWY: {g.contractDocs.length}</span>
-                            </>
-                          )}
-                          <span
-                            className={`ml-auto px-1.5 py-0.5 rounded font-bold ${
-                              hasSchema
-                                ? 'bg-emerald-500/20 text-emerald-700'
-                                : 'bg-purple-500/15 text-purple-700'
-                            }`}
-                          >
-                            {hasSchema ? '🟢 Schemat' : '🟣 Nowy'}
-                          </span>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-                  </>
-                )}
-              </div>
-              );
-            })()}
+          {errorMsg && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs font-semibold text-rose-800 flex items-center justify-between gap-2">
+              <span>❌ {errorMsg}</span>
+              <button type="button" onClick={() => setErrorMsg(null)} className="cursor-pointer">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+          )}
 
-            {activeSiteBucket && (
-              <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
-                <div className="flex items-center justify-between gap-1 px-1">
-                  <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
-                    3. Zapisane rozliczenia / Stół ({savedPackages.length})
+          {siteBuckets.length === 0 ? (
+            <div className="rounded-2xl border border-slate-200 bg-white p-10 text-center space-y-2">
+              <Building2 className="h-9 w-9 text-slate-300 mx-auto" />
+              <div className="text-sm font-bold text-slate-800">Brak dokumentów JSON do rozliczenia</div>
+              <p className="text-xs text-slate-500 max-w-md mx-auto">
+                Wgraj faktury lub kliknij „Pobierz WZ z Firestore / Placu”, aby zaciągnąć dokumenty WZ wgrane przez kierowców.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 lg:grid-cols-12 gap-4">
+              {/* LEWY PANEL: Wybór budowy i dostawcy */}
+              <div className="lg:col-span-3 space-y-3">
+                <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
+                  <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 px-1">
+                    1. Wybierz budowę ({siteBuckets.length})
                   </div>
-                  {loadingSavedReports && <Loader2 className="w-3 h-3 animate-spin text-slate-400" />}
-                </div>
-                {savedPackages.length === 0 ? (
-                  <div className="text-[11px] text-slate-400 px-1 py-1">
-                    Brak zapisanych rozliczeń roboczych ani wysłanych dla tej budowy.
-                  </div>
-                ) : (
-                  <div className="space-y-1.5 max-h-64 overflow-y-auto">
-                    {savedPackages.map((pkg) => {
-                      const title =
-                        pkg.reports.length > 1
-                          ? `Paczka budowy (${pkg.reports.length} firm)`
-                          : pkg.reports[0]?.meta.supplierName || 'Rozliczenie';
+                  <div className="space-y-1 max-h-60 overflow-y-auto">
+                    {siteBuckets.map((b) => {
+                      const active = b.siteName === activeSiteBucket?.siteName;
                       return (
                         <button
-                          key={pkg.packageId}
+                          key={b.siteName}
                           type="button"
-                          onClick={() => {
-                            setActiveSavedPackageId(pkg.packageId);
-                            setActiveSavedTabReportId(pkg.reports[0]?.id ?? null);
-                            setSavedReportFocusPrompt('');
-                            setSavedPkgSignConfirmed(false);
-                            void loadRecipients();
-                          }}
-                          className={`w-full text-left p-2.5 rounded-xl border text-xs transition cursor-pointer ${
-                            activeSavedPackageId === pkg.packageId
-                              ? 'bg-indigo-50 border-indigo-400 text-indigo-950'
-                              : 'bg-slate-50/70 border-slate-200 hover:border-indigo-300 text-slate-800'
-                          }`}
+                          onClick={() => setSelectedSiteName(b.siteName)}
+                          className={`w-full text-left px-3 py-2 rounded-xl border text-xs transition cursor-pointer ${active
+                            ? 'bg-blue-600 text-white border-blue-600 shadow-xs'
+                            : 'bg-slate-50/70 text-slate-800 border-slate-200 hover:border-blue-300'
+                            }`}
                         >
-                          <div className="flex items-center justify-between gap-1.5">
-                            <span className="font-bold truncate">{title}</span>
-                            <span
-                              className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold shrink-0 ${
-                                pkg.isDraft
-                                  ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                                  : 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                          <div className="font-bold truncate">📍 {b.siteName}</div>
+                          <div
+                            className={`text-[10px] mt-0.5 flex flex-wrap items-center gap-x-2 gap-y-0.5 ${active ? 'text-blue-100' : 'text-slate-500'
                               }`}
-                            >
-                              {pkg.isDraft ? 'ROBOCZY' : 'WYSŁANY'}
-                            </span>
-                          </div>
-                          {pkg.reports.length > 1 && (
-                            <div className="text-[10px] text-slate-500 truncate mt-0.5">
-                              {pkg.reports.map((r) => r.meta.supplierName).join(' · ')}
-                            </div>
-                          )}
-                          <div className="text-[10px] text-slate-500 mt-1 flex items-center justify-between gap-1">
-                            <span>
-                              {pkg.monthKey} · {pkg.totalInvoiceCount} FV
-                              {pkg.totalWzCount > 0 ? ` · ${pkg.totalWzCount} WZ` : ''}
-                            </span>
-                            <span className="font-mono font-bold text-slate-800">
-                              {pkg.totalInvoiceNet.toFixed(2)} zł
-                            </span>
+                          >
+                            <span>📦 WZ: {b.openWzCount}</span>
+                            <span>🧾 FV: {b.openInvCount}</span>
+                            {b.openCommercialCount > 0 && <span>📋 Inne/Rez: {b.openCommercialCount}</span>}
+                            {b.contractsCount > 0 && <span>📜 Umowy: {b.contractsCount}</span>}
                           </div>
                         </button>
                       );
                     })}
                   </div>
-                )}
-              </div>
-            )}
+                </div>
 
-            </div>
-
-          {/* GŁÓWNY PANEL ROBOCZY: Stan A (Start) albo Stan B (Zwarty stół z zakładkami i stopką) */}
-          <div className="lg:col-span-9 space-y-3">
-            {activeSiteBucket && activeSupplier && (
-              <>
-                {/* Kompaktowy nagłówek dostawcy + menu ⚙️ Schemat (ukryty w Stanie A, żeby nie dublować karty startowej) */}
-                {(startedSupplierKeys.has(activeSupplier.supplierKey) || isEditingSchema) && (
-                <div className="rounded-2xl border border-slate-200 bg-white px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 shadow-2xs">
-                  <div className="min-w-0 flex flex-wrap items-center gap-2">
-                    <span className="text-sm font-black text-slate-900">
-                      {activeSupplier.supplierName}
-                    </span>
-                    <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono text-[11px] font-bold">
-                      NIP: {activeSupplier.supplierNip}
-                    </span>
-                    <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-800 text-[11px] font-bold">
-                      {activeSiteBucket.siteName}
-                    </span>
-                    <span className="text-xs text-slate-500">
-                      FV: <strong>{activeSupplier.openInvoices.length}</strong> · WZ:{' '}
-                      <strong>{activeSupplier.openWzDocs.length}</strong>
-                      {activeSupplier.openCommercialDocs.length > 0 && (
+                {activeSiteBucket && (() => {
+                  const openSupplierGroups = supplierGroups.filter(
+                    (g) =>
+                      g.openInvoices.length > 0 ||
+                      g.openWzDocs.length > 0 ||
+                      g.openCommercialDocs.length > 0
+                  );
+                  return (
+                    <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
+                      <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500 px-1">
+                        2. Do rozliczenia na budowie ({openSupplierGroups.length})
+                      </div>
+                      {openSupplierGroups.length === 0 ? (
+                        <div className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-2.5 py-2 text-[11px] text-emerald-900 leading-relaxed">
+                          Wszystkie bieżące dokumenty są już w zapisanej paczce poniżej lub rozliczone. Gdy dojdą nowe dokumenty, firma pojawi się tu automatycznie.
+                        </div>
+                      ) : (
                         <>
-                          {' '}· REZ/INNE: <strong>{activeSupplier.openCommercialDocs.length}</strong>
-                        </>
-                      )}
-                      {activeSupplier.contractDocs.length > 0 && (
-                        <>
-                          {' '}· UMOWY: <strong>{activeSupplier.contractDocs.length}</strong>
-                        </>
-                      )}
-                    </span>
-                    {activeSchema ? (
-                      <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
-                        Schemat v{activeSchema.version}
-                      </span>
-                    ) : (
-                      <span className="px-2 py-0.5 rounded-full bg-purple-50 border border-purple-200 text-purple-800 text-[10px] font-bold">
-                        Nowy dostawca
-                      </span>
-                    )}
-                  </div>
-
-                  <div className="flex items-center gap-2 shrink-0">
-                    {activeSchema && activeSupplier.openInvoices.length > 0 && !isEditingSchema && (
-                      <button
-                        type="button"
-                        disabled={isExecutingFlash}
-                        onClick={() => void callExecuteWithFlash(activeSchema, [], { silentModal: true })}
-                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1.5 text-[11px] font-bold text-emerald-900 cursor-pointer disabled:opacity-50"
-                        title="Przelicz ponownie spięcie wg schematu"
-                      >
-                        <RefreshCw className={`h-3.5 w-3.5 ${isExecutingFlash ? 'animate-spin' : ''}`} />
-                        Przelicz
-                      </button>
-                    )}
-
-                    <div className="relative">
-                      <button
-                        type="button"
-                        onClick={() => setSchemaMenuOpen((v) => !v)}
-                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-2.5 py-1.5 text-[11px] font-bold text-slate-700 cursor-pointer"
-                      >
-                        <Settings2 className="h-3.5 w-3.5 text-slate-500" />
-                        Schemat
-                      </button>
-
-                      {schemaMenuOpen && (
-                        <div className="absolute right-0 top-full mt-1.5 w-60 rounded-xl border border-slate-200 bg-white shadow-xl py-1 z-40 text-xs">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSchemaMenuOpen(false);
-                              setWizardDriftReason(null);
-                              setDiscoveryModalMode(
-                                activeSchema && (landscape?.unhandledCandidateStreams.length ?? 0) > 0
-                                  ? 'EXTEND_NEW_STREAM'
-                                  : 'DESIGN_SCHEMA'
+                          <div className="text-[10px] text-slate-500 px-1 -mt-1">
+                            Kliknij firmę, aby rozliczyć ją osobno:
+                          </div>
+                          <div className="space-y-1.5">
+                            {openSupplierGroups.map((g) => {
+                              const active = g.supplierKey === activeSupplier?.supplierKey;
+                              const normNip = normalizeNip(g.supplierNip);
+                              const hasSchema = settlementSchemas.some(
+                                (s) =>
+                                  (normNip && normalizeNip(s.supplierNip) === normNip) ||
+                                  s.supplierName.trim().toLowerCase() === g.supplierName.trim().toLowerCase()
                               );
-                            }}
-                            className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2 font-medium text-slate-800 cursor-pointer"
-                          >
-                            <Bot className="w-3.5 h-3.5 text-purple-600" />
-                            {activeSchema ? 'Kreator / dopisz ścieżkę AI' : 'Otwórz kreator schematu'}
-                          </button>
+                              return (
+                                <button
+                                  key={g.supplierKey}
+                                  type="button"
+                                  onClick={() => setSelectedSupplierKey(g.supplierKey)}
+                                  className={`w-full text-left p-2.5 rounded-xl border text-xs transition cursor-pointer ${active
+                                    ? 'bg-slate-900 text-white border-slate-900'
+                                    : 'bg-white text-slate-800 border-slate-200 hover:border-slate-400'
+                                    }`}
+                                >
+                                  <div className="font-bold truncate">{g.supplierName}</div>
+                                  <div
+                                    className={`text-[10px] mt-1 flex flex-wrap items-center gap-1.5 ${active ? 'text-slate-300' : 'text-slate-500'
+                                      }`}
+                                  >
+                                    <span>WZ: {g.openWzDocs.length}</span>
+                                    <span>·</span>
+                                    <span>FV: {g.openInvoices.length}</span>
+                                    {g.openCommercialDocs.length > 0 && (
+                                      <>
+                                        <span>·</span>
+                                        <span>REZ/INNE: {g.openCommercialDocs.length}</span>
+                                      </>
+                                    )}
+                                    {g.contractDocs.length > 0 && (
+                                      <>
+                                        <span>·</span>
+                                        <span>UMOWY: {g.contractDocs.length}</span>
+                                      </>
+                                    )}
+                                    <span
+                                      className={`ml-auto px-1.5 py-0.5 rounded font-bold ${hasSchema
+                                        ? 'bg-emerald-500/20 text-emerald-700'
+                                        : 'bg-purple-500/15 text-purple-700'
+                                        }`}
+                                    >
+                                      {hasSchema ? '🟢 Schemat' : '🟣 Nowy'}
+                                    </span>
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </>
+                      )}
+                    </div>
+                  );
+                })()}
 
-                          {runResult && (
+                {activeSiteBucket && (
+                  <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
+                    <div className="flex items-center justify-between gap-1 px-1">
+                      <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
+                        3. Zapisane rozliczenia / Stół ({savedPackages.length})
+                      </div>
+                      {loadingSavedReports && <Loader2 className="w-3 h-3 animate-spin text-slate-400" />}
+                    </div>
+                    {savedPackages.length === 0 ? (
+                      <div className="text-[11px] text-slate-400 px-1 py-1">
+                        Brak zapisanych rozliczeń roboczych ani wysłanych dla tej budowy.
+                      </div>
+                    ) : (
+                      <div className="space-y-1.5 max-h-64 overflow-y-auto">
+                        {savedPackages.map((pkg) => {
+                          const title =
+                            pkg.reports.length > 1
+                              ? `Paczka budowy (${pkg.reports.length} firm)`
+                              : pkg.reports[0]?.meta.supplierName || 'Rozliczenie';
+                          return (
                             <button
+                              key={pkg.packageId}
                               type="button"
                               onClick={() => {
-                                setSchemaMenuOpen(false);
-                                setTraceModalOpen(true);
+                                setActiveSavedPackageId(pkg.packageId);
+                                setActiveSavedTabReportId(pkg.reports[0]?.id ?? null);
+                                setSavedReportFocusPrompt('');
+                                setSavedPkgSignConfirmed(false);
+                                void loadRecipients();
                               }}
-                              className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2 font-medium text-slate-800 cursor-pointer"
+                              className={`w-full text-left p-2.5 rounded-xl border text-xs transition cursor-pointer ${activeSavedPackageId === pkg.packageId
+                                ? 'bg-indigo-50 border-indigo-400 text-indigo-950'
+                                : 'bg-slate-50/70 border-slate-200 hover:border-indigo-300 text-slate-800'
+                                }`}
                             >
-                              <Layers className="w-3.5 h-3.5 text-blue-600" />
-                              Ślad techniczny ({runResult.trace.length})
+                              <div className="flex items-center justify-between gap-1.5">
+                                <span className="font-bold truncate">{title}</span>
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold shrink-0 ${pkg.isDraft
+                                    ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                    : 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                                    }`}
+                                >
+                                  {pkg.isDraft ? 'ROBOCZY' : 'WYSŁANY'}
+                                </span>
+                              </div>
+                              {pkg.reports.length > 1 && (
+                                <div className="text-[10px] text-slate-500 truncate mt-0.5">
+                                  {pkg.reports.map((r) => r.meta.supplierName).join(' · ')}
+                                </div>
+                              )}
+                              <div className="text-[10px] text-slate-500 mt-1 flex items-center justify-between gap-1">
+                                <span>
+                                  {pkg.monthKey} · {pkg.totalInvoiceCount} FV
+                                  {pkg.totalWzCount > 0 ? ` · ${pkg.totalWzCount} WZ` : ''}
+                                </span>
+                                <span className="font-mono font-bold text-slate-800">
+                                  {pkg.totalInvoiceNet.toFixed(2)} zł
+                                </span>
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
+                )}
+
+              </div>
+
+              {/* GŁÓWNY PANEL ROBOCZY: Stan A (Start) albo Stan B (Zwarty stół z zakładkami i stopką) */}
+              <div className="lg:col-span-9 space-y-3">
+                {activeSiteBucket && activeSupplier && (
+                  <>
+                    {/* Kompaktowy nagłówek dostawcy + menu ⚙️ Schemat (ukryty w Stanie A, żeby nie dublować karty startowej) */}
+                    {(startedSupplierKeys.has(activeSupplier.supplierKey) || isEditingSchema) && (
+                      <div className="rounded-2xl border border-slate-200 bg-white px-4 py-3 flex flex-wrap items-center justify-between gap-2.5 shadow-2xs">
+                        <div className="min-w-0 flex flex-wrap items-center gap-2">
+                          <span className="text-sm font-black text-slate-900">
+                            {activeSupplier.supplierName}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 font-mono text-[11px] font-bold">
+                            NIP: {activeSupplier.supplierNip}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-full bg-blue-50 text-blue-800 text-[11px] font-bold">
+                            {activeSiteBucket.siteName}
+                          </span>
+                          <span className="text-xs text-slate-500">
+                            FV: <strong>{activeSupplier.openInvoices.length}</strong> · WZ:{' '}
+                            <strong>{activeSupplier.openWzDocs.length}</strong>
+                            {activeSupplier.openCommercialDocs.length > 0 && (
+                              <>
+                                {' '}· REZ/INNE: <strong>{activeSupplier.openCommercialDocs.length}</strong>
+                              </>
+                            )}
+                            {activeSupplier.contractDocs.length > 0 && (
+                              <>
+                                {' '}· UMOWY: <strong>{activeSupplier.contractDocs.length}</strong>
+                              </>
+                            )}
+                          </span>
+                          {activeSchema ? (
+                            <span className="px-2 py-0.5 rounded-full bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-bold">
+                              Schemat v{activeSchema.version}
+                            </span>
+                          ) : (
+                            <span className="px-2 py-0.5 rounded-full bg-purple-50 border border-purple-200 text-purple-800 text-[10px] font-bold">
+                              Nowy dostawca
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0">
+                          {activeSchema && activeSupplier.openInvoices.length > 0 && !isEditingSchema && (
+                            <button
+                              type="button"
+                              disabled={isExecutingFlash}
+                              onClick={() => void callExecuteWithFlash(activeSchema, [], { silentModal: true })}
+                              className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-200 bg-emerald-50 hover:bg-emerald-100 px-2.5 py-1.5 text-[11px] font-bold text-emerald-900 cursor-pointer disabled:opacity-50"
+                              title="Przelicz ponownie spięcie wg schematu"
+                            >
+                              <RefreshCw className={`h-3.5 w-3.5 ${isExecutingFlash ? 'animate-spin' : ''}`} />
+                              Przelicz
                             </button>
                           )}
 
-                          {activeSchema && onDeleteSchema && (
-                            <>
-                              <div className="my-1 border-t border-slate-100" />
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setSchemaMenuOpen(false);
-                                  if (window.confirm(`Usunąć schemat rozliczeń dla „${activeSchema.supplierName}” (v${activeSchema.version})?`)) {
-                                    onDeleteSchema(activeSchema.id);
-                                    setRunResult(null);
-                                    setIsEditingSchema(false);
-                                    setNoticeMsg(`Usunięto schemat rozliczeń dla ${activeSchema.supplierName}.`);
-                                  }
-                                }}
-                                className="w-full px-3 py-2 text-left hover:bg-rose-50 flex items-center gap-2 font-semibold text-rose-700 cursor-pointer"
-                              >
-                                <Trash2 className="w-3.5 h-3.5 text-rose-600" />
-                                Usuń schemat dostawcy
-                              </button>
-                            </>
-                          )}
+                          <div className="relative">
+                            <button
+                              type="button"
+                              onClick={() => setSchemaMenuOpen((v) => !v)}
+                              className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 px-2.5 py-1.5 text-[11px] font-bold text-slate-700 cursor-pointer"
+                            >
+                              <Settings2 className="h-3.5 w-3.5 text-slate-500" />
+                              Schemat
+                            </button>
+
+                            {schemaMenuOpen && (
+                              <div className="absolute right-0 top-full mt-1.5 w-60 rounded-xl border border-slate-200 bg-white shadow-xl py-1 z-40 text-xs">
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setSchemaMenuOpen(false);
+                                    setWizardDriftReason(null);
+                                    setDiscoveryModalMode(
+                                      activeSchema && (landscape?.unhandledCandidateStreams.length ?? 0) > 0
+                                        ? 'EXTEND_NEW_STREAM'
+                                        : 'DESIGN_SCHEMA'
+                                    );
+                                  }}
+                                  className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2 font-medium text-slate-800 cursor-pointer"
+                                >
+                                  <Bot className="w-3.5 h-3.5 text-purple-600" />
+                                  {activeSchema ? 'Kreator / dopisz ścieżkę AI' : 'Otwórz kreator schematu'}
+                                </button>
+
+                                {runResult && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setSchemaMenuOpen(false);
+                                      setTraceModalOpen(true);
+                                    }}
+                                    className="w-full px-3 py-2 text-left hover:bg-slate-50 flex items-center gap-2 font-medium text-slate-800 cursor-pointer"
+                                  >
+                                    <Layers className="w-3.5 h-3.5 text-blue-600" />
+                                    Ślad techniczny ({runResult.trace.length})
+                                  </button>
+                                )}
+
+                                {activeSchema && onDeleteSchema && (
+                                  <>
+                                    <div className="my-1 border-t border-slate-100" />
+                                    <button
+                                      type="button"
+                                      onClick={() => {
+                                        setSchemaMenuOpen(false);
+                                        if (window.confirm(`Usunąć schemat rozliczeń dla „${activeSchema.supplierName}” (v${activeSchema.version})?`)) {
+                                          onDeleteSchema(activeSchema.id);
+                                          setRunResult(null);
+                                          setIsEditingSchema(false);
+                                          setNoticeMsg(`Usunięto schemat rozliczeń dla ${activeSchema.supplierName}.`);
+                                        }
+                                      }}
+                                      className="w-full px-3 py-2 text-left hover:bg-rose-50 flex items-center gap-2 font-semibold text-rose-700 cursor-pointer"
+                                    >
+                                      <Trash2 className="w-3.5 h-3.5 text-rose-600" />
+                                      Usuń schemat dostawcy
+                                    </button>
+                                  </>
+                                )}
+                              </div>
+                            )}
+                          </div>
                         </div>
-                      )}
-                    </div>
-                  </div>
-                </div>
-                )}
-
-                {/* Baner szybkiego otwarcia Kreatora Schematu / Nowej Ścieżki (tylko w Stanie B — w Stanie A jest główny przycisk) */}
-                {(startedSupplierKeys.has(activeSupplier.supplierKey) || isEditingSchema) &&
-                  activeSupplier.openInvoices.length > 0 &&
-                  !activeSchema && (
-                  <div className="rounded-2xl border border-purple-300 bg-purple-50/80 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-purple-950">
-                    <div className="space-y-0.5 min-w-0">
-                      <div className="font-extrabold flex items-center gap-1.5">
-                        <Sparkles className="w-4 h-4 text-purple-700" />
-                        Brak schematu rozliczeń dla {activeSupplier.supplierName}
-                      </div>
-                      <div className="text-[11px] text-purple-800">
-                        {landscape?.summaryPl || 'Otwórz 3-krokowy kreator AI, aby zobaczyć wykryte połączenia dokumentów.'}
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setDiscoveryModalMode('DESIGN_SCHEMA')}
-                      className="px-4 py-2 rounded-xl bg-purple-700 hover:bg-purple-800 text-white font-bold cursor-pointer shrink-0"
-                    >
-                      Otwórz Kreator Schematu AI
-                    </button>
-                  </div>
-                )}
-
-                {activeSupplier.openInvoices.length > 0 &&
-                  activeSchema &&
-                  (landscape?.unhandledCandidateStreams.length ?? 0) > 0 && (
-                    <div className="rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
-                      <div className="space-y-0.5 min-w-0">
-                        <div className="font-extrabold flex items-center gap-1.5">
-                          <AlertTriangle className="w-4 h-4 text-amber-600" />
-                          Wykryto nowy typ dokumentów na budowie (nieobjęty schematem v{activeSchema.version})
-                        </div>
-                        <div className="text-[11px] text-amber-900">
-                          {landscape?.summaryPl}
-                        </div>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => setDiscoveryModalMode('EXTEND_NEW_STREAM')}
-                        className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer shrink-0"
-                      >
-                        Dopisz ścieżkę w Kreatorze AI
-                      </button>
-                    </div>
-                  )}
-
-                {/* STAN A: Czysta karta startowa wybranej firmy („Od czego zacząć?”) */}
-                {!startedSupplierKeys.has(activeSupplier.supplierKey) && !isEditingSchema ? (
-                  <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs space-y-5">
-                    <div className="space-y-1">
-                      <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-700">
-                        <span>{activeSiteBucket.siteName}</span>
-                        <span>·</span>
-                        <span className="font-mono">NIP: {activeSupplier.supplierNip}</span>
-                      </div>
-                      <h3 className="text-lg font-black text-slate-900">
-                        {activeSupplier.supplierName}
-                      </h3>
-                      <p className="text-xs text-slate-500">
-                        {activeSupplier.openInvoices.length === 0 &&
-                        activeSupplier.openWzDocs.length === 0 &&
-                        activeSupplier.openCommercialDocs.length === 0 ? (
-                          <>
-                            Brak otwartych dokumentów — wszystko dla tej firmy zostało już rozliczone. (Historię znajdziesz w{' '}
-                            <strong>Rozliczenia → Historia rozliczeń</strong> lub na pulpicie <strong>DYREKCJA</strong>.)
-                          </>
-                        ) : (
-                          <>
-                            Dokumenty są jeszcze <strong>OTWARTE</strong> — nic nie zostało jeszcze rozliczone ani wysłane.
-                          </>
-                        )}
-                      </p>
-                    </div>
-
-                    <div className="flex flex-wrap gap-2">
-                      <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-orange-50 border border-orange-200 text-orange-950 text-xs font-extrabold">
-                        <FileText className="w-3.5 h-3.5 text-orange-600" />
-                        {activeSupplier.openInvoices.length} FV (
-                        {fmtPln(
-                          activeSupplier.openInvoices.reduce(
-                            (s, inv) => s + Number(inv.podsumowanie?.razemNetto ?? 0),
-                            0
-                          )
-                        )}
-                        )
-                      </span>
-                      {activeSupplier.openWzDocs.length > 0 && (
-                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 border border-blue-200 text-blue-950 text-xs font-extrabold">
-                          {activeSupplier.openWzDocs.length} WZ (
-                          {fmtPln(
-                            activeSupplier.openWzDocs.reduce(
-                              (s, w) => s + Number(w.podsumowanie?.razemNetto ?? 0),
-                              0
-                            )
-                          )}
-                          )
-                        </span>
-                      )}
-                      {activeSupplier.openCommercialDocs.length > 0 && (
-                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 border border-slate-300 text-slate-800 text-xs font-extrabold">
-                          {activeSupplier.openCommercialDocs.length} Rezerwacje / Inne
-                        </span>
-                      )}
-                      {activeSupplier.contractDocs.length > 0 && (
-                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs font-extrabold">
-                          {activeSupplier.contractDocs.length}{' '}
-                          {activeSupplier.contractDocs.length === 1 ? 'UMOWA' : 'Umowy / Prot.'}
-                          {activeSupplier.contractDocs.some(
-                            (c) =>
-                              /wzór|do uzupełnienia/i.test(c.dokument.numer || '') ||
-                              (c.warunkiFinansowe?.limitKwotyNetto == null &&
-                                (c.tabelaPozycjiUmownych ?? []).every((i) => i.cenaJednNetto == null))
-                          )
-                            ? ' (wzór bez stawek)'
-                            : ''}
-                        </span>
-                      )}
-                    </div>
-
-                    <div
-                      className={`rounded-xl border px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2 ${
-                        activeSchema
-                          ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
-                          : 'bg-purple-50/70 border-purple-200 text-purple-950'
-                      }`}
-                    >
-                      <div className="font-bold">
-                        {activeSchema
-                          ? `✓ Zapisany schemat rozliczeń: ${activeSchema.schemaName} (v${activeSchema.version})`
-                          : 'Nowa firma — brak zapisanego schematu rozliczeń'}
-                      </div>
-                      {activeSchema && (
-                        <span className="text-[11px] font-mono text-emerald-800">
-                          {activeSchema.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS'
-                            ? 'po numerach WZ z FV'
-                            : activeSchema.documentLinking === 'HYBRID'
-                              ? 'nr WZ + pula budowy'
-                              : 'pula budowy'}
-                        </span>
-                      )}
-                    </div>
-
-                    <div className="flex flex-wrap items-center gap-2.5 pt-1">
-                      {!activeSchema ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (supplierGroups.length > 1) {
-                              setAskSiteOrSingleMode('SCHEMA');
-                            } else {
-                              setDiscoveryModalMode('DESIGN_SCHEMA');
-                            }
-                          }}
-                          className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-sm font-extrabold shadow-xs cursor-pointer"
-                        >
-                          <Sparkles className="w-4 h-4" />
-                          Rozpocznij — utwórz schemat z AI
-                        </button>
-                      ) : (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            if (supplierGroups.length > 1) {
-                              setAskSiteOrSingleMode('START');
-                            } else {
-                              setStartedSupplierKeys((prev) =>
-                                new Set(prev).add(activeSupplier.supplierKey)
-                              );
-                            }
-                          }}
-                          className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold shadow-xs cursor-pointer"
-                        >
-                          <ArrowRight className="w-4 h-4" />
-                          Rozpocznij rozliczenie firmy
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setDiscoveryModalMode(activeSchema ? 'EXTEND_NEW_STREAM' : 'DESIGN_SCHEMA')
-                        }
-                        className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
-                      >
-                        {activeSchema ? 'Zmień schemat' : 'Pomiń i zobacz podgląd'}
-                      </button>
-                      {!activeSchema && (
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setStartedSupplierKeys((prev) =>
-                              new Set(prev).add(activeSupplier.supplierKey)
-                            )
-                          }
-                          className="text-xs font-semibold text-slate-500 hover:text-slate-800 underline cursor-pointer ml-1"
-                        >
-                          Pokaż surowy podgląd dokumentów
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ) : (
-                <>
-                {/* Stół Księgowej (Zszywacz) — STAN B */}
-                  <SettlementStapledDesk
-                    siteName={activeSiteBucket.siteName}
-                    supplierName={activeSupplier.supplierName}
-                    openInvoices={activeSupplier.openInvoices}
-                    allWzDocs={activeSupplierSupportingDocs}
-                    openWzDocs={[...activeSupplier.openWzDocs, ...activeSupplier.openCommercialDocs]}
-                    contextDocs={activeSupplier.contractDocs}
-                    docById={docById}
-                    activeSchema={activeSchema}
-                    runResult={runResult}
-                    liveReportRecord={liveReportRecord}
-                    suggestedAliases={suggestedAliases}
-                    activeOperator={activeOperator}
-                    isExecuting={isExecutingFlash}
-                    isApproving={isApproving}
-                    isSavingDraft={isSavingDraft}
-                    settlementMonthKey={settlementMonthKey}
-                    biuroNote={biuroNote}
-                    selectedRecipient={selectedRecipient}
-                    recipientUsers={recipientUsers}
-                    loadingRecipients={loadingRecipients}
-                    sendEmailToo={sendEmailToo}
-                    onBackToStart={() =>
-                      setStartedSupplierKeys((prev) => {
-                        const next = new Set(prev);
-                        next.delete(activeSupplier.supplierKey);
-                        return next;
-                      })
-                    }
-                    onSaveDraft={() => void handleSaveDraft()}
-                    onOpenSendWizard={() => setOpenReportWizardSignal((s) => s + 1)}
-                    dismissedProtocolIds={dismissedProtocolReminders}
-                    onDismissProtocolReminder={(id) =>
-                      setDismissedProtocolReminders((prev) => new Set(prev).add(id))
-                    }
-                    onDisableProtocolForContract={(ctxDoc) => {
-                      void (async () => {
-                        const updatedRecord = { ...ctxDoc, protocolPolicy: 'NONE' as const };
-                        const token = await getAuthToken();
-                        await fetch('/api/fintable/os/context-documents', {
-                          method: 'POST',
-                          headers: {
-                            'Content-Type': 'application/json',
-                            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                          },
-                          body: JSON.stringify({
-                            action: 'UPDATE_RECORD',
-                            documentId: ctxDoc.meta.documentId,
-                            record: updatedRecord,
-                          }),
-                        });
-                        setFallbackContextDocs((prev) =>
-                          prev.map((c) =>
-                            c.meta.documentId === ctxDoc.meta.documentId ? updatedRecord : c
-                          )
-                        );
-                        setNoticeMsg(`✅ Wyłączono przypomnienia o protokole dla umowy „${ctxDoc.dokument.numer}”.`);
-                        setTimeout(() => setNoticeMsg(null), 4000);
-                      })();
-                    }}
-                    onChangeMonthKey={setSettlementMonthKey}
-                    onChangeBiuroNote={setBiuroNote}
-                    onLoadRecipients={() => void loadRecipients()}
-                    onSelectRecipient={setSelectedRecipient}
-                    onToggleSendEmail={setSendEmailToo}
-                    onApproveComplete={(focusPrompt) => void handleApproveCurrentRun(focusPrompt)}
-                    onSaveLearnedAliases={handleSaveLearnedAliases}
-                    onRebuildSchemaWithAi={(reasonPl) => {
-                      setWizardDriftReason(reasonPl || null);
-                      setDiscoveryModalMode(
-                        activeSchema && (landscape?.unhandledCandidateStreams.length ?? 0) > 0
-                          ? 'EXTEND_NEW_STREAM'
-                          : 'DESIGN_SCHEMA'
-                      );
-                    }}
-                    onOpenOriginalModal={onOpenOriginalModal}
-                    onExportExcel={exportExcelReport}
-                    onExportCsv={exportCsvCard}
-                    onOpenReportJson={() => setReportJsonModalOpen(true)}
-                    openWizardSignal={openReportWizardSignal}
-                    getAuthToken={getAuthToken}
-                    auditExplanations={auditExplanations}
-                    onAddAuditExplanation={(item) =>
-                      setAuditExplanations((prev) => [...prev.filter((x) => x.id !== item.id), item])
-                    }
-                    onRemoveAuditExplanation={(id) =>
-                      setAuditExplanations((prev) => prev.filter((x) => x.id !== id))
-                    }
-                    renderDualScanPane={({
-                      leftDoc,
-                      rightDoc,
-                      highlightInvLp: hInv,
-                      highlightWzLp: hWz,
-                      highlightInvLps: hInvList,
-                      highlightWzLps: hWzList,
-                      onSelectInvLp,
-                      onSelectWzLp,
-                    }) => (
-                      <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                        <DocumentQuickPreviewPane
-                          doc={leftDoc}
-                          roleLabel="FAKTURA"
-                          highlightLp={hInv}
-                          highlightLps={hInvList}
-                          onSelectLine={onSelectInvLp}
-                          getAuthToken={getAuthToken}
-                          onOpenFullModal={onOpenOriginalModal}
-                          tall
-                        />
-                        <DocumentQuickPreviewPane
-                          doc={rightDoc}
-                          roleLabel={
-                            rightDoc
-                              ? inferCommercialSubtypeLabel(rightDoc, supplierTemplates).toUpperCase()
-                              : 'DOKUMENT BAZOWY'
-                          }
-                          highlightLp={hWz}
-                          highlightLps={hWzList}
-                          onSelectLine={onSelectWzLp}
-                          getAuthToken={getAuthToken}
-                          onOpenFullModal={onOpenOriginalModal}
-                          tall
-                        />
                       </div>
                     )}
-                  />
-                </>
+
+                    {/* Baner szybkiego otwarcia Kreatora Schematu / Nowej Ścieżki (tylko w Stanie B — w Stanie A jest główny przycisk) */}
+                    {(startedSupplierKeys.has(activeSupplier.supplierKey) || isEditingSchema) &&
+                      activeSupplier.openInvoices.length > 0 &&
+                      !activeSchema && (
+                        <div className="rounded-2xl border border-purple-300 bg-purple-50/80 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-purple-950">
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="font-extrabold flex items-center gap-1.5">
+                              <Sparkles className="w-4 h-4 text-purple-700" />
+                              Brak schematu rozliczeń dla {activeSupplier.supplierName}
+                            </div>
+                            <div className="text-[11px] text-purple-800">
+                              {landscape?.summaryPl || 'Otwórz 3-krokowy kreator AI, aby zobaczyć wykryte połączenia dokumentów.'}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setDiscoveryModalMode('DESIGN_SCHEMA')}
+                            className="px-4 py-2 rounded-xl bg-purple-700 hover:bg-purple-800 text-white font-bold cursor-pointer shrink-0"
+                          >
+                            Otwórz Kreator Schematu AI
+                          </button>
+                        </div>
+                      )}
+
+                    {activeSupplier.openInvoices.length > 0 &&
+                      activeSchema &&
+                      (landscape?.unhandledCandidateStreams.length ?? 0) > 0 && (
+                        <div className="rounded-2xl border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950">
+                          <div className="space-y-0.5 min-w-0">
+                            <div className="font-extrabold flex items-center gap-1.5">
+                              <AlertTriangle className="w-4 h-4 text-amber-600" />
+                              Wykryto nowy typ dokumentów na budowie (nieobjęty schematem v{activeSchema.version})
+                            </div>
+                            <div className="text-[11px] text-amber-900">
+                              {landscape?.summaryPl}
+                            </div>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => setDiscoveryModalMode('EXTEND_NEW_STREAM')}
+                            className="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-bold cursor-pointer shrink-0"
+                          >
+                            Dopisz ścieżkę w Kreatorze AI
+                          </button>
+                        </div>
+                      )}
+
+                    {/* STAN A: Czysta karta startowa wybranej firmy („Od czego zacząć?”) */}
+                    {!startedSupplierKeys.has(activeSupplier.supplierKey) && !isEditingSchema ? (
+                      <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs space-y-5">
+                        <div className="space-y-1">
+                          <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-700">
+                            <span>{activeSiteBucket.siteName}</span>
+                            <span>·</span>
+                            <span className="font-mono">NIP: {activeSupplier.supplierNip}</span>
+                          </div>
+                          <h3 className="text-lg font-black text-slate-900">
+                            {activeSupplier.supplierName}
+                          </h3>
+                          <p className="text-xs text-slate-500">
+                            {activeSupplier.openInvoices.length === 0 &&
+                              activeSupplier.openWzDocs.length === 0 &&
+                              activeSupplier.openCommercialDocs.length === 0 ? (
+                              <>
+                                Brak otwartych dokumentów — wszystko dla tej firmy zostało już rozliczone. (Historię znajdziesz w{' '}
+                                <strong>Rozliczenia → Historia rozliczeń</strong> lub na pulpicie <strong>DYREKCJA</strong>.)
+                              </>
+                            ) : (
+                              <>
+                                Dokumenty są jeszcze <strong>OTWARTE</strong> — nic nie zostało jeszcze rozliczone ani wysłane.
+                              </>
+                            )}
+                          </p>
+                        </div>
+
+                        <div className="flex flex-wrap gap-2">
+                          <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-orange-50 border border-orange-200 text-orange-950 text-xs font-extrabold">
+                            <FileText className="w-3.5 h-3.5 text-orange-600" />
+                            {activeSupplier.openInvoices.length} FV (
+                            {fmtPln(
+                              activeSupplier.openInvoices.reduce(
+                                (s, inv) => s + Number(inv.podsumowanie?.razemNetto ?? 0),
+                                0
+                              )
+                            )}
+                            )
+                          </span>
+                          {activeSupplier.openWzDocs.length > 0 && (
+                            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 border border-blue-200 text-blue-950 text-xs font-extrabold">
+                              {activeSupplier.openWzDocs.length} WZ (
+                              {fmtPln(
+                                activeSupplier.openWzDocs.reduce(
+                                  (s, w) => s + Number(w.podsumowanie?.razemNetto ?? 0),
+                                  0
+                                )
+                              )}
+                              )
+                            </span>
+                          )}
+                          {activeSupplier.openCommercialDocs.length > 0 && (
+                            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 border border-slate-300 text-slate-800 text-xs font-extrabold">
+                              {activeSupplier.openCommercialDocs.length} Rezerwacje / Inne
+                            </span>
+                          )}
+                          {activeSupplier.contractDocs.length > 0 && (
+                            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs font-extrabold">
+                              {activeSupplier.contractDocs.length}{' '}
+                              {activeSupplier.contractDocs.length === 1 ? 'UMOWA' : 'Umowy / Prot.'}
+                              {activeSupplier.contractDocs.some(
+                                (c) =>
+                                  /wzór|do uzupełnienia/i.test(c.dokument.numer || '') ||
+                                  (c.warunkiFinansowe?.limitKwotyNetto == null &&
+                                    (c.tabelaPozycjiUmownych ?? []).every((i) => i.cenaJednNetto == null))
+                              )
+                                ? ' (wzór bez stawek)'
+                                : ''}
+                            </span>
+                          )}
+                        </div>
+
+                        <div
+                          className={`rounded-xl border px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2 ${activeSchema
+                            ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+                            : 'bg-purple-50/70 border-purple-200 text-purple-950'
+                            }`}
+                        >
+                          <div className="font-bold">
+                            {activeSchema
+                              ? `✓ Zapisany schemat rozliczeń: ${activeSchema.schemaName} (v${activeSchema.version})`
+                              : 'Nowa firma — brak zapisanego schematu rozliczeń'}
+                          </div>
+                          {activeSchema && (
+                            <span className="text-[11px] font-mono text-emerald-800">
+                              {activeSchema.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS'
+                                ? 'po numerach WZ z FV'
+                                : activeSchema.documentLinking === 'HYBRID'
+                                  ? 'nr WZ + pula budowy'
+                                  : 'pula budowy'}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                          {!activeSchema ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (supplierGroups.length > 1) {
+                                  setAskSiteOrSingleMode('SCHEMA');
+                                } else {
+                                  setDiscoveryModalMode('DESIGN_SCHEMA');
+                                }
+                              }}
+                              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-sm font-extrabold shadow-xs cursor-pointer"
+                            >
+                              <Sparkles className="w-4 h-4" />
+                              Rozpocznij — utwórz schemat z AI
+                            </button>
+                          ) : (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                if (supplierGroups.length > 1) {
+                                  setAskSiteOrSingleMode('START');
+                                } else {
+                                  setStartedSupplierKeys((prev) =>
+                                    new Set(prev).add(activeSupplier.supplierKey)
+                                  );
+                                }
+                              }}
+                              className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold shadow-xs cursor-pointer"
+                            >
+                              <ArrowRight className="w-4 h-4" />
+                              Rozpocznij rozliczenie firmy
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            onClick={() =>
+                              setDiscoveryModalMode(activeSchema ? 'EXTEND_NEW_STREAM' : 'DESIGN_SCHEMA')
+                            }
+                            className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
+                          >
+                            {activeSchema ? 'Zmień schemat' : 'Pomiń i zobacz podgląd'}
+                          </button>
+                          {!activeSchema && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setStartedSupplierKeys((prev) =>
+                                  new Set(prev).add(activeSupplier.supplierKey)
+                                )
+                              }
+                              className="text-xs font-semibold text-slate-500 hover:text-slate-800 underline cursor-pointer ml-1"
+                            >
+                              Pokaż surowy podgląd dokumentów
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ) : (
+                      <>
+                        {/* Stół Księgowej (Zszywacz) — STAN B */}
+                        <SettlementStapledDesk
+                          siteName={activeSiteBucket.siteName}
+                          supplierName={activeSupplier.supplierName}
+                          openInvoices={activeSupplier.openInvoices}
+                          allWzDocs={activeSupplierSupportingDocs}
+                          openWzDocs={[...activeSupplier.openWzDocs, ...activeSupplier.openCommercialDocs]}
+                          contextDocs={activeSupplier.contractDocs}
+                          docById={docById}
+                          activeSchema={activeSchema}
+                          runResult={runResult}
+                          liveReportRecord={liveReportRecord}
+                          suggestedAliases={suggestedAliases}
+                          activeOperator={activeOperator}
+                          isExecuting={isExecutingFlash}
+                          isApproving={isApproving}
+                          isSavingDraft={isSavingDraft}
+                          settlementMonthKey={settlementMonthKey}
+                          biuroNote={biuroNote}
+                          selectedRecipient={selectedRecipient}
+                          recipientUsers={recipientUsers}
+                          loadingRecipients={loadingRecipients}
+                          sendEmailToo={sendEmailToo}
+                          onBackToStart={() =>
+                            setStartedSupplierKeys((prev) => {
+                              const next = new Set(prev);
+                              next.delete(activeSupplier.supplierKey);
+                              return next;
+                            })
+                          }
+                          onSaveDraft={() => void handleSaveDraft()}
+                          onOpenSendWizard={() => setOpenReportWizardSignal((s) => s + 1)}
+                          dismissedProtocolIds={dismissedProtocolReminders}
+                          onDismissProtocolReminder={(id) =>
+                            setDismissedProtocolReminders((prev) => new Set(prev).add(id))
+                          }
+                          onDisableProtocolForContract={(ctxDoc) => {
+                            void (async () => {
+                              const updatedRecord = { ...ctxDoc, protocolPolicy: 'NONE' as const };
+                              const token = await getAuthToken();
+                              await fetch('/api/fintable/os/context-documents', {
+                                method: 'POST',
+                                headers: {
+                                  'Content-Type': 'application/json',
+                                  ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                                },
+                                body: JSON.stringify({
+                                  action: 'UPDATE_RECORD',
+                                  documentId: ctxDoc.meta.documentId,
+                                  record: updatedRecord,
+                                }),
+                              });
+                              setFallbackContextDocs((prev) =>
+                                prev.map((c) =>
+                                  c.meta.documentId === ctxDoc.meta.documentId ? updatedRecord : c
+                                )
+                              );
+                              setNoticeMsg(`✅ Wyłączono przypomnienia o protokole dla umowy „${ctxDoc.dokument.numer}”.`);
+                              setTimeout(() => setNoticeMsg(null), 4000);
+                            })();
+                          }}
+                          onChangeMonthKey={setSettlementMonthKey}
+                          onChangeBiuroNote={setBiuroNote}
+                          onLoadRecipients={() => void loadRecipients()}
+                          onSelectRecipient={setSelectedRecipient}
+                          onToggleSendEmail={setSendEmailToo}
+                          onApproveComplete={(focusPrompt) => void handleApproveCurrentRun(focusPrompt)}
+                          onSaveLearnedAliases={handleSaveLearnedAliases}
+                          onRebuildSchemaWithAi={(reasonPl) => {
+                            setWizardDriftReason(reasonPl || null);
+                            setDiscoveryModalMode(
+                              activeSchema && (landscape?.unhandledCandidateStreams.length ?? 0) > 0
+                                ? 'EXTEND_NEW_STREAM'
+                                : 'DESIGN_SCHEMA'
+                            );
+                          }}
+                          onOpenOriginalModal={onOpenOriginalModal}
+                          onExportExcel={exportExcelReport}
+                          onExportCsv={exportCsvCard}
+                          onOpenReportJson={() => setReportJsonModalOpen(true)}
+                          openWizardSignal={openReportWizardSignal}
+                          getAuthToken={getAuthToken}
+                          auditExplanations={auditExplanations}
+                          onAddAuditExplanation={(item) =>
+                            setAuditExplanations((prev) => [...prev.filter((x) => x.id !== item.id), item])
+                          }
+                          onRemoveAuditExplanation={(id) =>
+                            setAuditExplanations((prev) => prev.filter((x) => x.id !== id))
+                          }
+                          renderDualScanPane={({
+                            leftDoc,
+                            rightDoc,
+                            highlightInvLp: hInv,
+                            highlightWzLp: hWz,
+                            highlightInvLps: hInvList,
+                            highlightWzLps: hWzList,
+                            onSelectInvLp,
+                            onSelectWzLp,
+                          }) => (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                              <DocumentQuickPreviewPane
+                                doc={leftDoc}
+                                roleLabel="FAKTURA"
+                                highlightLp={hInv}
+                                highlightLps={hInvList}
+                                onSelectLine={onSelectInvLp}
+                                getAuthToken={getAuthToken}
+                                onOpenFullModal={onOpenOriginalModal}
+                                tall
+                              />
+                              <DocumentQuickPreviewPane
+                                doc={rightDoc}
+                                roleLabel={
+                                  rightDoc
+                                    ? inferCommercialSubtypeLabel(rightDoc, supplierTemplates).toUpperCase()
+                                    : 'DOKUMENT BAZOWY'
+                                }
+                                highlightLp={hWz}
+                                highlightLps={hWzList}
+                                onSelectLine={onSelectWzLp}
+                                getAuthToken={getAuthToken}
+                                onOpenFullModal={onOpenOriginalModal}
+                                tall
+                              />
+                            </div>
+                          )}
+                        />
+                      </>
+                    )}
+                  </>
                 )}
-              </>
-            )}
-          </div>
-        </div>
-      )}
-      </>
+              </div>
+            </div>
+          )}
+        </>
       )}
 
       {/* Modal: Live Mózg Agenta Raportowca — co analizuje, jakie narzędzia pobiera i gotowy raport */}
       {reportAgentModal && (
         <div
-          className={`fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-[1px] flex items-center justify-center ${
-            reportAgentModal.fullscreen ? 'p-0' : 'p-4'
-          }`}
+          className={`fixed inset-0 z-50 bg-slate-950/55 backdrop-blur-[1px] flex items-center justify-center ${reportAgentModal.fullscreen ? 'p-0' : 'p-4'
+            }`}
           onClick={() => setReportAgentModal(null)}
         >
           <div
-            className={`bg-white shadow-2xl border border-slate-200 overflow-hidden flex flex-col ${
-              reportAgentModal.fullscreen
-                ? 'w-screen h-screen rounded-none'
-                : 'w-full max-w-5xl max-h-[90vh] rounded-2xl'
-            }`}
+            className={`bg-white shadow-2xl border border-slate-200 overflow-hidden flex flex-col ${reportAgentModal.fullscreen
+              ? 'w-screen h-screen rounded-none'
+              : 'w-full max-w-5xl max-h-[90vh] rounded-2xl'
+              }`}
             onClick={(e) => e.stopPropagation()}
           >
             <header className="px-5 py-3 border-b border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2">
@@ -2709,11 +2714,10 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                       onClick={() =>
                         setReportAgentModal((prev) => (prev ? { ...prev, tab: 'report' } : null))
                       }
-                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg transition cursor-pointer ${
-                        reportAgentModal.tab === 'report'
-                          ? 'bg-purple-700 text-white shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg transition cursor-pointer ${reportAgentModal.tab === 'report'
+                        ? 'bg-purple-700 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                        }`}
                     >
                       <Bot className="w-3.5 h-3.5" />
                       Raport i Ślad Mózgu
@@ -2723,14 +2727,19 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                       onClick={() =>
                         setReportAgentModal((prev) => (prev ? { ...prev, tab: 'desk' } : null))
                       }
-                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg transition cursor-pointer ${
-                        reportAgentModal.tab === 'desk'
-                          ? 'bg-blue-700 text-white shadow-xs'
-                          : 'text-slate-600 hover:text-slate-900'
-                      }`}
+                      className={`inline-flex items-center gap-1.5 px-3 py-1 rounded-lg transition cursor-pointer ${reportAgentModal.tab === 'desk'
+                        ? 'bg-blue-700 text-white shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                        }`}
                     >
                       <FileText className="w-3.5 h-3.5" />
-                      Stół faktur ({reportAgentModal.settlementReport.meta.invoiceIds.length})
+                      Stół faktur (
+                      {(reportAgentModal.settlementReports &&
+                      reportAgentModal.settlementReports.length > 0
+                        ? reportAgentModal.settlementReports
+                        : [reportAgentModal.settlementReport]
+                      ).reduce((sum, r) => sum + (r.meta?.invoiceIds?.length ?? 0), 0)}
+                      )
                     </button>
                   </div>
                 )}
@@ -2826,57 +2835,100 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
 
               {reportAgentModal.status === 'done' && reportAgentModal.report && (
                 <>
-                  {reportAgentModal.tab === 'desk' ? (
-                    <ReportSettlementDeskTab
-                      reportRecord={reportAgentModal.settlementReport}
-                      records={records}
-                      contextDocs={effectiveContextDocs}
-                      onOpenOriginalModal={onOpenOriginalModal}
-                      renderDualScanPane={({
-                        leftDoc,
-                        rightDoc,
-                        highlightInvLp,
-                        highlightWzLp,
-                        highlightInvLps,
-                        highlightWzLps,
-                        onSelectInvLp,
-                        onSelectWzLp,
-                      }) => (
-                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                          <DocumentQuickPreviewPane
-                            doc={leftDoc}
-                            roleLabel="FAKTURA"
-                            highlightLp={highlightInvLp}
-                            highlightLps={highlightInvLps}
-                            onSelectLine={onSelectInvLp}
-                            getAuthToken={getAuthToken}
-                            onOpenFullModal={onOpenOriginalModal}
-                            tall
-                          />
-                          <DocumentQuickPreviewPane
-                            doc={rightDoc}
-                            roleLabel="DOKUMENT WZ"
-                            highlightLp={highlightWzLp}
-                            highlightLps={highlightWzLps}
-                            onSelectLine={onSelectWzLp}
-                            getAuthToken={getAuthToken}
-                            onOpenFullModal={onOpenOriginalModal}
-                            tall
-                          />
-                        </div>
-                      )}
-                    />
-                  ) : (
+                  {reportAgentModal.tab === 'desk' ? (() => {
+                    const allDeskReports =
+                      reportAgentModal.settlementReports &&
+                      reportAgentModal.settlementReports.length > 0
+                        ? reportAgentModal.settlementReports
+                        : [reportAgentModal.settlementReport];
+                    const activeDeskRep =
+                      allDeskReports.find((r) => r.id === reportAgentModal.activeDeskReportId) ??
+                      allDeskReports[0] ??
+                      reportAgentModal.settlementReport;
+                    return (
+                      <div className="space-y-3">
+                        {allDeskReports.length > 1 && (
+                          <div className="rounded-xl border border-slate-200 bg-slate-100 p-2 flex flex-wrap items-center gap-1.5">
+                            <span className="text-[10px] font-extrabold uppercase tracking-wider text-slate-500 px-1.5">
+                              Firmy w raporcie ({allDeskReports.length}):
+                            </span>
+                            {allDeskReports.map((rep) => {
+                              const isActive = rep.id === activeDeskRep.id;
+                              return (
+                                <button
+                                  key={rep.id}
+                                  type="button"
+                                  onClick={() =>
+                                    setReportAgentModal((prev) =>
+                                      prev ? { ...prev, activeDeskReportId: rep.id } : null
+                                    )
+                                  }
+                                  className={`px-3 py-1.5 rounded-lg text-xs font-bold transition cursor-pointer ${
+                                    isActive
+                                      ? 'bg-slate-900 text-white shadow-2xs'
+                                      : 'bg-white border border-slate-300 text-slate-700 hover:border-indigo-400'
+                                  }`}
+                                >
+                                  {rep.meta.supplierName} ({(rep.bilans?.sumaFakturNetto ?? 0).toFixed(2)} zł)
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
+                        <ReportSettlementDeskTab
+                          key={activeDeskRep.id}
+                          reportRecord={activeDeskRep}
+                          records={records}
+                          contextDocs={effectiveContextDocs}
+                          getAuthToken={getAuthToken}
+                          onOpenOriginalModal={onOpenOriginalModal}
+                          renderDualScanPane={({
+                            leftDoc,
+                            rightDoc,
+                            highlightInvLp,
+                            highlightWzLp,
+                            highlightInvLps,
+                            highlightWzLps,
+                            onSelectInvLp,
+                            onSelectWzLp,
+                          }) => (
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                              <DocumentQuickPreviewPane
+                                doc={leftDoc}
+                                roleLabel="FAKTURA"
+                                highlightLp={highlightInvLp}
+                                highlightLps={highlightInvLps}
+                                onSelectLine={onSelectInvLp}
+                                getAuthToken={getAuthToken}
+                                onOpenFullModal={onOpenOriginalModal}
+                                tall
+                              />
+                              <DocumentQuickPreviewPane
+                                doc={rightDoc}
+                                roleLabel="DOKUMENT WZ"
+                                highlightLp={highlightWzLp}
+                                highlightLps={highlightWzLps}
+                                onSelectLine={onSelectWzLp}
+                                getAuthToken={getAuthToken}
+                                onOpenFullModal={onOpenOriginalModal}
+                                tall
+                              />
+                            </div>
+                          )}
+                        />
+                      </div>
+                    );
+                  })() : (
                     <div className="space-y-4">
-                      {/* Widoczny od razu ślad narzędzi: co dokładnie sprawdził i pobrał Mózg */}
+                      {/* Domyślnie zwinięty ślad narzędzi Mózgu — żeby od razu było widać sam raport */}
                       {reportAgentModal.report.agentTrace &&
                         reportAgentModal.report.agentTrace.length > 0 && (
-                          <div className="rounded-2xl border border-indigo-200 bg-indigo-50/50 p-3.5 space-y-2">
-                            <div className="font-extrabold text-indigo-950 flex items-center gap-1.5 text-xs">
-                              <Database className="w-4 h-4 text-indigo-700" />
-                              Co dokładnie sprawdził i pobrał Mózg ({reportAgentModal.report.agentTrace.length} kroków):
-                            </div>
-                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                          <details className="rounded-xl border border-indigo-200 bg-indigo-50/40 px-3.5 py-2">
+                            <summary className="cursor-pointer font-bold text-indigo-950 flex items-center gap-1.5 text-xs select-none">
+                              <Database className="w-3.5 h-3.5 text-indigo-700 shrink-0" />
+                              Ślad Mózgu: co sprawdził i pobrał ({reportAgentModal.report.agentTrace.length} kroków — kliknij, aby rozwinąć)
+                            </summary>
+                            <div className="grid grid-cols-1 md:grid-cols-2 gap-2 pt-2.5">
                               {reportAgentModal.report.agentTrace.map((step, i) => (
                                 <div
                                   key={`${step.tool}-${i}`}
@@ -2891,31 +2943,123 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                                     </div>
                                   </div>
                                   <span
-                                    className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${
-                                      step.status === 'OK'
-                                        ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
-                                        : step.status === 'WARN'
-                                          ? 'bg-amber-50 border-amber-200 text-amber-800'
-                                          : 'bg-rose-50 border-rose-200 text-rose-800'
-                                    }`}
+                                    className={`shrink-0 px-2 py-0.5 rounded-full text-[10px] font-extrabold border ${step.status === 'OK'
+                                      ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+                                      : step.status === 'WARN'
+                                        ? 'bg-amber-50 border-amber-200 text-amber-800'
+                                        : 'bg-rose-50 border-rose-200 text-rose-800'
+                                      }`}
                                   >
                                     {step.status}
                                   </span>
                                 </div>
                               ))}
                             </div>
-                          </div>
+                          </details>
                         )}
 
                       <ExecutiveReportRenderer
                         report={reportAgentModal.report}
                         getAuthToken={getAuthToken}
+                        onReportUpdated={(updated) =>
+                          setReportAgentModal((prev) =>
+                            prev ? { ...prev, report: updated } : null
+                          )
+                        }
                       />
                     </div>
                   )}
                 </>
               )}
             </div>
+
+            {/* Wyraźna stopka akcji końcowej: Wyślij i zakończ LUB potwierdzenie wysłania */}
+            {reportAgentModal.status === 'done' && (
+              <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                {reportAgentModal.pendingSendPayload && !reportAgentModal.sentToDirector ? (
+                  <>
+                    <div className="text-xs text-slate-700">
+                      <strong>Podgląd przed wysyłką</strong> — sprawdź raport, możesz dopisać komentarz lub użyć „Zapytaj AI”, a potem kliknij wyślij.
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        disabled={Boolean(reportAgentModal.sendingNow)}
+                        onClick={() => setReportAgentModal(null)}
+                        className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+                      >
+                        Zostaw jako robocze
+                      </button>
+                      <button
+                        type="button"
+                        disabled={Boolean(reportAgentModal.sendingNow)}
+                        onClick={async () => {
+                          const payload = reportAgentModal.pendingSendPayload;
+                          if (!payload) return;
+                          setReportAgentModal((prev) => (prev ? { ...prev, sendingNow: true } : null));
+                          try {
+                            const token = await getAuthToken();
+                            const res = await fetch('/api/fintable/os/settlement-reports', {
+                              method: 'POST',
+                              headers: {
+                                'Content-Type': 'application/json',
+                                ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                              },
+                              body: JSON.stringify({
+                                action: 'APPROVE_SITE_BATCH',
+                                ...payload,
+                              }),
+                            });
+                            if (!res.ok) {
+                              throw new Error('Nie udało się wysłać paczki do Dyrekcji.');
+                            }
+                            void fetchSavedSiteReports();
+                            void onSyncFromFirestore();
+                            if (typeof window !== 'undefined') {
+                              window.dispatchEvent(new Event('pesam-acceptances-updated'));
+                            }
+                            setNoticeMsg(
+                              `Podpisano i wysłano rozliczenie całej budowy „${payload.siteName}” (${payload.reports.length} firm) wraz z raportem AI do Dyrekcji.`
+                            );
+                            setTimeout(() => setNoticeMsg(null), 7000);
+                            setReportAgentModal(null);
+                          } catch (err) {
+                            setErrorMsg(
+                              err instanceof Error ? err.message : 'Błąd wysyłki paczki do Dyrekcji.'
+                            );
+                            setReportAgentModal((prev) =>
+                              prev ? { ...prev, sendingNow: false } : null
+                            );
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs cursor-pointer"
+                      >
+                        {reportAgentModal.sendingNow ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        )}
+                        Wyślij do Dyrekcji i zakończ
+                      </button>
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="text-xs font-semibold text-emerald-800 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      Raport zapisany i widoczny dla Dyrekcji — ewentualne komentarze dopisane tutaj zapisują się na bieżąco.
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setReportAgentModal(null)}
+                      className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-extrabold cursor-pointer"
+                    >
+                      Zakończ i zamknij
+                    </button>
+                  </>
+                )}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -2947,11 +3091,10 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
               {runResult.trace.map((step) => (
                 <div
                   key={step.stepNo}
-                  className={`rounded-xl border p-2.5 text-[11px] ${
-                    step.status === 'warning'
-                      ? 'bg-amber-50/70 border-amber-200'
-                      : 'bg-slate-50 border-slate-200'
-                  }`}
+                  className={`rounded-xl border p-2.5 text-[11px] ${step.status === 'warning'
+                    ? 'bg-amber-50/70 border-amber-200'
+                    : 'bg-slate-50 border-slate-200'
+                    }`}
                 >
                   <div className="flex items-center justify-between font-bold text-slate-800">
                     <span>#{step.stepNo} {step.title}</span>
@@ -3033,23 +3176,21 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
                   <Brain
-                    className={`h-5 w-5 text-purple-300 shrink-0 ${
-                      brainSessionStatus === 'running' ? 'animate-pulse' : ''
-                    }`}
+                    className={`h-5 w-5 text-purple-300 shrink-0 ${brainSessionStatus === 'running' ? 'animate-pulse' : ''
+                      }`}
                   />
                   <h3 className="text-sm font-black tracking-tight truncate">
                     {brainSessionTitle || 'Podgląd pracy Mózgu AI'}
                   </h3>
                   <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ${
-                      brainSessionStatus === 'running'
-                        ? 'bg-purple-500/30 text-purple-100 border border-purple-400/40'
-                        : brainSessionStatus === 'done'
-                          ? 'bg-emerald-500/30 text-emerald-100 border border-emerald-400/40'
-                          : brainSessionStatus === 'error'
-                            ? 'bg-rose-500/30 text-rose-100 border border-rose-400/40'
-                            : 'bg-slate-500/30 text-slate-200'
-                    }`}
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wide ${brainSessionStatus === 'running'
+                      ? 'bg-purple-500/30 text-purple-100 border border-purple-400/40'
+                      : brainSessionStatus === 'done'
+                        ? 'bg-emerald-500/30 text-emerald-100 border border-emerald-400/40'
+                        : brainSessionStatus === 'error'
+                          ? 'bg-rose-500/30 text-rose-100 border border-rose-400/40'
+                          : 'bg-slate-500/30 text-slate-200'
+                      }`}
                   >
                     {brainSessionStatus === 'running'
                       ? 'Pracuje na żywo'
@@ -3088,46 +3229,45 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                 const catMeta =
                   step.category === 'DATA'
                     ? {
-                        label: 'KONTEKST / DANE',
-                        icon: <Database className="h-3.5 w-3.5" />,
-                        cls: 'bg-sky-50 text-sky-800 border-sky-200',
-                      }
+                      label: 'KONTEKST / DANE',
+                      icon: <Database className="h-3.5 w-3.5" />,
+                      cls: 'bg-sky-50 text-sky-800 border-sky-200',
+                    }
                     : step.category === 'TOOL'
                       ? {
-                          label: 'NARZĘDZIE',
-                          icon: <Wrench className="h-3.5 w-3.5" />,
-                          cls: 'bg-amber-50 text-amber-800 border-amber-200',
-                        }
+                        label: 'NARZĘDZIE',
+                        icon: <Wrench className="h-3.5 w-3.5" />,
+                        cls: 'bg-amber-50 text-amber-800 border-amber-200',
+                      }
                       : step.category === 'JS_ENGINE'
                         ? {
-                            label: 'SILNIK JS (0 zł)',
-                            icon: <Cpu className="h-3.5 w-3.5" />,
-                            cls: 'bg-emerald-50 text-emerald-800 border-emerald-200',
-                          }
+                          label: 'SILNIK JS (0 zł)',
+                          icon: <Cpu className="h-3.5 w-3.5" />,
+                          cls: 'bg-emerald-50 text-emerald-800 border-emerald-200',
+                        }
                         : step.category === 'SCHEMA'
                           ? {
-                              label: 'SCHEMAT',
-                              icon: <Code2 className="h-3.5 w-3.5" />,
-                              cls: 'bg-indigo-50 text-indigo-800 border-indigo-200',
-                            }
+                            label: 'SCHEMAT',
+                            icon: <Code2 className="h-3.5 w-3.5" />,
+                            cls: 'bg-indigo-50 text-indigo-800 border-indigo-200',
+                          }
                           : {
-                              label: 'MODEL AI',
-                              icon: <Sparkles className="h-3.5 w-3.5" />,
-                              cls: 'bg-purple-50 text-purple-800 border-purple-200',
-                            };
+                            label: 'MODEL AI',
+                            icon: <Sparkles className="h-3.5 w-3.5" />,
+                            cls: 'bg-purple-50 text-purple-800 border-purple-200',
+                          };
 
                 return (
                   <div
                     key={step.id}
-                    className={`rounded-xl border bg-white p-3.5 shadow-xs transition-all ${
-                      step.status === 'running'
-                        ? 'border-purple-300 ring-2 ring-purple-100'
-                        : step.status === 'error'
-                          ? 'border-rose-300 bg-rose-50/30'
-                          : step.status === 'warning'
-                            ? 'border-amber-300 bg-amber-50/20'
-                            : 'border-slate-200'
-                    }`}
+                    className={`rounded-xl border bg-white p-3.5 shadow-xs transition-all ${step.status === 'running'
+                      ? 'border-purple-300 ring-2 ring-purple-100'
+                      : step.status === 'error'
+                        ? 'border-rose-300 bg-rose-50/30'
+                        : step.status === 'warning'
+                          ? 'border-amber-300 bg-amber-50/20'
+                          : 'border-slate-200'
+                      }`}
                   >
                     <div className="flex items-start gap-3">
                       <div className="mt-0.5 shrink-0">
@@ -3457,11 +3597,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
               );
               setTimeout(() => setNoticeMsg(null), 7000);
             } else {
-              void onSyncFromFirestore();
-              setNoticeMsg(
-                `Zatwierdzono rozliczenie całej budowy „${activeSiteBucket.siteName}” (${res.reports.length} firm) i przekazano paczkę plików do Dyrekcji.`
-              );
-              setTimeout(() => setNoticeMsg(null), 7000);
+              void fetchSavedSiteReports();
               if (res.aiReport && res.reports[0]) {
                 setReportAgentModal({
                   fullscreen: false,
@@ -3471,9 +3607,18 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                   supplierName: `Cała budowa (${res.reports.length} firm)`,
                   focusPrompt: `Zbiorczy raport budowy ${activeSiteBucket.siteName}`,
                   settlementReport: res.reports[0],
+                  settlementReports: res.reports,
+                  activeDeskReportId: res.reports[0].id,
                   report: res.aiReport,
                   errorMsg: null,
+                  pendingSendPayload: res.pendingApprovePayload ?? null,
+                  sentToDirector: !res.pendingApprovePayload,
                 });
+              } else {
+                setNoticeMsg(
+                  `Zapisano roboczą paczkę budowy „${activeSiteBucket.siteName}” (${res.reports.length} firm).`
+                );
+                setTimeout(() => setNoticeMsg(null), 7000);
               }
             }
           }}
@@ -3497,11 +3642,10 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     {activeSavedPackage.reports.length === 1 ? 'firma' : 'firm'})
                   </span>
                   <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
-                      activeSavedPackage.isDraft
-                        ? 'bg-amber-400 text-slate-950'
-                        : 'bg-emerald-500 text-white'
-                    }`}
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${activeSavedPackage.isDraft
+                      ? 'bg-amber-400 text-slate-950'
+                      : 'bg-emerald-500 text-white'
+                      }`}
                   >
                     {activeSavedPackage.isDraft
                       ? 'ROBOCZY — do przeglądu, podpisu i wysyłki'
@@ -3636,6 +3780,8 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                             : pkg.reports[0].meta.supplierName,
                         focusPrompt: focusText || `Zbiorczy raport budowy ${pkg.siteName}`,
                         settlementReport: pkg.reports[0],
+                        settlementReports: pkg.reports,
+                        activeDeskReportId: pkg.reports[0].id,
                         report: null,
                         errorMsg: null,
                       });
@@ -3670,11 +3816,11 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                       setReportAgentModal((prev) =>
                         prev
                           ? {
-                              ...prev,
-                              status: 'error',
-                              errorMsg:
-                                err instanceof Error ? err.message : 'Błąd wysyłki paczki / raportu AI.',
-                            }
+                            ...prev,
+                            status: 'error',
+                            errorMsg:
+                              err instanceof Error ? err.message : 'Błąd wysyłki paczki / raportu AI.',
+                          }
                           : null
                       );
                     } finally {
@@ -3708,11 +3854,10 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                       key={rep.id}
                       type="button"
                       onClick={() => setActiveSavedTabReportId(rep.id)}
-                      className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${
-                        isTabActive
-                          ? 'bg-slate-900 text-white shadow-2xs'
-                          : 'bg-white border border-slate-300 text-slate-700 hover:border-indigo-400'
-                      }`}
+                      className={`px-3 py-1 rounded-lg text-xs font-bold transition cursor-pointer ${isTabActive
+                        ? 'bg-slate-900 text-white shadow-2xs'
+                        : 'bg-white border border-slate-300 text-slate-700 hover:border-indigo-400'
+                        }`}
                     >
                       {rep.meta.supplierName} ({(rep.bilans?.sumaFakturNetto ?? 0).toFixed(2)} zł)
                     </button>
