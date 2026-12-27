@@ -1722,6 +1722,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
         <SiteSettlementStatusWidget
           sites={constructionSites}
           records={records}
+          contextDocuments={contextDocuments}
           selectedSiteId={selectedSiteIdOnSitesDesktop}
           getAuthToken={getAuthToken}
           onAfterRollback={onSyncFromFirestore}

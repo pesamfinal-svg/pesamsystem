@@ -3,6 +3,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowRight,
   Bot,
   Calculator,
@@ -16,10 +17,12 @@ import {
   FileSpreadsheet,
   FileText,
   FolderOpen,
+  Loader2,
   Lock,
   Maximize2,
   Minimize2,
   Paperclip,
+  Save,
   Send,
   Sparkles,
   Table2,
@@ -56,12 +59,19 @@ interface SettlementStapledDeskProps {
   activeOperator: OperatorProfile;
   isExecuting: boolean;
   isApproving: boolean;
+  isSavingDraft?: boolean;
   settlementMonthKey: string;
   biuroNote: string;
   selectedRecipient: PesamOsUserSummary | null;
   recipientUsers: PesamOsUserSummary[];
   loadingRecipients: boolean;
   sendEmailToo: boolean;
+  onBackToStart?: () => void;
+  onSaveDraft?: () => void;
+  onOpenSendWizard?: () => void;
+  dismissedProtocolIds?: Set<string>;
+  onDismissProtocolReminder?: (id: string) => void;
+  onDisableProtocolForContract?: (ctxDoc: ContextDocumentRecord) => void;
   onChangeMonthKey: (val: string) => void;
   onChangeBiuroNote: (val: string) => void;
   onLoadRecipients: () => void;
@@ -138,12 +148,19 @@ export function SettlementStapledDesk({
   activeOperator,
   isExecuting,
   isApproving,
+  isSavingDraft = false,
   settlementMonthKey,
   biuroNote,
   selectedRecipient,
   recipientUsers,
   loadingRecipients,
   sendEmailToo,
+  onBackToStart,
+  onSaveDraft,
+  onOpenSendWizard,
+  dismissedProtocolIds,
+  onDismissProtocolReminder,
+  onDisableProtocolForContract,
   onChangeMonthKey,
   onChangeBiuroNote,
   onLoadRecipients,
@@ -191,6 +208,8 @@ export function SettlementStapledDesk({
     wzLp: number | null;
   }>({ active: false, invLp: null, wzLp: null });
   const [reportWizardOpen, setReportWizardOpen] = useState(false);
+  const [compactTab, setCompactTab] = useState<'LINES' | 'ISSUES' | 'CONTRACTS'>('LINES');
+  const [exportMenuOpen, setExportMenuOpen] = useState(false);
   const [previewContextDoc, setPreviewContextDoc] = useState<ContextDocumentRecord | null>(null);
   const [previewContextBlobUrl, setPreviewContextBlobUrl] = useState<string | null>(null);
   const [previewContextLoading, setPreviewContextLoading] = useState(false);
@@ -757,7 +776,524 @@ export function SettlementStapledDesk({
 
   return (
     <div className="space-y-3">
-      {!embeddedDeskOnly && (
+      {!embeddedDeskOnly && onBackToStart && settlementOverview && (() => {
+        const lines = runResult?.lineMatches ?? [];
+        const hasStamped = Boolean(liveReportRecord?.obiegAkceptacji?.pieczatki?.length);
+        const isUnpricedContract =
+          contextDocs.length > 0 && settlementOverview.totalWzNet === 0;
+        const missingProtocolAlerts = (runResult?.missingWzAlerts ?? []).filter(
+          (a) =>
+            !dismissedProtocolIds?.has(
+              `${a.contractDocumentId || a.invoiceDocumentId}::${a.missingWzNumber}`
+            )
+        );
+        const openRemainders = runResult?.openWzRemainders ?? [];
+        const contractProgressList = runResult?.contractProgress ?? [];
+        const issuesCount = missingProtocolAlerts.length + openRemainders.length;
+        const totalFvNet = settlementOverview.totalFvNet;
+        const totalWzNet = settlementOverview.totalWzNet;
+        const diffNet = settlementOverview.diffPln;
+
+        return (
+          <div className="rounded-2xl border border-slate-200 bg-white shadow-2xs overflow-hidden">
+            {/* 1-line header + status badge */}
+            <div className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2 text-xs">
+              <div className="flex flex-wrap items-center gap-2 min-w-0">
+                <button
+                  type="button"
+                  onClick={onBackToStart}
+                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[11px] font-bold cursor-pointer shrink-0"
+                >
+                  <ArrowLeft className="w-3 h-3" />
+                  Wróć
+                </button>
+                <span
+                  className={`px-2 py-0.5 rounded-full border text-[10px] font-extrabold uppercase ${
+                    hasStamped
+                      ? 'bg-emerald-100 border-emerald-300 text-emerald-900'
+                      : 'bg-amber-100 border-amber-300 text-amber-950'
+                  }`}
+                >
+                  {hasStamped ? 'Zatwierdzone' : 'Robocze (otwarte)'}
+                </span>
+                <span className="font-mono text-[11px] text-slate-500">
+                  Okres: {settlementMonthKey}
+                </span>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-3 font-mono text-[11px]">
+                <span>
+                  <span className="text-slate-500 font-sans font-semibold mr-1">FV netto:</span>
+                  <strong className="text-slate-900">{fmtPln(totalFvNet)}</strong>
+                </span>
+                <span>
+                  <span className="text-slate-500 font-sans font-semibold mr-1">
+                    {isUnpricedContract ? 'Baza:' : `Baza (${contextChainLabel || settlementOverview.primarySourceLabel}):`}
+                  </span>
+                  <strong className={isUnpricedContract ? 'text-amber-800 font-sans' : 'text-slate-900'}>
+                    {isUnpricedContract ? `${contextChainLabel} (wzór bez stawek)` : fmtPln(totalWzNet)}
+                  </strong>
+                </span>
+                <span>
+                  <span className="text-slate-500 font-sans font-semibold mr-1">
+                    {isUnpricedContract ? 'Uwagi:' : 'Różnica:'}
+                  </span>
+                  {isUnpricedContract ? (
+                    <strong className={issuesCount > 0 ? 'text-amber-800 font-sans' : 'text-emerald-700 font-sans'}>
+                      {issuesCount > 0 ? `${issuesCount} do decyzji` : 'brak'}
+                    </strong>
+                  ) : (
+                    <strong
+                      className={
+                        diffNet < -0.02
+                          ? 'text-emerald-700'
+                          : diffNet > 0.02
+                            ? 'text-rose-700'
+                            : 'text-slate-600'
+                      }
+                    >
+                      {diffNet === 0
+                        ? '0,00 zł'
+                        : `${diffNet > 0 ? '+' : ''}${fmtPln(diffNet)}${diffNet < -0.02 ? ' (rabat)' : ''}`}
+                    </strong>
+                  )}
+                </span>
+              </div>
+            </div>
+
+            {/* Drift banner if schema needs rebuild */}
+            {drift.hasDrift && (
+              <div className="px-4 py-2 bg-purple-50 border-b border-purple-200 flex flex-wrap items-center justify-between gap-2 text-[11px] text-purple-950">
+                <span>
+                  <strong>Uwaga:</strong> {drift.reasonPl}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => onRebuildSchemaWithAi(drift.reasonPl)}
+                  className="px-2.5 py-1 rounded-lg bg-purple-700 hover:bg-purple-800 text-white font-bold cursor-pointer"
+                >
+                  Zaktualizuj schemat z AI
+                </button>
+              </div>
+            )}
+
+            {/* 3 crisp tabs */}
+            <div className="px-4 pt-2.5 pb-2 border-b border-slate-200 flex flex-wrap items-center gap-1.5 bg-white">
+              <button
+                type="button"
+                onClick={() => setCompactTab('LINES')}
+                className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                  compactTab === 'LINES'
+                    ? 'bg-slate-900 text-white'
+                    : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                Pozycje i spięcie ({lines.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setCompactTab('ISSUES')}
+                className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                  compactTab === 'ISSUES'
+                    ? 'bg-slate-900 text-white'
+                    : issuesCount > 0
+                      ? 'bg-amber-100 text-amber-950 hover:bg-amber-200'
+                      : 'bg-slate-100 text-slate-700 hover:bg-slate-200'
+                }`}
+              >
+                Decyzje i uwagi ({issuesCount})
+              </button>
+              {contextDocs.length > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setCompactTab('CONTRACTS')}
+                  className={`px-3 py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                    compactTab === 'CONTRACTS'
+                      ? 'bg-slate-900 text-white'
+                      : 'bg-indigo-50 text-indigo-900 hover:bg-indigo-100'
+                  }`}
+                >
+                  Umowy i protokoły ({contextDocs.length})
+                </button>
+              )}
+            </div>
+
+            {/* Tab body */}
+            <div className="p-3 sm:p-4 min-h-[160px] max-h-[420px] overflow-y-auto">
+              {compactTab === 'LINES' && (
+                lines.length === 0 ? (
+                  <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 p-6 text-center text-xs text-slate-500">
+                    Brak pozycji faktur do wyświetlenia.
+                  </div>
+                ) : (
+                  <div className="rounded-xl border border-slate-200 overflow-x-auto">
+                    <table className="w-full text-[11px] border-collapse">
+                      <thead className="bg-slate-50 text-slate-600">
+                        <tr>
+                          <th className="px-3 py-2 text-left">FV / Pozycja</th>
+                          <th className="px-2 py-2 text-right">Ilość</th>
+                          <th className="px-2 py-2 text-right">FV netto</th>
+                          <th className="px-2 py-2 text-right">Baza (WZ / Umowa)</th>
+                          <th className="px-2 py-2 text-right">Różnica</th>
+                          <th className="px-2 py-2 text-left">Status</th>
+                          <th className="px-2 py-2 text-right">Skany</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-slate-100">
+                        {lines.map((m) => {
+                          const invVal = Number(m.invoiceNetValue ?? 0);
+                          const wzVal = Number(m.wzTotalNetMatched ?? 0);
+                          const hasBase = wzVal > 0;
+                          const diff = Math.round((invVal - wzVal) * 100) / 100;
+                          return (
+                            <tr key={m.id} className="hover:bg-slate-50">
+                              <td className="px-3 py-2">
+                                <div className="font-bold text-slate-900">{m.invoiceProductName}</div>
+                                <div className="text-[10px] font-mono text-slate-500">
+                                  {m.invoiceNumber} · Lp {m.invoiceLineLp}
+                                  {m.wzSources.length > 0
+                                    ? ` · ${m.wzSources.map((w) => w.wzNumber).join(', ')}`
+                                    : contextChainLabel
+                                      ? ` · ${contextChainLabel}`
+                                      : ''}
+                                </div>
+                              </td>
+                              <td className="px-2 py-2 text-right font-mono whitespace-nowrap">
+                                {m.invoiceQuantity} {m.invoiceUnit}
+                              </td>
+                              <td className="px-2 py-2 text-right font-mono font-bold whitespace-nowrap">
+                                {fmtPln(m.invoiceNetValue)}
+                              </td>
+                              <td className="px-2 py-2 text-right font-mono whitespace-nowrap">
+                                {hasBase ? (
+                                  fmtPln(m.wzTotalNetMatched)
+                                ) : contextDocs.length > 0 ? (
+                                  <span className="text-amber-800 font-sans font-semibold text-[10px]">
+                                    wzór bez stawek
+                                  </span>
+                                ) : (
+                                  <span className="text-rose-700 font-sans font-semibold text-[10px]">
+                                    brak bazy
+                                  </span>
+                                )}
+                              </td>
+                              <td
+                                className={`px-2 py-2 text-right font-mono font-bold whitespace-nowrap ${
+                                  !hasBase
+                                    ? 'text-slate-400'
+                                    : diff < -0.02
+                                      ? 'text-emerald-700'
+                                      : diff > 0.02
+                                        ? 'text-rose-700'
+                                        : 'text-slate-500'
+                                }`}
+                              >
+                                {!hasBase
+                                  ? '—'
+                                  : diff === 0
+                                    ? '0,00 zł'
+                                    : `${diff > 0 ? '+' : ''}${fmtPln(diff)}`}
+                              </td>
+                              <td className="px-2 py-2 whitespace-nowrap">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded border text-[10px] font-bold ${
+                                    m.status === 'MATCHED_OK' || m.status === 'MATCHED_WITH_DISCOUNT'
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                      : isUnpricedContract
+                                        ? 'bg-amber-50 text-amber-900 border-amber-200'
+                                        : 'bg-rose-50 text-rose-800 border-rose-200'
+                                  }`}
+                                >
+                                  {m.status === 'MATCHED_WITH_DISCOUNT'
+                                    ? 'Rabat'
+                                    : m.status === 'MATCHED_OK'
+                                      ? 'Zgodne'
+                                      : isUnpricedContract
+                                        ? 'Z umowy'
+                                        : 'Do sprawdzenia'}
+                                </span>
+                              </td>
+                              <td className="px-2 py-2 text-right whitespace-nowrap">
+                                <button
+                                  type="button"
+                                  onClick={() => openLineScanComparison(m)}
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[10px] font-bold cursor-pointer"
+                                >
+                                  <Columns2 className="w-3 h-3" />
+                                  Skany
+                                </button>
+                              </td>
+                            </tr>
+                          );
+                        })}
+                      </tbody>
+                    </table>
+                  </div>
+                )
+              )}
+
+              {compactTab === 'ISSUES' && (
+                <div className="space-y-2.5 text-xs">
+                  {issuesCount === 0 && contractProgressList.length === 0 ? (
+                    <div className="rounded-xl border border-emerald-200 bg-emerald-50 p-5 text-center text-emerald-900 font-semibold">
+                      Brak otwartych uwag ani przypomnień do potwierdzenia.
+                    </div>
+                  ) : (
+                    <>
+                      {missingProtocolAlerts.map((alert) => {
+                        const alertKey = `${alert.contractDocumentId || alert.invoiceDocumentId}::${alert.missingWzNumber}`;
+                        const linkedCtx = alert.contractDocumentId
+                          ? contextDocs.find((c) => c.meta.documentId === alert.contractDocumentId) ?? null
+                          : contextDocs[0] ?? null;
+                        return (
+                          <div
+                            key={alertKey}
+                            className="rounded-xl border border-amber-300 bg-amber-50/70 p-3 space-y-2"
+                          >
+                            <div className="flex items-start gap-2">
+                              <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                              <div>
+                                <div className="font-bold text-amber-950">
+                                  {alert.missingWzNumber} ({alert.invoiceNumber})
+                                </div>
+                                <div className="text-[11px] text-amber-900 mt-0.5">
+                                  {alert.messagePl}
+                                </div>
+                              </div>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-1.5 pl-6">
+                              {onDismissProtocolReminder && (
+                                <button
+                                  type="button"
+                                  onClick={() => onDismissProtocolReminder(alertKey)}
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[11px] font-bold cursor-pointer"
+                                >
+                                  ✓ Wystarczy — rozlicz bez protokołu
+                                </button>
+                              )}
+                              {linkedCtx && onDisableProtocolForContract && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onDisableProtocolForContract(linkedCtx);
+                                    onDismissProtocolReminder?.(alertKey);
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-800 text-[11px] font-semibold cursor-pointer"
+                                >
+                                  Nie przypominaj dla tej umowy
+                                </button>
+                              )}
+                              {linkedCtx?.meta?.storagePath && (
+                                <button
+                                  type="button"
+                                  onClick={() => void openContextDocPreview(linkedCtx)}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-[11px] font-bold cursor-pointer"
+                                >
+                                  <Eye className="w-3 h-3" />
+                                  Podgląd umowy
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        );
+                      })}
+
+                      {openRemainders.length > 0 && (
+                        <div className="rounded-xl border border-slate-200 bg-slate-50 p-3 space-y-1.5">
+                          <div className="font-bold text-slate-900 text-[11px]">
+                            Wolne pozycje WZ pozostałe na stole ({openRemainders.length})
+                          </div>
+                          {openRemainders.slice(0, 12).map((rem, i) => (
+                            <div
+                              key={i}
+                              className="flex items-center justify-between gap-2 text-[11px] text-slate-700"
+                            >
+                              <span className="truncate">
+                                <span className="font-mono font-bold">{rem.wzNumber}</span> · {rem.productName}
+                              </span>
+                              <span className="font-mono font-bold shrink-0">
+                                {fmtPln(rem.remainingNetValue)}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {contractProgressList.length > 0 && (
+                        <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3 space-y-1.5">
+                          <div className="font-bold text-indigo-950 text-[11px]">
+                            Pozostałe etapy w umowie (przechodzą na kolejne miesiące)
+                          </div>
+                          {contractProgressList.map((cp) => (
+                            <div
+                              key={cp.contractDocumentId}
+                              className="flex items-center justify-between gap-2 text-[11px] text-indigo-900"
+                            >
+                              <span>
+                                <strong className="font-mono">{cp.contractNumber}</strong> · rozliczono{' '}
+                                {cp.settledStagesCount}/{cp.totalStagesCount} etapów
+                              </span>
+                              <span className="font-mono font-bold">
+                                {cp.totalContractNet && cp.totalContractNet > 0
+                                  ? `pozostało ${fmtPln(cp.remainingNet)}`
+                                  : `pozostało ${cp.remainingStagesCount} etapów (wzór bez stawek)`}
+                              </span>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+
+              {compactTab === 'CONTRACTS' && (
+                <div className="space-y-2">
+                  {contextDocs.map((cd) => (
+                    <div
+                      key={cd.meta.documentId}
+                      className="rounded-xl border border-indigo-200 bg-indigo-50/40 px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs"
+                    >
+                      <div className="min-w-0">
+                        <div className="flex items-center gap-1.5">
+                          <span className="px-1.5 py-0.5 rounded bg-amber-200 text-amber-950 font-mono text-[9px] font-black">
+                            {cd.dokument.typ}
+                          </span>
+                          <strong className="font-mono text-slate-900">{cd.dokument.numer}</strong>
+                        </div>
+                        <div className="text-[11px] text-slate-600 mt-0.5">
+                          {cd.dostawca.nazwa} · {cd.tabelaPozycjiUmownych?.length ?? 0} etapów/poz. ·{' '}
+                          {cd.warunkiFinansowe?.limitKwotyNetto != null
+                            ? fmtPln(cd.warunkiFinansowe.limitKwotyNetto)
+                            : 'wzór bez stawek'}
+                        </div>
+                      </div>
+                      {cd.meta?.storagePath && (
+                        <button
+                          type="button"
+                          onClick={() => void openContextDocPreview(cd)}
+                          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-indigo-100 border border-indigo-300 text-indigo-900 text-[11px] font-bold cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          Podgląd skanu
+                        </button>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+
+            {/* Sticky bottom action footer — 1 Zapytaj AI, Eksport dropdown, Zapisz roboczo, Zatwierdź i wyślij */}
+            <div className="px-4 py-2.5 bg-slate-50 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex flex-wrap items-center gap-1.5 relative">
+                <button
+                  type="button"
+                  disabled={qaLoading}
+                  onClick={() =>
+                    void askGemini4AboutSettlement(
+                      `Przeanalizuj rozliczenie dostawcy ${supplierName} na budowie ${siteName} (okres ${settlementMonthKey}). Podsumuj najważniejsze różnice i czy można je zatwierdzić.`
+                    )
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-purple-300 bg-purple-50 hover:bg-purple-100 text-purple-900 text-xs font-bold cursor-pointer disabled:opacity-50"
+                >
+                  <Bot className="w-3.5 h-3.5 text-purple-700" />
+                  Zapytaj AI
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setExplorerInvoiceId(openInvoices[0]?.meta.documentId ?? null);
+                    setExplorerWzId(null);
+                    setExplorerAbacusMode(false);
+                    setExplorerOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold cursor-pointer"
+                >
+                  <FolderOpen className="w-3.5 h-3.5" />
+                  Pełny stół skanów
+                </button>
+                <div className="relative">
+                  <button
+                    type="button"
+                    onClick={() => setExportMenuOpen((v) => !v)}
+                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Eksport
+                    <ChevronDown className="w-3 h-3" />
+                  </button>
+                  {exportMenuOpen && (
+                    <div className="absolute left-0 bottom-full mb-1.5 w-36 rounded-xl border border-slate-200 bg-white shadow-xl py-1 z-30 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExportMenuOpen(false);
+                          onExportExcel();
+                        }}
+                        className="w-full text-left px-3 py-1.5 hover:bg-emerald-50 text-emerald-900 font-semibold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5" /> Excel
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExportMenuOpen(false);
+                          onExportCsv();
+                        }}
+                        className="w-full text-left px-3 py-1.5 hover:bg-slate-50 text-slate-800 font-semibold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" /> CSV
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setExportMenuOpen(false);
+                          onOpenReportJson();
+                        }}
+                        className="w-full text-left px-3 py-1.5 hover:bg-indigo-50 text-indigo-900 font-semibold flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Code2 className="w-3.5 h-3.5" /> JSON
+                      </button>
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-1.5">
+                {onSaveDraft && (
+                  <button
+                    type="button"
+                    disabled={isSavingDraft || isApproving}
+                    onClick={onSaveDraft}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl border border-indigo-300 bg-white hover:bg-indigo-50 disabled:opacity-50 text-indigo-800 text-xs font-bold cursor-pointer"
+                  >
+                    {isSavingDraft ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Save className="w-3.5 h-3.5" />
+                    )}
+                    Zapisz roboczo
+                  </button>
+                )}
+                {onOpenSendWizard && (
+                  <button
+                    type="button"
+                    disabled={isApproving}
+                    onClick={onOpenSendWizard}
+                    className="inline-flex items-center gap-1.5 px-4 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs cursor-pointer"
+                  >
+                    <Send className="w-3.5 h-3.5" />
+                    Zatwierdź i wyślij do Dyrekcji →
+                  </button>
+                )}
+              </div>
+            </div>
+          </div>
+        );
+      })()}
+
+      {!embeddedDeskOnly && !onBackToStart && (
         <>
           {/* Circuit Breaker Drift Banner — only shown when saved schema fails to match new docs */}
       {drift.hasDrift && (

@@ -812,6 +812,9 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   }, [activeSiteBucket, effectiveContextDocs]);
 
   const [selectedSupplierKey, setSelectedSupplierKey] = useState<string>('');
+  const [startedSupplierKeys, setStartedSupplierKeys] = useState<Set<string>>(() => new Set());
+  const [askSiteOrSingleMode, setAskSiteOrSingleMode] = useState<'SCHEMA' | 'START' | null>(null);
+  const [dismissedProtocolReminders, setDismissedProtocolReminders] = useState<Set<string>>(() => new Set());
   const [reportAgentModal, setReportAgentModal] = useState<{
     fullscreen: boolean;
     tab: 'report' | 'desk';
@@ -1783,9 +1786,6 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
             <Scale className="h-3.5 w-3.5" />
             <span>Rozliczenia (Biuro)</span>
           </button>
-          <span className="text-[11px] text-slate-500 pl-2">
-            Akceptacja i raport AI przeniesione do pulpitu <strong>DYREKCJA</strong>
-          </span>
         </div>
 
         <div className="flex flex-wrap items-center gap-1.5">
@@ -1996,84 +1996,9 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
               </div>
             )}
 
-            {activeSiteBucket && activeSupplier && runResult && liveReportRecord && !isEditingSchema && (
-              <div className="rounded-2xl border border-amber-300 bg-amber-50/80 p-3 space-y-2.5 text-xs">
-                <div className="flex items-start gap-2">
-                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
-                  <div className="min-w-0">
-                    <div className="font-extrabold text-amber-950 leading-snug">
-                      Podgląd roboczy — niezatwierdzone
-                    </div>
-                    <div className="text-[11px] text-amber-900 mt-0.5">
-                      Okres: <span className="font-mono font-bold">{settlementMonthKey}</span> ·{' '}
-                      Dokumenty są jeszcze <strong>OTWARTE</strong> (
-                      {runResult.summary.extraInvoiceLinesCount === 0 &&
-                      runResult.summary.missingWzDocsCount === 0
-                        ? '0 braków w symulacji'
-                        : `${runResult.summary.extraInvoiceLinesCount + runResult.summary.missingWzDocsCount} uwag w symulacji`}
-                      ).
-                    </div>
-                  </div>
-                </div>
-
-                <button
-                  type="button"
-                  disabled={isApproving}
-                  onClick={() => setOpenReportWizardSignal((s) => s + 1)}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs cursor-pointer"
-                >
-                  <Send className="w-3.5 h-3.5" />
-                  <span>Wygeneruj raport i prześlij dalej</span>
-                  <ArrowRight className="w-3.5 h-3.5" />
-                </button>
-
-                <button
-                  type="button"
-                  disabled={isSavingDraft || isApproving}
-                  onClick={() => void handleSaveDraft()}
-                  className="w-full inline-flex items-center justify-center gap-1.5 px-3 py-1.5 rounded-xl border border-indigo-300 bg-white hover:bg-indigo-50 disabled:opacity-50 text-indigo-800 text-xs font-bold cursor-pointer"
-                  title="Zapisuje aktualne spięcie FV ↔ WZ jako wersję roboczą w Historii rozliczeń (bez generowania raportu i bez wysyłki dalej)"
-                >
-                  {isSavingDraft ? (
-                    <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                  ) : (
-                    <Save className="w-3.5 h-3.5" />
-                  )}
-                  <span>{isSavingDraft ? 'Zapisuję…' : 'Zapisz roboczo'}</span>
-                </button>
-
-                <div className="grid grid-cols-3 gap-1.5">
-                  <button
-                    type="button"
-                    onClick={exportExcelReport}
-                    className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-100 text-emerald-900 text-[11px] font-bold cursor-pointer"
-                  >
-                    <FileSpreadsheet className="w-3 h-3" />
-                    Excel
-                  </button>
-                  <button
-                    type="button"
-                    onClick={exportCsvCard}
-                    className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-[11px] font-bold cursor-pointer"
-                  >
-                    <Download className="w-3 h-3" />
-                    CSV
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setReportJsonModalOpen(true)}
-                    className="inline-flex items-center justify-center gap-1 px-2 py-1.5 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-800 text-[11px] font-bold cursor-pointer"
-                  >
-                    <Code2 className="w-3 h-3" />
-                    JSON
-                  </button>
-                </div>
-              </div>
-            )}
-
             </div>
 
-          {/* GŁÓWNY PANEL ROBOCZY: Kreator (nowy / dryf) albo Stół Księgowej (Zszywacz) */}
+          {/* GŁÓWNY PANEL ROBOCZY: Stan A (Start) albo Stan B (Zwarty stół z zakładkami i stopką) */}
           <div className="lg:col-span-9 space-y-3">
             {activeSiteBucket && activeSupplier && (
               <>
@@ -2243,7 +2168,152 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     </div>
                   )}
 
-                {/* Stół Księgowej (Zszywacz) */}
+                {/* STAN A: Czysta karta startowa wybranej firmy („Od czego zacząć?”) */}
+                {!startedSupplierKeys.has(activeSupplier.supplierKey) && !isEditingSchema ? (
+                  <div className="rounded-2xl border border-slate-200 bg-white p-6 shadow-2xs space-y-5">
+                    <div className="space-y-1">
+                      <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-slate-100 border border-slate-200 text-[10px] font-bold text-slate-700">
+                        <span>{activeSiteBucket.siteName}</span>
+                        <span>·</span>
+                        <span className="font-mono">NIP: {activeSupplier.supplierNip}</span>
+                      </div>
+                      <h3 className="text-lg font-black text-slate-900">
+                        {activeSupplier.supplierName}
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        Dokumenty są jeszcze <strong>OTWARTE</strong> — nic nie zostało jeszcze rozliczone ani wysłane.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap gap-2">
+                      <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-orange-50 border border-orange-200 text-orange-950 text-xs font-extrabold">
+                        <FileText className="w-3.5 h-3.5 text-orange-600" />
+                        {activeSupplier.openInvoices.length} FV (
+                        {fmtPln(
+                          activeSupplier.openInvoices.reduce(
+                            (s, inv) => s + Number(inv.podsumowanie?.razemNetto ?? 0),
+                            0
+                          )
+                        )}
+                        )
+                      </span>
+                      {activeSupplier.openWzDocs.length > 0 && (
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-blue-50 border border-blue-200 text-blue-950 text-xs font-extrabold">
+                          {activeSupplier.openWzDocs.length} WZ (
+                          {fmtPln(
+                            activeSupplier.openWzDocs.reduce(
+                              (s, w) => s + Number(w.podsumowanie?.razemNetto ?? 0),
+                              0
+                            )
+                          )}
+                          )
+                        </span>
+                      )}
+                      {activeSupplier.openCommercialDocs.length > 0 && (
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 border border-slate-300 text-slate-800 text-xs font-extrabold">
+                          {activeSupplier.openCommercialDocs.length} Rezerwacje / Inne
+                        </span>
+                      )}
+                      {activeSupplier.contractDocs.length > 0 && (
+                        <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 text-xs font-extrabold">
+                          {activeSupplier.contractDocs.length}{' '}
+                          {activeSupplier.contractDocs.length === 1 ? 'UMOWA' : 'Umowy / Prot.'}
+                          {activeSupplier.contractDocs.some(
+                            (c) =>
+                              /wzór|do uzupełnienia/i.test(c.dokument.numer || '') ||
+                              (c.warunkiFinansowe?.limitKwotyNetto == null &&
+                                (c.tabelaPozycjiUmownych ?? []).every((i) => i.cenaJednNetto == null))
+                          )
+                            ? ' (wzór bez stawek)'
+                            : ''}
+                        </span>
+                      )}
+                    </div>
+
+                    <div
+                      className={`rounded-xl border px-4 py-3 text-xs flex flex-wrap items-center justify-between gap-2 ${
+                        activeSchema
+                          ? 'bg-emerald-50/70 border-emerald-200 text-emerald-950'
+                          : 'bg-purple-50/70 border-purple-200 text-purple-950'
+                      }`}
+                    >
+                      <div className="font-bold">
+                        {activeSchema
+                          ? `✓ Zapisany schemat: ${activeSchema.schemaName} (v${activeSchema.version})`
+                          : 'Nowa firma — nie ma jeszcze zapisanych zasad rozliczania'}
+                      </div>
+                      {activeSchema && (
+                        <span className="text-[11px] font-mono text-emerald-800">
+                          {activeSchema.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS'
+                            ? 'po numerach WZ z FV'
+                            : activeSchema.documentLinking === 'HYBRID'
+                              ? 'nr WZ + pula budowy'
+                              : 'pula budowy'}
+                        </span>
+                      )}
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5 pt-1">
+                      {!activeSchema ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (supplierGroups.length > 1) {
+                              setAskSiteOrSingleMode('SCHEMA');
+                            } else {
+                              setDiscoveryModalMode('DESIGN_SCHEMA');
+                            }
+                          }}
+                          className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-purple-700 hover:bg-purple-800 text-white text-sm font-extrabold shadow-xs cursor-pointer"
+                        >
+                          <Sparkles className="w-4 h-4" />
+                          Rozpocznij — ustal zasady z AI
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            if (supplierGroups.length > 1) {
+                              setAskSiteOrSingleMode('START');
+                            } else {
+                              setStartedSupplierKeys((prev) =>
+                                new Set(prev).add(activeSupplier.supplierKey)
+                              );
+                            }
+                          }}
+                          className="inline-flex items-center gap-2 px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-extrabold shadow-xs cursor-pointer"
+                        >
+                          <ArrowRight className="w-4 h-4" />
+                          Rozpocznij rozliczenie firmy
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setDiscoveryModalMode(activeSchema ? 'EXTEND_NEW_STREAM' : 'DESIGN_SCHEMA')
+                        }
+                        className="px-3.5 py-2.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
+                      >
+                        {activeSchema ? 'Zmień schemat' : 'Pomiń i zobacz podgląd'}
+                      </button>
+                      {!activeSchema && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setStartedSupplierKeys((prev) =>
+                              new Set(prev).add(activeSupplier.supplierKey)
+                            )
+                          }
+                          className="text-xs font-semibold text-slate-500 hover:text-slate-800 underline cursor-pointer ml-1"
+                        >
+                          Pokaż surowy podgląd dokumentów
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                ) : (
+                <>
+                {/* Stół Księgowej (Zszywacz) — STAN B */}
                   <SettlementStapledDesk
                     siteName={activeSiteBucket.siteName}
                     supplierName={activeSupplier.supplierName}
@@ -2259,12 +2329,51 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     activeOperator={activeOperator}
                     isExecuting={isExecutingFlash}
                     isApproving={isApproving}
+                    isSavingDraft={isSavingDraft}
                     settlementMonthKey={settlementMonthKey}
                     biuroNote={biuroNote}
                     selectedRecipient={selectedRecipient}
                     recipientUsers={recipientUsers}
                     loadingRecipients={loadingRecipients}
                     sendEmailToo={sendEmailToo}
+                    onBackToStart={() =>
+                      setStartedSupplierKeys((prev) => {
+                        const next = new Set(prev);
+                        next.delete(activeSupplier.supplierKey);
+                        return next;
+                      })
+                    }
+                    onSaveDraft={() => void handleSaveDraft()}
+                    onOpenSendWizard={() => setOpenReportWizardSignal((s) => s + 1)}
+                    dismissedProtocolIds={dismissedProtocolReminders}
+                    onDismissProtocolReminder={(id) =>
+                      setDismissedProtocolReminders((prev) => new Set(prev).add(id))
+                    }
+                    onDisableProtocolForContract={(ctxDoc) => {
+                      void (async () => {
+                        const updatedRecord = { ...ctxDoc, protocolPolicy: 'NONE' as const };
+                        const token = await getAuthToken();
+                        await fetch('/api/fintable/os/context-documents', {
+                          method: 'POST',
+                          headers: {
+                            'Content-Type': 'application/json',
+                            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                          },
+                          body: JSON.stringify({
+                            action: 'UPDATE_RECORD',
+                            documentId: ctxDoc.meta.documentId,
+                            record: updatedRecord,
+                          }),
+                        });
+                        setFallbackContextDocs((prev) =>
+                          prev.map((c) =>
+                            c.meta.documentId === ctxDoc.meta.documentId ? updatedRecord : c
+                          )
+                        );
+                        setNoticeMsg(`✅ Wyłączono przypomnienia o protokole dla umowy „${ctxDoc.dokument.numer}”.`);
+                        setTimeout(() => setNoticeMsg(null), 4000);
+                      })();
+                    }}
                     onChangeMonthKey={setSettlementMonthKey}
                     onChangeBiuroNote={setBiuroNote}
                     onLoadRecipients={() => void loadRecipients()}
@@ -2331,6 +2440,8 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                       </div>
                     )}
                   />
+                </>
+                )}
               </>
             )}
           </div>
@@ -2928,11 +3039,72 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
             if (discoverySessionKey) {
               dismissedDiscoveryKeysRef.current.add(discoverySessionKey);
             }
+            if (activeSupplier) {
+              setStartedSupplierKeys((prev) => new Set(prev).add(activeSupplier.supplierKey));
+            }
             setDiscoveryModalMode(null);
             void handleSaveDraftSchemaAndRun(schema);
           }}
         />
       )}
+      {askSiteOrSingleMode && activeSiteBucket && activeSupplier && (
+        <div
+          className="fixed inset-0 z-[125] bg-slate-950/50 backdrop-blur-[1px] flex items-center justify-center p-4"
+          onClick={() => setAskSiteOrSingleMode(null)}
+        >
+          <div
+            className="w-full max-w-md rounded-2xl bg-white border border-slate-200 shadow-2xl p-5 space-y-4"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start gap-3">
+              <span className="p-2 rounded-xl bg-emerald-100 text-emerald-700 shrink-0">
+                <Sparkles className="w-5 h-5" />
+              </span>
+              <div className="space-y-1">
+                <h4 className="text-sm font-black text-slate-900">
+                  Rozliczyć całą budowę od razu?
+                </h4>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  Na budowie <strong>„{activeSiteBucket.siteName}”</strong> jest obecnie{' '}
+                  <strong>{supplierGroups.length} firm</strong> do rozliczenia. Możesz rozliczyć je razem w jednym zbiorczym raporcie dla Dyrekcji albo kontynuować tylko dla{' '}
+                  <strong>{activeSupplier.supplierName}</strong>.
+                </p>
+              </div>
+            </div>
+            <div className="flex flex-col sm:flex-row sm:justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const mode = askSiteOrSingleMode;
+                  setAskSiteOrSingleMode(null);
+                  if (mode === 'SCHEMA') {
+                    setDiscoveryModalMode('DESIGN_SCHEMA');
+                  } else {
+                    setStartedSupplierKeys((prev) =>
+                      new Set(prev).add(activeSupplier.supplierKey)
+                    );
+                  }
+                }}
+                className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 text-slate-800 text-xs font-bold cursor-pointer"
+              >
+                Kontynuuj tylko dla wybranej firmy
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setAskSiteOrSingleMode(null);
+                  setSiteWizardOpen(true);
+                }}
+                className="inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Tak, rozlicz całą budowę ({supplierGroups.length})
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
       {siteWizardOpen && activeSiteBucket && (
         <SiteSettlementWizardModal
           open={siteWizardOpen}

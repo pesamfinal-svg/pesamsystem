@@ -582,6 +582,7 @@ export function SitesOverviewGridWidget({
 interface SiteSettlementStatusWidgetProps {
   sites: ConstructionSite[];
   records: IncomingDocumentRecord[];
+  contextDocuments?: ContextDocumentRecord[];
   selectedSiteId: string | null;
   getAuthToken?: () => Promise<string | null>;
   onOpenSettlementForSite: (siteName: string) => void;
@@ -591,6 +592,7 @@ interface SiteSettlementStatusWidgetProps {
 export function SiteSettlementStatusWidget({
   sites,
   records,
+  contextDocuments,
   selectedSiteId,
   getAuthToken,
   onOpenSettlementForSite,
@@ -1255,7 +1257,9 @@ export function SiteSettlementStatusWidget({
               .map(normKey)
               .filter(Boolean)
           );
-          const siteContextDocs = contextDocs.filter((cd) => {
+          const effectiveContextDocs =
+            contextDocuments && contextDocuments.length > 0 ? contextDocuments : contextDocs;
+          const siteContextDocs = effectiveContextDocs.filter((cd) => {
             if (!activeSite) return true;
             if (cd.budowa?.budowaId && activeSite.id && cd.budowa.budowaId === activeSite.id) {
               return true;
