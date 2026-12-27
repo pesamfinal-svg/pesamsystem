@@ -793,7 +793,7 @@ export function SiteSettlementWizardModal({
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-slate-100">
-                    {filteredSuppliers.map((s) => {
+                    {filteredSuppliers.map((s, sIdx) => {
                       const excluded = excludedSupplierKeys.has(s.supplierKey);
                       const openDecCount = s.decisions.filter(
                         (d) => !acknowledgedDecisionIds.has(d.id)
@@ -1032,6 +1032,53 @@ export function SiteSettlementWizardModal({
                                     </button>
                                   </div>
                                 </div>
+
+                                {filteredSuppliers.length > 1 && (
+                                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-slate-200">
+                                    <span className="text-[10px] font-bold text-slate-500">
+                                      Przegląd schematów firm: {sIdx + 1} / {filteredSuppliers.length}
+                                    </span>
+                                    <div className="flex items-center gap-1.5">
+                                      {sIdx > 0 && (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setExpandedSupplierKey(
+                                              filteredSuppliers[sIdx - 1].supplierKey
+                                            )
+                                          }
+                                          className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 text-[10px] font-bold cursor-pointer"
+                                        >
+                                          <ArrowLeft className="w-3 h-3" />
+                                          Poprzednia firma
+                                        </button>
+                                      )}
+                                      {sIdx < filteredSuppliers.length - 1 ? (
+                                        <button
+                                          type="button"
+                                          onClick={() =>
+                                            setExpandedSupplierKey(
+                                              filteredSuppliers[sIdx + 1].supplierKey
+                                            )
+                                          }
+                                          className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white text-[10px] font-bold cursor-pointer"
+                                        >
+                                          Następna firma ({sIdx + 2}/{filteredSuppliers.length})
+                                          <ArrowRight className="w-3 h-3" />
+                                        </button>
+                                      ) : (
+                                        <button
+                                          type="button"
+                                          onClick={() => requestGoToStep(2)}
+                                          className="inline-flex items-center gap-1 px-3 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold cursor-pointer"
+                                        >
+                                          Wszystkie sprawdzone → Decyzje
+                                          <ArrowRight className="w-3 h-3" />
+                                        </button>
+                                      )}
+                                    </div>
+                                  </div>
+                                )}
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                                   <div className="rounded-lg border border-slate-200 bg-white p-2 space-y-1">
                                     <div className="text-[10px] font-bold uppercase text-slate-500">
