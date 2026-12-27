@@ -503,6 +503,17 @@ export function DirectorSpreadsheetGrid({
     onPrefsChange({ hiddenColumns: Array.from(next) });
   };
 
+  const sheetBaseMode = useMemo<'UMOWA_ONLY' | 'WZ_ONLY' | 'MIXED'>(() => {
+    const kinds = new Set(
+      rows
+        .map((r) => r.baseDocKind)
+        .filter((k): k is 'WZ' | 'UMOWA' | 'REZERWACJA' => Boolean(k && k !== 'NONE'))
+    );
+    if (kinds.size === 1 && kinds.has('UMOWA')) return 'UMOWA_ONLY';
+    if (kinds.size === 1 && kinds.has('WZ')) return 'WZ_ONLY';
+    return kinds.size === 0 ? 'WZ_ONLY' : 'MIXED';
+  }, [rows]);
+
   const rawColumns = useMemo<LegacyColumnDef<DirectorSheetRow>[]>(() => {
     const base: LegacyColumnDef<DirectorSheetRow>[] = [
       {
@@ -609,16 +620,35 @@ export function DirectorSpreadsheetGrid({
         id: 'sourceType',
         accessorKey: 'sourceType',
         header: 'Typ',
-        cell: ({ row }) =>
-          row.original.sourceType === 'FV_NO_WZ' ? (
-            <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200 text-[9px] font-bold whitespace-nowrap">
-              FV bez WZ
-            </span>
-          ) : (
+        cell: ({ row }) => {
+          const r = row.original;
+          if (r.sourceType === 'FV_NO_WZ' || r.baseDocKind === 'NONE') {
+            return (
+              <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 border border-amber-200 text-[9px] font-bold whitespace-nowrap">
+                FV bez bazy
+              </span>
+            );
+          }
+          if (r.baseDocKind === 'UMOWA') {
+            return (
+              <span className="px-1.5 py-0.5 rounded bg-indigo-50 text-indigo-800 border border-indigo-200 text-[9px] font-bold whitespace-nowrap">
+                FV↔UMOWA
+              </span>
+            );
+          }
+          if (r.baseDocKind === 'REZERWACJA') {
+            return (
+              <span className="px-1.5 py-0.5 rounded bg-teal-50 text-teal-800 border border-teal-200 text-[9px] font-bold whitespace-nowrap">
+                FV↔REZ ({r.wzCount})
+              </span>
+            );
+          }
+          return (
             <span className="px-1.5 py-0.5 rounded bg-blue-50 text-blue-800 border border-blue-200 text-[9px] font-bold whitespace-nowrap">
-              FV↔WZ ({row.original.wzCount})
+              FV↔WZ ({r.wzCount})
             </span>
-          ),
+          );
+        },
       },
       {
         id: 'productName',
@@ -683,7 +713,12 @@ export function DirectorSpreadsheetGrid({
       {
         id: 'wzQuantity',
         accessorKey: 'wzQuantity',
-        header: 'Il. WZ',
+        header:
+          sheetBaseMode === 'UMOWA_ONLY'
+            ? 'Il. Umowa'
+            : sheetBaseMode === 'MIXED'
+              ? 'Il. baza'
+              : 'Il. WZ',
         cell: ({ row }) => {
           const r = row.original;
           const hasWz = r.wzCount > 0;
@@ -721,18 +756,35 @@ export function DirectorSpreadsheetGrid({
       {
         id: 'wzNet',
         accessorKey: 'wzNet',
-        header: 'WZ netto',
-        cell: ({ row }) => (
-          <div className="text-right font-mono text-slate-700 whitespace-nowrap">
-            {fmtPln(row.original.wzNet)}
-          </div>
-        ),
+        header:
+          sheetBaseMode === 'UMOWA_ONLY'
+            ? 'Umowa netto'
+            : sheetBaseMode === 'MIXED'
+              ? 'Baza netto'
+              : 'WZ netto',
+        cell: ({ row }) =>
+          row.original.isUnpricedBase ? (
+            <div className="text-right text-[10px] font-semibold text-amber-700 whitespace-nowrap">
+              brak wyceny
+            </div>
+          ) : (
+            <div className="text-right font-mono text-slate-700 whitespace-nowrap">
+              {fmtPln(row.original.wzNet)}
+            </div>
+          ),
       },
       {
         id: 'diff',
         accessorKey: 'diff',
         header: 'Różnica',
         cell: ({ row }) => {
+          if (row.original.isUnpricedBase) {
+            return (
+              <div className="text-right font-mono text-slate-400 whitespace-nowrap" title="Wzór umowy bez wpisanych stawek — brak wyceny bazowej">
+                —
+              </div>
+            );
+          }
           const d = row.original.diff;
           return (
             <div
@@ -753,16 +805,27 @@ export function DirectorSpreadsheetGrid({
       {
         id: 'wzSummary',
         accessorKey: 'wzSummary',
-        header: 'Podpięte WZ',
+        header:
+          sheetBaseMode === 'UMOWA_ONLY'
+            ? 'Podpięta Umowa'
+            : sheetBaseMode === 'MIXED'
+              ? 'Dok. bazowy'
+              : 'Podpięte WZ',
         cell: ({ row }) => {
           const r = row.original;
           if (!r.wzCount) {
             return <div className="text-[10px] font-mono text-slate-400 whitespace-nowrap">—</div>;
           }
+          const basePrefix =
+            r.baseDocKind === 'UMOWA'
+              ? 'UMOWA · '
+              : r.baseDocKind === 'REZERWACJA'
+                ? 'REZ · '
+                : '';
           const label =
             r.wzBreakdown.length === 1
-              ? r.wzBreakdown[0].wzNumber
-              : `${r.wzCount} WZ (${r.wzBreakdown.map((b) => b.quantity).join('+')} ${r.wzUnit})`;
+              ? `${basePrefix}${r.wzBreakdown[0].wzNumber}`
+              : `${r.wzCount} ${r.baseDocKind === 'UMOWA' ? 'umów' : r.baseDocKind === 'REZERWACJA' ? 'dok.' : 'WZ'} (${r.wzBreakdown.map((b) => b.quantity).join('+')} ${r.wzUnit})`;
           const tooltip =
             r.wzBreakdown
               .map((b) => `${b.wzNumber}: ${b.quantity} ${b.unit} (${fmtPln(b.net)})`)
@@ -981,6 +1044,7 @@ export function DirectorSpreadsheetGrid({
     rowMessageCounts,
     searchMode,
     semanticMatchScores,
+    sheetBaseMode,
     siteOptions,
   ]);
 

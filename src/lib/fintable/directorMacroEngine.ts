@@ -36,6 +36,8 @@ export interface DirectorSheetRow {
   wzQuantity: number;
   wzUnit: string;
   wzBreakdown: Array<{ wzNumber: string; quantity: number; unit: string; net: number }>;
+  baseDocKind?: 'WZ' | 'UMOWA' | 'REZERWACJA' | 'NONE';
+  isUnpricedBase?: boolean;
   quantity: number;
   unit: string;
   unitPrice: number;
@@ -142,9 +144,34 @@ export function buildUnifiedDirectorRows(params: {
         ...(savedEdits[m.id] ?? {}),
         ...(draftEdits[m.id] ?? {}),
       };
+      const sources = m.wzSources ?? [];
+      const hasContractSource = sources.some(
+        (s) =>
+          s.wzDocumentId?.startsWith('ctx_') ||
+          s.sourceDocType === 'UMOWA' ||
+          s.sourceDocType === 'ANEKS' ||
+          s.sourceDocType === 'ZLECENIE' ||
+          s.sourceDocType === 'OFERTA_WARUNKI'
+      );
+      const hasCommercialSource = sources.some(
+        (s) =>
+          s.sourceDocType === 'INNY' ||
+          s.sourceDocType === 'PROFORMA' ||
+          s.sourceDocType === 'PARAGON'
+      );
+      const baseDocKind: 'WZ' | 'UMOWA' | 'REZERWACJA' | 'NONE' = hasContractSource
+        ? 'UMOWA'
+        : hasCommercialSource
+          ? 'REZERWACJA'
+          : sources.length > 0
+            ? 'WZ'
+            : 'NONE';
+      const isUnpricedBase =
+        (baseDocKind === 'UMOWA' || baseDocKind === 'REZERWACJA') &&
+        (m.wzTotalNetMatched === null || m.wzTotalNetMatched === undefined);
       const fvNet = round2(Number(m.invoiceNetValue ?? 0));
-      const wzNet = round2(Number(m.wzTotalNetMatched ?? 0));
-      const diff = round2(fvNet - wzNet);
+      const wzNet = isUnpricedBase ? 0 : round2(Number(m.wzTotalNetMatched ?? 0));
+      const diff = isUnpricedBase ? 0 : round2(fvNet - wzNet);
       const qty = Number(m.invoiceQuantity ?? 0);
       const unitPrice = qty > 0 ? round2(fvNet / qty) : fvNet;
       const category = ov.category ?? '';
@@ -196,6 +223,8 @@ export function buildUnifiedDirectorRows(params: {
         wzQuantity,
         wzUnit,
         wzBreakdown,
+        baseDocKind,
+        isUnpricedBase,
         quantity: qty,
         unit: m.invoiceUnit || 'szt',
         unitPrice,

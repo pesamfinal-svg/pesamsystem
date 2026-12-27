@@ -3667,32 +3667,32 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
               </button>
             </div>
 
-            {/* Jednolity pasek: Odbiorca + uwagi do 1 zbiorczego raportu AI + 1 podpis i wysyłka całej paczki */}
-            <div className="px-4 py-3 bg-indigo-50/80 border-b border-indigo-200 space-y-2.5 shrink-0">
-              <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
-                <select
-                  value={savedPkgRecipientUid}
-                  onChange={(e) => setSavedPkgRecipientUid(e.target.value)}
-                  className="rounded-xl border border-indigo-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-900"
-                >
-                  <option value="">Odbiorca w Dyrekcji (wszyscy / Zarząd)</option>
-                  {recipientUsers.map((u) => (
-                    <option key={u.uid} value={u.uid}>
-                      {u.displayName} {u.roleName ? `(${u.roleName})` : ''}
-                    </option>
-                  ))}
-                </select>
-                <input
-                  type="text"
-                  value={savedReportFocusPrompt}
-                  onChange={(e) => setSavedReportFocusPrompt(e.target.value)}
-                  placeholder="Na co AI ma zwrócić uwagę w 1 zbiorczym raporcie dla Dyrektora? (opcjonalnie)…"
-                  className="md:col-span-2 rounded-xl border border-indigo-300 bg-white px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
-                />
-              </div>
+            {/* Pasek akcji: dla ROBOCZEGO formularz wysyłki; dla WYSŁANEGO wyłącznie podgląd już wysłanego raportu (0 zł AI) */}
+            {activeSavedPackage.isDraft ? (
+              <div className="px-4 py-3 bg-indigo-50/80 border-b border-indigo-200 space-y-2.5 shrink-0">
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
+                  <select
+                    value={savedPkgRecipientUid}
+                    onChange={(e) => setSavedPkgRecipientUid(e.target.value)}
+                    className="rounded-xl border border-indigo-300 bg-white px-3 py-1.5 text-xs font-bold text-slate-900"
+                  >
+                    <option value="">Odbiorca w Dyrekcji (wszyscy / Zarząd)</option>
+                    {recipientUsers.map((u) => (
+                      <option key={u.uid} value={u.uid}>
+                        {u.displayName} {u.roleName ? `(${u.roleName})` : ''}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="text"
+                    value={savedReportFocusPrompt}
+                    onChange={(e) => setSavedReportFocusPrompt(e.target.value)}
+                    placeholder="Na co AI ma zwrócić uwagę w 1 zbiorczym raporcie dla Dyrektora? (opcjonalnie)…"
+                    className="md:col-span-2 rounded-xl border border-indigo-300 bg-white px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+                  />
+                </div>
 
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                {activeSavedPackage.isDraft ? (
+                <div className="flex flex-wrap items-center justify-between gap-2">
                   <label className="inline-flex items-center gap-2 text-xs font-bold text-emerald-950 cursor-pointer">
                     <input
                       type="checkbox"
@@ -3703,24 +3703,18 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     Podpisuję całą paczkę ({activeSavedPackage.reports.length}{' '}
                     {activeSavedPackage.reports.length === 1 ? 'firma' : 'firm'}) jako {activeOperator.name} (BIURO)
                   </label>
-                ) : (
-                  <span className="text-[11px] font-bold text-emerald-800">
-                    ✓ Paczka jest już podpisana przez Biuro — możesz wygenerować odświeżony raport AI.
-                  </span>
-                )}
 
-                <button
-                  type="button"
-                  disabled={savedPkgSending || (activeSavedPackage.isDraft && !savedPkgSignConfirmed)}
-                  onClick={async () => {
-                    const pkg = activeSavedPackage;
-                    const focusText = savedReportFocusPrompt.trim();
-                    const recipient = recipientUsers.find((u) => u.uid === savedPkgRecipientUid) ?? null;
-                    setSavedPkgSending(true);
-                    try {
-                      const token = await getAuthToken();
-                      const reportIds = pkg.reports.map((r) => r.id);
-                      if (pkg.isDraft) {
+                  <button
+                    type="button"
+                    disabled={savedPkgSending || !savedPkgSignConfirmed}
+                    onClick={async () => {
+                      const pkg = activeSavedPackage;
+                      const focusText = savedReportFocusPrompt.trim();
+                      const recipient = recipientUsers.find((u) => u.uid === savedPkgRecipientUid) ?? null;
+                      setSavedPkgSending(true);
+                      try {
+                        const token = await getAuthToken();
+                        const reportIds = pkg.reports.map((r) => r.id);
                         const nowIso = new Date().toISOString();
                         const stampedReports = pkg.reports.map((r) => ({
                           ...r,
@@ -3739,107 +3733,164 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                             ],
                           },
                         }));
-                        const approveRes = await fetch('/api/fintable/os/settlement-reports', {
-                          method: 'POST',
-                          headers: {
-                            'Content-Type': 'application/json',
-                            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                          },
-                          body: JSON.stringify({
-                            action: 'APPROVE_SITE_BATCH',
+
+                        setActiveSavedPackageId(null);
+                        setReportAgentModal({
+                          fullscreen: false,
+                          tab: 'report',
+                          status: 'running',
+                          siteName: pkg.siteName,
+                          supplierName:
+                            pkg.reports.length > 1
+                              ? `Cała budowa (${pkg.reports.length} firm)`
+                              : pkg.reports[0].meta.supplierName,
+                          focusPrompt: focusText || `Zbiorczy raport budowy ${pkg.siteName}`,
+                          settlementReport: pkg.reports[0],
+                          settlementReports: pkg.reports,
+                          activeDeskReportId: pkg.reports[0].id,
+                          report: null,
+                          errorMsg: null,
+                          pendingSendPayload: {
                             siteName: pkg.siteName,
                             monthKey: pkg.monthKey,
                             reports: stampedReports,
+                            updatedDocuments: [],
+                            updatedContextDocs: [],
+                            updatedSchemas: [],
                             assignedToUid: recipient?.uid,
                             assignedToName: recipient?.displayName,
                             assignedToRole: recipient?.roleName || recipient?.operatorRole || 'DYREKTOR',
                             assignedToEmail: recipient?.email,
                             operatorName: activeOperator.name,
                             note: focusText || undefined,
+                          },
+                          sentToDirector: false,
+                        });
+
+                        const res = await fetch('/api/fintable/os/report-agent', {
+                          method: 'POST',
+                          headers: {
+                            'Content-Type': 'application/json',
+                            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                          },
+                          body: JSON.stringify({
+                            reportIds,
+                            monthKey: pkg.monthKey,
+                            saveToHistory: true,
+                            adHocPrompt:
+                              focusText ||
+                              `Zbiorczy raport rozliczenia budowy „${pkg.siteName}” (${pkg.reports.length} firm, ${pkg.totalInvoiceCount} FV, ${pkg.totalWzCount} WZ) za okres ${pkg.monthKey}.`,
                           }),
                         });
-                        if (!approveRes.ok) {
-                          throw new Error('Nie udało się podpisać i wysłać paczki do Dyrekcji.');
+                        const json = (await res.json().catch(() => null)) as {
+                          success?: boolean;
+                          report?: GeneratedExecutiveReport;
+                          error?: string;
+                        } | null;
+                        if (!res.ok || !json?.success || !json.report) {
+                          throw new Error(json?.error || 'Nie udało się wygenerować zbiorczego raportu AI.');
                         }
-                        void fetchSavedSiteReports();
-                        void onSyncFromFirestore();
-                        if (typeof window !== 'undefined') {
-                          window.dispatchEvent(new Event('pesam-acceptances-updated'));
-                        }
+                        setReportAgentModal((prev) =>
+                          prev ? { ...prev, status: 'done', report: json.report ?? null } : null
+                        );
+                      } catch (err) {
+                        setReportAgentModal((prev) =>
+                          prev
+                            ? {
+                              ...prev,
+                              status: 'error',
+                              errorMsg:
+                                err instanceof Error ? err.message : 'Błąd generowania raportu AI.',
+                            }
+                            : null
+                        );
+                      } finally {
+                        setSavedPkgSending(false);
                       }
-
+                    }}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white text-xs font-extrabold shadow-xs cursor-pointer shrink-0"
+                  >
+                    {savedPkgSending ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    Wygeneruj raport AI do podglądu →
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <div className="px-4 py-2.5 bg-emerald-50/90 border-b border-emerald-200 flex flex-wrap items-center justify-between gap-2 shrink-0">
+                <div className="text-xs font-bold text-emerald-900 flex items-center gap-1.5">
+                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                  Paczka została podpisana przez Biuro i wysłana do Dyrekcji.
+                </div>
+                <button
+                  type="button"
+                  disabled={savedPkgSending}
+                  onClick={async () => {
+                    const pkg = activeSavedPackage;
+                    setSavedPkgSending(true);
+                    try {
+                      const token = await getAuthToken();
+                      const res = await fetch('/api/fintable/os/report-agent', {
+                        headers: token ? { Authorization: `Bearer ${token}` } : {},
+                      });
+                      const json = (await res.json().catch(() => null)) as {
+                        success?: boolean;
+                        reports?: GeneratedExecutiveReport[];
+                      } | null;
+                      const pkgIds = new Set(pkg.reports.map((r) => r.id));
+                      const siteNorm = pkg.siteName.trim().toLowerCase();
+                      const existingExec =
+                        (json?.reports ?? []).find((er) =>
+                          (er.reportIds ?? []).some((id) => pkgIds.has(id))
+                        ) ??
+                        (json?.reports ?? []).find((er) =>
+                          (er.siteNames ?? []).some((s) => s.trim().toLowerCase() === siteNorm) ||
+                          String(er.title || '').toLowerCase().includes(siteNorm)
+                        ) ??
+                        null;
+                      if (!existingExec) {
+                        setNoticeMsg(
+                          'Nie znaleziono jeszcze zapisanego raportu AI dla tej paczki w historii.'
+                        );
+                        setTimeout(() => setNoticeMsg(null), 5000);
+                        return;
+                      }
                       setActiveSavedPackageId(null);
                       setReportAgentModal({
                         fullscreen: false,
                         tab: 'report',
-                        status: 'running',
+                        status: 'done',
                         siteName: pkg.siteName,
                         supplierName:
                           pkg.reports.length > 1
                             ? `Cała budowa (${pkg.reports.length} firm)`
                             : pkg.reports[0].meta.supplierName,
-                        focusPrompt: focusText || `Zbiorczy raport budowy ${pkg.siteName}`,
+                        focusPrompt: existingExec.title || `Raport budowy ${pkg.siteName}`,
                         settlementReport: pkg.reports[0],
                         settlementReports: pkg.reports,
                         activeDeskReportId: pkg.reports[0].id,
-                        report: null,
+                        report: existingExec,
                         errorMsg: null,
+                        sentToDirector: true,
                       });
-
-                      const res = await fetch('/api/fintable/os/report-agent', {
-                        method: 'POST',
-                        headers: {
-                          'Content-Type': 'application/json',
-                          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-                        },
-                        body: JSON.stringify({
-                          reportIds,
-                          monthKey: pkg.monthKey,
-                          saveToHistory: true,
-                          adHocPrompt:
-                            focusText ||
-                            `Zbiorczy raport rozliczenia budowy „${pkg.siteName}” (${pkg.reports.length} firm, ${pkg.totalInvoiceCount} FV, ${pkg.totalWzCount} WZ) za okres ${pkg.monthKey}.`,
-                        }),
-                      });
-                      const json = (await res.json().catch(() => null)) as {
-                        success?: boolean;
-                        report?: GeneratedExecutiveReport;
-                        error?: string;
-                      } | null;
-                      if (!res.ok || !json?.success || !json.report) {
-                        throw new Error(json?.error || 'Nie udało się wygenerować zbiorczego raportu AI.');
-                      }
-                      setReportAgentModal((prev) =>
-                        prev ? { ...prev, status: 'done', report: json.report ?? null } : null
-                      );
-                    } catch (err) {
-                      setReportAgentModal((prev) =>
-                        prev
-                          ? {
-                            ...prev,
-                            status: 'error',
-                            errorMsg:
-                              err instanceof Error ? err.message : 'Błąd wysyłki paczki / raportu AI.',
-                          }
-                          : null
-                      );
                     } finally {
                       setSavedPkgSending(false);
                     }
                   }}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white text-xs font-extrabold shadow-xs cursor-pointer shrink-0"
+                  className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-slate-900 hover:bg-slate-800 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer shrink-0"
                 >
                   {savedPkgSending ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
-                    <Sparkles className="w-3.5 h-3.5" />
+                    <Eye className="w-3.5 h-3.5" />
                   )}
-                  {activeSavedPackage.isDraft
-                    ? `Podpisz całą paczkę (${activeSavedPackage.reports.length}), wygeneruj 1 raport AI i wyślij`
-                    : `Wygeneruj 1 zbiorczy raport AI (${activeSavedPackage.reports.length} firm)`}
+                  Otwórz wysłany raport AI
                 </button>
               </div>
-            </div>
+            )}
 
             {/* Zakładki firm (teczek) wewnątrz jednej paczki */}
             {activeSavedPackage.reports.length > 1 && (

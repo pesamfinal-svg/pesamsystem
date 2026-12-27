@@ -148,10 +148,12 @@ export function DirectorReportDocumentCard({
   const stage = stageBadge(report.obiegAkceptacji?.etap);
   const sig = report.podpisy;
   const sigStyle = getSignatureBadgeStyle(sig?.verdict ?? 'MISSING');
-  const attachedWzIds = report.meta.wzIdsMatched ?? [];
+  const rawMatchedWzIds = report.meta.wzIdsMatched ?? [];
+  const attachedWzIds = rawMatchedWzIds.filter((id) => !id.startsWith('ctx_'));
+  const syntheticContractIds = rawMatchedWzIds.filter((id) => id.startsWith('ctx_'));
   const linkedDocs = sig?.linkedSupportingDocs ?? [];
   const matchedContractIds = report.meta.contextDocIdsMatched ?? [];
-  const contractCount = matchedContractIds.length;
+  const contractCount = Math.max(matchedContractIds.length, syntheticContractIds.length);
   const totalSupportDocs = attachedWzIds.length + linkedDocs.length;
   const hasContractOnly = totalSupportDocs === 0 && contractCount > 0;
   const isUnpricedContractBase =
