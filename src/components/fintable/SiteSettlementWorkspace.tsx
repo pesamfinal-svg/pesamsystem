@@ -1997,19 +1997,21 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
             )}
 
             {activeSiteBucket && activeSupplier && runResult && liveReportRecord && !isEditingSchema && (
-              <div className="rounded-2xl border border-emerald-300 bg-emerald-50/70 p-3 space-y-2.5 text-xs">
+              <div className="rounded-2xl border border-amber-300 bg-amber-50/80 p-3 space-y-2.5 text-xs">
                 <div className="flex items-start gap-2">
-                  <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0 mt-0.5" />
+                  <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                   <div className="min-w-0">
-                    <div className="font-extrabold text-emerald-950 leading-snug">
-                      Gotowe do zamknięcia i przekazania dalej
+                    <div className="font-extrabold text-amber-950 leading-snug">
+                      Podgląd roboczy — niezatwierdzone
                     </div>
-                    <div className="text-[11px] text-emerald-800 mt-0.5">
+                    <div className="text-[11px] text-amber-900 mt-0.5">
                       Okres: <span className="font-mono font-bold">{settlementMonthKey}</span> ·{' '}
+                      Dokumenty są jeszcze <strong>OTWARTE</strong> (
                       {runResult.summary.extraInvoiceLinesCount === 0 &&
                       runResult.summary.missingWzDocsCount === 0
-                        ? 'Stół czysty (0 braków)'
-                        : `${runResult.summary.extraInvoiceLinesCount + runResult.summary.missingWzDocsCount} uwag`}
+                        ? '0 braków w symulacji'
+                        : `${runResult.summary.extraInvoiceLinesCount + runResult.summary.missingWzDocsCount} uwag w symulacji`}
+                      ).
                     </div>
                   </div>
                 </div>
@@ -2248,6 +2250,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     openInvoices={activeSupplier.openInvoices}
                     allWzDocs={activeSupplierSupportingDocs}
                     openWzDocs={[...activeSupplier.openWzDocs, ...activeSupplier.openCommercialDocs]}
+                    contextDocs={activeSupplier.contractDocs}
                     docById={docById}
                     activeSchema={activeSchema}
                     runResult={runResult}

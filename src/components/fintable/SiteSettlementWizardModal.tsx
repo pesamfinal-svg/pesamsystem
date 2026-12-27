@@ -95,8 +95,10 @@ export function SiteSettlementWizardModal({
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [filter, setFilter] = useState<FilterKey>('ALL');
   const [expandedSupplierKey, setExpandedSupplierKey] = useState<string | null>(null);
-  const [signConfirmed, setSignConfirmed] = useState(true);
+  const [previewSupplierKey, setPreviewSupplierKey] = useState<string | null>(null);
+  const [signConfirmed, setSignConfirmed] = useState(false);
   const [reportFocusPrompt, setReportFocusPrompt] = useState('');
+  const [schemaHintsByKey, setSchemaHintsByKey] = useState<Record<string, string>>({});
   const [compiledSchemas, setCompiledSchemas] = useState<Record<string, SettlementSchema>>({});
   const [buildingSchemas, setBuildingSchemas] = useState(false);
   const [buildingSingleKey, setBuildingSingleKey] = useState<string | null>(null);
@@ -129,7 +131,7 @@ export function SiteSettlementWizardModal({
     setExpandedSupplierKey(null);
     setAskCreateSchemasTargetStep(null);
     setSkippedSchemaPrompt(false);
-    setSignConfirmed(true);
+    setSignConfirmed(false);
     setErrorMsg(null);
     setSubmitStatus(null);
     void (async () => {
@@ -185,8 +187,9 @@ export function SiteSettlementWizardModal({
     [batch.suppliers, compiledSchemas]
   );
 
-  const compileSchemaForSupplier = async (s: SiteBatchSupplierItem) => {
+  const compileSchemaForSupplier = async (s: SiteBatchSupplierItem, userPromptOverride?: string) => {
     const token = await getAuthToken();
+    const userPrompt = (userPromptOverride ?? schemaHintsByKey[s.supplierKey] ?? '').trim();
     const res = await fetch('/api/fintable/os/compile-settlement-schema', {
       method: 'POST',
       headers: {
@@ -199,6 +202,8 @@ export function SiteSettlementWizardModal({
         siteName,
         supplierNip: s.supplierNip,
         supplierName: s.supplierName,
+        ...(userPrompt ? { userPrompt } : {}),
+        ...(s.schemaUsed && !s.isAutoBuiltSchema ? { existingSchema: s.schemaUsed } : {}),
         invoices: s.invoices,
         wzDocs: s.supportingDocs.filter((d) => d.dokument.typ === 'WZ'),
         commercialDocs: s.supportingDocs.filter((d) => d.dokument.typ !== 'WZ'),
@@ -224,14 +229,15 @@ export function SiteSettlementWizardModal({
     return schema;
   };
 
-  const handleCompileSingleSupplier = async (s: SiteBatchSupplierItem) => {
+  const handleCompileSingleSupplier = async (s: SiteBatchSupplierItem, userPromptOverride?: string) => {
     if (buildingSchemas) return;
     setBuildingSchemas(true);
     setBuildingSingleKey(s.supplierKey);
     setErrorMsg(null);
     setBuildingProgress({ current: 1, total: 1, supplierName: s.supplierName });
     try {
-      await compileSchemaForSupplier(s);
+      await compileSchemaForSupplier(s, userPromptOverride);
+      setExpandedSupplierKey(s.supplierKey);
       setSubmitStatus(`✅ Utworzono i zapisano schemat AI dla: ${s.supplierName}.`);
       setTimeout(() => setSubmitStatus(null), 4000);
     } catch (err) {
@@ -640,7 +646,7 @@ export function SiteSettlementWizardModal({
                 n: 2 as const,
                 label: `2. Decyzje Biura (${pendingDecisionsCount})`,
               },
-              { n: 3 as const, label: '3. Podgląd („co widzę”)' },
+              { n: 3 as const, label: '3. Stół i podgląd' },
               { n: 4 as const, label: '4. Podpis i wysyłka' },
             ].map((s) => (
               <button
@@ -924,6 +930,63 @@ export function SiteSettlementWizardModal({
                                     ⚠ Umowa dla tej firmy jest nieuzupełnionym wzorem (brak stawek jednostkowych lub limitu netto). Dlatego podstawa wynosi „brak wyceny” i kwota {fmtPln(s.runResult.summary.totalInvoiceNet)} nie jest porównywana do rabatu.
                                   </div>
                                 )}
+
+                                <div className="rounded-lg border border-purple-200 bg-purple-50/60 p-2.5 space-y-2">
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <div className="font-bold text-purple-950 flex items-center gap-1.5">
+                                      <Sparkles className="w-3.5 h-3.5 text-purple-700" />
+                                      Jak AI chce spiąć tę firmę: {s.schemaUsed.schemaName} v{s.schemaUsed.version}
+                                    </div>
+                                    <div className="flex flex-wrap items-center gap-1 text-[10px]">
+                                      <span className="px-1.5 py-0.5 rounded bg-white border border-purple-200 font-mono font-semibold text-purple-900">
+                                        {s.schemaUsed.documentLinking}
+                                      </span>
+                                      <span className="px-1.5 py-0.5 rounded bg-white border border-purple-200 font-mono font-semibold text-purple-900">
+                                        {s.schemaUsed.pricePolicy.mode}
+                                      </span>
+                                      {(s.schemaUsed.streams ?? [])
+                                        .filter((st) => st.enabled !== false)
+                                        .map((st) => (
+                                          <span
+                                            key={st.id}
+                                            className="px-1.5 py-0.5 rounded bg-purple-100 text-purple-900 font-semibold"
+                                          >
+                                            {st.label}
+                                          </span>
+                                        ))}
+                                    </div>
+                                  </div>
+                                  <div className="text-[11px] text-purple-900 leading-relaxed">
+                                    {s.schemaUsed.aiRationale || s.schemaUsed.verbalGuidelines || 'Domyślne zasady łączenia dokumentów dla tej firmy.'}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                                    <input
+                                      type="text"
+                                      value={schemaHintsByKey[s.supplierKey] ?? ''}
+                                      onChange={(e) =>
+                                        setSchemaHintsByKey((prev) => ({
+                                          ...prev,
+                                          [s.supplierKey]: e.target.value,
+                                        }))
+                                      }
+                                      placeholder="Podpowiedz AI (np. łącz po nazwie, wymagaj protokołu, ignoruj transport)…"
+                                      className="flex-1 min-w-[200px] rounded-lg border border-purple-300 bg-white px-2.5 py-1.5 text-[11px] focus:outline-none focus:ring-2 focus:ring-purple-500"
+                                    />
+                                    <button
+                                      type="button"
+                                      disabled={buildingSchemas}
+                                      onClick={() => void handleCompileSingleSupplier(s)}
+                                      className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-purple-700 hover:bg-purple-800 disabled:opacity-50 text-white text-[10px] font-bold cursor-pointer shrink-0"
+                                    >
+                                      {buildingSingleKey === s.supplierKey ? (
+                                        <Loader2 className="w-3 h-3 animate-spin" />
+                                      ) : (
+                                        <Sparkles className="w-3 h-3" />
+                                      )}
+                                      Przelicz schemat z podpowiedzią
+                                    </button>
+                                  </div>
+                                </div>
                                 <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
                                   <div className="rounded-lg border border-slate-200 bg-white p-2 space-y-1">
                                     <div className="text-[10px] font-bold uppercase text-slate-500">
@@ -1240,36 +1303,173 @@ export function SiteSettlementWizardModal({
               )}
 
               <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
-                <div className="px-3.5 py-2 bg-slate-100 text-[10px] font-extrabold uppercase text-slate-600">
-                  Zestawienie firm w tym rozliczeniu ({includedSuppliers.length})
+                <div className="px-3.5 py-2 bg-slate-100 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200">
+                  <span className="text-[10px] font-extrabold uppercase text-slate-600">
+                    Stół rozliczenia — wybierz firmę do sprawdzenia pozycji ({includedSuppliers.length})
+                  </span>
                 </div>
-                <div className="divide-y divide-slate-100">
-                  {includedSuppliers.map((s) => (
-                    <div
-                      key={s.supplierKey}
-                      className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px]"
-                    >
-                      <div className="min-w-0">
-                        <span className="font-bold text-slate-900">{s.supplierName}</span>
-                        <span className="ml-2 text-[10px] text-slate-500">
-                          {s.streamLabelPl} · {s.schemaUsed.schemaName} v{s.schemaUsed.version}
+                <div className="px-3 pt-2.5 pb-2 border-b border-slate-100 flex flex-wrap gap-1.5">
+                  {includedSuppliers.map((s, idx) => {
+                    const activeKey =
+                      previewSupplierKey &&
+                      includedSuppliers.some((x) => x.supplierKey === previewSupplierKey)
+                        ? previewSupplierKey
+                        : includedSuppliers[0]?.supplierKey;
+                    const isActive = s.supplierKey === activeKey || (!activeKey && idx === 0);
+                    return (
+                      <button
+                        key={s.supplierKey}
+                        type="button"
+                        onClick={() => setPreviewSupplierKey(s.supplierKey)}
+                        className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer ${
+                          isActive
+                            ? 'bg-slate-900 text-white border-slate-900'
+                            : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                        }`}
+                      >
+                        {s.supplierName.length > 26
+                          ? `${s.supplierName.slice(0, 26)}…`
+                          : s.supplierName}{' '}
+                        <span className={isActive ? 'text-slate-300 font-mono' : 'text-slate-500 font-mono'}>
+                          ({fmtPln(s.runResult.summary.totalInvoiceNet)})
                         </span>
-                      </div>
-                      <div className="font-mono font-bold text-slate-900">
-                        {fmtPln(s.runResult.summary.totalInvoiceNet)}
-                        {s.runResult.summary.totalWzMatchedNet > 0 ? (
-                          <span className="ml-2 text-[10px] text-emerald-700 font-semibold">
-                            (baza {fmtPln(s.runResult.summary.totalWzMatchedNet)})
+                      </button>
+                    );
+                  })}
+                </div>
+                {(() => {
+                  const activeSup =
+                    includedSuppliers.find((s) => s.supplierKey === previewSupplierKey) ??
+                    includedSuppliers[0];
+                  if (!activeSup) return null;
+                  const lines = activeSup.runResult.lineMatches ?? [];
+                  const alerts = activeSup.runResult.missingWzAlerts ?? [];
+                  const remWz = activeSup.runResult.openWzRemainders ?? [];
+                  return (
+                    <div className="p-3 space-y-2.5 text-[11px]">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <span className="font-black text-slate-900">{activeSup.supplierName}</span>
+                          <span className="ml-2 text-[10px] text-slate-500">
+                            {activeSup.streamLabelPl} · {activeSup.schemaUsed.schemaName} v
+                            {activeSup.schemaUsed.version}
                           </span>
-                        ) : (
-                          <span className="ml-2 text-[10px] text-amber-700 font-sans font-semibold">
-                            (bez bazy)
-                          </span>
+                        </div>
+                        {onSelectSingleSupplier && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              onSelectSingleSupplier(activeSup.supplierKey);
+                              onClose();
+                            }}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-[10px] font-bold cursor-pointer"
+                          >
+                            Otwórz pełny stół ze skanami →
+                          </button>
                         )}
                       </div>
+
+                      {lines.length === 0 ? (
+                        <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 p-3 text-slate-600">
+                          Brak pozycji faktur do wyświetlenia dla tej firmy.
+                        </div>
+                      ) : (
+                        <div className="rounded-lg border border-slate-200 overflow-x-auto">
+                          <table className="w-full text-[11px] border-collapse">
+                            <thead className="bg-slate-50 text-slate-600">
+                              <tr>
+                                <th className="px-2.5 py-1.5 text-left">FV / Pozycja</th>
+                                <th className="px-2 py-1.5 text-right">Ilość FV</th>
+                                <th className="px-2 py-1.5 text-right">FV netto</th>
+                                <th className="px-2 py-1.5 text-right">Baza WZ/umowa</th>
+                                <th className="px-2 py-1.5 text-right">Różnica</th>
+                                <th className="px-2.5 py-1.5 text-left">Status</th>
+                              </tr>
+                            </thead>
+                            <tbody className="divide-y divide-slate-100">
+                              {lines.map((m) => {
+                                const invVal = Number(m.invoiceNetValue ?? 0);
+                                const wzVal = Number(m.wzTotalNetMatched ?? 0);
+                                const hasBase = wzVal > 0;
+                                const diff = Math.round((invVal - wzVal) * 100) / 100;
+                                return (
+                                  <tr key={m.id} className="hover:bg-slate-50">
+                                    <td className="px-2.5 py-1.5">
+                                      <div className="font-bold text-slate-900">{m.invoiceProductName}</div>
+                                      <div className="text-[10px] text-slate-500 font-mono">
+                                        {m.invoiceNumber} · Lp {m.invoiceLineLp}
+                                        {m.wzSources.length > 0
+                                          ? ` · ${m.wzSources.map((w) => w.wzNumber).join(', ')}`
+                                          : ''}
+                                      </div>
+                                    </td>
+                                    <td className="px-2 py-1.5 text-right font-mono whitespace-nowrap">
+                                      {m.invoiceQuantity} {m.invoiceUnit}
+                                    </td>
+                                    <td className="px-2 py-1.5 text-right font-mono font-bold whitespace-nowrap">
+                                      {fmtPln(m.invoiceNetValue)}
+                                    </td>
+                                    <td className="px-2 py-1.5 text-right font-mono whitespace-nowrap">
+                                      {hasBase ? fmtPln(m.wzTotalNetMatched) : <span className="text-amber-700 font-sans font-bold text-[10px]">brak bazy</span>}
+                                    </td>
+                                    <td
+                                      className={`px-2 py-1.5 text-right font-mono font-bold whitespace-nowrap ${
+                                        !hasBase
+                                          ? 'text-slate-400'
+                                          : diff < -0.02
+                                            ? 'text-emerald-700'
+                                            : diff > 0.02
+                                              ? 'text-rose-700'
+                                              : 'text-slate-500'
+                                      }`}
+                                    >
+                                      {!hasBase ? '—' : diff === 0 ? '0,00 zł' : `${diff > 0 ? '+' : ''}${fmtPln(diff)}`}
+                                    </td>
+                                    <td className="px-2.5 py-1.5 text-[10px]">
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded font-bold border ${
+                                          m.status === 'MATCHED_OK' || m.status === 'MATCHED_WITH_DISCOUNT'
+                                            ? 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                                            : 'bg-amber-50 text-amber-900 border-amber-200'
+                                        }`}
+                                      >
+                                        {m.status === 'MATCHED_WITH_DISCOUNT'
+                                          ? 'Rabat'
+                                          : m.status === 'MATCHED_OK'
+                                            ? 'Zgodne'
+                                            : 'Do sprawdzenia'}
+                                      </span>
+                                    </td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      )}
+
+                      {(alerts.length > 0 || remWz.length > 0) && (
+                        <div className="rounded-lg border border-amber-200 bg-amber-50/70 px-3 py-2 text-[10px] text-amber-950 space-y-1">
+                          {alerts.map((a, i) => (
+                            <div key={i}>
+                              ⚠ <strong>{a.missingWzNumber}:</strong> {a.messagePl}
+                            </div>
+                          ))}
+                          {remWz.length > 0 && (
+                            <div>
+                              Niesparowane pozycje WZ na stole: <strong>{remWz.length}</strong> (
+                              {remWz
+                                .slice(0, 4)
+                                .map((r) => `${r.wzNumber} (${fmtPln(r.remainingNetValue)})`)
+                                .join(', ')}
+                              {remWz.length > 4 ? '…' : ''})
+                            </div>
+                          )}
+                        </div>
+                      )}
                     </div>
-                  ))}
-                </div>
+                  );
+                })()}
               </div>
             </div>
           )}
@@ -1277,6 +1477,34 @@ export function SiteSettlementWizardModal({
           {/* STEP 4: Save, Sign as Biuro & Send 1 Collective Report to Dyrekcja */}
           {step === 4 && (
             <div className="space-y-4">
+              <div className="rounded-xl border border-indigo-200 bg-indigo-50/60 px-4 py-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-indigo-950">
+                <div className="space-y-0.5">
+                  <div className="font-extrabold">Co podpisujesz w tej paczce:</div>
+                  <div>
+                    <strong>{includedTotals.suppliersCount}</strong> firm ·{' '}
+                    <strong>{fmtPln(includedTotals.invoiceNet)}</strong> FV netto · Rabat z bazy:{' '}
+                    <strong className="text-emerald-700">{fmtPln(includedTotals.discountNet)}</strong>
+                    {includedTotals.unpricedInvoiceNet > 0 ? (
+                      <>
+                        {' '}
+                        · Bez wycenionej bazy:{' '}
+                        <strong className="text-amber-800">
+                          {fmtPln(includedTotals.unpricedInvoiceNet)}
+                        </strong>
+                      </>
+                    ) : null}{' '}
+                    · <strong>{includedTotals.fileCount}</strong> oryginalnych plików
+                  </div>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setStep(3)}
+                  className="px-2.5 py-1 rounded-lg border border-indigo-300 bg-white hover:bg-indigo-100 text-indigo-800 font-bold cursor-pointer"
+                >
+                  ← Wróć do stołu
+                </button>
+              </div>
+
               <div className="grid grid-cols-1 md:grid-cols-2 gap-3 rounded-xl border border-slate-200 bg-white p-4">
                 <div className="space-y-1.5">
                   <label className="block text-[11px] font-extrabold text-slate-900">

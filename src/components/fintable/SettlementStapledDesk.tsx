@@ -26,6 +26,7 @@ import {
   UserCheck,
   X,
 } from 'lucide-react';
+import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
 import { detectSettlementSchemaDrift, extractLineDescriptors } from '@/lib/fintable/settlementEngine';
 import { PesamUserPicker } from './PesamUserPicker';
 import type {
@@ -46,6 +47,7 @@ interface SettlementStapledDeskProps {
   openInvoices: IncomingDocumentRecord[];
   allWzDocs: IncomingDocumentRecord[];
   openWzDocs: IncomingDocumentRecord[];
+  contextDocs?: ContextDocumentRecord[];
   docById: Map<string, IncomingDocumentRecord>;
   activeSchema: SettlementSchema | null;
   runResult: SettlementRunResult | null;
@@ -127,6 +129,7 @@ export function SettlementStapledDesk({
   openInvoices,
   allWzDocs,
   openWzDocs,
+  contextDocs = [],
   docById,
   activeSchema,
   runResult,
@@ -188,6 +191,39 @@ export function SettlementStapledDesk({
     wzLp: number | null;
   }>({ active: false, invLp: null, wzLp: null });
   const [reportWizardOpen, setReportWizardOpen] = useState(false);
+  const [previewContextDoc, setPreviewContextDoc] = useState<ContextDocumentRecord | null>(null);
+  const [previewContextBlobUrl, setPreviewContextBlobUrl] = useState<string | null>(null);
+  const [previewContextLoading, setPreviewContextLoading] = useState(false);
+
+  const openContextDocPreview = async (ctx: ContextDocumentRecord) => {
+    setPreviewContextDoc(ctx);
+    setPreviewContextBlobUrl(null);
+    const path = ctx.meta?.storagePath;
+    if (!path) return;
+    setPreviewContextLoading(true);
+    try {
+      const token = getAuthToken ? await getAuthToken() : null;
+      const r = await fetch(`/api/shared/document-preview?path=${encodeURIComponent(path)}`, {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      if (!r.ok) return;
+      const blob = await r.blob();
+      setPreviewContextBlobUrl(URL.createObjectURL(blob));
+    } finally {
+      setPreviewContextLoading(false);
+    }
+  };
+
+  const contextChainLabel = useMemo(() => {
+    if (contextDocs.length === 0) return '';
+    const contracts = contextDocs.filter((c) => c.dokument.typ === 'UMOWA' || c.dokument.typ === 'ANEKS' || c.dokument.typ === 'ZLECENIE').length;
+    const protocols = contextDocs.filter((c) => c.dokument.typ === 'PROTOKOL_ODBIORU').length;
+    const parts: string[] = [];
+    if (contracts > 0) parts.push(`${contracts} ${contracts === 1 ? 'umowa' : 'umowy'}`);
+    if (protocols > 0) parts.push(`${protocols} ${protocols === 1 ? 'protokół' : 'protokoły'}`);
+    if (parts.length === 0) parts.push(`${contextDocs.length} dok. baz.`);
+    return parts.join(' + ');
+  }, [contextDocs]);
 
   useEffect(() => {
     if (!embeddedDeskOnly) return;
@@ -772,6 +808,18 @@ export function SettlementStapledDesk({
       {/* TOP HUMAN SUMMARY CARD (3-second verdict: FV vs WZ + plain Polish summary + 1-click audit) */}
       {settlementOverview && (
         <div className="rounded-2xl border border-slate-200 bg-white p-4 shadow-2xs space-y-3">
+          {!embeddedDeskOnly &&
+            !(liveReportRecord?.obiegAkceptacji?.pieczatki?.length) && (
+              <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2 text-[11px] text-amber-950 flex flex-wrap items-center justify-between gap-2">
+                <div className="font-bold flex items-center gap-1.5">
+                  <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
+                  <span>PODGLĄD ROBOCZY — jeszcze nierozliczone</span>
+                </div>
+                <span className="text-amber-900">
+                  To symulacja według schematu. Dokumenty pozostają <strong>OTWARTE</strong> dopóki nie zapiszesz lub nie wyślesz rozliczenia.
+                </span>
+              </div>
+            )}
           <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
             <button
               type="button"
@@ -1439,7 +1487,9 @@ export function SettlementStapledDesk({
             <div className="px-3.5 py-2.5 border-b border-slate-200 bg-slate-50/80 flex flex-wrap items-center justify-between gap-2">
               <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
                 <Paperclip className="w-3.5 h-3.5 text-blue-600" />
-                Spięte pakiety (Faktura + {settlementOverview?.primarySourceLabel || 'WZ'})
+                {!embeddedDeskOnly && !(liveReportRecord?.obiegAkceptacji?.pieczatki?.length)
+                  ? `Propozycja spięcia (Faktura + ${settlementOverview?.primarySourceLabel || 'WZ'})`
+                  : `Spięte pakiety (Faktura + ${settlementOverview?.primarySourceLabel || 'WZ'})`}
               </span>
               <div className="flex items-center gap-2">
                 {openInvoices.length > 0 && (
@@ -1696,7 +1746,13 @@ export function SettlementStapledDesk({
                             : 'bg-white border border-slate-200 text-blue-800 hover:bg-blue-50'
                         }`}
                       >
-                        {selectedInv.dokument.numer} ({stapledWzIds.length} WZ)
+                        {selectedInv.dokument.numer} (
+                        {stapledWzIds.length > 0 && contextChainLabel
+                          ? `${stapledWzIds.length} WZ + ${contextChainLabel}`
+                          : contextChainLabel
+                            ? contextChainLabel
+                            : `${stapledWzIds.length} WZ`}
+                        )
                       </button>
                     </>
                   )}
@@ -2083,8 +2139,10 @@ export function SettlementStapledDesk({
                           <Calculator className="w-4 h-4 text-emerald-700" />
                           <span className="font-extrabold text-emerald-950">
                             {isFocusedSingle
-                              ? 'Bezpośredni podgląd spięcia wybranej pozycji FV ↔ WZ'
-                              : 'Rozpisanie pozycji faktury na dokumenty WZ — kliknij wiersz, aby zobaczyć rezerwacje'}
+                              ? `Bezpośredni podgląd spięcia wybranej pozycji FV ↔ ${contextChainLabel || 'WZ'}`
+                              : contextDocs.length > 0
+                                ? `Rozpisanie pozycji faktury względem bazy (${stapledWzIds.length > 0 ? 'WZ + ' : ''}${contextChainLabel})`
+                                : 'Rozpisanie pozycji faktury na dokumenty WZ — kliknij wiersz, aby zobaczyć rezerwacje'}
                           </span>
                           {multiSourceCount > 0 && !isFocusedSingle && (
                             <span className="px-2 py-0.5 rounded-full bg-indigo-100 border border-indigo-200 text-indigo-900 text-[10px] font-bold">
@@ -2103,12 +2161,53 @@ export function SettlementStapledDesk({
                             </button>
                           )}
                           <div className="font-mono text-[11px] font-bold text-slate-800">
-                            Suma WZ: {fmtPln(totalWzSum)} → Suma FV: {fmtPln(totalFvSum)} (różnica:{' '}
-                            {totalDiff > 0 ? '+' : ''}
-                            {fmtPln(totalDiff)})
+                            {contextDocs.length > 0 && totalWzSum === 0 ? (
+                              <>
+                                Suma FV: {fmtPln(totalFvSum)} · baza: {contextChainLabel} (brak stawek we wzorze)
+                              </>
+                            ) : (
+                              <>
+                                Suma WZ: {fmtPln(totalWzSum)} → Suma FV: {fmtPln(totalFvSum)} (różnica:{' '}
+                                {totalDiff > 0 ? '+' : ''}
+                                {fmtPln(totalDiff)})
+                              </>
+                            )}
                           </div>
                         </div>
                       </div>
+
+                      {contextDocs.length > 0 && (
+                        <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 px-3.5 py-2.5 space-y-1.5 text-[11px]">
+                          <div className="text-[10px] font-extrabold uppercase tracking-wider text-indigo-800">
+                            Łańcuch dokumentów bazowych ({contextDocs.length}): umowy, aneksy i protokoły odbioru
+                          </div>
+                          <div className="flex flex-wrap gap-2">
+                            {contextDocs.map((cd) => (
+                              <div
+                                key={cd.meta.documentId}
+                                className="inline-flex items-center gap-2 px-2.5 py-1.5 rounded-lg bg-white border border-indigo-200 shadow-2xs"
+                              >
+                                <span className="px-1.5 py-0.5 rounded bg-amber-200 text-amber-950 font-mono text-[9px] font-black">
+                                  {cd.dokument.typ}
+                                </span>
+                                <span className="font-mono font-bold text-slate-900">
+                                  {cd.dokument.numer}
+                                </span>
+                                {cd.meta?.storagePath && (
+                                  <button
+                                    type="button"
+                                    onClick={() => void openContextDocPreview(cd)}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-indigo-50 hover:bg-indigo-100 border border-indigo-200 text-indigo-800 text-[10px] font-bold cursor-pointer"
+                                  >
+                                    <Eye className="w-3 h-3" />
+                                    Skan
+                                  </button>
+                                )}
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       <div className="space-y-1.5">
                         {activeList.map((m) => {
@@ -3484,6 +3583,64 @@ export function SettlementStapledDesk({
           </div>
         </div>
       )}
+      {previewContextDoc && (
+        <div
+          className="fixed inset-0 z-[140] bg-slate-950/60 backdrop-blur-[1px] flex items-center justify-center p-3 sm:p-5"
+          onClick={(e) => {
+            if (e.target === e.currentTarget) {
+              if (previewContextBlobUrl) URL.revokeObjectURL(previewContextBlobUrl);
+              setPreviewContextBlobUrl(null);
+              setPreviewContextDoc(null);
+            }
+          }}
+        >
+          <div className="w-full max-w-4xl max-h-[90vh] rounded-2xl bg-white border border-slate-200 shadow-2xl flex flex-col overflow-hidden">
+            <header className="px-4 py-2.5 bg-slate-50 border-b border-slate-200 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="px-1.5 py-0.5 rounded bg-amber-200 text-amber-950 font-mono text-[10px] font-black">
+                  {previewContextDoc.dokument.typ}
+                </span>
+                <span className="font-bold text-xs text-slate-900 truncate">
+                  {previewContextDoc.dokument.numer} · {previewContextDoc.dostawca.nazwa}
+                </span>
+              </div>
+              <button
+                type="button"
+                onClick={() => {
+                  if (previewContextBlobUrl) URL.revokeObjectURL(previewContextBlobUrl);
+                  setPreviewContextBlobUrl(null);
+                  setPreviewContextDoc(null);
+                }}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-xs font-bold cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+                Zamknij
+              </button>
+            </header>
+            <div className="flex-1 min-h-[320px] overflow-auto bg-slate-100 flex items-center justify-center p-3">
+              {previewContextLoading ? (
+                <div className="text-xs text-slate-600 font-semibold">Ładuję oryginał dokumentu…</div>
+              ) : previewContextBlobUrl ? (
+                previewContextDoc.meta.originalMimeType?.includes('pdf') ? (
+                  <iframe
+                    src={previewContextBlobUrl}
+                    title={previewContextDoc.dokument.numer}
+                    className="w-full h-[75vh] bg-white border-0 rounded"
+                  />
+                ) : (
+                  <img
+                    src={previewContextBlobUrl}
+                    alt={previewContextDoc.dokument.numer}
+                    className="max-h-[75vh] w-auto object-contain bg-white rounded shadow"
+                  />
+                )
+              ) : (
+                <div className="text-xs text-slate-500">Brak zapisanego pliku w chmurze.</div>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -3495,20 +3652,24 @@ export function SettlementStapledDesk({
 export function ReportSettlementDeskTab({
   reportRecord,
   records,
+  contextDocs = [],
   onOpenOriginalModal,
   initialInvoiceId,
   initialWzId,
   initialLineId,
   initialAbacusMode,
+  getAuthToken,
   renderDualScanPane,
 }: {
   reportRecord: SettlementReportRecord;
   records: IncomingDocumentRecord[];
+  contextDocs?: ContextDocumentRecord[];
   onOpenOriginalModal?: (record: IncomingDocumentRecord) => void;
   initialInvoiceId?: string | null;
   initialWzId?: string | null;
   initialLineId?: string | null;
   initialAbacusMode?: boolean;
+  getAuthToken?: () => Promise<string | null>;
   renderDualScanPane: SettlementStapledDeskProps['renderDualScanPane'];
 }) {
   const docById = useMemo(() => {
@@ -3598,7 +3759,9 @@ export function ReportSettlementDeskTab({
       openInvoices={openInvoices}
       allWzDocs={allWzDocs}
       openWzDocs={[]}
+      contextDocs={contextDocs}
       docById={docById}
+      getAuthToken={getAuthToken}
       activeSchema={reportRecord.schematMatematyczny?.schema ?? null}
       runResult={reconstructedRunResult}
       liveReportRecord={reportRecord}

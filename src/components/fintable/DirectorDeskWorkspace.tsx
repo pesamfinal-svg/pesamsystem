@@ -1806,6 +1806,16 @@ export function DirectorDeskWorkspace({
                 <ReportSettlementDeskTab
                   reportRecord={previewTarget.report}
                   records={incomingRecords}
+                  contextDocs={contextDocuments.filter((c) => {
+                    const matched = previewTarget.report.meta.contextDocIdsMatched ?? [];
+                    if (matched.includes(c.meta.documentId)) return true;
+                    const rNip = String(previewTarget.report.meta.supplierNip || '').replace(/\D/g, '');
+                    const cNip = String(c.dostawca?.nip || '').replace(/\D/g, '');
+                    const rSite = String(previewTarget.report.meta.siteName || '').trim().toLowerCase();
+                    const cSite = String(c.budowa?.przypisanaBudowa || '').trim().toLowerCase();
+                    return Boolean(rNip && cNip === rNip && (!rSite || !cSite || rSite === cSite));
+                  })}
+                  getAuthToken={getAuthToken}
                   initialInvoiceId={previewTarget.initialInvoiceId}
                   initialWzId={previewTarget.initialWzId}
                   initialLineId={previewTarget.initialLineId}

@@ -700,6 +700,8 @@ export function ExecutiveReportChatPanel({
                 <ReportSettlementDeskTab
                   reportRecord={overlay.settlement}
                   records={documents}
+                  contextDocs={contextDocuments}
+                  getAuthToken={getAuthToken}
                   initialInvoiceId={overlay.invoiceId}
                   initialWzId={overlay.wzId}
                   initialLineId={overlay.lineId}

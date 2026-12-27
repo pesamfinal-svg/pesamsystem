@@ -665,7 +665,7 @@ export function SiteSettlementStatusWidget({
 
   useEffect(() => {
     void loadSiteSettlementHistory();
-  }, [loadSiteSettlementHistory, records.length]);
+  }, [loadSiteSettlementHistory, records.length, selectedSiteId]);
 
   const handleReopenSiteDocuments = async () => {
     const targetName = activeSite?.name?.trim();
@@ -1241,10 +1241,30 @@ export function SiteSettlementStatusWidget({
 
         {/* Lista otwartych dokumentów (przełącznik: WZ | FV | Inne/Umowy + sumy netto/brutto) */}
         {(() => {
-          const activeNameLow = activeSite?.name.trim().toLowerCase() ?? '';
+          const normKey = (s: string) =>
+            String(s || '')
+              .toLowerCase()
+              .normalize('NFD')
+              .replace(/[\u0300-\u036f]/g, '')
+              .replace(/ł/g, 'l')
+              .replace(/[^a-z0-9]+/g, ' ')
+              .trim();
+          const activeNorm = normKey(activeSite?.name || '');
+          const activeAliasesNorm = new Set<string>(
+            [activeSite?.name || '', ...(activeSite?.aliases ?? [])]
+              .map(normKey)
+              .filter(Boolean)
+          );
           const siteContextDocs = contextDocs.filter((cd) => {
-            if (!activeNameLow) return true;
-            return String(cd.budowa?.przypisanaBudowa || '').trim().toLowerCase() === activeNameLow;
+            if (!activeSite) return true;
+            if (cd.budowa?.budowaId && activeSite.id && cd.budowa.budowaId === activeSite.id) {
+              return true;
+            }
+            const cdSite = normKey(cd.budowa?.przypisanaBudowa || '');
+            const cdRaw = normKey(cd.budowa?.surowyTekstZBudowy || '');
+            if (cdSite && (cdSite === activeNorm || activeAliasesNorm.has(cdSite))) return true;
+            if (cdRaw && (cdRaw === activeNorm || activeAliasesNorm.has(cdRaw))) return true;
+            return false;
           });
           const activeList =
             openDocsTab === 'FV'
