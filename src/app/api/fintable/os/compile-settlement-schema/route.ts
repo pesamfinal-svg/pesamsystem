@@ -169,6 +169,11 @@ const ARCHITECT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
         matchByCodeFirst: { type: Type.BOOLEAN },
         separateTransportAndPallets: { type: Type.BOOLEAN },
         dateWindowDays: { type: Type.NUMBER },
+        wzRefPatterns: {
+          type: Type.ARRAY,
+          description: 'Opcjonalne wzorce regex numerów WZ do przetestowania w symulacji',
+          items: { type: Type.STRING },
+        },
         extraAliases: {
           type: Type.ARRAY,
           description: 'Opcjonalne pary aliasów nazw do przetestowania w symulacji',
@@ -329,6 +334,9 @@ async function runArchitectToolCall(
         {
           documentLinking: args.documentLinking,
           dateWindowDays: args.dateWindowDays,
+          ...(Array.isArray(args.wzRefPatterns) && args.wzRefPatterns.length > 0
+            ? { wzRefPatterns: args.wzRefPatterns }
+            : {}),
           itemMatching: {
             allowMultiWzAggregation: args.allowMultiWzAggregation,
             matchByCodeFirst: args.matchByCodeFirst,
@@ -1356,6 +1364,9 @@ Zacznij od MANIFESTU i reprezentatywnych próbek powyżej (po 1 na serię/typ). 
 ZASADA JĘZYKA DLA UŻYTKOWNIKA (KRYTYCZNA):
 W polach czytanych przez człowieka (\`landscapeSummaryPl\`, \`replyPl\`, \`wizardQuestions[*].title\`, \`wizardQuestions[*].explanationPl\`, \`wizardQuestions[*].options[*].label\`, \`proposedSchema.aiRationale\`) NIGDY nie używaj nazw technicznych z kodu ani żargonu programistycznego (ZAKAZANE słowa: \`JSON\`, \`HYBRID\`, \`BY_EXPLICIT_WZ_NUMBERS\`, \`BY_SITE_POOL\`, \`WZ_DELIVERY\`, \`CONTRACT_SERVICE\`, \`COMMERCIAL_POOL\`, \`STRICT_1_TO_1\`, \`WZ_CAN_BE_HIGHER\`, \`[]\`, \`null\`, \`schema\`). Pisz prostym, codziennym językiem biura budowy (np. „najpierw po numerach WZ z faktury, a gdy ich brak — z dokumentów tej budowy”, „odczyt faktury nie znalazł jeszcze numerów WZ”).
 
+ZASADA PYTAŃ KREATORA (\`wizardQuestions\`):
+ZAWSZE zwróć od 2 do 3 krótkich, konkretnych pytań w \`wizardQuestions\` dopasowanych WYŁĄCZNIE do dokumentów TEJ firmy i wskazówki użytkownika (nigdy nie zostawiaj pustej tablicy \`[]\`, nie pytaj o WZ gdy firma ma 0 WZ!). W każdym pytaniu podaj 2–3 klikalne opcje i zaznacz \`"recommended": true\` przy opcji odpowiadającej Twojemu proponowanemu schematowi.
+
 Gdy zakończysz sprawdzanie, zwróć WYŁĄCZNIE poprawny obiekt JSON:
 {
   "landscapeSummaryPl": "1-2 zdania po polsku wprost opisujące CO znalazłeś na tej budowie i CO z czym się łączy (wymień konkretne numery dokumentów, typy i różnice cen jeśli są!).",
@@ -1475,6 +1486,57 @@ Gdy zakończysz sprawdzanie, zwróć WYŁĄCZNIE poprawny obiekt JSON:
         fallbackPlan.proposedSchema.streams?.length
       ) {
         proposedSchema.streams = fallbackPlan.proposedSchema.streams;
+      }
+
+      // Deterministic 0 zł self-test on the final proposedSchema:
+      // never return an untested AI wzRefPatterns regex that triggers false missingWzAlerts
+      if (invoices.length > 0 && (wzDocs.length > 0 || commercialDocs.length > 0 || contextDocs.length > 0)) {
+        const finalRun = runDeterministicSettlement({
+          siteName,
+          supplierNip,
+          supplierName,
+          schema: proposedSchema,
+          invoices,
+          wzDocs,
+          commercialDocs,
+          contractDocs: contextDocs,
+          supplierTemplates,
+          executorModel: 'JS Final Guard (0 zł)',
+        });
+        if (finalRun.missingWzAlerts.length > 0 && (proposedSchema.wzRefPatterns?.length ?? 0) > 0) {
+          const schemaWithDefaultPatterns: SettlementSchema = {
+            ...proposedSchema,
+            wzRefPatterns: [],
+          };
+          const defaultPatRun = runDeterministicSettlement({
+            siteName,
+            supplierNip,
+            supplierName,
+            schema: schemaWithDefaultPatterns,
+            invoices,
+            wzDocs,
+            commercialDocs,
+            contractDocs: contextDocs,
+            supplierTemplates,
+            executorModel: 'JS Final Guard (0 zł)',
+          });
+          if (
+            defaultPatRun.missingWzAlerts.length < finalRun.missingWzAlerts.length &&
+            defaultPatRun.summary.matchedLinesCount >= finalRun.summary.matchedLinesCount
+          ) {
+            proposedSchema.wzRefPatterns = [];
+            emitStep({
+              id: 'verify_final_schema_guard',
+              tool: 'runDeterministicSettlement',
+              category: 'JS_ENGINE',
+              title: 'Auto-weryfikacja końcowego schematu (poprawiono wzorzec numerów WZ)',
+              detail: `Wzorzec AI generował ${finalRun.missingWzAlerts.length} fałszywych alertów braku WZ (domyślny: ${defaultPatRun.missingWzAlerts.length}) — użyto bezpiecznego wzorca domyślnego.`,
+              status: 'done',
+              durationMs: 1,
+              timestampIso: new Date().toISOString(),
+            });
+          }
+        }
       }
 
       const wizardQuestions: SettlementWizardQuestion[] =

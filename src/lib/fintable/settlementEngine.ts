@@ -449,7 +449,11 @@ export function extractWzNumbersFromDocument(
     }
   }
 
-  return Array.from(found);
+  const deduped = Array.from(found);
+  // Drop shorter prefix matches like "WZT/330/11/2026" when "WZT/330/11/2026/DE" was also extracted
+  return deduped.filter(
+    (ref) => !deduped.some((other) => other !== ref && other.startsWith(`${ref}/`))
+  );
 }
 
 function tokenJaccardSimilarity(aTokens: string[], bTokens: string[]): number {
@@ -691,17 +695,27 @@ export function runDeterministicSettlement(params: {
 
   if (wzStream) {
     if (schema.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS' || schema.documentLinking === 'HYBRID') {
+      const findWzByRef = (refNo: string, pool: IncomingDocumentRecord[]) => {
+        const exact = pool.find((w) => normalizeDocNumberKey(w.dokument.numer) === refNo);
+        if (exact) return exact;
+        return pool.find((w) => {
+          const wKey = normalizeDocNumberKey(w.dokument.numer);
+          return wKey.startsWith(`${refNo}/`) || refNo.startsWith(`${wKey}/`);
+        });
+      };
+
       let totalRefsFound = 0;
       for (const inv of invoices) {
         const refs = extractWzNumbersFromDocument(inv, schema);
         totalRefsFound += refs.length;
         for (const refNo of refs) {
-          const hit = wzByNormNumber.get(refNo);
+          const hit = wzByNormNumber.get(refNo) ?? findWzByRef(refNo, openWzPool);
           if (hit) {
             selectedWzMap.set(hit.meta.documentId, hit);
           } else {
-            const settledHit = wzDocs.find(
-              (w) => normalizeDocNumberKey(w.dokument.numer) === refNo && w.stanRozliczenia?.status === 'ROZLICZONA'
+            const settledHit = findWzByRef(
+              refNo,
+              wzDocs.filter((w) => w.stanRozliczenia?.status === 'ROZLICZONA')
             );
             if (!settledHit) {
               missingWzAlerts.push({
@@ -2562,6 +2576,33 @@ export function buildFallbackDiscoveryPlan(input: {
     });
   }
 
+  if (hasWz) {
+    const recLinking = input.existingSchema?.documentLinking ?? 'HYBRID';
+    wizardQuestions.push({
+      id: 'wz_linking',
+      title: 'Jak łączyć dokumenty WZ z fakturą tego dostawcy?',
+      explanationPl:
+        'Wybierz, czy system ma szukać numerów WZ wpisanych na fakturze, czy łączyć dostawy po budowie.',
+      options: [
+        {
+          label: 'Najpierw po nr WZ z faktury, a gdy ich brak — z puli budowy',
+          value: 'HYBRID',
+          recommended: recLinking === 'HYBRID',
+        },
+        {
+          label: 'Ściśle po numerach WZ wpisanych na fakturze',
+          value: 'BY_EXPLICIT_WZ_NUMBERS',
+          recommended: recLinking === 'BY_EXPLICIT_WZ_NUMBERS',
+        },
+        {
+          label: 'Z puli całej budowy (sumuj otwarte WZ)',
+          value: 'BY_SITE_POOL',
+          recommended: recLinking === 'BY_SITE_POOL',
+        },
+      ],
+    });
+  }
+
   if (hasContracts) {
     wizardQuestions.push({
       id: 'require_protocol',
@@ -2579,11 +2620,31 @@ export function buildFallbackDiscoveryPlan(input: {
     id: 'price_policy',
     title: 'Jak traktować różnice cen między dokumentem bazowym a fakturą?',
     explanationPl: (() => {
-      const sample = input.landscape.detectedPairPreviews.find(
-        (p) => p.priceDiffNet !== null && Math.abs(p.priceDiffNet) > 0.05
-      );
-      if (sample) {
-        return `Na próbce wykryto różnicę: ${sample.baseDocRoleLabel} ${sample.baseNetTotal?.toFixed(2)} zł → FV ${sample.invoiceNetTotal?.toFixed(2)} zł (${sample.isDiscountOnInvoice ? `taniej o ${sample.priceDiffNet?.toFixed(2)} zł` : `drożej o ${Math.abs(sample.priceDiffNet ?? 0).toFixed(2)} zł`}).`;
+      const byInv = new Map<
+        string,
+        { role: string; baseSum: number; invNet: number; count: number }
+      >();
+      for (const p of input.landscape.detectedPairPreviews) {
+        if (p.baseNetTotal === null || p.invoiceNetTotal === null) continue;
+        const cur = byInv.get(p.invoiceId);
+        if (cur) {
+          cur.baseSum += p.baseNetTotal;
+          cur.count += 1;
+        } else {
+          byInv.set(p.invoiceId, {
+            role: p.baseDocRoleLabel,
+            baseSum: p.baseNetTotal,
+            invNet: p.invoiceNetTotal,
+            count: 1,
+          });
+        }
+      }
+      for (const grp of byInv.values()) {
+        const diff = Math.round((grp.baseSum - grp.invNet) * 100) / 100;
+        if (Math.abs(diff) > 0.05) {
+          const baseLabel = grp.count > 1 ? `${grp.count}× ${grp.role}` : grp.role;
+          return `Na próbce wykryto różnicę: ${baseLabel} ${grp.baseSum.toFixed(2)} zł → FV ${grp.invNet.toFixed(2)} zł (${diff > 0 ? `taniej o ${diff.toFixed(2)} zł — rabat` : `drożej o ${Math.abs(diff).toFixed(2)} zł`}).`;
+        }
       }
       return 'Określ czy niższa cena na fakturze (rabat) ma być akceptowana automatycznie.';
     })(),
