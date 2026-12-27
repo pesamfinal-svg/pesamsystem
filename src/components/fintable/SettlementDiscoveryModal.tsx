@@ -452,73 +452,155 @@ export function SettlementDiscoveryModal({
                 </div>
               </div>
 
-              {/* Detected pair previews */}
+              {/* Detected pair previews — grouped per (streamKind, invoiceId) so N WZ sum accurately against 1 FV */}
               <div className="space-y-2">
-                <h4 className="font-extrabold text-slate-900 flex items-center gap-1.5">
-                  <Link2 className="w-4 h-4 text-emerald-600" />
-                  Wykryte powiązania pozycji i kwot ({landscape.detectedPairPreviews.length})
-                </h4>
-                {landscape.detectedPairPreviews.length === 0 ? (
-                  <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-4 text-[11px] text-slate-600">
-                    Nie znalazłem jeszcze bezpośrednich par po nazwie/ilości — przejdź do kroku 2,
-                    aby wskazać zasady parowania dla tego dostawcy.
-                  </div>
-                ) : (
-                  <div className="space-y-2">
-                    {landscape.detectedPairPreviews.map((pair) => {
-                      const badge = streamKindBadge(pair.streamKind);
-                      return (
-                        <div
-                          key={pair.id}
-                          className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3 space-y-1.5"
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-1.5 font-mono font-bold text-slate-900 text-[11px]">
-                              <span className="px-2 py-0.5 rounded bg-orange-100 text-orange-900 border border-orange-200">
-                                FV: {pair.invoiceNumber}
-                              </span>
-                              <span className="text-emerald-700 font-black">↔</span>
-                              <span className="px-2 py-0.5 rounded bg-white text-slate-900 border border-slate-300">
-                                {pair.baseDocRoleLabel}: {pair.baseDocNumber}
-                              </span>
-                            </div>
-                            <span
-                              className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badge.cls}`}
-                            >
-                              {badge.label}
-                            </span>
-                          </div>
-                          <div className="text-[11px] text-slate-700 flex flex-wrap items-center gap-x-3 gap-y-1">
-                            <span>
-                              Pozycja: <strong>{pair.sampleProductName}</strong> (
-                              {pair.invoiceQty} {pair.unit} ↔ {pair.baseQty} {pair.unit})
-                            </span>
-                            {pair.baseNetTotal !== null && pair.invoiceNetTotal !== null && (
-                              <span className="font-mono">
-                                {fmtPln(pair.baseNetTotal)} → {fmtPln(pair.invoiceNetTotal)}
-                                {pair.priceDiffNet !== null && Math.abs(pair.priceDiffNet) > 0.05 && (
-                                  <strong
-                                    className={
-                                      pair.isDiscountOnInvoice
-                                        ? ' text-emerald-700 ml-1'
-                                        : ' text-rose-700 ml-1'
-                                    }
-                                  >
-                                    (
-                                    {pair.isDiscountOnInvoice
-                                      ? `Rabat ${fmtPln(pair.priceDiffNet)}`
-                                      : `Dopłata +${fmtPln(Math.abs(pair.priceDiffNet))}`}
-                                    )
-                                  </strong>
-                                )}
-                              </span>
-                            )}
-                          </div>
+                {(() => {
+                  const groupsMap = new Map<
+                    string,
+                    {
+                      key: string;
+                      streamKind: (typeof landscape.detectedPairPreviews)[number]['streamKind'];
+                      invoiceNumber: string;
+                      invoiceNetTotal: number | null;
+                      invoiceQty: number | null;
+                      unit: string;
+                      sampleProductName: string;
+                      items: typeof landscape.detectedPairPreviews;
+                    }
+                  >();
+                  for (const pair of landscape.detectedPairPreviews) {
+                    const gKey = `${pair.streamKind}::${pair.invoiceId}`;
+                    const existing = groupsMap.get(gKey);
+                    if (existing) {
+                      existing.items.push(pair);
+                    } else {
+                      groupsMap.set(gKey, {
+                        key: gKey,
+                        streamKind: pair.streamKind,
+                        invoiceNumber: pair.invoiceNumber,
+                        invoiceNetTotal: pair.invoiceNetTotal,
+                        invoiceQty: pair.invoiceQty,
+                        unit: pair.unit,
+                        sampleProductName: pair.sampleProductName,
+                        items: [pair],
+                      });
+                    }
+                  }
+                  const groups = Array.from(groupsMap.values());
+
+                  return (
+                    <>
+                      <h4 className="font-extrabold text-slate-900 flex items-center gap-1.5">
+                        <Link2 className="w-4 h-4 text-emerald-600" />
+                        Wykryte powiązania pozycji i kwot ({landscape.detectedPairPreviews.length} dok. w {groups.length}{' '}
+                        {groups.length === 1 ? 'pakiecie' : 'pakietach'})
+                      </h4>
+                      {groups.length === 0 ? (
+                        <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50 px-4 py-4 text-[11px] text-slate-600">
+                          Nie znalazłem jeszcze bezpośrednich par po nazwie/ilości — przejdź do kroku 2,
+                          aby wskazać zasady parowania dla tego dostawcy.
                         </div>
-                      );
-                    })}
-                  </div>
-                )}
+                      ) : (
+                        <div className="space-y-2">
+                          {groups.map((grp) => {
+                            const badge = streamKindBadge(grp.streamKind);
+                            const sumBaseNet = Math.round(
+                              grp.items.reduce((acc, p) => acc + (p.baseNetTotal ?? 0), 0) * 100
+                            ) / 100;
+                            const hasAllBaseNet = grp.items.every((p) => p.baseNetTotal !== null);
+                            const sumBaseQty = Math.round(
+                              grp.items.reduce((acc, p) => acc + (p.baseQty ?? 0), 0) * 1000
+                            ) / 1000;
+                            const diffNet =
+                              hasAllBaseNet && grp.invoiceNetTotal !== null
+                                ? Math.round((sumBaseNet - grp.invoiceNetTotal) * 100) / 100
+                                : null;
+                            const isDiscount = diffNet !== null && diffNet > 0.05;
+                            const isPartial =
+                              grp.invoiceQty !== null && sumBaseQty > 0 && sumBaseQty < grp.invoiceQty - 0.01;
+
+                            return (
+                              <div
+                                key={grp.key}
+                                className="rounded-xl border border-emerald-200 bg-emerald-50/40 p-3 space-y-2"
+                              >
+                                <div className="flex flex-wrap items-center justify-between gap-2">
+                                  <div className="flex flex-wrap items-center gap-1.5 font-mono font-bold text-slate-900 text-[11px]">
+                                    <span className="px-2 py-0.5 rounded bg-orange-100 text-orange-900 border border-orange-200">
+                                      FV: {grp.invoiceNumber}
+                                    </span>
+                                    <span className="text-emerald-700 font-black">↔</span>
+                                    <span className="px-2 py-0.5 rounded bg-white text-slate-900 border border-slate-300">
+                                      {grp.items.length === 1
+                                        ? `${grp.items[0].baseDocRoleLabel}: ${grp.items[0].baseDocNumber}`
+                                        : `${grp.items.length} × ${grp.items[0].baseDocRoleLabel}`}
+                                    </span>
+                                  </div>
+                                  <span
+                                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border ${badge.cls}`}
+                                  >
+                                    {badge.label}
+                                  </span>
+                                </div>
+
+                                <div className="text-[11px] text-slate-700 flex flex-wrap items-center gap-x-3 gap-y-1">
+                                  <span>
+                                    Pozycja: <strong>{grp.sampleProductName}</strong> (
+                                    {grp.invoiceQty} {grp.unit} ↔ łącznie {sumBaseQty} {grp.unit})
+                                  </span>
+                                  {hasAllBaseNet && grp.invoiceNetTotal !== null && (
+                                    <span className="font-mono">
+                                      {fmtPln(sumBaseNet)} → {fmtPln(grp.invoiceNetTotal)}
+                                      {!isPartial && diffNet !== null && Math.abs(diffNet) > 0.05 && (
+                                        <strong
+                                          className={
+                                            isDiscount
+                                              ? ' text-emerald-700 ml-1'
+                                              : ' text-rose-700 ml-1'
+                                          }
+                                        >
+                                          (
+                                          {isDiscount
+                                            ? `Rabat ${fmtPln(diffNet)}`
+                                            : `Dopłata +${fmtPln(Math.abs(diffNet))}`}
+                                          )
+                                        </strong>
+                                      )}
+                                      {isPartial && (
+                                        <strong className="text-amber-700 ml-1 font-sans">
+                                          (częściowe pokrycie: brakuje{' '}
+                                          {Math.round(((grp.invoiceQty ?? 0) - sumBaseQty) * 1000) / 1000}{' '}
+                                          {grp.unit})
+                                        </strong>
+                                      )}
+                                    </span>
+                                  )}
+                                </div>
+
+                                {grp.items.length > 1 && (
+                                  <div className="flex flex-wrap gap-1.5 pt-0.5">
+                                    {grp.items.map((p) => (
+                                      <span
+                                        key={p.id}
+                                        className="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-white border border-slate-200 font-mono text-[10px] text-slate-700"
+                                      >
+                                        <span className="font-bold">{p.baseDocNumber}</span>
+                                        <span className="text-slate-500">
+                                          · {p.baseQty} {p.unit}
+                                          {p.baseNetTotal !== null ? ` · ${fmtPln(p.baseNetTotal)}` : ''}
+                                        </span>
+                                      </span>
+                                    ))}
+                                  </div>
+                                )}
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  );
+                })()}
               </div>
 
               {/* Templates & Contracts overview */}

@@ -243,28 +243,34 @@ export function summarizeContextDocsForSettlement(
   docs: ContextDocumentRecord[],
   maxDocs = 5
 ) {
-  return (docs ?? []).slice(0, maxDocs).map((d) => ({
-    documentId: d.meta.documentId,
-    ksiegujJakoKoszt: false as const,
-    typ: d.dokument.typ,
-    numer: d.dokument.numer,
-    dataWystawienia: d.dokument.dataWystawienia,
-    okres:
-      d.dokument.okresOd || d.dokument.okresDo
-        ? `${d.dokument.okresOd ?? '—'} .. ${d.dokument.okresDo ?? '—'}`
-        : undefined,
-    nadrzednyDokumentNumer: d.dokument.nadrzednyDokumentNumer,
-    dostawca: d.dostawca,
-    budowa: d.budowa.przypisanaBudowa || d.budowa.surowyTekstZBudowy || null,
-    warunkiFinansowe: d.warunkiFinansowe,
-    tabelaPozycjiUmownych: (d.tabelaPozycjiUmownych ?? []).slice(0, 12),
-    audytMatematycznyStatus: d.audytMatematycznyKontraktu.status,
-    zobowiazaniaIAlertyDlaRozliczenia: d.zobowiazaniaIAlertyDlaRozliczenia,
-    ...(Array.isArray(d.polaDoUzupelnienia) && d.polaDoUzupelnienia.length > 0
-      ? { polaDoUzupelnienia: d.polaDoUzupelnienia }
-      : {}),
-    streszczeniePl: d.streszczeniePl,
-  }));
+  return (docs ?? []).slice(0, maxDocs).map((d) => {
+    const blanks = normalizeContractBlankFields(d);
+    const unfilledCount = blanks.filter((b) => !String(b.value ?? '').trim()).length;
+    return {
+      documentId: d.meta.documentId,
+      ksiegujJakoKoszt: false as const,
+      typ: d.dokument.typ,
+      numer: d.dokument.numer,
+      dataWystawienia: d.dokument.dataWystawienia,
+      okres:
+        d.dokument.okresOd || d.dokument.okresDo
+          ? `${d.dokument.okresOd ?? '—'} .. ${d.dokument.okresDo ?? '—'}`
+          : undefined,
+      nadrzednyDokumentNumer: d.dokument.nadrzednyDokumentNumer,
+      dostawca: d.dostawca,
+      budowa: d.budowa.przypisanaBudowa || d.budowa.surowyTekstZBudowy || null,
+      protocolPolicy: getContractProtocolPolicy(d),
+      niewypelnionePolaCount: unfilledCount,
+      warunkiFinansowe: d.warunkiFinansowe,
+      tabelaPozycjiUmownych: (d.tabelaPozycjiUmownych ?? []).slice(0, 12),
+      audytMatematycznyStatus: d.audytMatematycznyKontraktu.status,
+      zobowiazaniaIAlertyDlaRozliczenia: d.zobowiazaniaIAlertyDlaRozliczenia,
+      ...(Array.isArray(d.polaDoUzupelnienia) && d.polaDoUzupelnienia.length > 0
+        ? { polaDoUzupelnienia: d.polaDoUzupelnienia }
+        : {}),
+      streszczeniePl: d.streszczeniePl,
+    };
+  });
 }
 
 /**

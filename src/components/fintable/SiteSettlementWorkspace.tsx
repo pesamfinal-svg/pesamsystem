@@ -1065,42 +1065,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
     return `${activeSiteBucket.siteName}::${activeSupplier.supplierKey}::v${activeSchema?.version ?? 0}::${openIds}`;
   }, [activeSiteBucket, activeSupplier, activeSchema?.version]);
 
-  // Auto-open SettlementDiscoveryModal on first-time supplier OR when a new unhandled doc stream appears (Month 2!)
-  useEffect(() => {
-    if (
-      workspaceView !== 'SETTLE' ||
-      !activeSiteBucket ||
-      !activeSupplier ||
-      !landscape ||
-      activeSupplier.openInvoices.length === 0 ||
-      discoveryModalMode !== null
-    ) {
-      return;
-    }
-    if (!discoverySessionKey || dismissedDiscoveryKeysRef.current.has(discoverySessionKey)) {
-      return;
-    }
-    if (!activeSchema) {
-      setDiscoveryModalMode('DESIGN_SCHEMA');
-      return;
-    }
-    if (
-      runResult &&
-      runResult.summary.extraInvoiceLinesCount > 0 &&
-      landscape.unhandledCandidateStreams.length > 0
-    ) {
-      setDiscoveryModalMode('EXTEND_NEW_STREAM');
-    }
-  }, [
-    workspaceView,
-    activeSiteBucket,
-    activeSupplier,
-    landscape,
-    activeSchema,
-    runResult,
-    discoveryModalMode,
-    discoverySessionKey,
-  ]);
+  // No auto-popup: show SettlementStapledDesk directly and let user open SettlementDiscoveryModal via banner button.
 
   const callExecuteWithFlash = async (
     schemaToUse: SettlementSchema,

@@ -15,9 +15,13 @@ import { getVertexAiClient } from '@/lib/ai/ai-models.config';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import {
   CONTEXT_DOCUMENTS_COLLECTION,
+  getContractProtocolPolicy,
+  normalizeContractBlankFields,
   summarizeContextDocsForSettlement,
   type ContextDocumentRecord,
 } from '@/lib/fintable/contextDocumentTypes';
+import { getSiteDossierFromFirestore } from '@/lib/fintable/server/siteDossierServer';
+import { normalizePolishKey } from '@/lib/fintable/siteDossierEngine';
 import { extractSiteLabel } from '@/lib/fintable/documentsDatabaseAnalytics';
 import {
   DEFAULT_TRANSPORT_KEYWORDS,
@@ -56,6 +60,34 @@ function createGeminiClient(): GoogleGenAI {
     return new GoogleGenAI({ apiKey });
   }
   return getVertexAiClient();
+}
+
+function getDocSeriesPrefix(docNumber: string): string {
+  const m = String(docNumber || '')
+    .trim()
+    .toUpperCase()
+    .match(/^[A-ZĄĆĘŁŃÓŚŹŻ]{1,10}/);
+  return m ? m[0] : 'INNA';
+}
+
+function pickRepresentativeSamples(
+  docs: IncomingDocumentRecord[],
+  maxTotal = 2
+): IncomingDocumentRecord[] {
+  const picked: IncomingDocumentRecord[] = [];
+  const seenSeries = new Set<string>();
+  for (const d of docs) {
+    const key = `${d.dokument.typ}::${getDocSeriesPrefix(d.dokument.numer)}`;
+    if (!seenSeries.has(key)) {
+      seenSeries.add(key);
+      picked.push(d);
+      if (picked.length >= maxTotal) break;
+    }
+  }
+  if (picked.length === 0 && docs.length > 0) {
+    picked.push(docs[0]);
+  }
+  return picked;
 }
 
 function summarizeDocsForPrompt(docs: IncomingDocumentRecord[], maxDocs = 8) {
@@ -196,6 +228,48 @@ const ARCHITECT_TOOL_DECLARATIONS: FunctionDeclaration[] = [
       },
     },
   },
+  {
+    name: 'list_documents_manifest',
+    description:
+      'Zwraca pełny spis (ID, typ, seria, numer, data, kwota netto, liczba pozycji, powiązane dokumenty) dokumentów tego dostawcy na budowie. Użyj, gdy chcesz sam zdecydować, które dodatkowe dokumenty otworzyć przez get_full_document_json lub get_context_document_json.',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        category: {
+          type: Type.STRING,
+          description: 'Opcjonalnie: ALL | FV | WZ | COMMERCIAL | CONTEXT',
+        },
+        query: {
+          type: Type.STRING,
+          description: 'Opcjonalny filtr po fragmencie numeru lub nazwy towaru',
+        },
+      },
+    },
+  },
+  {
+    name: 'get_context_document_json',
+    description:
+      'Pobiera pełny JSON wybranej umowy, aneksu lub protokołu odbioru (w tym wszystkie etapy/pozycje, protocolPolicy, niewypełnione pola wykropkowane, kaucję, gwarancję, kary umowne i zobowiązania).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {
+        documentId: {
+          type: Type.STRING,
+          description: 'Dokładne documentId umowy/aneksu/protokołu z manifestu',
+        },
+      },
+      required: ['documentId'],
+    },
+  },
+  {
+    name: 'get_site_dossier_and_links',
+    description:
+      'Pobiera kontekst z Księgi Budowy (site_dossiers: postęp umów, przypomnienia protokołów, uwagi kontraktowe/historyczne, sekcje dodatkowe, ostatnie wnioski AI), ręczne powiązania dokumentów (document_links) oraz podsumowanie drobnych wydatków z placu (site_expenses).',
+    parameters: {
+      type: Type.OBJECT,
+      properties: {},
+    },
+  },
 ];
 
 interface ArchitectToolContext {
@@ -208,6 +282,9 @@ interface ArchitectToolContext {
   contractDocs: ContextDocumentRecord[];
   supplierTemplates: ContractorTemplate[];
   existingSchema?: SettlementSchema | null;
+  siteDossier?: Record<string, unknown> | null;
+  manualLinks?: Array<Record<string, unknown>>;
+  siteExpensesCount?: number;
 }
 
 async function runArchitectToolCall(
@@ -231,7 +308,13 @@ async function runArchitectToolCall(
           ? 'Agent wyszukiwania: przeszukuję dokumenty ze wszystkich budów'
           : name === 'get_full_document_json'
             ? `Pobieram pełny JSON dokumentu (${String(args.documentId || '')})`
-            : 'Sprawdzam historię cen i rabatów dostawcy w Firestore',
+            : name === 'list_documents_manifest'
+              ? `Przeglądam spis dokumentów (${String(args.category || 'ALL')})`
+              : name === 'get_context_document_json'
+                ? `Pobieram pełny JSON umowy/protokołu (${String(args.documentId || '')})`
+                : name === 'get_site_dossier_and_links'
+                  ? 'Odczytuję Księgę Budowy (site_dossiers) i ręczne powiązania (document_links)'
+                  : 'Sprawdzam historię cen i rabatów dostawcy w Firestore',
     detail: `Wywołanie narzędzia ${name} z argumentami: ${JSON.stringify(args).slice(0, 180)}`,
     status: 'running',
     timestampIso: new Date().toISOString(),
@@ -443,6 +526,156 @@ async function runArchitectToolCall(
       return result;
     }
 
+    if (name === 'list_documents_manifest') {
+      const cat = String(args.category || 'ALL').trim().toUpperCase();
+      const q = String(args.query || '').trim().toLowerCase();
+      const mapDoc = (d: IncomingDocumentRecord, group: string) => {
+        const lines = extractLineDescriptors(d, false);
+        return {
+          group,
+          documentId: d.meta.documentId,
+          typ: d.dokument.typ,
+          series: getDocSeriesPrefix(d.dokument.numer),
+          numer: d.dokument.numer,
+          data: d.dokument.dataWystawienia,
+          razemNetto: d.podsumowanie?.razemNetto ?? null,
+          itemCount: lines.length,
+          linkedDocs: d.stanRozliczenia?.powiazaneDokumenty ?? [],
+          sampleNames: lines.slice(0, 3).map((l) => l.productName),
+        };
+      };
+      const finItems: Array<Record<string, unknown>> = [];
+      if (cat === 'ALL' || cat === 'FV') {
+        finItems.push(...ctx.invoices.map((d) => mapDoc(d, 'FV')));
+      }
+      if (cat === 'ALL' || cat === 'WZ') {
+        finItems.push(...ctx.wzDocs.map((d) => mapDoc(d, 'WZ')));
+      }
+      if (cat === 'ALL' || cat === 'COMMERCIAL') {
+        finItems.push(...ctx.commercialDocs.map((d) => mapDoc(d, 'COMMERCIAL')));
+      }
+      const ctxItems =
+        cat === 'ALL' || cat === 'CONTEXT'
+          ? ctx.contractDocs.map((c) => {
+              const blanks = normalizeContractBlankFields(c);
+              return {
+                group: 'CONTEXT',
+                documentId: c.meta.documentId,
+                typ: c.dokument.typ,
+                numer: c.dokument.numer,
+                data: c.dokument.dataWystawienia,
+                limitNetto: c.warunkiFinansowe?.limitKwotyNetto ?? null,
+                itemCount: c.tabelaPozycjiUmownych?.length ?? 0,
+                protocolPolicy: getContractProtocolPolicy(c),
+                niewypelnionePolaCount: blanks.filter((b) => !String(b.value ?? '').trim()).length,
+              };
+            })
+          : [];
+
+      const combined = [...finItems, ...ctxItems].filter((it) =>
+        q ? JSON.stringify(it).toLowerCase().includes(q) : true
+      );
+      result = {
+        category: cat,
+        totalCount: combined.length,
+        items: combined.slice(0, 60),
+      };
+      emitStep?.({
+        id: callId,
+        tool: name,
+        category: 'TOOL',
+        title: `Spis dokumentów (${cat}): ${combined.length} pozycji`,
+        detail: 'Model może wybrać konkretne ID do pobrania pełnego JSON.',
+        status: 'done',
+        durationMs: Math.max(1, Date.now() - t0),
+        payload: result,
+        timestampIso: new Date().toISOString(),
+      });
+      return result;
+    }
+
+    if (name === 'get_context_document_json') {
+      const targetId = String(args.documentId || '').trim();
+      let found = ctx.contractDocs.find((c) => c.meta.documentId === targetId) ?? null;
+      if (!found && targetId) {
+        const snap = await adminDb
+          .collection(CONTEXT_DOCUMENTS_COLLECTION)
+          .doc(targetId)
+          .get()
+          .catch(() => null);
+        if (snap?.exists) {
+          found = snap.data() as ContextDocumentRecord;
+        }
+      }
+      if (!found) {
+        result = { found: false, error: `Nie znaleziono dokumentu kontekstowego ${targetId}.` };
+      } else {
+        const blanks = normalizeContractBlankFields(found);
+        result = {
+          found: true,
+          documentId: found.meta.documentId,
+          typ: found.dokument.typ,
+          numer: found.dokument.numer,
+          dataWystawienia: found.dokument.dataWystawienia,
+          okresOd: found.dokument.okresOd ?? null,
+          okresDo: found.dokument.okresDo ?? null,
+          dostawca: found.dostawca,
+          budowa: found.budowa,
+          protocolPolicy: getContractProtocolPolicy(found),
+          warunkiFinansowe: found.warunkiFinansowe,
+          tabelaPozycjiUmownych: found.tabelaPozycjiUmownych,
+          zobowiazaniaIAlertyDlaRozliczenia: found.zobowiazaniaIAlertyDlaRozliczenia,
+          niewypelnionePolaCount: blanks.filter((b) => !String(b.value ?? '').trim()).length,
+          polaWykropkowane: blanks.map((b) => ({
+            label: b.label,
+            paragraf: b.paragraf,
+            value: b.value || null,
+            requiredForSettlement: b.requiredForSettlement,
+          })),
+          streszczeniePl: found.streszczeniePl,
+        };
+      }
+      emitStep?.({
+        id: callId,
+        tool: name,
+        category: 'TOOL',
+        title: result.found
+          ? `Pobrano pełny JSON umowy/protokołu: ${String(result.numer || targetId)}`
+          : `Nie znaleziono umowy ${targetId}`,
+        detail: result.found
+          ? 'Przekazano wszystkie etapy, protocolPolicy i pola formalne.'
+          : String(result.error || 'Brak dokumentu'),
+        status: result.found ? 'done' : 'warning',
+        durationMs: Math.max(1, Date.now() - t0),
+        payload: result,
+        timestampIso: new Date().toISOString(),
+      });
+      return result;
+    }
+
+    if (name === 'get_site_dossier_and_links') {
+      result = {
+        siteName: ctx.siteName,
+        siteDossier: ctx.siteDossier ?? null,
+        manualDocumentLinks: (ctx.manualLinks ?? []).slice(0, 30),
+        siteExpensesCount: ctx.siteExpensesCount ?? 0,
+      };
+      emitStep?.({
+        id: callId,
+        tool: name,
+        category: 'TOOL',
+        title: `Pobrano Księgę Budowy i ręczne powiązania (${(ctx.manualLinks ?? []).length} linków)`,
+        detail: ctx.siteDossier
+          ? 'Przekazano podsumowanie Księgi Budowy (site_dossiers) oraz document_links.'
+          : 'Brak zapisanej Księgi Budowy; przekazano ręczne document_links.',
+        status: 'done',
+        durationMs: Math.max(1, Date.now() - t0),
+        payload: result,
+        timestampIso: new Date().toISOString(),
+      });
+      return result;
+    }
+
     if (name === 'inspect_supplier_price_history') {
       const kw = String(args.productKeyword || '').trim().toLowerCase();
       const repSnap = await adminDb
@@ -522,10 +755,10 @@ async function generateWithHydrogenFallback(
       id: stepId,
       tool: 'ai.models.generateContent',
       category: 'MODEL',
-      title: idx === 0 ? `Wywołuję mózg AI (${model}) z 4 narzędziami` : `Fallback na model zapasowy (${model})`,
+      title: idx === 0 ? `Wywołuję mózg AI (${model}) z 7 narzędziami` : `Fallback na model zapasowy (${model})`,
       detail:
         idx === 0
-          ? `Mózg ma dostęp do: simulate_settlement_schema, search_documents_across_sites, get_full_document_json, inspect_supplier_price_history.`
+          ? 'Mózg ma dostęp do: simulate_settlement_schema, list_documents_manifest, get_full_document_json, get_context_document_json, get_site_dossier_and_links, search_documents_across_sites, inspect_supplier_price_history.'
           : `Poprzedni model nie odpowiedział — próbuję ${model}...`,
       status: 'running',
       model,
@@ -848,46 +1081,136 @@ export async function POST(req: Request) {
 
     const executePipeline = async (emitStep: (step: BrainStepEvent) => void) => {
       const tContext = Date.now();
-      const invSummary = summarizeDocsForPrompt(invoices, 5);
-      const wzSummary = summarizeDocsForPrompt(wzDocs, 8);
-      const commercialSummary = summarizeDocsForPrompt(commercialDocs, 8);
+      const invSummary = summarizeDocsForPrompt(pickRepresentativeSamples(invoices, 2), 2);
+      const wzSummary = summarizeDocsForPrompt(pickRepresentativeSamples(wzDocs, 2), 2);
+      const commercialSummary = summarizeDocsForPrompt(pickRepresentativeSamples(commercialDocs, 2), 2);
       const totalInvItems = invoices.reduce((acc, d) => acc + extractLineDescriptors(d, false).length, 0);
       const totalWzItems = wzDocs.reduce((acc, d) => acc + extractLineDescriptors(d, false).length, 0);
 
       const normSupplierNip = normalizeNip(supplierNip || '');
+      const normSiteName = normalizePolishKey(siteName);
+      const allSiteDocIds = new Set<string>([
+        ...invoices.map((d) => d.meta.documentId),
+        ...wzDocs.map((d) => d.meta.documentId),
+        ...commercialDocs.map((d) => d.meta.documentId),
+      ]);
       let contextDocs: ContextDocumentRecord[] = [...clientContractDocs];
       let supplierTemplates: ContractorTemplate[] = [...clientTemplates];
-      if (normSupplierNip.length >= 6) {
-        const [ctxSnap, tplSnap] = await Promise.all([
-          clientContractDocs.length === 0
-            ? adminDb
-                .collection(CONTEXT_DOCUMENTS_COLLECTION)
-                .where('dostawca.nip', '==', normSupplierNip)
-                .limit(10)
-                .get()
-                .catch(() => null)
-            : Promise.resolve(null),
-          adminDb
-            .collection('contractorTemplates')
-            .where('contractorNip', '==', normSupplierNip)
-            .limit(20)
-            .get()
-            .catch(() => null),
-        ]);
-        if (ctxSnap) {
-          contextDocs = ctxSnap.docs.map((d) => d.data() as ContextDocumentRecord);
+      const [ctxSnap, tplSnap, siteDossierRaw, linksSnap, expensesSnap] = await Promise.all([
+        normSupplierNip.length >= 6 && clientContractDocs.length === 0
+          ? adminDb
+              .collection(CONTEXT_DOCUMENTS_COLLECTION)
+              .where('dostawca.nip', '==', normSupplierNip)
+              .limit(10)
+              .get()
+              .catch(() => null)
+          : Promise.resolve(null),
+        normSupplierNip.length >= 6
+          ? adminDb
+              .collection('contractorTemplates')
+              .where('contractorNip', '==', normSupplierNip)
+              .limit(20)
+              .get()
+              .catch(() => null)
+          : Promise.resolve(null),
+        getSiteDossierFromFirestore(siteName).catch(() => null),
+        adminDb.collection('document_links').limit(200).get().catch(() => null),
+        adminDb.collection('site_expenses').limit(150).get().catch(() => null),
+      ]);
+      if (ctxSnap) {
+        contextDocs = ctxSnap.docs.map((d) => d.data() as ContextDocumentRecord);
+      }
+      if (tplSnap && !tplSnap.empty) {
+        const byId = new Map<string, ContractorTemplate>(
+          supplierTemplates.map((t) => [t.id, t])
+        );
+        for (const d of tplSnap.docs) {
+          byId.set(d.id, { ...(d.data() as ContractorTemplate), id: d.id });
         }
-        if (tplSnap && !tplSnap.empty) {
-          const byId = new Map<string, ContractorTemplate>(
-            supplierTemplates.map((t) => [t.id, t])
-          );
-          for (const d of tplSnap.docs) {
-            byId.set(d.id, { ...(d.data() as ContractorTemplate), id: d.id });
+        supplierTemplates = Array.from(byId.values());
+      }
+
+      const manualLinks: Array<Record<string, unknown>> = [];
+      if (linksSnap) {
+        for (const lDoc of linksSnap.docs) {
+          const lData = lDoc.data() as {
+            invoiceDocumentId?: string;
+            linkedDocs?: Array<{
+              documentId?: string;
+              linkedByName?: string;
+              linkedAtIso?: string;
+              note?: string;
+            }>;
+          };
+          const invId = String(lData?.invoiceDocumentId || lDoc.id);
+          const linked = Array.isArray(lData?.linkedDocs) ? lData.linkedDocs : [];
+          const matchesSupplier =
+            allSiteDocIds.has(invId) ||
+            linked.some((e) => e?.documentId && allSiteDocIds.has(e.documentId));
+          if (matchesSupplier) {
+            manualLinks.push({
+              invoiceDocumentId: invId,
+              linkedDocs: linked.slice(0, 10).map((e) => ({
+                documentId: e.documentId,
+                linkedByName: e.linkedByName,
+                ...(e.note ? { note: e.note } : {}),
+              })),
+            });
           }
-          supplierTemplates = Array.from(byId.values());
         }
       }
-      const contextSummary = summarizeContextDocsForSettlement(contextDocs, 5);
+
+      const siteExpensesCount = expensesSnap
+        ? expensesSnap.docs.filter((d) => {
+            const data = d.data() as { siteName?: string };
+            return normalizePolishKey(String(data.siteName || '')) === normSiteName;
+          }).length
+        : 0;
+
+      const siteDossierSummary: Record<string, unknown> | null = siteDossierRaw
+        ? {
+            bilansCalkowity: siteDossierRaw.bilansCalkowity,
+            umowyIProtokoly: (siteDossierRaw.umowyIProtokoly ?? []).slice(0, 10),
+            podsumowanieAudytowIRozliczen: siteDossierRaw.podsumowanieAudytowIRozliczen ?? null,
+            sekcjeDodatkowe: Object.values(siteDossierRaw.sekcjeDodatkowe ?? {}).map((s) => ({
+              label: s.label,
+              count: s.entries.length,
+            })),
+            wiedzaZRaportowAi: (siteDossierRaw.wiedzaZRaportowAi ?? [])
+              .slice(0, 3)
+              .map((w) => w.title),
+          }
+        : null;
+
+      const contextSummary = summarizeContextDocsForSettlement(contextDocs, 2);
+      const manifestOverview = {
+        counts: {
+          fv: invoices.length,
+          wz: wzDocs.length,
+          commercial: commercialDocs.length,
+          contextDocs: contextDocs.length,
+          manualLinks: manualLinks.length,
+          siteExpenses: siteExpensesCount,
+        },
+        distinctSeries: {
+          fv: Array.from(new Set(invoices.map((d) => getDocSeriesPrefix(d.dokument.numer)))),
+          wz: Array.from(new Set(wzDocs.map((d) => getDocSeriesPrefix(d.dokument.numer)))),
+          commercial: Array.from(
+            new Set(commercialDocs.map((d) => getDocSeriesPrefix(d.dokument.numer)))
+          ),
+        },
+        siteDossierAvailable: Boolean(siteDossierSummary),
+        contractsIndex: contextDocs.map((c) => {
+          const blanks = normalizeContractBlankFields(c);
+          return {
+            documentId: c.meta.documentId,
+            typ: c.dokument.typ,
+            numer: c.dokument.numer,
+            protocolPolicy: getContractProtocolPolicy(c),
+            niewypelnionePolaCount: blanks.filter((b) => !String(b.value ?? '').trim()).length,
+          };
+        }),
+      };
       const landscape = probeSupplierDocumentLandscape({
         siteName,
         supplierNip,
@@ -979,6 +1302,10 @@ ${JSON.stringify(landscape.detectedPairPreviews.slice(0, 10))}
 AKTUALNY SCHEMAT DOSTAWCY (jeśli istnieje — NIE USUWAJ istniejących ścieżek w EXTEND_NEW_STREAM):
 ${JSON.stringify(body.existingSchema || null)}
 
+PRÓBKA REPREZENTATYWNA (po 1 dok. na serię/typ — resztę możesz dociągnąć narzędziami):
+MANIFEST (spis treści paczki budowy i dostawcy):
+${JSON.stringify(manifestOverview)}
+
 PRÓBKA FAKTUR (JSON):
 ${JSON.stringify(invSummary)}
 
@@ -1017,10 +1344,13 @@ WIADOMOŚĆ / WSKAZÓWKA UŻYTKOWNIKA:
 ${userPrompt || '(Przeanalizuj dokładnie strukturę wszystkich dokumentów na tej budowie, wzorców JSON i kontraktów. NIE zakładaj z góry WZ jeśli WZ nie ma!)'}
 
 ZADANIE:
-Masz do dyspozycji narzędzia (Function Calling):
+Zacznij od MANIFESTU i reprezentatywnych próbek powyżej (po 1 na serię/typ). Jeśli układ jest prosty i \`simulate_settlement_schema\` (0 zł JS) spina wszystko w 100%, nie dociągaj zbędnych dokumentów — zakończ od razu. Gdy widzisz wiele serii, niesparowane pozycje, >2 umowy/protokoły, ręczne powiązania (\`manualLinks > 0\`) lub potrzebujesz historii budowy, sam wywołaj odpowiednie narzędzia:
 - \`simulate_settlement_schema\` — ZALECANE: przetestuj schemat w JS (0 zł).
+- \`list_documents_manifest\` — pobierz pełny spis dokumentów (ID, serie, kwoty, powiązania) i wybierz te odstające.
+- \`get_full_document_json\` — użyj, aby dociągnąć pełny JSON konkretnego dokumentu (np. >8 poz. lub inna seria).
+- \`get_context_document_json\` — pobierz pełną umowę/aneks/protokół (etapy, \`protocolPolicy\`, kaucję, gwarancję, kary, puste pola).
+- \`get_site_dossier_and_links\` — odczytaj Księgę Budowy (\`site_dossiers\`), ręczne powiązania (\`document_links\`) i wydatki z placu.
 - \`search_documents_across_sites\` — użyj, jeśli brakuje dokumentu bazowego na tej budowie.
-- \`get_full_document_json\` — użyj, jeśli dokument ma > 8 pozycji.
 - \`inspect_supplier_price_history\` — użyj, jeśli chcesz sprawdzić historię rabatów dostawcy.
 
 Gdy zakończysz sprawdzanie, zwróć WYŁĄCZNIE poprawny obiekt JSON:
@@ -1099,6 +1429,9 @@ Gdy zakończysz sprawdzanie, zwróć WYŁĄCZNIE poprawny obiekt JSON:
             contractDocs: contextDocs,
             supplierTemplates,
             existingSchema: body.existingSchema,
+            siteDossier: siteDossierSummary,
+            manualLinks,
+            siteExpensesCount,
           },
           emitStep
         );
