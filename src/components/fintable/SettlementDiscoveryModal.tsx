@@ -122,14 +122,20 @@ export function SettlementDiscoveryModal({
   );
 
   const prefetchedKeyRef = useRef<string>('');
+  const abortRef = useRef<AbortController | null>(null);
 
   const callArchitectApi = async (noteOverride?: string, answersOverride?: Record<string, string>) => {
+    abortRef.current?.abort();
+    const controller = new AbortController();
+    abortRef.current = controller;
+    const timeoutId = window.setTimeout(() => controller.abort(), 35_000);
     setIsLoadingAi(true);
     setAiError(null);
     try {
       const token = await getAuthToken();
       const res = await fetch('/api/fintable/os/compile-settlement-schema', {
         method: 'POST',
+        signal: controller.signal,
         headers: {
           'Content-Type': 'application/json',
           ...(token ? { Authorization: `Bearer ${token}` } : {}),
@@ -181,18 +187,26 @@ export function SettlementDiscoveryModal({
         setAiProposedSchema(json.proposedSchema);
       }
     } catch (err) {
+      const isAbort = err instanceof DOMException && err.name === 'AbortError';
       setAiError(
-        err instanceof Error
-          ? `Użyto analizy lokalnej JS (${err.message}).`
-          : 'Model AI chwilowo niedostępny — użyto analizy lokalnej JS.'
+        isAbort
+          ? 'Analiza AI przekroczyła limit czasu (35 s) — użyto analizy lokalnej JS. Możesz kliknąć „Przeanalizuj z AI” ponownie.'
+          : err instanceof Error
+            ? `Użyto analizy lokalnej JS (${err.message}).`
+            : 'Model AI chwilowo niedostępny — użyto analizy lokalnej JS.'
       );
     } finally {
+      window.clearTimeout(timeoutId);
       setIsLoadingAi(false);
     }
   };
 
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      abortRef.current?.abort();
+      setIsLoadingAi(false);
+      return;
+    }
     const key = `${mode}::${siteName}::${supplierNip}::${existingSchema?.version ?? 0}::${invoices.length}::${wzDocs.length}::${commercialDocs.length}::${contractDocs.length}`;
     if (prefetchedKeyRef.current === key) return;
     prefetchedKeyRef.current = key;
@@ -201,7 +215,14 @@ export function SettlementDiscoveryModal({
     setQuestions(initialFallback.wizardQuestions);
     setLandscapeSummaryPl(landscape.summaryPl);
     setAiReplyPl(initialFallback.replyPl);
-    void callArchitectApi('', answers);
+    setAiError(null);
+    // Nie uruchamiaj automatycznie ciężkiej analizy AI, jeśli firma ma już zapisany schemat —
+    // użytkownik widzi zapisany schemat od razu i może ręcznie kliknąć „Przeanalizuj z AI”.
+    if (!existingSchema) {
+      void callArchitectApi('', answers);
+    } else {
+      setIsLoadingAi(false);
+    }
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, mode, siteName, supplierNip, existingSchema?.version]);
 
@@ -384,12 +405,22 @@ export function SettlementDiscoveryModal({
               </button>
             );
           })}
-          {isLoadingAi && (
+          {isLoadingAi ? (
             <span className="ml-auto inline-flex items-center gap-1 text-[11px] font-semibold text-purple-700 shrink-0">
               <Loader2 className="w-3.5 h-3.5 animate-spin" />
               AI analizuje strukturę…
             </span>
-          )}
+          ) : existingSchema ? (
+            <button
+              type="button"
+              onClick={() => void callArchitectApi('', answers)}
+              className="ml-auto inline-flex items-center gap-1 px-2.5 py-1 rounded-lg border border-purple-200 bg-purple-50 hover:bg-purple-100 text-purple-800 text-[11px] font-bold cursor-pointer shrink-0"
+              title="Uruchom ponownie analizę struktury przez AI"
+            >
+              <Sparkles className="w-3 h-3" />
+              Przeanalizuj z AI
+            </button>
+          ) : null}
         </div>
 
         {/* Body */}
