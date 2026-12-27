@@ -1250,6 +1250,9 @@ export function buildLineAndSummaryResponseSchema(
       customMetadataProps.siteClueText = { type: Type.STRING };
       customMetadataProps.siteClueLabel = { type: Type.STRING };
     }
+    if (!customMetadataProps.powiazaneWz) {
+      customMetadataProps.powiazaneWz = { type: Type.STRING };
+    }
 
     const topProps: Record<string, unknown> = {
       tableBbox: { type: Type.ARRAY, items: { type: Type.INTEGER } },
@@ -1385,6 +1388,12 @@ export function buildLineAndSummaryResponseSchema(
           },
         },
         ...(firstScanSummaryRequired.length > 0 ? { required: firstScanSummaryRequired } : {}),
+      },
+      customMetadata: {
+        type: Type.OBJECT,
+        properties: {
+          powiazaneWz: { type: Type.STRING },
+        },
       },
     },
     required: ['rawHeaders', 'lineItems', 'summary'],
@@ -1986,6 +1995,10 @@ ZASADY:
         !hasSiteCustomRule
           ? `\n${customRuleCount > 0 ? '5' : '4'}. Jeśli na skanie widać dopisek wskazujący budowę, obiekt, komentarz lub miejsce dostawy (np. „Komentarz : TC”, „Uwagi: ...”, „Miejsce dostawy: ...”), wpisz krótki tekst do \`customMetadata.siteClueText\` oraz nazwę etykiety do \`customMetadata.siteClueLabel\`. Jeśli brak takiego dopisku, pomiń te pola lub wpisz pusty napis "".`
           : ''
+      }${
+        skeleton.documentType === 'FAKTURA_VAT'
+          ? `\n- Opcjonalnie (\`customMetadata.powiazaneWz\`): jeśli na tej fakturze (w uwagach, stopce, nagłówku lub przy pozycjach) wypisano numery powiązanych dokumentów wydania/magazynowych (np. WZ, WZT, WZP, zamówienie, rezerwacja), wpisz je rozdzielone przecinkami do \`customMetadata.powiazaneWz\`. Jeśli brak takich numerów na wydruku, pomiń to pole lub wpisz pusty napis "".`
+          : ''
       }`
     : `ETAP 2 — PIERWSZY ODCZYT TABELI NOWEGO KONTRAHENTA (dowolna liczba kolumn — odkryj strukturę samodzielnie).
 - Dokument: ${skeleton.documentType} nr ${skeleton.documentNumber} (${skeleton.currency})
@@ -2003,7 +2016,11 @@ ZASADY WYPEŁNIANIA:
 3. Przepisz liczby z obrazu jako liczby dziesiętne (kropka zamiast przecinka). Zachowaj jednostki (np. S100, szt, szt., op).
 4. Jeśli na dokumencie są kolumny brutto (\`Cena brutto\`, \`Wartość brutto\`), MUSISZ wypełnić \`unitGrossPrice\` i \`grossValue\` w każdym wierszu. Jeśli jest kolumna kwoty VAT / odchylenia na VAT, wpisz jej wartość w \`vatValue\`. Nie pomijaj ich!
 5. NIE wpisuj stawki VAT jako "zw" ani "0%", jeśli na wierszu kwota Brutto > Netto lub Kwota VAT > 0. Jeśli nie ma osobnej kolumny „VAT %”, ale na dokumencie widać Netto i Brutto/VAT, podaj zarówno \`grossValue\` (oraz \`unitGrossPrice\` jeśli jest na wydruku), \`vatValue\`, jak i odpowiadającą im stawkę VAT (np. "23%"). Wpisuj "zw" lub "0%" wyłącznie wtedy, gdy pozycja jest naprawdę zwolniona / opodatkowana 0%.
-6. Odczytaj dokładnie WSZYSTKIE pola bloku podsumowania (\`summary\`: \`totalNet\`, \`totalVat\`, \`totalGross\`, \`globalDiscountAmount\`, \`vatBuckets\`). Jeśli na dokumencie jest tabelka stawek VAT (np. „Podsumowanie stawek podatku” KSeF lub „W tym:”), odczytaj z niej wyłącznie faktyczne wiersze stawek (\`vatRateLabel\` — na KSeF etykietę „23% lub 22%” zapisz jako „23%”, a „8% lub 7%” jako „8%” — oraz \`netTotal\`, \`vatTotal\`, \`grossTotal\`). NIE dodawaj „Kwota należności ogółem” ani „Razem” jako dodatkowego wiersza w \`vatBuckets\`! Jeśli takiej tabelki nie ma, zwróć \`vatBuckets: []\`. Podaj współrzędne 0..1000 [ymin, xmin, ymax, xmax] (\`bbox\`, \`tableBbox\`, \`summaryBbox\`).`;
+6. Odczytaj dokładnie WSZYSTKIE pola bloku podsumowania (\`summary\`: \`totalNet\`, \`totalVat\`, \`totalGross\`, \`globalDiscountAmount\`, \`vatBuckets\`). Jeśli na dokumencie jest tabelka stawek VAT (np. „Podsumowanie stawek podatku” KSeF lub „W tym:”), odczytaj z niej wyłącznie faktyczne wiersze stawek (\`vatRateLabel\` — na KSeF etykietę „23% lub 22%” zapisz jako „23%”, a „8% lub 7%” jako „8%” — oraz \`netTotal\`, \`vatTotal\`, \`grossTotal\`). NIE dodawaj „Kwota należności ogółem” ani „Razem” jako dodatkowego wiersza w \`vatBuckets\`! Jeśli takiej tabelki nie ma, zwróć \`vatBuckets: []\`. Podaj współrzędne 0..1000 [ymin, xmin, ymax, xmax] (\`bbox\`, \`tableBbox\`, \`summaryBbox\`).${
+        skeleton.documentType === 'FAKTURA_VAT'
+          ? `\n7. Opcjonalnie (\`customMetadata.powiazaneWz\`): jeśli na tej fakturze (w uwagach, stopce, nagłówku lub przy pozycjach) wypisano numery powiązanych dokumentów wydania/magazynowych (np. WZ, WZT, WZP, zamówienie, rezerwacja), wpisz je rozdzielone przecinkami do \`customMetadata.powiazaneWz\`. Jeśli brak takich numerów na wydruku, pomiń to pole lub wpisz pusty napis "".`
+          : ''
+      }`;
 
   const fillRes = await generateJsonWithRetry(
     ai,

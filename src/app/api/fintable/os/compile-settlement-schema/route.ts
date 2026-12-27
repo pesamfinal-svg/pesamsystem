@@ -1353,6 +1353,9 @@ Zacznij od MANIFESTU i reprezentatywnych próbek powyżej (po 1 na serię/typ). 
 - \`search_documents_across_sites\` — użyj, jeśli brakuje dokumentu bazowego na tej budowie.
 - \`inspect_supplier_price_history\` — użyj, jeśli chcesz sprawdzić historię rabatów dostawcy.
 
+ZASADA JĘZYKA DLA UŻYTKOWNIKA (KRYTYCZNA):
+W polach czytanych przez człowieka (\`landscapeSummaryPl\`, \`replyPl\`, \`wizardQuestions[*].title\`, \`wizardQuestions[*].explanationPl\`, \`wizardQuestions[*].options[*].label\`, \`proposedSchema.aiRationale\`) NIGDY nie używaj nazw technicznych z kodu ani żargonu programistycznego (ZAKAZANE słowa: \`JSON\`, \`HYBRID\`, \`BY_EXPLICIT_WZ_NUMBERS\`, \`BY_SITE_POOL\`, \`WZ_DELIVERY\`, \`CONTRACT_SERVICE\`, \`COMMERCIAL_POOL\`, \`STRICT_1_TO_1\`, \`WZ_CAN_BE_HIGHER\`, \`[]\`, \`null\`, \`schema\`). Pisz prostym, codziennym językiem biura budowy (np. „najpierw po numerach WZ z faktury, a gdy ich brak — z dokumentów tej budowy”, „odczyt faktury nie znalazł jeszcze numerów WZ”).
+
 Gdy zakończysz sprawdzanie, zwróć WYŁĄCZNIE poprawny obiekt JSON:
 {
   "landscapeSummaryPl": "1-2 zdania po polsku wprost opisujące CO znalazłeś na tej budowie i CO z czym się łączy (wymień konkretne numery dokumentów, typy i różnice cen jeśli są!).",

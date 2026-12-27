@@ -349,15 +349,19 @@ export function SettlementDiscoveryModal({
             <div className="flex items-center gap-2 flex-wrap">
               <span
                 className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold uppercase tracking-wider ${
-                  mode === 'EXTEND_NEW_STREAM'
+                  mode === 'EXTEND_NEW_STREAM' && landscape.unhandledCandidateStreams.length > 0
                     ? 'bg-amber-400 text-slate-950'
-                    : 'bg-purple-500 text-white'
+                    : existingSchema
+                      ? 'bg-emerald-500 text-white'
+                      : 'bg-purple-500 text-white'
                 }`}
               >
                 <Sparkles className="w-3 h-3" />
-                {mode === 'EXTEND_NEW_STREAM'
+                {mode === 'EXTEND_NEW_STREAM' && landscape.unhandledCandidateStreams.length > 0
                   ? `Nowy typ dokumentów — dopisz ścieżkę (v${existingSchema?.version ?? 1} → v${(existingSchema?.version ?? 1) + 1})`
-                  : 'Kreator 1. schematu rozliczeń'}
+                  : existingSchema
+                    ? `Zapisany schemat rozliczeń (v${existingSchema.version})`
+                    : 'Kreator 1. schematu rozliczeń'}
               </span>
               {aiModelUsed && (
                 <span className="text-[10px] font-mono text-slate-300">({aiModelUsed})</span>
