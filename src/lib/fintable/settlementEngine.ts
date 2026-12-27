@@ -1077,6 +1077,62 @@ export function runDeterministicSettlement(params: {
         }
       }
 
+      // 2g. CONTRACT_SERVICE quantity / unpriced-template fallback (e.g. contract template with stages in m2 but blank unit rate)
+      if (candidates.length === 0 && contractStream) {
+        const normUnit = (u?: string | null) =>
+          String(u || '')
+            .toLowerCase()
+            .replace(/[\s.]+/g, '')
+            .replace('²', '2')
+            .replace('mkw', 'm2')
+            .trim();
+        const invUnitNorm = normUnit(invLine.unit);
+        const ctxLines = wzLinesPool.filter(
+          (w) => w.documentId.startsWith('ctx_') && w.remainingQuantity > 0.0001
+        );
+        for (const w of ctxLines) {
+          const wUnitNorm = normUnit(w.unit);
+          const sameUnit = Boolean(invUnitNorm && wUnitNorm && invUnitNorm === wUnitNorm);
+          const isUnpriced = (w.netValue === null || w.netValue <= 0) && (w.unitNetPrice === null || w.unitNetPrice <= 0);
+          const fitsQty = invLine.quantity > 0 && invLine.quantity <= w.remainingQuantity + 0.01;
+          if (sameUnit && fitsQty) {
+            candidates.push({
+              wzLine: w,
+              method: 'NAME_TOKENS',
+              confidence: Math.abs(w.remainingQuantity - invLine.quantity) <= 0.01 ? 0.94 : 0.88,
+              unitMultiplier: 1,
+              reasonPl: isUnpriced
+                ? 'Dopasowano ilościowo do etapu/limitu umowy (wzór bez stawek)'
+                : 'Dopasowano ilościowo do etapu/limitu umowy',
+            });
+          } else if (isUnpriced && fitsQty) {
+            candidates.push({
+              wzLine: w,
+              method: 'NAME_TOKENS',
+              confidence: 0.82,
+              unitMultiplier: 1,
+              reasonPl: 'Powiązano z umową wykonawcy (wzór bez stawek)',
+            });
+          }
+        }
+        // If still empty and there is an unpriced contract line, link invoice line directly to the contract
+        if (candidates.length === 0 && ctxLines.length > 0) {
+          const firstUnpriced = ctxLines.find(
+            (w) => (w.netValue === null || w.netValue <= 0) && (w.unitNetPrice === null || w.unitNetPrice <= 0)
+          );
+          if (firstUnpriced) {
+            candidates.push({
+              wzLine: firstUnpriced,
+              method: 'NAME_TOKENS',
+              confidence: 0.8,
+              unitMultiplier: 1,
+              reasonPl: 'Powiązano z umową wykonawcy (wzór bez stawek — kwota z FV do akceptacji Biura)',
+            });
+          }
+        }
+        candidates.sort((a, b) => b.confidence - a.confidence);
+      }
+
       // Allocate quantities from candidates (1:1 or aggregated across multiple WZ)
       const wzSources: SettlementWzSourceRef[] = [];
       let qtyStillNeeded = invLine.quantity;

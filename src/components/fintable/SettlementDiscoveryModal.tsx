@@ -442,15 +442,19 @@ export function SettlementDiscoveryModal({
                       ✓ Zapisany schemat rozliczeń: {existingSchema.schemaName} (v{existingSchema.version})
                     </div>
                     <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                      <span className="px-1.5 py-0.5 rounded bg-white border border-emerald-200 font-mono font-semibold text-emerald-900">
+                      <span className="px-1.5 py-0.5 rounded bg-white border border-emerald-200 font-semibold text-emerald-900">
                         {existingSchema.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS'
-                          ? 'po nr WZ z FV'
+                          ? 'Łączenie: po nr WZ z FV'
                           : existingSchema.documentLinking === 'HYBRID'
-                            ? 'nr WZ + pula budowy'
-                            : 'pula budowy'}
+                            ? 'Łączenie: nr WZ + pula budowy'
+                            : 'Łączenie: pula budowy'}
                       </span>
-                      <span className="px-1.5 py-0.5 rounded bg-white border border-emerald-200 font-mono font-semibold text-emerald-900">
-                        {existingSchema.pricePolicy.mode}
+                      <span className="px-1.5 py-0.5 rounded bg-white border border-emerald-200 font-semibold text-emerald-900">
+                        {existingSchema.pricePolicy.mode === 'STRICT_1_TO_1'
+                          ? 'Ceny: 1:1'
+                          : existingSchema.pricePolicy.mode === 'ALLOW_VARIANCE_PCT'
+                            ? `Ceny: tolerancja ${existingSchema.pricePolicy.maxVariancePct ?? 5}%`
+                            : 'Ceny: rabat OK, drożej = alert'}
                       </span>
                       {(existingSchema.streams ?? [])
                         .filter((st) => st.enabled !== false)

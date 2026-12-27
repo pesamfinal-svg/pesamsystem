@@ -1,6 +1,6 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowRight,
@@ -878,7 +878,52 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   const [initialFocusReportId, setInitialFocusReportId] = useState<string | null>(null);
   const [reportJsonModalOpen, setReportJsonModalOpen] = useState(false);
   const [lastSavedReport, setLastSavedReport] = useState<SettlementReportRecord | null>(null);
+  const [savedSiteReports, setSavedSiteReports] = useState<SettlementReportRecord[]>([]);
+  const [loadingSavedReports, setLoadingSavedReports] = useState(false);
+  const [activeSavedReport, setActiveSavedReport] = useState<SettlementReportRecord | null>(null);
+  const [savedReportFocusPrompt, setSavedReportFocusPrompt] = useState('');
   const [workspaceView, setWorkspaceView] = useState<'SETTLE' | 'APPROVALS'>('SETTLE');
+
+  const fetchSavedSiteReports = useCallback(async () => {
+    if (!activeSiteBucket?.siteName) {
+      setSavedSiteReports([]);
+      return;
+    }
+    setLoadingSavedReports(true);
+    try {
+      const token = await getAuthToken();
+      const res = await fetch('/api/fintable/os/settlement-reports', {
+        headers: token ? { Authorization: `Bearer ${token}` } : {},
+      });
+      const json = (await res.json().catch(() => null)) as {
+        success?: boolean;
+        reports?: SettlementReportRecord[];
+      } | null;
+      if (res.ok && json?.success && Array.isArray(json.reports)) {
+        const targetNorm = activeSiteBucket.siteName.trim().toLowerCase();
+        setSavedSiteReports(
+          json.reports.filter(
+            (r) => String(r.meta?.siteName || '').trim().toLowerCase() === targetNorm
+          )
+        );
+      }
+    } catch {
+      // ignore fail-soft
+    } finally {
+      setLoadingSavedReports(false);
+    }
+  }, [activeSiteBucket?.siteName, getAuthToken]);
+
+  useEffect(() => {
+    void fetchSavedSiteReports();
+  }, [fetchSavedSiteReports]);
+
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    const handler = () => void fetchSavedSiteReports();
+    window.addEventListener('pesam-acceptances-updated', handler);
+    return () => window.removeEventListener('pesam-acceptances-updated', handler);
+  }, [fetchSavedSiteReports]);
 
   useEffect(() => {
     if (typeof window === 'undefined') return;
@@ -1993,6 +2038,64 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     );
                   })}
                 </div>
+              </div>
+            )}
+
+            {activeSiteBucket && (
+              <div className="rounded-2xl border border-slate-200 bg-white p-3 space-y-2">
+                <div className="flex items-center justify-between gap-1 px-1">
+                  <div className="text-[11px] font-extrabold uppercase tracking-wider text-slate-500">
+                    3. Zapisane rozliczenia / Stół ({savedSiteReports.length})
+                  </div>
+                  {loadingSavedReports && <Loader2 className="w-3 h-3 animate-spin text-slate-400" />}
+                </div>
+                {savedSiteReports.length === 0 ? (
+                  <div className="text-[11px] text-slate-400 px-1 py-1">
+                    Brak zapisanych rozliczeń roboczych ani wysłanych dla tej budowy.
+                  </div>
+                ) : (
+                  <div className="space-y-1.5 max-h-64 overflow-y-auto">
+                    {savedSiteReports.map((rep) => {
+                      const isDraftRep =
+                        rep.obiegAkceptacji?.etap === 'ROBOCZE' ||
+                        (rep.obiegAkceptacji?.pieczatki?.length ?? 0) === 0;
+                      return (
+                        <button
+                          key={rep.id}
+                          type="button"
+                          onClick={() => {
+                            setActiveSavedReport(rep);
+                            setSavedReportFocusPrompt('');
+                          }}
+                          className={`w-full text-left p-2.5 rounded-xl border text-xs transition cursor-pointer ${
+                            activeSavedReport?.id === rep.id
+                              ? 'bg-indigo-50 border-indigo-400 text-indigo-950'
+                              : 'bg-slate-50/70 border-slate-200 hover:border-indigo-300 text-slate-800'
+                          }`}
+                        >
+                          <div className="flex items-center justify-between gap-1.5">
+                            <span className="font-bold truncate">{rep.meta.supplierName}</span>
+                            <span
+                              className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold shrink-0 ${
+                                isDraftRep
+                                  ? 'bg-amber-100 text-amber-900 border border-amber-300'
+                                  : 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                              }`}
+                            >
+                              {isDraftRep ? 'ROBOCZY' : 'WYSŁANY'}
+                            </span>
+                          </div>
+                          <div className="text-[10px] text-slate-500 mt-1 flex items-center justify-between gap-1">
+                            <span>{rep.meta.monthKey || '—'}</span>
+                            <span className="font-mono font-bold text-slate-800">
+                              {(rep.bilans?.sumaFakturNetto ?? 0).toFixed(2)} zł
+                            </span>
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
 
@@ -3239,8 +3342,12 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
               window.dispatchEvent(new Event('pesam-acceptances-updated'));
             }
             if (res.isDraft) {
+              void fetchSavedSiteReports();
+              if (res.reports[0]) {
+                setActiveSavedReport(res.reports[0]);
+              }
               setNoticeMsg(
-                `Zapisano rozliczenie budowy „${activeSiteBucket.siteName}” (${res.reports.length} firm) do stołu dokumentów i Historii rozliczeń — bez wysyłki i bez raportu AI.`
+                `Zapisano rozliczenie budowy „${activeSiteBucket.siteName}” (${res.reports.length} firm) do stołu dokumentów i listy „3. Zapisane rozliczenia / Stół” po lewej.`
               );
               setTimeout(() => setNoticeMsg(null), 7000);
             } else {
@@ -3265,6 +3372,167 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
             }
           }}
         />
+      )}
+      {/* Modal stołu zapisanego rozliczenia (ROBOCZY / WYSŁANY) + ręczny generator raportu AI */}
+      {activeSavedReport && (
+        <div
+          className="fixed inset-0 z-[130] bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5"
+          onClick={() => setActiveSavedReport(null)}
+        >
+          <div
+            className="w-full max-w-6xl max-h-[92vh] rounded-2xl bg-white shadow-2xl border border-slate-200 flex flex-col overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="px-4 py-3 bg-slate-900 text-white flex flex-wrap items-center justify-between gap-2 shrink-0">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="text-sm font-extrabold truncate">
+                    Stół dokumentów: {activeSavedReport.meta.supplierName}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${
+                      activeSavedReport.obiegAkceptacji?.etap === 'ROBOCZE' ||
+                      (activeSavedReport.obiegAkceptacji?.pieczatki?.length ?? 0) === 0
+                        ? 'bg-amber-400 text-slate-950'
+                        : 'bg-emerald-500 text-white'
+                    }`}
+                  >
+                    {activeSavedReport.obiegAkceptacji?.etap === 'ROBOCZE' ||
+                    (activeSavedReport.obiegAkceptacji?.pieczatki?.length ?? 0) === 0
+                      ? 'ROBOCZY — gotowy do przeglądu i raportu'
+                      : 'ZATWIERDZONY / WYSŁANY'}
+                  </span>
+                </div>
+                <div className="text-[11px] text-slate-300 mt-0.5">
+                  Budowa: {activeSavedReport.meta.siteName} · Okres: {activeSavedReport.meta.monthKey || '—'} ·
+                  FV netto: {(activeSavedReport.bilans?.sumaFakturNetto ?? 0).toFixed(2)} zł
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setActiveSavedReport(null)}
+                className="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold cursor-pointer"
+              >
+                Zamknij
+              </button>
+            </div>
+
+            {/* Pasek uruchamiania raportu AI (z własnymi uwagami, jak dawniej) */}
+            <div className="px-4 py-2.5 bg-indigo-50/80 border-b border-indigo-200 flex flex-wrap items-center gap-2 shrink-0">
+              <input
+                type="text"
+                value={savedReportFocusPrompt}
+                onChange={(e) => setSavedReportFocusPrompt(e.target.value)}
+                placeholder="Na co AI ma zwrócić uwagę w raporcie dla Dyrektora? (opcjonalnie, np. podkreśl rabaty lub brak stawek w umowie)…"
+                className="flex-1 min-w-[240px] rounded-xl border border-indigo-300 bg-white px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500"
+              />
+              <button
+                type="button"
+                onClick={async () => {
+                  const targetRep = activeSavedReport;
+                  const focusText = savedReportFocusPrompt.trim();
+                  setActiveSavedReport(null);
+                  setReportAgentModal({
+                    fullscreen: false,
+                    tab: 'report',
+                    status: 'running',
+                    siteName: targetRep.meta.siteName,
+                    supplierName: targetRep.meta.supplierName,
+                    focusPrompt: focusText || 'Standardowy przegląd rozliczenia budowy',
+                    settlementReport: targetRep,
+                    report: null,
+                    errorMsg: null,
+                  });
+                  try {
+                    const token = await getAuthToken();
+                    const res = await fetch('/api/fintable/os/report-agent', {
+                      method: 'POST',
+                      headers: {
+                        'Content-Type': 'application/json',
+                        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+                      },
+                      body: JSON.stringify({
+                        reportIds: [targetRep.id],
+                        monthKey: targetRep.meta.monthKey,
+                        saveToHistory: true,
+                        adHocPrompt: focusText || undefined,
+                      }),
+                    });
+                    const json = (await res.json().catch(() => null)) as {
+                      success?: boolean;
+                      report?: GeneratedExecutiveReport;
+                      error?: string;
+                    } | null;
+                    if (!res.ok || !json?.success || !json.report) {
+                      throw new Error(json?.error || 'Nie udało się wygenerować raportu AI.');
+                    }
+                    setReportAgentModal((prev) =>
+                      prev ? { ...prev, status: 'done', report: json.report ?? null } : null
+                    );
+                  } catch (err) {
+                    setReportAgentModal((prev) =>
+                      prev
+                        ? {
+                            ...prev,
+                            status: 'error',
+                            errorMsg:
+                              err instanceof Error ? err.message : 'Błąd generowania raportu AI.',
+                          }
+                        : null
+                    );
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-extrabold cursor-pointer shrink-0"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                Wygeneruj raport AI dla Dyrekcji
+              </button>
+            </div>
+
+            <div className="flex-1 overflow-y-auto p-4 bg-slate-50">
+              <ReportSettlementDeskTab
+                reportRecord={activeSavedReport}
+                records={records}
+                contextDocs={effectiveContextDocs}
+                getAuthToken={getAuthToken}
+                onOpenOriginalModal={onOpenOriginalModal}
+                renderDualScanPane={({
+                  leftDoc,
+                  rightDoc,
+                  highlightInvLp,
+                  highlightWzLp,
+                  highlightInvLps,
+                  highlightWzLps,
+                  onSelectInvLp,
+                  onSelectWzLp,
+                }) => (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    <DocumentQuickPreviewPane
+                      doc={leftDoc}
+                      roleLabel="FAKTURA"
+                      highlightLp={highlightInvLp}
+                      highlightLps={highlightInvLps}
+                      onSelectLine={onSelectInvLp}
+                      getAuthToken={getAuthToken}
+                      onOpenFullModal={onOpenOriginalModal}
+                      tall
+                    />
+                    <DocumentQuickPreviewPane
+                      doc={rightDoc}
+                      roleLabel="DOKUMENT WZ"
+                      highlightLp={highlightWzLp}
+                      highlightLps={highlightWzLps}
+                      onSelectLine={onSelectWzLp}
+                      getAuthToken={getAuthToken}
+                      onOpenFullModal={onOpenOriginalModal}
+                      tall
+                    />
+                  </div>
+                )}
+              />
+            </div>
+          </div>
+        </div>
       )}
     </div>
   );

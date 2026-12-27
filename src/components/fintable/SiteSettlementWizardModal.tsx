@@ -995,11 +995,19 @@ export function SiteSettlementWizardModal({
                                       Jak AI chce spiąć tę firmę: {s.schemaUsed.schemaName} v{s.schemaUsed.version}
                                     </div>
                                     <div className="flex flex-wrap items-center gap-1 text-[10px]">
-                                      <span className="px-1.5 py-0.5 rounded bg-white border border-purple-200 font-mono font-semibold text-purple-900">
-                                        {s.schemaUsed.documentLinking}
+                                      <span className="px-1.5 py-0.5 rounded bg-white border border-purple-200 font-semibold text-purple-900">
+                                        {s.schemaUsed.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS'
+                                          ? 'Łączenie: po nr WZ z faktury'
+                                          : s.schemaUsed.documentLinking === 'HYBRID'
+                                            ? 'Łączenie: nr WZ + pula budowy'
+                                            : 'Łączenie: pula całej budowy'}
                                       </span>
-                                      <span className="px-1.5 py-0.5 rounded bg-white border border-purple-200 font-mono font-semibold text-purple-900">
-                                        {s.schemaUsed.pricePolicy.mode}
+                                      <span className="px-1.5 py-0.5 rounded bg-white border border-purple-200 font-semibold text-purple-900">
+                                        {s.schemaUsed.pricePolicy.mode === 'STRICT_1_TO_1'
+                                          ? 'Ceny: muszą się zgadzać 1:1'
+                                          : s.schemaUsed.pricePolicy.mode === 'ALLOW_VARIANCE_PCT'
+                                            ? `Ceny: tolerancja ${s.schemaUsed.pricePolicy.maxVariancePct ?? 5}%`
+                                            : 'Ceny: rabat OK, drożej = alert'}
                                       </span>
                                       {(s.schemaUsed.streams ?? [])
                                         .filter((st) => st.enabled !== false)
@@ -1011,6 +1019,15 @@ export function SiteSettlementWizardModal({
                                             {st.label}
                                           </span>
                                         ))}
+                                      {renderSchemaDiscoveryModal && (
+                                        <button
+                                          type="button"
+                                          onClick={() => setDiscoverySupplierKey(s.supplierKey)}
+                                          className="px-2 py-0.5 rounded bg-purple-600 hover:bg-purple-700 text-white font-bold cursor-pointer"
+                                        >
+                                          Wybierz zasady (kreator) →
+                                        </button>
+                                      )}
                                     </div>
                                   </div>
                                   <div className="text-[11px] text-purple-900 leading-relaxed">
