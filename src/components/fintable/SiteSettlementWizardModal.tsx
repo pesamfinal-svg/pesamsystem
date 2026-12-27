@@ -409,12 +409,10 @@ export function SiteSettlementWizardModal({
         createdCount += 1;
       }
       setSubmitStatus(
-        `✅ Utworzono i zapisano osobne schematy AI dla ${createdCount} dostawców na budowie „${siteName}”.`
+        `✅ Utworzono schematy AI dla ${createdCount} firm — przejrzyj je po kolei (1/${batch.suppliers.length}), zanim przejdziesz dalej.`
       );
-      setTimeout(() => setSubmitStatus(null), 5000);
-      if (advanceToStep) {
-        setStep(advanceToStep);
-      } else if (newSchemaSuppliers[0]) {
+      setTimeout(() => setSubmitStatus(null), 6000);
+      if (newSchemaSuppliers[0]) {
         setExpandedSupplierKey(newSchemaSuppliers[0].supplierKey);
       }
     } catch (err) {
@@ -2001,23 +1999,51 @@ export function SiteSettlementWizardModal({
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            {step < 4 ? (
-              <button
-                type="button"
-                disabled={submitting || buildingSchemas}
-                onClick={() => requestGoToStep(step === 1 ? 2 : step === 2 ? 3 : 4)}
-                className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer"
-              >
-                {step === 1
-                  ? pendingDecisionsCount > 0
-                    ? `Przejdź do decyzji (${pendingDecisionsCount})`
-                    : 'Przejdź do podglądu'
-                  : step === 2
-                    ? 'Podgląd („co widzę”)'
-                    : 'Przejdź do zapisu i podpisu'}
-                <ArrowRight className="w-3.5 h-3.5" />
-              </button>
-            ) : (
+            {step < 4 ? (() => {
+              const activeExpandedIdx =
+                step === 1 && expandedSupplierKey
+                  ? filteredSuppliers.findIndex((s) => s.supplierKey === expandedSupplierKey)
+                  : -1;
+              const hasNextCompanyInStep1 =
+                step === 1 &&
+                activeExpandedIdx >= 0 &&
+                activeExpandedIdx < filteredSuppliers.length - 1;
+              return (
+                <>
+                  {hasNextCompanyInStep1 ? (
+                    <button
+                      type="button"
+                      disabled={submitting || buildingSchemas}
+                      onClick={() =>
+                        setExpandedSupplierKey(
+                          filteredSuppliers[activeExpandedIdx + 1].supplierKey
+                        )
+                      }
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer"
+                    >
+                      Następna firma ({activeExpandedIdx + 2}/{filteredSuppliers.length})
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      disabled={submitting || buildingSchemas}
+                      onClick={() => requestGoToStep(step === 1 ? 2 : step === 2 ? 3 : 4)}
+                      className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-extrabold cursor-pointer"
+                    >
+                      {step === 1
+                        ? pendingDecisionsCount > 0
+                          ? `Przejdź do decyzji (${pendingDecisionsCount})`
+                          : 'Przejdź do podglądu'
+                        : step === 2
+                          ? 'Podgląd („co widzę”)'
+                          : 'Przejdź do zapisu i podpisu'}
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                </>
+              );
+            })() : (
               <>
                 <button
                   type="button"
