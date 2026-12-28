@@ -520,6 +520,8 @@ async function callDoclingServe(params: {
 }
 
 interface MappedDoclingPayload {
+  isContractOrProtocol?: boolean;
+  contractOrProtocolReason?: string;
   documentType?: string;
   documentNumber?: string;
   issueDate?: string;
@@ -566,6 +568,8 @@ interface MappedDoclingPayload {
 const DOCLING_MAPPER_SCHEMA = {
   type: Type.OBJECT,
   properties: {
+    isContractOrProtocol: { type: Type.BOOLEAN },
+    contractOrProtocolReason: { type: Type.STRING },
     documentType: { type: Type.STRING },
     documentNumber: { type: Type.STRING },
     issueDate: { type: Type.STRING },
@@ -660,6 +664,8 @@ async function mapDoclingMarkdownToPesamJson(params: {
     'Otrzymujesz dokument finansowy (Faktura VAT / WZ / Korekta / Paragon / Proforma) przekonwertowany do Markdown przez silnik Docling.',
     'Twoim zadaniem jest WYŁĄCZNIE zmapowanie danych z poniższego Markdownu na strukturę JSON bez wymyślania wartości.',
     'Zasady:',
+    '- isContractOrProtocol: OCEŃ KONTEKSTOWO CAŁY DOKUMENT. Ustaw true WYŁĄCZNIE gdy głównym dokumentem jest dokument prawno-umowny lub odbiorowy bez tabeli faktury/WZ: UMOWA (np. „Umowa o wykonanie robót…”, paragrafy § 1, § 2…), ANEKS DO UMOWY, ZLECENIE ROBÓT/USŁUG, PROTOKÓŁ ODBIORU lub OFERTA/WARUNKI HANDLOWE — nawet jeśli w treści paragrafów wspomniano o „rozliczaniu fakturami” i nawet jeśli dla tego NIP-u podano poniżej znany schemat faktury! Dla każdej faktycznej Faktury VAT, Zaliczkowej, WZ, Korekty, Proformy, Rachunku i Paragonu ustaw false.',
+    '- contractOrProtocolReason: jeśli isContractOrProtocol=true, wpisz krótko jaki to dokument (np. „Umowa o wykonanie robót murarskich”).',
     '- documentType: jedno z FAKTURA_VAT, FAKTURA_ZALICZKOWA, WZ, KOREKTA, PARAGON, RACHUNEK, PROFORMA, INNY.',
     '- issueDate / deliveryDate: format YYYY-MM-DD (jeśli obecne).',
     '- currency: np. PLN, EUR.',
@@ -1022,44 +1028,7 @@ export async function runDoclingFinancialDocumentAgent(
       });
   const doclingMs = Math.max(1, Date.now() - doclingStart);
 
-  // 1b. Wykrywanie umów / aneksów / protokołów odbioru -> przekazanie do Specjalisty ds. Umów (jak w starym systemie)
-  // Uwaga: hasFinancialHeader sprawdzamy TYLKO w nagłówku (pierwsze 350 znaków), bo umowy często wspominają o „fakturach częściowych” w § 4!
-  const titleHead = doclingRes.markdown.slice(0, 350);
-  const bodyHead = doclingRes.markdown.slice(0, 3000);
-  const hasFinancialHeader =
-    /\bFAKTURA\s*VAT\b|\bFAKTURA\b|\bPARAGON\b|\bPRO\s*FORMA\b|\bPROFORMA\b|\bWYDANIE\s+ZEWN|\bWZ[T]?\s*[\d/]/i.test(
-      titleHead
-    );
-  const hasContractOrProtocolHeader =
-    /\bUMOWA\b|\bANEKS\s+DO\s+UMOWY\b|\bPROTOK[ÓO]Ł\s+(?:ODBIORU|KOŃCOWY|CZĘŚCIOWY|ROZLICZENIOWY)|\bZLECENIE\s+(?:ROB[ÓO]T|USŁUG)/i.test(
-      titleHead
-    );
-  const hasLegalSections = /§\s*\d|PARAGRAF\s+\d|ZAMAWIAJĄCY|WYKONAWCA/i.test(bodyHead);
-
-  if (hasContractOrProtocolHeader && hasLegalSections && !hasFinancialHeader) {
-    const firstLine =
-      doclingRes.markdown
-        .split(/\r?\n/)
-        .map((l) => l.replace(/^#+\s*/, '').trim())
-        .find((l) => l.length > 3) ?? safeFileName;
-    trace.push({
-      stepNo: trace.length + 1,
-      skillName: 'Docling Serve (OCR) → wykryto dokument umowny/protokół',
-      toolName: 'docling_convert_source',
-      modelUsed: 'docling-serve-cpu',
-      durationMs: doclingMs,
-      inputSummary: `${safeFileName} (${doclingRes.markdown.length} znaków)`,
-      outputSummary: `Wykryto umowę/aneks/protokół („${firstLine.slice(0, 80)}”) — przekazuję do Specjalisty ds. Umów`,
-      status: 'success',
-    });
-    throw new ContextSpecialistHandoffSignal({
-      reason: `Docling rozpoznał dokument umowny/protokół: ${firstLine.slice(0, 80)}`,
-      stage1Trace: trace,
-      rawTitleHeader: firstLine.slice(0, 120),
-    });
-  }
-
-  // 2. Wstępne dopasowanie istniejącego szablonu kontrahenta z Markdownu Doclinga
+  // 2. Wstępne dopasowanie istniejącego szablonu kontrahenta z Markdownu (kontekstowa ocena czy to umowa odbywa się w modelu AI w kroku 3)
   const preMatchedTemplate = findMatchingTemplateFromMarkdown(
     doclingRes.markdown,
     input.knownTemplates
@@ -1119,6 +1088,30 @@ export async function runDoclingFinancialDocumentAgent(
     modelsToTry: initialModels,
     matchedTemplate: preMatchedTemplate,
   });
+
+  // Kontekstowe przekazanie umowy/aneksu/protokołu do Specjalisty ds. Umów (identycznie jak w starym systemie)
+  if (firstMap.payload.isContractOrProtocol === true) {
+    const reason =
+      firstMap.payload.contractOrProtocolReason?.trim() ||
+      firstMap.payload.documentNumber?.trim() ||
+      safeFileName;
+    const mapDuration = Math.max(1, Date.now() - mapStart);
+    trace.push({
+      stepNo: trace.length + 1,
+      skillName: 'Klasyfikacja kontekstowa AI → dokument umowny/protokół',
+      toolName: 'map_docling_markdown_to_pesam',
+      modelUsed: firstMap.modelUsed,
+      durationMs: mapDuration,
+      inputSummary: `Kontekstowa analiza całego dokumentu (${doclingRes.markdown.length} znaków)`,
+      outputSummary: `Rozpoznano umowę/aneks/protokół („${reason.slice(0, 90)}”) — przekazuję do Specjalisty ds. Umów`,
+      status: 'success',
+    });
+    throw new ContextSpecialistHandoffSignal({
+      reason: `Kontekstowa klasyfikacja AI rozpoznała umowę/protokół: ${reason.slice(0, 90)}`,
+      stage1Trace: trace,
+      rawTitleHeader: reason.slice(0, 120),
+    });
+  }
   let payload = firstMap.payload;
   let modelUsed = firstMap.modelUsed;
   let normalizedDoc = normalizeDoclingDocument(payload, safeFileName, preMatchedTemplate);
