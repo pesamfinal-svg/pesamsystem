@@ -4565,7 +4565,7 @@ function FinTableWorkspace() {
         className={
           isPanelExpanded
             ? 'grid grid-cols-1 gap-4 items-start'
-            : 'grid grid-cols-1 xl:grid-cols-[minmax(380px,41%)_minmax(0,1fr)] gap-3 items-start'
+            : 'grid grid-cols-1 xl:grid-cols-[minmax(380px,43%)_minmax(0,1fr)] gap-4 items-start'
         }
       >
         <div className={isPanelExpanded ? 'w-full' : 'xl:sticky xl:top-3 space-y-4'}>

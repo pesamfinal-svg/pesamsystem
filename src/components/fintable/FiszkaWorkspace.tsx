@@ -702,121 +702,51 @@ export function FiszkaWorkspace({
 
       <div
         data-testid="fiszka-workspace"
-        className="flex flex-col lg:flex-row lg:items-start gap-2 lg:gap-0"
-      >
-      {/* Mobile & Tablet Horizontal Colored Fiszki Strip (< lg) */}
-      <div
-        role="tablist"
-        aria-label="Fiszki dokumentu"
-        className="flex lg:hidden items-center gap-1.5 overflow-x-auto pb-1"
-      >
-        {fiszki.map((tab) => {
-          const isActive = tab.id === activeFiszka;
-          const TabIcon = tab.Icon;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={isActive}
-              onClick={() => onSelectFiszka(tab.id)}
-              className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-md border transition-colors whitespace-nowrap shrink-0 ${
-                isActive
-                  ? tab.activeTabClass
-                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-              }`}
-            >
-              <span
-                className={`w-2 h-2 rounded-xs shrink-0 ${
-                  isActive ? 'bg-white/90' : tab.inactiveDotClass
-                }`}
-              />
-              <TabIcon className="w-3.5 h-3.5 shrink-0" />
-              <span>{tab.label}</span>
-              <span
-                className={`font-mono text-[11px] font-normal ${
-                  isActive ? 'text-white/90' : 'text-slate-500'
-                }`}
-              >
-                · {tab.shortHint}
-              </span>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Desktop Sticky Colored Index Tabs Rail attached along the seam next to the paper sheet */}
-      <div
-        role="tablist"
-        aria-label="Fiszki boczne kartki dokumentu"
-        aria-orientation="vertical"
-        className="hidden lg:flex flex-col gap-1.5 pt-2.5 shrink-0 w-[100px] z-10"
-      >
-        {fiszki.map((tab) => {
-          const isActive = tab.id === activeFiszka;
-          const TabIcon = tab.Icon;
-          return (
-            <button
-              key={tab.id}
-              type="button"
-              role="tab"
-              aria-selected={isActive}
-              onClick={() => onSelectFiszka(tab.id)}
-              className={`group relative flex flex-col items-start text-left pl-2.5 pr-2 py-2 rounded-l-lg border-y border-l transition-colors -mr-px ${
-                isActive
-                  ? tab.activeTabClass
-                  : 'bg-white text-slate-700 border-slate-300 hover:bg-slate-50'
-              }`}
-            >
-              {!isActive && (
-                <span
-                  aria-hidden="true"
-                  className={`absolute left-0 top-0 bottom-0 w-1.5 rounded-l-lg ${tab.inactiveDotClass}`}
-                />
-              )}
-              <div className="flex items-center gap-1.5 text-xs font-semibold pl-1">
-                <TabIcon className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">{tab.label}</span>
-              </div>
-              <div
-                className={`pl-1 mt-0.5 font-mono text-[10px] truncate max-w-full ${
-                  isActive ? 'text-white/90' : 'text-slate-500'
-                }`}
-              >
-                {tab.shortHint}
-              </div>
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Single Shared Modal / Drawer Populated Dynamically by renderActiveFiszkaPanel */}
-      <div
-        role="tabpanel"
-        aria-label={`Fiszka: ${activeMeta.label}`}
-        className="flex-1 min-w-0 bg-white border border-slate-200 rounded-lg lg:rounded-tl-none overflow-hidden shadow-xs"
+        className="bg-white border border-slate-200 rounded-lg overflow-hidden shadow-xs"
       >
         <div className={`h-1 w-full ${activeMeta.topBarClass}`} />
 
-        <div className="px-4 py-2 bg-slate-50/70 border-b border-slate-200 flex flex-wrap items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className={`p-1.5 rounded-md shrink-0 ${activeMeta.iconBgClass}`}>
-              <ActiveIcon className={`w-4 h-4 ${activeMeta.iconTextClass}`} />
-            </div>
-            <div className="min-w-0">
-              <div className="text-xs font-semibold text-slate-900 flex flex-wrap items-center gap-1.5">
-                <span>Fiszka: {activeMeta.label}</span>
-                <span className="text-slate-400">·</span>
-                <span className="font-mono text-slate-600">{activeMeta.shortHint}</span>
-              </div>
-              <p className="text-[11px] text-slate-500 truncate">{activeMeta.description}</p>
-            </div>
+        {/* Unified calm horizontal tab bar (same style as document modal, no side clipping) */}
+        <div className="px-3 pt-2 bg-slate-50/80 border-b border-slate-200 flex items-end justify-between gap-2">
+          <div
+            role="tablist"
+            aria-label="Fiszki dokumentu"
+            className="flex items-center gap-1 overflow-x-auto min-w-0 -mb-px"
+          >
+            {fiszki.map((tab) => {
+              const isActive = tab.id === activeFiszka;
+              const TabIcon = tab.Icon;
+              return (
+                <button
+                  key={tab.id}
+                  type="button"
+                  role="tab"
+                  aria-selected={isActive}
+                  onClick={() => onSelectFiszka(tab.id)}
+                  className={`inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold rounded-t-md border-x border-t transition-colors whitespace-nowrap shrink-0 cursor-pointer ${
+                    isActive
+                      ? 'bg-white text-slate-900 border-slate-200 border-b-white'
+                      : 'bg-transparent text-slate-600 border-transparent hover:text-slate-900 hover:bg-slate-100/80'
+                  }`}
+                >
+                  <span
+                    aria-hidden="true"
+                    className={`w-2 h-2 rounded-full shrink-0 ${tab.inactiveDotClass}`}
+                  />
+                  <TabIcon className="w-3.5 h-3.5 shrink-0" />
+                  <span>{tab.label}</span>
+                  <span className="font-mono text-[10px] font-medium text-slate-500">
+                    {tab.shortHint}
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
           <button
             type="button"
             onClick={onToggleExpand}
-            className="hidden xl:inline-flex items-center gap-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0"
+            className="hidden xl:inline-flex items-center gap-1.5 mb-1.5 px-2.5 py-1 text-xs font-medium text-slate-700 bg-white border border-slate-300 rounded-md hover:bg-slate-50 transition-colors whitespace-nowrap shrink-0 cursor-pointer"
           >
             {isExpanded ? (
               <>
@@ -833,9 +763,10 @@ export function FiszkaWorkspace({
         </div>
 
         {/* Rendered Active Fiszka Body */}
-        <div>{renderActiveFiszkaPanel(activeMeta.id)}</div>
+        <div role="tabpanel" aria-label={`Fiszka: ${activeMeta.label}`}>
+          {renderActiveFiszkaPanel(activeMeta.id)}
+        </div>
       </div>
-    </div>
     </div>
   );
 }

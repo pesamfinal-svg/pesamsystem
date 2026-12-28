@@ -152,7 +152,7 @@ export function DocumentViewer({
   const [zoom, setZoom] = useState(1);
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
-  const [autoZoomEnabled, setAutoZoomEnabled] = useState(true);
+  const [autoZoomEnabled, setAutoZoomEnabled] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [isPanning, setIsPanning] = useState(false);
 
