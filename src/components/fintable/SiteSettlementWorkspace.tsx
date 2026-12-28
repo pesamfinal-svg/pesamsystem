@@ -3475,6 +3475,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
           monthKey={settlementMonthKey}
           siteRecords={activeSiteBucket.docs}
           siteContextDocs={effectiveContextDocs}
+          constructionSites={constructionSites}
           schemas={settlementSchemas}
           templates={templates}
           activeOperator={activeOperator}

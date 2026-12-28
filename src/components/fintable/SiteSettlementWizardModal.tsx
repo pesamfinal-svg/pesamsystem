@@ -7,6 +7,7 @@ import {
   ArrowRight,
   Building2,
   CheckCircle2,
+  Crosshair,
   FileText,
   Layers,
   Loader2,
@@ -24,8 +25,13 @@ import {
   runSiteSettlementBatch,
   type SiteBatchSupplierItem,
 } from '@/lib/fintable/settlementEngine';
-import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
+import {
+  normalizeContractBlankFields,
+  type ContextDocumentRecord,
+} from '@/lib/fintable/contextDocumentTypes';
+import { ContractComparatorModal } from './ContractComparatorModal';
 import type {
+  ConstructionSite,
   ContractProtocolPolicy,
   ContractorTemplate,
   GeneratedExecutiveReport,
@@ -51,6 +57,7 @@ interface SiteSettlementWizardModalProps {
   monthKey: string;
   siteRecords: IncomingDocumentRecord[];
   siteContextDocs: ContextDocumentRecord[];
+  constructionSites?: ConstructionSite[];
   schemas: SettlementSchema[];
   templates: ContractorTemplate[];
   activeOperator: OperatorProfile;
@@ -111,6 +118,7 @@ export function SiteSettlementWizardModal({
   monthKey,
   siteRecords,
   siteContextDocs,
+  constructionSites = [],
   schemas,
   templates,
   activeOperator,
@@ -127,6 +135,13 @@ export function SiteSettlementWizardModal({
   const [previewSupplierKey, setPreviewSupplierKey] = useState<string | null>(null);
   const [fullDeskSupplierKey, setFullDeskSupplierKey] = useState<string | null>(null);
   const [discoverySupplierKey, setDiscoverySupplierKey] = useState<string | null>(null);
+  const [comparatorModalState, setComparatorModalState] = useState<{
+    record: ContextDocumentRecord;
+    focusFieldId?: string | null;
+  } | null>(null);
+  const [localContextOverrides, setLocalContextOverrides] = useState<
+    Record<string, ContextDocumentRecord>
+  >({});
   const [signConfirmed, setSignConfirmed] = useState(false);
   const [reportFocusPrompt, setReportFocusPrompt] = useState('');
   const [schemaHintsByKey, setSchemaHintsByKey] = useState<Record<string, string>>({});
@@ -1721,46 +1736,15 @@ export function SiteSettlementWizardModal({
                 <div className="rounded-xl border border-amber-300 bg-amber-50 px-3.5 py-2.5 text-[11px] text-amber-950 flex items-start gap-2">
                   <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
                   <span>
-                    Kwota <strong>{fmtPln(includedTotals.unpricedInvoiceNet)}</strong> nie ma jeszcze wycenionej bazy (np. nieuzupełniony wzór umowy bez stawek za m²), dlatego <strong>nie jest liczona jako rabat ani strata</strong>. Rabat <strong>{fmtPln(includedTotals.discountNet)}</strong> dotyczy wyłącznie faktur sparowanych z wycenioną bazą ({fmtPln(includedTotals.pairedInvoiceNet)} vs {fmtPln(includedTotals.pairedBaseNet)}).
+                    Podsumowanie całej budowy: kwota <strong>{fmtPln(includedTotals.unpricedInvoiceNet)}</strong> nie ma jeszcze wycenionej bazy (np. nieuzupełniony wzór umowy bez stawek za m²), dlatego <strong>nie jest liczona jako rabat ani strata</strong>. Rabat <strong>{fmtPln(includedTotals.discountNet)}</strong> dotyczy wyłącznie faktur sparowanych z wycenioną bazą ({fmtPln(includedTotals.pairedInvoiceNet)} vs {fmtPln(includedTotals.pairedBaseNet)}).
                   </span>
-                </div>
-              )}
-
-              {batch.contractProgress.length > 0 && (
-                <div className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-3.5 space-y-2">
-                  <div className="font-extrabold text-indigo-950 flex items-center gap-1.5">
-                    <FileText className="w-4 h-4 text-indigo-600" />
-                    Postęp umów na budowie (przyszłe etapy przechodzą na kolejne miesiące)
-                  </div>
-                  <div className="divide-y divide-indigo-200/70">
-                    {batch.contractProgress.map((cp) => (
-                      <div
-                        key={cp.contractDocumentId}
-                        className="py-1.5 flex flex-wrap items-center justify-between gap-2 text-[11px]"
-                      >
-                        <div>
-                          <strong>{cp.supplierName}</strong> · Umowa{' '}
-                          <span className="font-mono">{cp.contractNumber}</span> — rozliczono{' '}
-                          <strong>
-                            {cp.settledStagesCount}/{cp.totalStagesCount}
-                          </strong>{' '}
-                          etapów
-                        </div>
-                        <div className="font-mono text-indigo-900 font-bold">
-                          {cp.totalContractNet && cp.totalContractNet > 0
-                            ? `pozostało ${cp.remainingStagesCount} etapów (${fmtPln(cp.remainingNet)})`
-                            : `pozostało ${cp.remainingStagesCount} etapów (brak stawek we wzorze)`}
-                        </div>
-                      </div>
-                    ))}
-                  </div>
                 </div>
               )}
 
               <div className="rounded-xl border border-slate-200 bg-white overflow-hidden">
                 <div className="px-3.5 py-2 bg-slate-100 flex flex-wrap items-center justify-between gap-2 border-b border-slate-200">
                   <span className="text-[10px] font-extrabold uppercase text-slate-600">
-                    Stół rozliczenia — wybierz firmę do sprawdzenia pozycji ({includedSuppliers.length})
+                    Stół rozliczenia — wybierz firmę, aby zobaczyć jej dane i brakujące punkty ({includedSuppliers.length})
                   </span>
                 </div>
                 <div className="px-3 pt-2.5 pb-2 border-b border-slate-100 flex flex-wrap gap-1.5">
@@ -1800,11 +1784,28 @@ export function SiteSettlementWizardModal({
                   const lines = activeSup.runResult.lineMatches ?? [];
                   const alerts = activeSup.runResult.missingWzAlerts ?? [];
                   const remWz = activeSup.runResult.openWzRemainders ?? [];
+                  const supSum = activeSup.runResult.summary;
+                  const supHasPricedBase = (supSum.totalWzMatchedNet ?? 0) > 0;
+                  const supDiff =
+                    Math.round(
+                      ((supSum.totalInvoiceNet ?? 0) - (supSum.totalWzMatchedNet ?? 0)) * 100
+                    ) / 100;
+                  const supContracts: ContextDocumentRecord[] = siteContextDocs
+                    .filter((c) => activeSup.contextDocIds.includes(c.meta.documentId))
+                    .map((c) => localContextOverrides[c.meta.documentId] ?? c);
+                  const supContractProgress = batch.contractProgress.filter((cp) =>
+                    supContracts.some((c) => c.meta.documentId === cp.contractDocumentId)
+                  );
+                  const supMissingContractFields = supContracts.flatMap((ctx) =>
+                    normalizeContractBlankFields(ctx)
+                      .filter((bf) => !bf.value || !bf.value.trim())
+                      .map((bf) => ({ ctx, field: bf }))
+                  );
                   return (
-                    <div className="p-3 space-y-2.5 text-[11px]">
+                    <div className="p-3.5 space-y-3 text-[11px]">
                       <div className="flex flex-wrap items-center justify-between gap-2">
                         <div>
-                          <span className="font-black text-slate-900">{activeSup.supplierName}</span>
+                          <span className="font-black text-slate-900 text-xs">{activeSup.supplierName}</span>
                           <span className="ml-2 text-[10px] text-slate-500">
                             {activeSup.streamLabelPl} · {activeSup.schemaUsed.schemaName} v
                             {activeSup.schemaUsed.version}
@@ -1827,6 +1828,177 @@ export function SiteSettlementWizardModal({
                           </button>
                         )}
                       </div>
+
+                      {/* Dane finansowe WYŁĄCZNIE dla wybranej firmy */}
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-2">
+                        <div className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2">
+                          <div className="text-[10px] font-bold uppercase text-slate-500">
+                            Faktury tej firmy (netto)
+                          </div>
+                          <div className="text-sm font-mono font-black text-slate-900 mt-0.5">
+                            {fmtPln(supSum.totalInvoiceNet)}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            {activeSup.invoices.length} FV · {lines.length} poz.
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2">
+                          <div className="text-[10px] font-bold uppercase text-slate-500">
+                            Baza tej firmy ({supContracts.length > 0 ? 'Umowa' : 'WZ'})
+                          </div>
+                          <div className="text-sm font-mono font-black text-slate-900 mt-0.5">
+                            {supHasPricedBase ? fmtPln(supSum.totalWzMatchedNet) : 'brak wyceny'}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            {supContracts.length > 0
+                              ? `${supContracts.length} umów / protokołów`
+                              : `${activeSup.supportingDocs.length} WZ / wydań`}
+                          </div>
+                        </div>
+                        <div
+                          className={`rounded-lg border px-2.5 py-2 ${
+                            !supHasPricedBase
+                              ? 'border-amber-200 bg-amber-50'
+                              : supDiff <= 0
+                                ? 'border-emerald-200 bg-emerald-50'
+                                : 'border-red-200 bg-red-50'
+                          }`}
+                        >
+                          <div className="text-[10px] font-bold uppercase text-slate-600">
+                            {!supHasPricedBase
+                              ? 'Bez wycenionej bazy'
+                              : supDiff <= 0
+                                ? 'Rabat tej firmy'
+                                : 'Różnica na FV'}
+                          </div>
+                          <div
+                            className={`text-sm font-mono font-black mt-0.5 ${
+                              !supHasPricedBase
+                                ? 'text-amber-900'
+                                : supDiff <= 0
+                                  ? 'text-emerald-800'
+                                  : 'text-red-700'
+                            }`}
+                          >
+                            {!supHasPricedBase
+                              ? fmtPln(supSum.totalInvoiceNet)
+                              : supDiff <= 0
+                                ? fmtPln(Math.abs(supDiff))
+                                : `+${fmtPln(supDiff)}`}
+                          </div>
+                          <div className="text-[10px] text-slate-600">
+                            {!supHasPricedBase
+                              ? 'Uzupełnij stawki w umowie'
+                              : supDiff <= 0
+                                ? 'FV tańsza lub równa bazie'
+                                : 'FV droższa od bazy'}
+                          </div>
+                        </div>
+                        <div className="rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2">
+                          <div className="text-[10px] font-bold uppercase text-slate-500">
+                            Brakujące punkty / alerty
+                          </div>
+                          <div className="text-sm font-mono font-black text-slate-900 mt-0.5">
+                            {supMissingContractFields.length + alerts.length}
+                          </div>
+                          <div className="text-[10px] text-slate-500">
+                            {supMissingContractFields.length > 0
+                              ? `${supMissingContractFields.length} pól do uzupełnienia w umowie`
+                              : alerts.length > 0
+                                ? `${alerts.length} alertów WZ`
+                                : 'Komplet danych'}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Postęp umowy TEJ firmy */}
+                      {supContractProgress.length > 0 && (
+                        <div className="rounded-lg border border-indigo-200 bg-indigo-50/60 px-3 py-2 space-y-1">
+                          <div className="font-extrabold text-indigo-950 flex items-center gap-1.5">
+                            <FileText className="w-3.5 h-3.5 text-indigo-600" />
+                            Postęp umowy dla tej firmy
+                          </div>
+                          {supContractProgress.map((cp) => (
+                            <div
+                              key={cp.contractDocumentId}
+                              className="flex flex-wrap items-center justify-between gap-2 text-[11px]"
+                            >
+                              <div>
+                                Umowa <span className="font-mono font-bold">{cp.contractNumber}</span> — rozliczono{' '}
+                                <strong>
+                                  {cp.settledStagesCount}/{cp.totalStagesCount}
+                                </strong>{' '}
+                                etapów
+                              </div>
+                              <div className="font-mono text-indigo-900 font-bold">
+                                {cp.totalContractNet && cp.totalContractNet > 0
+                                  ? `pozostało ${cp.remainingStagesCount} etapów (${fmtPln(cp.remainingNet)})`
+                                  : `pozostało ${cp.remainingStagesCount} etapów (brak stawek we wzorze)`}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+
+                      {/* Brakujące punkty w umowie TEJ firmy + celownik podświetlający miejsce na dokumencie */}
+                      {supMissingContractFields.length > 0 && (
+                        <div className="rounded-lg border border-amber-300 bg-amber-50/70 p-3 space-y-2">
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <div className="font-extrabold text-amber-950 flex items-center gap-1.5">
+                              <AlertTriangle className="w-3.5 h-3.5 text-amber-600" />
+                              Brakujące punkty w umowie ({supMissingContractFields.length}) — kliknij celownik, aby wskazać w dokumencie i uzupełnić
+                            </div>
+                            {supContracts[0] && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  setComparatorModalState({
+                                    record: supContracts[0],
+                                    focusFieldId: supMissingContractFields[0]?.field.id ?? null,
+                                  })
+                                }
+                                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-amber-600 hover:bg-amber-700 text-white text-[10px] font-bold cursor-pointer"
+                              >
+                                <Crosshair className="w-3 h-3" />
+                                Uzupełnij umowę z podglądem
+                              </button>
+                            )}
+                          </div>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5">
+                            {supMissingContractFields.map(({ ctx, field }) => (
+                              <div
+                                key={`${ctx.meta.documentId}_${field.id}`}
+                                className="flex items-center justify-between gap-2 rounded-md border border-amber-200 bg-white px-2.5 py-1.5"
+                              >
+                                <div className="min-w-0">
+                                  <div className="font-bold text-slate-900 truncate">
+                                    {field.label}
+                                  </div>
+                                  {field.paragraf && (
+                                    <div className="text-[10px] text-slate-500 font-mono truncate">
+                                      {field.paragraf}
+                                    </div>
+                                  )}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setComparatorModalState({
+                                      record: ctx,
+                                      focusFieldId: field.id,
+                                    })
+                                  }
+                                  title="Pokaż to miejsce na dokumencie umowy i uzupełnij"
+                                  className="inline-flex items-center gap-1 px-2 py-1 rounded-md border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-800 text-[10px] font-bold shrink-0 cursor-pointer"
+                                >
+                                  <Crosshair className="w-3 h-3" />
+                                  Pokaż
+                                </button>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      )}
 
                       {lines.length === 0 ? (
                         <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 p-3 text-slate-600">
@@ -2233,6 +2405,25 @@ export function SiteSettlementWizardModal({
             </div>
           </div>
         </div>
+      )}
+      {comparatorModalState && (
+        <ContractComparatorModal
+          open={Boolean(comparatorModalState)}
+          onClose={() => setComparatorModalState(null)}
+          record={comparatorModalState.record}
+          constructionSites={constructionSites}
+          canManageTemplates
+          isFieldOnly={false}
+          getAuthToken={getAuthToken}
+          initialWizardStep={2}
+          initialFocusFieldId={comparatorModalState.focusFieldId ?? null}
+          onRecordUpdated={(updated) => {
+            setLocalContextOverrides((prev) => ({
+              ...prev,
+              [updated.meta.documentId]: updated,
+            }));
+          }}
+        />
       )}
     </div>
   );

@@ -64,6 +64,8 @@ export interface ContractComparatorModalProps {
     addedAlias?: { siteId: string; alias: string }
   ) => void;
   onRecordDeleted?: (documentId: string) => void;
+  initialWizardStep?: 1 | 2 | 3;
+  initialFocusFieldId?: string | null;
 }
 
 const MODEL_LABELS: Record<ContractSettlementModel, string> = {
@@ -153,8 +155,10 @@ export function ContractComparatorModal({
   getAuthToken,
   onRecordUpdated,
   onRecordDeleted,
+  initialWizardStep = 1,
+  initialFocusFieldId = null,
 }: ContractComparatorModalProps) {
-  const [wizardStep, setWizardStep] = useState<1 | 2 | 3>(1);
+  const [wizardStep, setWizardStep] = useState<1 | 2 | 3>(initialWizardStep);
   const [selectedSiteId, setSelectedSiteId] = useState<string>(record.budowa.budowaId || '');
   const [addAliasChecked, setAddAliasChecked] = useState<boolean>(false);
   const [docNumber, setDocNumber] = useState<string>(record.dokument.numer || '');
@@ -204,8 +208,13 @@ export function ContractComparatorModal({
   const pageRefs = useRef<Record<number, HTMLDivElement | null>>({});
 
   // Sync local state when opening a different contract record
+  const initialFocusAppliedRef = useRef<string | null>(null);
   useEffect(() => {
-    if (!open) return;
+    if (!open) {
+      initialFocusAppliedRef.current = null;
+      return;
+    }
+    setWizardStep(initialWizardStep);
     setSelectedSiteId(record.budowa.budowaId || '');
     setDocNumber(record.dokument.numer || '');
     setLimitNetInput(
@@ -227,7 +236,7 @@ export function ContractComparatorModal({
     setErrorMsg(null);
     mappingAbortRef.current?.abort();
     mappingAbortRef.current = null;
-  }, [open, record]);
+  }, [open, record, initialWizardStep]);
 
   // Load original scan (prop -> IndexedDB -> Firebase Storage)
   useEffect(() => {
@@ -540,6 +549,20 @@ export function ContractComparatorModal({
     [pdfPages, mappingRegions, sourceUrl, sourceMime, declinedMappingForDoc, record.meta.documentId]
   );
 
+  // Auto-focus requested field once document/PDF pages are ready
+  useEffect(() => {
+    if (!open || !initialFocusFieldId) return;
+    const isPdfDoc = sourceMime.toLowerCase().includes('pdf');
+    if (isPdfDoc && pdfPages.length === 0) return;
+    if (!isPdfDoc && !sourceUrl) return;
+    const focusKey = `${record.meta.documentId}::${initialFocusFieldId}`;
+    if (initialFocusAppliedRef.current === focusKey) return;
+    const target = blankFields.find((b) => b.id === initialFocusFieldId);
+    if (!target) return;
+    initialFocusAppliedRef.current = focusKey;
+    focusFieldOnScan(target);
+  }, [open, initialFocusFieldId, sourceMime, pdfPages.length, sourceUrl, record.meta.documentId, blankFields, focusFieldOnScan]);
+
   const focusStageOnScan = useCallback(
     (it: ContractLineItem, idx: number) => {
       if (Array.isArray(it.bbox) && it.bbox.length === 4) {
@@ -761,7 +784,7 @@ export function ContractComparatorModal({
 
   return (
     <div
-      className="fixed inset-0 z-[130] bg-slate-950/70 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4"
+      className="fixed inset-0 z-[160] bg-slate-950/70 backdrop-blur-[2px] flex items-center justify-center p-2 sm:p-4"
       role="dialog"
       aria-modal="true"
     >
