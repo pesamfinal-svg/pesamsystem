@@ -1,3 +1,4 @@
+import { DocumentProcessorServiceClient } from '@google-cloud/documentai';
 import { Type } from '@google/genai';
 import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import {
@@ -83,6 +84,260 @@ function guessFileExtension(mimeType?: string): string {
   if (m.includes('webp')) return 'webp';
   if (m.includes('jpeg') || m.includes('jpg')) return 'jpg';
   return 'pdf';
+}
+
+function isImageForDocumentAi(fileName: string, mimeType?: string): boolean {
+  const extMatch = /\.(png|jpe?g|bmp|tiff?|gif)$/i.test(fileName.trim());
+  const m = (mimeType || '').toLowerCase();
+  const mimeMatch =
+    m === 'image/png' ||
+    m === 'image/jpeg' ||
+    m === 'image/jpg' ||
+    m === 'image/bmp' ||
+    m === 'image/tiff' ||
+    m === 'image/gif';
+  return extMatch || mimeMatch;
+}
+
+function isDocumentForLayoutParser(fileName: string, mimeType?: string): boolean {
+  const extMatch = /\.(pdf|docx|html?|pptx|xlsx|xlsm)$/i.test(fileName.trim());
+  const m = (mimeType || '').toLowerCase();
+  const mimeMatch =
+    m === 'application/pdf' ||
+    m.includes('wordprocessingml') ||
+    m.includes('spreadsheetml') ||
+    m.includes('presentationml') ||
+    m === 'text/html';
+  return extMatch || mimeMatch;
+}
+
+function resolveDocumentAiMimeType(fileName: string, mimeType?: string): string {
+  const m = (mimeType || '').toLowerCase();
+  const f = fileName.trim().toLowerCase();
+  if (m === 'image/png' || f.endsWith('.png')) return 'image/png';
+  if (m === 'image/jpeg' || m === 'image/jpg' || f.endsWith('.jpg') || f.endsWith('.jpeg')) {
+    return 'image/jpeg';
+  }
+  if (m === 'image/tiff' || f.endsWith('.tif') || f.endsWith('.tiff')) return 'image/tiff';
+  if (m === 'image/bmp' || f.endsWith('.bmp')) return 'image/bmp';
+  if (m === 'image/gif' || f.endsWith('.gif')) return 'image/gif';
+  if (m === 'application/pdf' || f.endsWith('.pdf')) return 'application/pdf';
+  if (f.endsWith('.docx')) {
+    return 'application/vnd.openxmlformats-officedocument.wordprocessingml.document';
+  }
+  if (f.endsWith('.xlsx') || f.endsWith('.xlsm')) {
+    return 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+  }
+  if (f.endsWith('.pptx')) {
+    return 'application/vnd.openxmlformats-officedocument.presentationml.presentation';
+  }
+  if (f.endsWith('.html') || f.endsWith('.htm')) return 'text/html';
+  return mimeType || 'application/pdf';
+}
+
+interface LayoutBlockLike {
+  textBlock?: {
+    text?: string | null;
+    type?: string | null;
+    blocks?: LayoutBlockLike[] | null;
+  } | null;
+  tableBlock?: {
+    headerRows?: Array<{ cells?: Array<{ blocks?: LayoutBlockLike[] | null }> | null }> | null;
+    bodyRows?: Array<{ cells?: Array<{ blocks?: LayoutBlockLike[] | null }> | null }> | null;
+  } | null;
+  listBlock?: {
+    listEntries?: Array<{ blocks?: LayoutBlockLike[] | null }> | null;
+  } | null;
+}
+
+function renderLayoutBlocksToMarkdown(
+  blocks: LayoutBlockLike[] | null | undefined,
+  stats: { tableCount: number }
+): string {
+  if (!Array.isArray(blocks) || blocks.length === 0) return '';
+  const parts: string[] = [];
+
+  const flattenInline = (nested: LayoutBlockLike[] | null | undefined): string =>
+    renderLayoutBlocksToMarkdown(nested, { tableCount: 0 })
+      .replace(/\s+/g, ' ')
+      .trim();
+
+  for (const block of blocks) {
+    if (block.textBlock) {
+      const txt = (block.textBlock.text ?? '').trim();
+      const t = (block.textBlock.type ?? '').toLowerCase();
+      if (txt) {
+        if (t.startsWith('heading-1')) parts.push(`# ${txt}`);
+        else if (t.startsWith('heading-2')) parts.push(`## ${txt}`);
+        else if (t.startsWith('heading')) parts.push(`### ${txt}`);
+        else parts.push(txt);
+      }
+      if (block.textBlock.blocks?.length) {
+        const sub = renderLayoutBlocksToMarkdown(block.textBlock.blocks, stats);
+        if (sub) parts.push(sub);
+      }
+    } else if (block.tableBlock) {
+      const formatRow = (row: { cells?: Array<{ blocks?: LayoutBlockLike[] | null }> | null }) =>
+        (row.cells ?? []).map((cell) => flattenInline(cell.blocks).replace(/\|/g, '\\|'));
+      const headerRows = (block.tableBlock.headerRows ?? [])
+        .map(formatRow)
+        .filter((r) => r.length > 0);
+      const bodyRows = (block.tableBlock.bodyRows ?? [])
+        .map(formatRow)
+        .filter((r) => r.length > 0);
+      const allRows = [...headerRows, ...bodyRows];
+      if (allRows.length > 0) {
+        stats.tableCount += 1;
+        const colCount = Math.max(...allRows.map((r) => r.length));
+        const padRow = (r: string[]) =>
+          `| ${Array.from({ length: colCount }, (_, i) => r[i] ?? '').join(' | ')} |`;
+        const separator = `| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`;
+        parts.push([padRow(allRows[0]), separator, ...allRows.slice(1).map(padRow)].join('\n'));
+      }
+    } else if (block.listBlock?.listEntries?.length) {
+      const items = block.listBlock.listEntries
+        .map((e) => flattenInline(e.blocks))
+        .filter(Boolean)
+        .map((line) => `- ${line}`);
+      if (items.length > 0) parts.push(items.join('\n'));
+    }
+  }
+
+  return parts.join('\n\n').trim();
+}
+
+function extractTextFromAnchor(
+  fullText: string,
+  textAnchor?: {
+    textSegments?: Array<{
+      startIndex?: unknown;
+      endIndex?: unknown;
+    }> | null;
+  } | null
+): string {
+  if (!textAnchor?.textSegments?.length) return '';
+  return textAnchor.textSegments
+    .map((seg) => {
+      const start = Number(seg.startIndex ?? 0);
+      const end = Number(seg.endIndex ?? 0);
+      return fullText.slice(start, end);
+    })
+    .join('')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+async function callGoogleDocumentAi(params: {
+  base64: string;
+  mimeType: string;
+  fileName: string;
+  mode: 'ocr' | 'layout';
+}): Promise<{ markdown: string; tableCount: number; pageCount: number; endpointUrl: string }> {
+  const projectId =
+    process.env.GCP_PROJECT_ID?.trim() || process.env.FIREBASE_ADMIN_PROJECT_ID?.trim() || '';
+  const location = process.env.GCP_LOCATION?.trim() || 'eu';
+  const processorId =
+    params.mode === 'layout'
+      ? process.env.GCP_LAYOUT_PROCESSOR_ID?.trim() || ''
+      : process.env.GCP_PROCESSOR_ID?.trim() || '';
+
+  if (!projectId || !location || !processorId) {
+    const missingKey = params.mode === 'layout' ? 'GCP_LAYOUT_PROCESSOR_ID' : 'GCP_PROCESSOR_ID';
+    throw new Error(
+      `Brak konfiguracji Google Document AI (${missingKey}). Ustaw GCP_PROJECT_ID, GCP_LOCATION oraz ${missingKey}.`
+    );
+  }
+
+  const clientEmail = process.env.FIREBASE_ADMIN_CLIENT_EMAIL?.trim();
+  const privateKey = process.env.FIREBASE_ADMIN_PRIVATE_KEY?.replace(/\\n/g, '\n').trim();
+  const useInlineCreds = !process.env.GOOGLE_APPLICATION_CREDENTIALS && clientEmail && privateKey;
+
+  const client = new DocumentProcessorServiceClient({
+    apiEndpoint: `${location}-documentai.googleapis.com`,
+    ...(useInlineCreds
+      ? {
+          credentials: {
+            client_email: clientEmail,
+            private_key: privateKey,
+          },
+        }
+      : {}),
+  });
+
+  const name = `projects/${projectId}/locations/${location}/processors/${processorId}`;
+  const [result] = await client.processDocument({
+    name,
+    rawDocument: {
+      content: params.base64,
+      mimeType: params.mimeType,
+    },
+  });
+
+  const doc = result.document;
+  const pages = Array.isArray(doc?.pages) ? doc.pages : [];
+
+  // 1. Layout Parser zwraca strukturę w document.documentLayout.blocks
+  const layoutBlocks = (doc as { documentLayout?: { blocks?: LayoutBlockLike[] | null } | null })
+    ?.documentLayout?.blocks;
+  if (Array.isArray(layoutBlocks) && layoutBlocks.length > 0) {
+    const stats = { tableCount: 0 };
+    const layoutMd = renderLayoutBlocksToMarkdown(layoutBlocks, stats);
+    if (layoutMd) {
+      return {
+        markdown: layoutMd,
+        tableCount: stats.tableCount,
+        pageCount: Math.max(1, pages.length),
+        endpointUrl: `documentai://${location}/${processorId}`,
+      };
+    }
+  }
+
+  // 2. Document OCR zwraca tekst w document.text + tabele w document.pages[].tables
+  const fullText = doc?.text?.trim() || '';
+  const markdownTables: string[] = [];
+
+  for (const page of pages) {
+    const tables = Array.isArray(page.tables) ? page.tables : [];
+    for (const table of tables) {
+      const formatRow = (
+        row: { cells?: Array<{ layout?: { textAnchor?: Parameters<typeof extractTextFromAnchor>[1] } | null }> | null }
+      ) =>
+        (row.cells ?? [])
+          .map((cell) =>
+            extractTextFromAnchor(fullText, cell.layout?.textAnchor).replace(/\|/g, '\\|')
+          );
+
+      const headerRows = (table.headerRows ?? []).map(formatRow).filter((r) => r.length > 0);
+      const bodyRows = (table.bodyRows ?? []).map(formatRow).filter((r) => r.length > 0);
+      const allRows = [...headerRows, ...bodyRows];
+      if (allRows.length === 0) continue;
+
+      const colCount = Math.max(...allRows.map((r) => r.length));
+      const padRow = (r: string[]) =>
+        `| ${Array.from({ length: colCount }, (_, i) => r[i] ?? '').join(' | ')} |`;
+      const separator = `| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`;
+      const lines = [padRow(allRows[0]), separator, ...allRows.slice(1).map(padRow)];
+      markdownTables.push(lines.join('\n'));
+    }
+  }
+
+  const markdown =
+    markdownTables.length > 0
+      ? `${fullText}\n\n## Tabele (Document AI)\n\n${markdownTables.join('\n\n')}`.trim()
+      : fullText;
+
+  if (!markdown) {
+    throw new Error(
+      `Google Document AI (${params.mode}) zwrócił pusty wynik dla przesłanego pliku.`
+    );
+  }
+
+  return {
+    markdown,
+    tableCount: markdownTables.length,
+    pageCount: Math.max(1, pages.length),
+    endpointUrl: `documentai://${location}/${processorId}`,
+  };
 }
 
 function resolveDoclingBaseUrl(): string {
@@ -727,19 +982,44 @@ export async function runDoclingFinancialDocumentAgent(
     durationMs: Math.max(1, Date.now() - startAll),
   });
 
-  // 1. Docling Serve: OCR + struktura tabel + Markdown
+  // 1. Routing silnika ekstrakcji:
+  //    - obrazy (.png/.jpg/.jpeg/...) -> Google Document AI OCR (pesam-ocr)
+  //    - dokumenty (.pdf/.docx/.xlsx/...) -> Google Document AI Layout Parser (pesam-layout), jeśli skonfigurowany
+  //    - fallback -> Docling Serve
+  const useDocumentAiOcr = isImageForDocumentAi(safeFileName, input.mimeType);
+  const useDocumentAiLayout =
+    !useDocumentAiOcr &&
+    Boolean(process.env.GCP_LAYOUT_PROCESSOR_ID?.trim()) &&
+    isDocumentForLayoutParser(safeFileName, input.mimeType);
+  const useDocumentAi = useDocumentAiOcr || useDocumentAiLayout;
+  const ocrEngineLabel = useDocumentAiLayout
+    ? 'google-document-ai-layout'
+    : useDocumentAiOcr
+      ? 'google-document-ai-ocr'
+      : 'docling-serve';
   const doclingStart = Date.now();
   emitProgress({
     nodeId: 'module0_router',
     status: 'active',
-    detail: 'Docling: parsowanie PDF/skanu, OCR i odczyt struktur tabel...',
-    engine: 'docling-serve',
+    detail: useDocumentAiLayout
+      ? 'Google Document AI (Layout Parser): parsowanie PDF/dokumentu i struktur tabel...'
+      : useDocumentAiOcr
+        ? 'Google Document AI (OCR): szybki odczyt obrazu i tabel...'
+        : 'Docling: parsowanie PDF/skanu, OCR i odczyt struktur tabel...',
+    engine: ocrEngineLabel,
   });
 
-  const doclingRes = await callDoclingServe({
-    base64: cleanBase64,
-    fileName: safeFileName,
-  });
+  const doclingRes = useDocumentAi
+    ? await callGoogleDocumentAi({
+        base64: cleanBase64,
+        mimeType: resolveDocumentAiMimeType(safeFileName, input.mimeType),
+        fileName: safeFileName,
+        mode: useDocumentAiLayout ? 'layout' : 'ocr',
+      })
+    : await callDoclingServe({
+        base64: cleanBase64,
+        fileName: safeFileName,
+      });
   const doclingMs = Math.max(1, Date.now() - doclingStart);
 
   // 1b. Wykrywanie umów / aneksów / protokołów odbioru -> przekazanie do Specjalisty ds. Umów (jak w starym systemie)
@@ -792,9 +1072,13 @@ export async function runDoclingFinancialDocumentAgent(
 
   trace.push({
     stepNo: trace.length + 1,
-    skillName: 'Docling Serve (OCR + ekstrakcja tabel) + Router szablonów',
-    toolName: 'docling_convert_source',
-    modelUsed: 'docling-serve-cpu',
+    skillName: useDocumentAiLayout
+      ? 'Google Document AI (Layout Parser) + Router szablonów'
+      : useDocumentAiOcr
+        ? 'Google Document AI (OCR obrazu) + Router szablonów'
+        : 'Docling Serve (OCR + ekstrakcja tabel) + Router szablonów',
+    toolName: useDocumentAi ? 'documentai_process_document' : 'docling_convert_source',
+    modelUsed: ocrEngineLabel,
     durationMs: doclingMs,
     inputSummary: `${safeFileName} (${Math.round((cleanBase64.length * 3) / 4 / 1024)} KB)`,
     outputSummary: `Markdown: ${doclingRes.markdown.length} znaków · ${doclingRes.tableCount} tabel(e) · ${
@@ -809,9 +1093,9 @@ export async function runDoclingFinancialDocumentAgent(
     nodeId: 'module0_router',
     status: 'done',
     detail: preMatchedTemplate
-      ? `Docling + znany schemat (${preMatchedTemplate.contractorName}) → szybki odczyt 3.5-flash`
-      : `Docling odczytał ${doclingRes.tableCount} tabel(e) → budowa schematu (gemini-4-hydrogen)`,
-    engine: 'docling-serve',
+      ? `${useDocumentAiLayout ? 'Document AI Layout' : useDocumentAiOcr ? 'Document AI OCR' : 'Docling'} + znany schemat (${preMatchedTemplate.contractorName}) → szybki odczyt 3.5-flash`
+      : `${useDocumentAiLayout ? 'Document AI Layout' : useDocumentAiOcr ? 'Document AI OCR' : 'Docling'} odczytał ${doclingRes.tableCount} tabel(e) → budowa schematu (gemini-4-hydrogen)`,
+    engine: ocrEngineLabel,
     branchTaken: useFastTemplatePath ? 'fast_path' : 'module1_heavy',
     durationMs: doclingMs,
   });

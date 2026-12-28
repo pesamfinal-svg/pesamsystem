@@ -19,6 +19,27 @@ env:
     availability:
       - RUNTIME
 
+  # --- GOOGLE CLOUD DOCUMENT AI (OCR dla zdjęć + Layout Parser dla PDF/DOCX) ---
+  - variable: GCP_PROJECT_ID
+    value: "pesam-system-81165"
+    availability:
+      - RUNTIME
+
+  - variable: GCP_LOCATION
+    value: "eu"
+    availability:
+      - RUNTIME
+
+  - variable: GCP_PROCESSOR_ID
+    value: "3bba09ca9fb4b7e3"
+    availability:
+      - RUNTIME
+
+  - variable: GCP_LAYOUT_PROCESSOR_ID
+    value: "4bbe9ca052279bad"
+    availability:
+      - RUNTIME
+
   # --- SEKRETY FIREBASE ADMIN (Niezbędne do poprawnej kompilacji i działania baz) ---
   - variable: FIREBASE_ADMIN_PROJECT_ID
     secret: projects/pesam-system-81165/secrets/FIREBASE_ADMIN_PROJECT_ID/versions/latest
