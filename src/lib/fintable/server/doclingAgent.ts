@@ -14,7 +14,10 @@ import {
   parseVatRate,
   verifyDocumentMath,
 } from '@/lib/fintable/mathEngine';
-import { findExactSiteMatch } from '@/lib/fintable/siteMatcher';
+import {
+  computeTokenContainmentFloor,
+  findExactSiteMatch,
+} from '@/lib/fintable/siteMatcher';
 import { synthesizeContractorTemplate } from '@/lib/fintable/templateSynthesizer';
 import type {
   AgentAnalysisResult,
@@ -575,9 +578,25 @@ function normalizeDoclingDocument(
   };
 }
 
+function extractSiteCluesFromMarkdown(markdown: string): Array<{ text: string; label: string }> {
+  const clues: Array<{ text: string; label: string }> = [];
+  const linePattern =
+    /(?:^|\n)\s*(?:\*\*|#+\s*)?(Opis|Uwagi|Komentarz|Budowa|Obiekt|Inwestycja|Miejsce dostawy|Adres dostawy|Dotyczy)\s*:?\*?\*?\s*([^\n|]{2,120})/gi;
+  let match: RegExpExecArray | null;
+  while ((match = linePattern.exec(markdown)) !== null) {
+    const label = match[1].trim();
+    const text = match[2].replace(/\*+/g, '').trim();
+    if (text && text.length >= 2) {
+      clues.push({ text, label: `Docling: ${label}` });
+    }
+  }
+  return clues;
+}
+
 function attachCategoriesAndSite(params: {
   doc: ExtractedFinancialDocument;
   siteHintText?: string;
+  markdown?: string;
   constructionSites: ConstructionSite[];
   preselectedSiteId?: string;
   productCategoryMemory: ProductCategoryMemoryEntry[];
@@ -614,18 +633,63 @@ function attachCategoriesAndSite(params: {
       };
     }
   } else if (params.constructionSites.length > 0) {
-    const hintText = [params.siteHintText, nextDoc.buyer.address].filter(Boolean).join(' ');
-    if (hintText.trim()) {
-      const exact = findExactSiteMatch(hintText, params.constructionSites);
+    const candidates: Array<{ text: string; label: string }> = [];
+    if (params.siteHintText?.trim()) {
+      candidates.push({
+        text: params.siteHintText.trim(),
+        label: 'Docling: wskazówka w dokumencie',
+      });
+    }
+    if (params.markdown) {
+      for (const clue of extractSiteCluesFromMarkdown(params.markdown)) {
+        if (!candidates.some((c) => c.text.toLowerCase() === clue.text.toLowerCase())) {
+          candidates.push(clue);
+        }
+      }
+    }
+
+    // 1. Najpierw szukaj dokładnego dopasowania nazwy lub aliasu
+    for (const c of candidates) {
+      const exact = findExactSiteMatch(c.text, params.constructionSites);
       if (exact) {
         nextDoc.siteMatch = {
-          rawText: hintText.slice(0, 120),
-          sourceLabel: 'Docling: tekst dokumentu',
+          rawText: c.text.slice(0, 120),
+          sourceLabel: c.label,
           matchedSiteId: exact.site.id,
           matchedSiteName: exact.site.name,
           matchedVia: exact.matchedVia,
           similarityScore: 1,
           status: 'AUTO_MATCHED',
+        };
+        break;
+      }
+    }
+
+    // 2. Jeśli brak dokładnego — szukaj częściowego dopasowania słów (np. "ryglice" -> "SIM RYGLICE")
+    if (!nextDoc.siteMatch) {
+      let best: {
+        site: ConstructionSite;
+        score: number;
+        text: string;
+        label: string;
+      } | null = null;
+      for (const c of candidates) {
+        for (const site of params.constructionSites) {
+          const score = computeTokenContainmentFloor(c.text, site);
+          if (score >= 0.6 && (!best || score > best.score)) {
+            best = { site, score, text: c.text, label: c.label };
+          }
+        }
+      }
+      if (best) {
+        nextDoc.siteMatch = {
+          rawText: best.text.slice(0, 120),
+          sourceLabel: best.label,
+          matchedSiteId: best.site.id,
+          matchedSiteName: best.site.name,
+          matchedVia: 'EMBEDDING',
+          similarityScore: best.score,
+          status: 'NEEDS_CONFIRMATION',
         };
       }
     }
@@ -877,6 +941,7 @@ export async function runDoclingFinancialDocumentAgent(
   normalizedDoc = attachCategoriesAndSite({
     doc: normalizedDoc,
     siteHintText: payload.siteHintText,
+    markdown: doclingRes.markdown,
     constructionSites: sites,
     preselectedSiteId: input.preselectedSiteId,
     productCategoryMemory: memory,
