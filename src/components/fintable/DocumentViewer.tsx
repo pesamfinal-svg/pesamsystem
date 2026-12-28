@@ -4,6 +4,8 @@ import * as pdfjsLib from 'pdfjs-dist';
 const pdfWorkerUrl = '/pdf.worker.min.mjs';
 import {
   CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ClipboardPaste,
   FileText,
   Grid3X3,
@@ -159,6 +161,8 @@ export function DocumentViewer({
   // Rendered page image for PDFs so the SVG grid & stamp overlay directly onto the PDF sheet
   const [pdfRenderedImageUrl, setPdfRenderedImageUrl] = useState<string | null>(null);
   const [pdfRenderFailed, setPdfRenderFailed] = useState(false);
+  const [pdfPageNo, setPdfPageNo] = useState(1);
+  const [pdfNumPages, setPdfNumPages] = useState(1);
 
   // Invisible grid & audit playback state
   const [showGridAlways, setShowGridAlways] = useState(false);
@@ -173,7 +177,9 @@ export function DocumentViewer({
 
   useEffect(() => {
     setZoom(1);
-  }, [uploadedFileName]);
+    setPdfPageNo(1);
+    setPdfNumPages(1);
+  }, [uploadedFileName, uploadedPreviewUrl]);
 
   // Mouse wheel / trackpad pinch-or-scroll zoom anchored to cursor over the paper sheet
   useEffect(() => {
@@ -257,11 +263,12 @@ export function DocumentViewer({
     };
   }, [focusKey, autoZoomEnabled, displaySheetUrl, isSweeping]);
 
-  // Render page 1 of uploaded PDF onto canvas -> crisp PNG for grid & stamp overlay
+  // Render selected page of uploaded PDF onto canvas -> crisp PNG for grid & stamp overlay
   useEffect(() => {
     if (!isPdf || !uploadedPreviewUrl) {
       setPdfRenderedImageUrl(null);
       setPdfRenderFailed(false);
+      setPdfNumPages(1);
       return;
     }
 
@@ -269,9 +276,20 @@ export function DocumentViewer({
     setPdfRenderFailed(false);
     (async () => {
       try {
-        const loadingTask = pdfjsLib.getDocument({ url: uploadedPreviewUrl });
+        let docSource: { url: string } | { data: Uint8Array } = { url: uploadedPreviewUrl };
+        if (uploadedPreviewUrl.startsWith('data:') && uploadedPreviewUrl.includes('base64,')) {
+          const b64 = uploadedPreviewUrl.split('base64,')[1] || '';
+          const bin = window.atob(b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          docSource = { data: bytes };
+        }
+        const loadingTask = pdfjsLib.getDocument(docSource);
         const pdf = await loadingTask.promise;
-        const page = await pdf.getPage(1);
+        const total = Math.max(1, pdf.numPages || 1);
+        const targetPage = Math.min(Math.max(1, pdfPageNo), total);
+        if (!cancelled) setPdfNumPages(total);
+        const page = await pdf.getPage(targetPage);
         const viewport = page.getViewport({ scale: 2.0 });
         const canvas = window.document.createElement('canvas');
         canvas.width = Math.round(viewport.width);
@@ -293,7 +311,7 @@ export function DocumentViewer({
     return () => {
       cancelled = true;
     };
-  }, [isPdf, uploadedPreviewUrl]);
+  }, [isPdf, uploadedPreviewUrl, pdfPageNo]);
 
   // Run animated audit sweep on document when analysis finishes or when replaySignal increments
   const lastPlaybackKeyRef = useRef<string>('');
@@ -509,6 +527,32 @@ export function DocumentViewer({
                 className="p-1.5 text-slate-600 hover:bg-slate-50 hover:text-slate-900 transition-colors"
               >
                 <ZoomIn className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          )}
+
+          {isPdf && pdfNumPages > 1 && (
+            <div className="flex items-center border border-slate-200 rounded-md overflow-hidden bg-white">
+              <button
+                type="button"
+                aria-label="Poprzednia strona PDF"
+                disabled={pdfPageNo <= 1}
+                onClick={() => setPdfPageNo((p) => Math.max(1, p - 1))}
+                className="p-1.5 text-slate-600 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+              </button>
+              <span className="px-2 py-1 text-xs font-mono tabular-nums text-slate-700 border-x border-slate-200 whitespace-nowrap">
+                Str. {pdfPageNo}/{pdfNumPages}
+              </span>
+              <button
+                type="button"
+                aria-label="Następna strona PDF"
+                disabled={pdfPageNo >= pdfNumPages}
+                onClick={() => setPdfPageNo((p) => Math.min(pdfNumPages, p + 1))}
+                className="p-1.5 text-slate-600 hover:bg-slate-50 hover:text-slate-900 disabled:opacity-40 transition-colors cursor-pointer"
+              >
+                <ChevronRight className="w-3.5 h-3.5" />
               </button>
             </div>
           )}

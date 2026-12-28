@@ -186,6 +186,8 @@ export function ContractComparatorModal({
   const [sourceMime, setSourceMime] = useState<string>('image/png');
   const [loadingSource, setLoadingSource] = useState(false);
   const [pdfPages, setPdfPages] = useState<RenderedPdfPage[]>([]);
+  const [renderingPdf, setRenderingPdf] = useState(false);
+  const [pdfRenderFailed, setPdfRenderFailed] = useState(false);
   const [zoom, setZoom] = useState<number>(100);
   const [activeHighlight, setActiveHighlight] = useState<ActiveHighlight | null>(null);
   const [mappingRegions, setMappingRegions] = useState(false);
@@ -238,9 +240,16 @@ export function ContractComparatorModal({
     (async () => {
       try {
         if (previewDataUrl) {
+          const resolvedMime =
+            previewMimeType ||
+            (previewDataUrl.includes('application/pdf') ? 'application/pdf' : 'image/png');
+          const normalizedUrl =
+            /^(data:|blob:|https?:|\/)/i.test(previewDataUrl)
+              ? previewDataUrl
+              : `data:${resolvedMime};base64,${previewDataUrl}`;
           if (!cancelled) {
-            setSourceUrl(previewDataUrl);
-            setSourceMime(previewMimeType || (previewDataUrl.includes('application/pdf') ? 'application/pdf' : 'image/png'));
+            setSourceUrl(normalizedUrl);
+            setSourceMime(resolvedMime);
           }
           return;
         }
@@ -287,9 +296,19 @@ export function ContractComparatorModal({
   useEffect(() => {
     if (!open || !sourceUrl || !sourceMime.toLowerCase().includes('pdf')) return;
     let cancelled = false;
+    setRenderingPdf(true);
+    setPdfRenderFailed(false);
     (async () => {
       try {
-        const loadingTask = pdfjsLib.getDocument({ url: sourceUrl });
+        let docSource: { url: string } | { data: Uint8Array } = { url: sourceUrl };
+        if (sourceUrl.startsWith('data:') && sourceUrl.includes('base64,')) {
+          const b64 = sourceUrl.split('base64,')[1] || '';
+          const bin = window.atob(b64);
+          const bytes = new Uint8Array(bin.length);
+          for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+          docSource = { data: bytes };
+        }
+        const loadingTask = pdfjsLib.getDocument(docSource);
         const pdf = await loadingTask.promise;
         const maxPages = Math.min(pdf.numPages, 12);
         const rendered: RenderedPdfPage[] = [];
@@ -338,6 +357,9 @@ export function ContractComparatorModal({
         if (!cancelled) setPdfPages(rendered);
       } catch (err) {
         console.warn('[ContractComparatorModal] PDF render fallback:', err);
+        if (!cancelled) setPdfRenderFailed(true);
+      } finally {
+        if (!cancelled) setRenderingPdf(false);
       }
     })();
     return () => {
@@ -901,6 +923,21 @@ export function ContractComparatorModal({
                     Starsze wpisy utworzone przed uruchomieniem zapisu do chmury nie mają pliku w Storage. Możesz uzupełnić dane obok lub wgrać skan ponownie.
                   </p>
                 </div>
+              ) : isPdf && pdfPages.length === 0 ? (
+                pdfRenderFailed ? (
+                  <iframe
+                    src={sourceUrl}
+                    title="Oryginał umowy PDF"
+                    className="w-full h-[72vh] bg-white rounded border border-slate-300"
+                  />
+                ) : (
+                  <div className="flex flex-col items-center justify-center py-24 text-slate-500 gap-2">
+                    <Loader2 className="w-6 h-6 animate-spin text-indigo-600" />
+                    <span className="text-xs font-medium">
+                      {renderingPdf ? 'Renderuję strony PDF…' : 'Ładuję podgląd PDF…'}
+                    </span>
+                  </div>
+                )
               ) : isPdf && pdfPages.length > 0 ? (
                 pdfPages.map((pg) => (
                   <div
