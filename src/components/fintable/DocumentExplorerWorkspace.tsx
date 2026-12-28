@@ -76,6 +76,8 @@ import { DocumentQuickLookModal } from './DocumentQuickLookModal';
 
 export type ExplorerFolderFilter =
   | 'ALL'
+  | 'UNSETTLED'
+  | 'SETTLED'
   | 'AUTO_SIGNED_MANAGER'
   | 'DRIVER_WAITING_MANAGER'
   | 'DISPUTES'
@@ -460,18 +462,24 @@ export function DocumentExplorerWorkspace({
     return sorted;
   }, [enrichedRecords]);
 
+  const isSettledOrPaired = (rec: IncomingDocumentRecord): boolean =>
+    rec.stanRozliczenia?.status === 'ROZLICZONA' ||
+    (rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0;
+
   const folderCounts = useMemo(() => {
     return {
       ALL: enrichedRecords.length,
+      UNSETTLED: enrichedRecords.filter((x) => !isSettledOrPaired(x.rec)).length,
+      SETTLED: enrichedRecords.filter((x) => isSettledOrPaired(x.rec)).length,
       AUTO_SIGNED_MANAGER: enrichedRecords.filter((x) => x.origin.kind === 'AUTO_SIGNED_MANAGER').length,
       DRIVER_WAITING_MANAGER: enrichedRecords.filter((x) => x.origin.kind === 'DRIVER_WAITING_MANAGER').length,
       DISPUTES: enrichedRecords.filter((x) => x.hasOpenDispute).length,
       BIURO_REVIEW: enrichedRecords.filter((x) => x.origin.needsBiuro).length,
       OPEN_WZ: enrichedRecords.filter(
-        (x) => x.rec.dokument.typ === 'WZ' && x.rec.stanRozliczenia?.status !== 'ROZLICZONA'
+        (x) => x.rec.dokument.typ === 'WZ' && !isSettledOrPaired(x.rec)
       ).length,
       COMMERCIAL_OPEN: enrichedRecords.filter(
-        (x) => isSettlementCommercialDoc(x.rec) && x.rec.stanRozliczenia?.status !== 'ROZLICZONA'
+        (x) => isSettlementCommercialDoc(x.rec) && !isSettledOrPaired(x.rec)
       ).length,
       UNSIGNED: enrichedRecords.filter((x) => x.sigStatus.status === 'REQUIRED_MISSING').length,
       OCR_CHECK: enrichedRecords.filter((x) => !x.mathVerified).length,
@@ -481,19 +489,21 @@ export function DocumentExplorerWorkspace({
   const filteredList = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     return enrichedRecords.filter((item) => {
+      if (activeFolder === 'UNSETTLED' && isSettledOrPaired(item.rec)) return false;
+      if (activeFolder === 'SETTLED' && !isSettledOrPaired(item.rec)) return false;
       if (activeFolder === 'AUTO_SIGNED_MANAGER' && item.origin.kind !== 'AUTO_SIGNED_MANAGER') return false;
       if (activeFolder === 'DRIVER_WAITING_MANAGER' && item.origin.kind !== 'DRIVER_WAITING_MANAGER') return false;
       if (activeFolder === 'DISPUTES' && !item.hasOpenDispute) return false;
       if (activeFolder === 'BIURO_REVIEW' && !item.origin.needsBiuro) return false;
       if (
         activeFolder === 'OPEN_WZ' &&
-        !(item.rec.dokument.typ === 'WZ' && item.rec.stanRozliczenia?.status !== 'ROZLICZONA')
+        !(item.rec.dokument.typ === 'WZ' && !isSettledOrPaired(item.rec))
       ) {
         return false;
       }
       if (
         activeFolder === 'COMMERCIAL_OPEN' &&
-        !(isSettlementCommercialDoc(item.rec) && item.rec.stanRozliczenia?.status !== 'ROZLICZONA')
+        !(isSettlementCommercialDoc(item.rec) && !isSettledOrPaired(item.rec))
       ) {
         return false;
       }
@@ -899,6 +909,8 @@ export function DocumentExplorerWorkspace({
     droppable?: boolean;
   }> = [
     { id: 'ALL', label: 'Wszystkie dokumenty', count: folderCounts.ALL, dot: 'bg-slate-400' },
+    { id: 'UNSETTLED', label: 'Aktualne / niespięte', count: folderCounts.UNSETTLED, dot: 'bg-orange-500' },
+    { id: 'SETTLED', label: 'Rozliczone / spięte', count: folderCounts.SETTLED, dot: 'bg-emerald-600' },
     {
       id: 'BIURO_REVIEW',
       label: 'Do księgowej / Biura',
@@ -2331,6 +2343,28 @@ export function DocumentExplorerWorkspace({
                       const fvId = fv.rec.meta.documentId;
                       for (const refId of fv.rec.stanRozliczenia?.powiazaneDokumenty ?? []) {
                         addChild(fvId, refId);
+                      }
+                      // Dopinaj też WZ wymienione wprost na fakturze (powiazaneWz / doclingMarkdown) tego samego dostawcy
+                      const fvNip = digitsOnly(fv.rec.dostawca?.nip);
+                      const fvRefBlob = [
+                        typeof fv.rec.polaDodatkowe?.powiazaneWz === 'string'
+                          ? fv.rec.polaDodatkowe.powiazaneWz
+                          : '',
+                        fv.rec.doclingMarkdown || '',
+                      ]
+                        .join(' ')
+                        .toUpperCase();
+                      if (fvRefBlob.trim()) {
+                        for (const it of group.items) {
+                          const cid = it.rec.meta.documentId;
+                          if (fvIds.has(cid) || nestedDocIds.has(cid)) continue;
+                          if (it.rec.dokument.typ !== 'WZ') continue;
+                          const wzNum = (it.rec.dokument.numer || '').trim().toUpperCase();
+                          const wzNip = digitsOnly(it.rec.dostawca?.nip);
+                          if (wzNum.length >= 4 && (!fvNip || !wzNip || fvNip === wzNip) && fvRefBlob.includes(wzNum)) {
+                            addChild(fvId, cid);
+                          }
+                        }
                       }
                     }
                     for (const it of group.items) {
