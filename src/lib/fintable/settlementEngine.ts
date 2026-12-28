@@ -353,7 +353,10 @@ export function extractLineDescriptors(
       pickRowField(row, /cena.*netto|netto.*cena|cena.*jedn|unit.*net/i)
     );
     const netValue = toNum(
-      pickRowField(row, /wart.*netto|netto.*wart|^netto$|kwota.*netto/i)
+      pickRowField(
+        row,
+        /^(?!.*\bvat\b).*(?:wart.*netto|netto.*wart|^netto$|kwota.*netto)/i
+      )
     );
     const computedUnitNet =
       unitNetPrice !== null

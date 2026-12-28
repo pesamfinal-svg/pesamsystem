@@ -781,11 +781,24 @@ function normalizeDoclingDocument(
     };
   });
 
+  const matchedPrintedHeaders =
+    matchedTemplate?.columns
+      ?.filter((c) => c.columnSource !== 'VIRTUAL')
+      .map((c) => c.sourceHeader)
+      .filter(Boolean) ?? [];
+
   const rawHeaders =
-    Array.isArray(raw.rawHeaders) && raw.rawHeaders.length > 0
-      ? raw.rawHeaders.map((h) => String(h).trim()).filter(Boolean)
-      : matchedTemplate?.columns?.length
-        ? matchedTemplate.columns.map((c) => c.sourceHeader)
+    matchedPrintedHeaders.length > 0
+      ? matchedPrintedHeaders
+      : Array.isArray(raw.rawHeaders) && raw.rawHeaders.length > 0
+        ? raw.rawHeaders
+            .flatMap((h) => {
+              const clean = String(h).trim();
+              if (/^vat\s+warto[śs][ćc]\s+netto$/i.test(clean)) {
+                return ['VAT', 'Wartość netto'];
+              }
+              return clean ? [clean] : [];
+            })
         : ['Lp.', 'Nazwa towaru/usługi', 'Ilość', 'J.m.', 'VAT', 'Cena netto', 'Wartość netto'];
 
   const wzList = Array.isArray(raw.relatedWzNumbers)
