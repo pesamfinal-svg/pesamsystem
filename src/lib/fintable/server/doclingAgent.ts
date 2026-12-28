@@ -5,7 +5,9 @@ import {
   findInProductCategoryMemory,
   tryDeterministicConstructionCategory,
 } from '@/lib/fintable/categoryCatalog';
+import { materializeVirtualLineFields } from '@/lib/fintable/formulaEvaluator';
 import { buildIncomingDocumentRecord } from '@/lib/fintable/incomingDocumentBuilder';
+import { ContextSpecialistHandoffSignal } from '@/lib/fintable/server/agentEngine';
 import {
   normalizeNip,
   parsePolishNumber,
@@ -651,6 +653,42 @@ export async function runDoclingFinancialDocumentAgent(
   });
   const doclingMs = Math.max(1, Date.now() - doclingStart);
 
+  // 1b. Wykrywanie umów / aneksów / protokołów odbioru -> przekazanie do Specjalisty ds. Umów (jak w starym systemie)
+  const headText = doclingRes.markdown.slice(0, 3000);
+  const headUpper = headText.toUpperCase();
+  const hasFinancialHeader =
+    /\bFAKTURA\b|\bPARAGON\b|\bPRO\s*FORMA\b|\bPROFORMA\b|\bWYDANIE\s+ZEWN|\bWZ\s*[\d/]/i.test(
+      headUpper
+    );
+  const hasContractOrProtocolHeader =
+    /\bUMOWA\b|\bANEKS\s+DO\s+UMOWY\b|\bPROTOK[ÓO]Ł\s+(?:ODBIORU|KOŃCOWY|CZĘŚCIOWY|ROZLICZENIOWY)|\bZLECENIE\s+(?:ROB[ÓO]T|USŁUG)/i.test(
+      headUpper
+    );
+  const hasLegalSections = /§\s*\d|PARAGRAF\s+\d|ZAMAWIAJĄCY|WYKONAWCA/i.test(headText);
+
+  if (hasContractOrProtocolHeader && hasLegalSections && !hasFinancialHeader) {
+    const firstLine =
+      doclingRes.markdown
+        .split(/\r?\n/)
+        .map((l) => l.replace(/^#+\s*/, '').trim())
+        .find((l) => l.length > 3) ?? safeFileName;
+    trace.push({
+      stepNo: trace.length + 1,
+      skillName: 'Docling Serve (OCR) → wykryto dokument umowny/protokół',
+      toolName: 'docling_convert_source',
+      modelUsed: 'docling-serve-cpu',
+      durationMs: doclingMs,
+      inputSummary: `${safeFileName} (${doclingRes.markdown.length} znaków)`,
+      outputSummary: `Wykryto umowę/aneks/protokół („${firstLine.slice(0, 80)}”) — przekazuję do Specjalisty ds. Umów`,
+      status: 'success',
+    });
+    throw new ContextSpecialistHandoffSignal({
+      reason: `Docling rozpoznał dokument umowny/protokół: ${firstLine.slice(0, 80)}`,
+      stage1Trace: trace,
+      rawTitleHeader: firstLine.slice(0, 120),
+    });
+  }
+
   // 2. Wstępne dopasowanie istniejącego szablonu kontrahenta z Markdownu Doclinga
   const preMatchedTemplate = findMatchingTemplateFromMarkdown(
     doclingRes.markdown,
@@ -824,6 +862,12 @@ export async function runDoclingFinancialDocumentAgent(
     matchedTemplate,
     finalMathReport
   );
+
+  // Deterministyczna materializacja kolumn wirtualnych (Cena brutto fx, Kwota VAT fx, Wart. brutto fx)
+  normalizedDoc = {
+    ...materializeVirtualLineFields(normalizedDoc, generatedTemplate),
+    doclingMarkdown: doclingRes.markdown.slice(0, 120_000),
+  };
 
   trace.push({
     stepNo: trace.length + 1,

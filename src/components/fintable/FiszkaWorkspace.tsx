@@ -3,8 +3,12 @@ import React from 'react';
 import {
   Building2,
   Calculator,
+  Check,
+  Copy,
   Cpu,
   Crosshair,
+  Download,
+  FileText,
   Maximize2,
   Minimize2,
   Search,
@@ -38,7 +42,7 @@ import type {
   VisualCommandBookmark,
 } from '@/lib/fintable/types';
 
-export type FiszkaId = 'items' | 'math' | 'parties' | 'magnifier' | 'trace';
+export type FiszkaId = 'items' | 'math' | 'parties' | 'magnifier' | 'trace' | 'markdown';
 
 interface FiszkaMeta {
   id: FiszkaId;
@@ -263,6 +267,8 @@ export function FiszkaWorkspace({
   const classification = doc.classification ?? template.extractionRules.classificationProfile;
   const activeCustomRules = template.extractionRules.customMetadataRules ?? [];
   const extractedCustom = doc.customMetadata ?? {};
+  const doclingMarkdown = doc.doclingMarkdown ?? activeRecord?.doclingMarkdown ?? '';
+  const [copiedMd, setCopiedMd] = React.useState(false);
 
   const fiszki: FiszkaMeta[] = [
     {
@@ -327,6 +333,22 @@ export function FiszkaWorkspace({
       iconTextClass: 'text-slate-700',
       Icon: Cpu,
     },
+    ...(doclingMarkdown
+      ? [
+          {
+            id: 'markdown' as const,
+            label: 'Markdown',
+            shortHint: 'Docling',
+            description: 'Czytelny zapis dokumentu w Markdown wygenerowany przez Docling (obok JSON)',
+            activeTabClass: 'bg-indigo-700 text-white border-indigo-800 shadow-xs',
+            inactiveDotClass: 'bg-indigo-600',
+            topBarClass: 'bg-indigo-600',
+            iconBgClass: 'bg-indigo-50',
+            iconTextClass: 'text-indigo-700',
+            Icon: FileText,
+          },
+        ]
+      : []),
   ];
 
   const activeMeta = fiszki.find((f) => f.id === activeFiszka) ?? fiszki[0];
@@ -578,6 +600,65 @@ export function FiszkaWorkspace({
             totalDurationMs={totalDurationMs}
           />
         );
+
+      case 'markdown':
+        return (
+          <div className="p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200">
+              <div className="text-xs text-slate-600">
+                Surowy odczyt dokumentu z <strong>Docling</strong> zapisany obok struktury JSON ({doclingMarkdown.length.toLocaleString('pl-PL')} znaków).
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    void navigator.clipboard?.writeText(doclingMarkdown).then(() => {
+                      setCopiedMd(true);
+                      setTimeout(() => setCopiedMd(false), 2000);
+                    });
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md border border-slate-300 bg-white hover:bg-slate-50 text-xs font-medium text-slate-700 cursor-pointer"
+                >
+                  {copiedMd ? (
+                    <>
+                      <Check className="w-3.5 h-3.5 text-emerald-600" />
+                      Skopiowano
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="w-3.5 h-3.5" />
+                      Kopiuj Markdown
+                    </>
+                  )}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    const safeName = (doc.documentNumber || 'dokument')
+                      .replace(/[^a-zA-Z0-9_-]+/g, '_')
+                      .slice(0, 80);
+                    const blob = new Blob([doclingMarkdown], {
+                      type: 'text/markdown;charset=utf-8',
+                    });
+                    const url = URL.createObjectURL(blob);
+                    const a = window.document.createElement('a');
+                    a.href = url;
+                    a.download = `${safeName}.md`;
+                    a.click();
+                    URL.revokeObjectURL(url);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-indigo-600 hover:bg-indigo-700 text-xs font-medium text-white cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Pobierz .md
+                </button>
+              </div>
+            </div>
+            <pre className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800 font-mono whitespace-pre-wrap break-words max-h-[65vh] overflow-y-auto leading-relaxed">
+              {doclingMarkdown}
+            </pre>
+          </div>
+        );
     }
   };
 
@@ -752,7 +833,7 @@ export function FiszkaWorkspace({
         </div>
 
         {/* Rendered Active Fiszka Body */}
-        <div>{renderActiveFiszkaPanel(activeFiszka)}</div>
+        <div>{renderActiveFiszkaPanel(activeMeta.id)}</div>
       </div>
     </div>
     </div>

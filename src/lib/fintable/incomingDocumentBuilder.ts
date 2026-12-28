@@ -256,6 +256,7 @@ export function buildIncomingDocumentRecord(input: {
     obiegPodpisow,
     kontrolaZasadBudowy,
     polaDodatkowe,
+    ...(document.doclingMarkdown ? { doclingMarkdown: document.doclingMarkdown } : {}),
   };
 
   // Lekkie, 100% deterministyczne wzbogacenia JS (0 ms, 0 zł AI) — bez dociążania promptu OCR

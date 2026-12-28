@@ -532,6 +532,7 @@ export interface ExtractedFinancialDocument {
   siteMatch?: SiteMatchResult;
   tableBbox?: BoundingBox;
   summaryBbox?: BoundingBox;
+  doclingMarkdown?: string;
 }
 
 export interface MagnifierResult {
@@ -792,6 +793,7 @@ export interface IncomingDocumentRecord {
   stanRozliczenia?: DocumentSettlementState;
   notatkiKomunikatora?: DocumentMessengerNote[];
   polaDodatkowe: Record<string, string | number | boolean | null>;
+  doclingMarkdown?: string;
 }
 
 export interface AgentAnalysisResult {
