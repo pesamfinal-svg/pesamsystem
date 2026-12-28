@@ -11,6 +11,8 @@ interface OsDropzoneHeroProps {
   managedSiteIds?: string[];
   selectedSiteId?: string;
   onChangeSelectedSiteId?: (siteId: string) => void;
+  ocrEngine?: 'standard' | 'docling';
+  onChangeOcrEngine?: (engine: 'standard' | 'docling') => void;
   defaultSiteFilter?: string;
   getAuthToken?: () => Promise<string | null>;
   onUploadFileDirect?: (file: File, siteId?: string, ingestTaskId?: string) => void;
@@ -25,6 +27,8 @@ export function OsDropzoneHero({
   managedSiteIds = [],
   selectedSiteId: controlledSiteId,
   onChangeSelectedSiteId,
+  ocrEngine = 'standard',
+  onChangeOcrEngine,
   defaultSiteFilter,
   getAuthToken,
   onUploadFileDirect,
@@ -225,6 +229,38 @@ export function OsDropzoneHero({
       </div>
 
       <div className="flex flex-wrap items-center gap-2 shrink-0">
+        {onChangeOcrEngine && (
+          <div
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-100 p-1"
+            role="group"
+            aria-label="Silnik OCR przy wgrywaniu"
+          >
+            <button
+              type="button"
+              onClick={() => onChangeOcrEngine('standard')}
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                ocrEngine === 'standard'
+                  ? 'bg-white text-slate-900 shadow-xs'
+                  : 'text-slate-600 hover:text-slate-900'
+              }`}
+              title="Obecny system PESAM (bez zmian)"
+            >
+              Standard
+            </button>
+            <button
+              type="button"
+              onClick={() => onChangeOcrEngine('docling')}
+              className={`px-2.5 py-1.5 rounded-lg text-[11px] font-bold transition cursor-pointer ${
+                ocrEngine === 'docling'
+                  ? 'bg-indigo-600 text-white shadow-xs'
+                  : 'text-slate-600 hover:text-indigo-700'
+              }`}
+              title="Testowy silnik Docling (zapisuje w identycznym formacie PESAM)"
+            >
+              Docling (test)
+            </button>
+          </div>
+        )}
         {constructionSites.length > 0 && (
           <select
             aria-label="Budowa dla wgrywanych plików"

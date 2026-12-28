@@ -551,6 +551,7 @@ function FinTableWorkspace() {
 
   const [documentState, setDocumentState] = useState<ExtractedFinancialDocument | null>(null);
   const [strategy, setStrategy] = useState<'economical' | 'precise'>('economical');
+  const [ocrEngine, setOcrEngine] = useState<'standard' | 'docling'>('standard');
 
   // Agent execution state
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -2711,6 +2712,7 @@ function FinTableWorkspace() {
             knownTemplates: templates,
             constructionSites,
             strategy,
+            ocrEngine,
             uploadedBy: activeOperator,
             productCategoryMemory,
             fileName: displayFileName ?? undefined,
@@ -3466,6 +3468,7 @@ function FinTableWorkspace() {
       templates,
       constructionSites,
       strategy,
+      ocrEngine,
       showBanner,
       user,
       uploadedFileName,
@@ -4415,6 +4418,33 @@ function FinTableWorkspace() {
                 }`}
               >
                 Precyzyjna (4-hydrogen Medium)
+              </button>
+            </div>
+            <span className="font-medium text-slate-700 ml-1">Silnik OCR:</span>
+            <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-md">
+              <button
+                type="button"
+                onClick={() => setOcrEngine('standard')}
+                className={`px-2 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                  ocrEngine === 'standard'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+                title="Obecny system PESAM (bez zmian)"
+              >
+                Standard (obecny)
+              </button>
+              <button
+                type="button"
+                onClick={() => setOcrEngine('docling')}
+                className={`px-2 py-1 rounded text-[11px] font-semibold cursor-pointer ${
+                  ocrEngine === 'docling'
+                    ? 'bg-indigo-600 text-white shadow-xs'
+                    : 'text-slate-600 hover:text-indigo-700'
+                }`}
+                title="Testowy silnik Docling (zapisuje w identycznym formacie PESAM)"
+              >
+                Docling (test)
               </button>
             </div>
           </div>
@@ -5374,6 +5404,31 @@ function FinTableWorkspace() {
                   Precyzyjna (4-hydrogen Medium)
                 </button>
               </div>
+              <span className="font-medium text-slate-700">Silnik OCR:</span>
+              <div className="flex items-center gap-1 bg-slate-100 p-0.5 rounded-md">
+                <button
+                  type="button"
+                  onClick={() => setOcrEngine('standard')}
+                  className={`px-2.5 py-1 rounded text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                    ocrEngine === 'standard'
+                      ? 'bg-white text-slate-900 shadow-xs'
+                      : 'text-slate-600 hover:text-slate-900'
+                  }`}
+                >
+                  Standard (obecny)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setOcrEngine('docling')}
+                  className={`px-2.5 py-1 rounded text-xs font-semibold transition-colors whitespace-nowrap cursor-pointer ${
+                    ocrEngine === 'docling'
+                      ? 'bg-indigo-600 text-white shadow-xs'
+                      : 'text-slate-600 hover:text-indigo-700'
+                  }`}
+                >
+                  Docling (test)
+                </button>
+              </div>
             </div>
           ) : (
             <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
@@ -5572,6 +5627,8 @@ function FinTableWorkspace() {
             managedSiteIds={pesamUser?.managedSiteIds ?? []}
             preselectedUploadSiteId={preselectedUploadSiteId}
             onChangePreselectedUploadSiteId={setPreselectedUploadSiteId}
+            ocrEngine={ocrEngine}
+            onChangeOcrEngine={setOcrEngine}
             onPasteFromClipboard={(siteId) => handlePasteFromClipboard(siteId)}
             editingTargetUid={editingTargetUid || loggedInOperator.id}
             onSelectEditingTarget={(uid) => setEditingTargetUid(uid)}

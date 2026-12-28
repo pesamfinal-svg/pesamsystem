@@ -145,6 +145,8 @@ interface QdlatyOsWorkspaceProps {
   managedSiteIds?: string[];
   preselectedUploadSiteId?: string;
   onChangePreselectedUploadSiteId?: (siteId: string) => void;
+  ocrEngine?: 'standard' | 'docling';
+  onChangeOcrEngine?: (engine: 'standard' | 'docling') => void;
   onPasteFromClipboard?: (siteId?: string) => Promise<void> | void;
   editingTargetUid?: string;
   onSelectEditingTarget?: (uid: string) => void;
@@ -345,6 +347,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   managedSiteIds = [],
   preselectedUploadSiteId,
   onChangePreselectedUploadSiteId,
+  ocrEngine = 'standard',
+  onChangeOcrEngine,
   onPasteFromClipboard,
   editingTargetUid,
   onSelectEditingTarget,
@@ -1617,6 +1621,8 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           managedSiteIds={managedSiteIds}
           selectedSiteId={preselectedUploadSiteId}
           onChangeSelectedSiteId={onChangePreselectedUploadSiteId}
+          ocrEngine={ocrEngine}
+          onChangeOcrEngine={onChangeOcrEngine}
           defaultSiteFilter={w.settings?.siteFilter}
           getAuthToken={getAuthToken}
           onUploadFileDirect={onUploadFileDirect}

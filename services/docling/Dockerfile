@@ -1,0 +1,7 @@
+FROM quay.io/docling-project/docling-serve-cpu:latest
+
+ENV DOCLING_SERVE_HOST=0.0.0.0
+ENV DOCLING_SERVE_PORT=5001
+ENV OMP_NUM_THREADS=2
+
+EXPOSE 5001

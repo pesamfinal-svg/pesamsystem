@@ -13,6 +13,12 @@ env:
       - BUILD
       - RUNTIME
 
+  # --- SILNIK TESTOWY DOCLING (Cloud Run europe-west4) ---
+  - variable: DOCLING_API_URL
+    value: "https://pesam-docling-311399925834.europe-west4.run.app"
+    availability:
+      - RUNTIME
+
   # --- SEKRETY FIREBASE ADMIN (Niezbędne do poprawnej kompilacji i działania baz) ---
   - variable: FIREBASE_ADMIN_PROJECT_ID
     secret: projects/pesam-system-81165/secrets/FIREBASE_ADMIN_PROJECT_ID/versions/latest

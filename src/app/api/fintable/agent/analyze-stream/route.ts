@@ -9,6 +9,7 @@ import {
   ContextSpecialistHandoffSignal,
   runFinancialDocumentAgent,
 } from '@/lib/fintable/server/agentEngine';
+import { runDoclingFinancialDocumentAgent } from '@/lib/fintable/server/doclingAgent';
 import { formatGeminiErrorMessage } from '@/lib/fintable/server/apiHelpers';
 import { runContextDocumentAgent } from '@/lib/fintable/server/contextDocumentAgent';
 import type {
@@ -149,6 +150,7 @@ export async function POST(req: Request) {
     knownTemplates?: ContractorTemplate[];
     constructionSites?: ConstructionSite[];
     strategy?: 'economical' | 'precise';
+    ocrEngine?: 'standard' | 'docling';
     uploadedBy?: OperatorProfile;
     productCategoryMemory?: ProductCategoryMemoryEntry[];
   };
@@ -180,22 +182,40 @@ export async function POST(req: Request) {
           : null;
 
         try {
-          const result = await runFinancialDocumentAgent({
-            imageBase64: body.imageBase64,
-            mimeType: body.mimeType,
-            localAssetPath: body.localAssetPath,
-            knownTemplates: freshTemplates,
-            constructionSites: sitesList,
-            strategy: body.strategy,
-            uploadedBy: body.uploadedBy,
-            productCategoryMemory: Array.isArray(body.productCategoryMemory)
-              ? body.productCategoryMemory
-              : [],
-            allowContextSpecialistHandoff: Boolean(body.imageBase64),
-            onProgress: (progressEvent) => {
-              writeEvent(progressEvent);
-            },
-          });
+          const result =
+            body.ocrEngine === 'docling'
+              ? await runDoclingFinancialDocumentAgent({
+                  imageBase64: body.imageBase64,
+                  mimeType: body.mimeType,
+                  fileName: body.fileName,
+                  knownTemplates: freshTemplates,
+                  constructionSites: sitesList,
+                  preselectedSiteId: preselectedSite?.id,
+                  strategy: body.strategy,
+                  uploadedBy: body.uploadedBy,
+                  productCategoryMemory: Array.isArray(body.productCategoryMemory)
+                    ? body.productCategoryMemory
+                    : [],
+                  onProgress: (progressEvent) => {
+                    writeEvent(progressEvent);
+                  },
+                })
+              : await runFinancialDocumentAgent({
+                  imageBase64: body.imageBase64,
+                  mimeType: body.mimeType,
+                  localAssetPath: body.localAssetPath,
+                  knownTemplates: freshTemplates,
+                  constructionSites: sitesList,
+                  strategy: body.strategy,
+                  uploadedBy: body.uploadedBy,
+                  productCategoryMemory: Array.isArray(body.productCategoryMemory)
+                    ? body.productCategoryMemory
+                    : [],
+                  allowContextSpecialistHandoff: Boolean(body.imageBase64),
+                  onProgress: (progressEvent) => {
+                    writeEvent(progressEvent);
+                  },
+                });
 
           writeEvent({ type: 'result', data: result });
         } catch (innerErr) {
