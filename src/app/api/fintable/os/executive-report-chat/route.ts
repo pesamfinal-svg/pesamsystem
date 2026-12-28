@@ -341,6 +341,7 @@ async function loadReportBundle(reportId: string) {
     report,
     settlements,
     linkedDocs,
+    allDocs,
     linkedContextDocs,
     docToSettlement,
     validDossiers,
@@ -416,13 +417,113 @@ export async function POST(req: Request) {
       );
     }
 
-    const { report, settlements, linkedDocs, linkedContextDocs, docToSettlement, validDossiers } =
-      bundle;
+    const {
+      report,
+      settlements,
+      linkedDocs,
+      allDocs,
+      linkedContextDocs,
+      docToSettlement,
+      validDossiers,
+    } = bundle;
 
-    // Przygotuj zwięzłe indeksy ID do twardej walidacji (zero wymyślonych linków!)
+    // Przygotuj zwięzłe indeksy ID do twardej walidacji (obejmuje też dokumenty z innych budów!)
     const settlementById = new Map(settlements.map((s) => [s.id, s]));
-    const docById = new Map(linkedDocs.map((d) => [d.meta.documentId, d]));
+    const docById = new Map(allDocs.map((d) => [d.meta.documentId, d]));
     const ctxById = new Map(linkedContextDocs.map((c) => [c.meta.documentId, c]));
+
+    // Deterministyczna wyszukiwarka pozycji (WZ + FV) ze WSZYSTKICH budów i dat w PESAM (0 zł AI)
+    const STOP_WORDS = new Set([
+      'czy', 'jak', 'jaka', 'jakie', 'jaki', 'ile', 'kiedy', 'gdzie', 'oraz', 'albo',
+      'dla', 'przez', 'przy', 'pod', 'nad', 'bez', 'jest', 'byly', 'bylo', 'byla',
+      'budow', 'budowa', 'budowy', 'budowach', 'wszystkich', 'innych', 'cena', 'ceny',
+      'cen', 'towar', 'towaru', 'material', 'materialy', 'faktura', 'faktury', 'faktur',
+      'dokument', 'dokumenty', 'data', 'daty', 'rozne', 'sprawdz', 'porownaj', 'pokaz',
+      'historia', 'historii', 'netto', 'brutto', 'vat', 'pln',
+    ]);
+    const queryTokens = normalizePolishKey(question)
+      .split(/\s+/)
+      .filter((t) => t.length >= 3 && !STOP_WORDS.has(t));
+
+    const reportProductTokens = new Set<string>();
+    for (const d of linkedDocs) {
+      for (const row of d.tabelaPozycji ?? []) {
+        const nameVal = Object.entries(row.zWydruku || {}).find(([k]) =>
+          /nazwa|towar|uslug|opis/i.test(k)
+        )?.[1];
+        if (typeof nameVal === 'string') {
+          for (const tok of normalizePolishKey(nameVal).split(/\s+/)) {
+            if (tok.length >= 4 && !STOP_WORDS.has(tok)) reportProductTokens.add(tok);
+          }
+        }
+      }
+    }
+
+    const extractRowSummary = (d: IncomingDocumentRecord) =>
+      (d.tabelaPozycji ?? []).map((row) => {
+        const z = row.zWydruku || {};
+        const pick = (re: RegExp) => {
+          for (const [k, v] of Object.entries(z)) {
+            if (re.test(k) && v !== null && v !== undefined && String(v).trim() !== '') return v;
+          }
+          return null;
+        };
+        const towar = String(
+          pick(/nazwa|towar|uslug|opis/i) ??
+            Object.values(z).find((v) => typeof v === 'string' && v.trim().length > 2) ??
+            '—'
+        );
+        const ilosc = pick(/ilo[śs][ćc]|qty/i);
+        const jm = pick(/^(?:j\.?\s*m\.?|jedn|unit)/i);
+        const cenaNetto = pick(/cena.*netto|netto.*cena|cena.*jedn/i);
+        const wartoscNetto = pick(/^(?!.*\bvat\b).*(?:wart.*netto|netto.*wart|^netto$)/i);
+        return {
+          documentId: d.meta.documentId,
+          budowa: String(d.polaDodatkowe?.przypisanaBudowa || 'Nieprzypisana'),
+          data: d.dokument.dataWystawienia || '',
+          typ: d.dokument.typ,
+          numer: d.dokument.numer,
+          dostawca: d.dostawca?.nazwa || '—',
+          towar,
+          ilosc,
+          jm,
+          cenaNetto,
+          wartoscNetto,
+        };
+      });
+
+    const allLineItemsAcrossSites = allDocs.flatMap(extractRowSummary);
+    const matchedCrossSiteLines = allLineItemsAcrossSites
+      .filter((item) => {
+        const hay = normalizePolishKey(
+          `${item.towar} ${item.dostawca} ${item.budowa} ${item.numer} ${item.typ} ${item.data}`
+        );
+        if (queryTokens.length > 0 && queryTokens.some((tok) => hay.includes(tok))) {
+          return true;
+        }
+        if (reportProductTokens.size > 0) {
+          for (const tok of reportProductTokens) {
+            if (hay.includes(tok)) return true;
+          }
+        }
+        return false;
+      })
+      .sort((a, b) => (b.data || '').localeCompare(a.data || ''))
+      .slice(0, 60);
+
+    const allSitesOverviewMap = new Map<
+      string,
+      { budowa: string; fv: number; wz: number; razemNetto: number }
+    >();
+    for (const d of allDocs) {
+      const site = String(d.polaDodatkowe?.przypisanaBudowa || 'Nieprzypisana');
+      const cur = allSitesOverviewMap.get(site) ?? { budowa: site, fv: 0, wz: 0, razemNetto: 0 };
+      if (d.dokument.typ === 'WZ') cur.wz += 1;
+      else cur.fv += 1;
+      cur.razemNetto =
+        Math.round((cur.razemNetto + Number(d.podsumowanie?.razemNetto ?? 0)) * 100) / 100;
+      allSitesOverviewMap.set(site, cur);
+    }
 
     const docsCatalog: ExecutiveReportChatDocumentItem[] = linkedDocs.slice(0, 80).map((d) => {
       const sig = extractDocSignatureStatus(d);
@@ -551,6 +652,11 @@ export async function POST(req: Request) {
         ostatnieWnioskiAi: d.wiedzaZRaportowAi.slice(0, 3).map((w) => w.title),
         sekcjeDodatkowe: Object.values(d.sekcjeDodatkowe || {}).map((s) => s.label),
       })),
+      wyszukiwarkaWszystkichBudowPESAM: {
+        lacznieDokumentowWBazie: allDocs.length,
+        budowyWBazie: Array.from(allSitesOverviewMap.values()).slice(0, 30),
+        dopasowanePozycjeZeWszystkichBudowIDat: matchedCrossSiteLines,
+      },
     };
 
     const existingHistory = Array.isArray(report.chatHistory) ? report.chatHistory : [];
@@ -563,6 +669,7 @@ export async function POST(req: Request) {
 
 TWOJE ZADANIA:
 1. Odpowiadaj konkretnie, zwięźle i po ludzku po polsku WYŁĄCZNIE na podstawie danych JSON poniżej.
+   WAŻNE: Masz pełny wgląd w \`wyszukiwarkaWszystkichBudowPESAM\` (wszystkie WZ i FV ze WSZYSTKICH budów, dostawców i dat w systemie PESAM — do 450 dokumentów)! Gdy użytkownik pyta o historię cen, ten sam towar na innych budowach, różne daty lub WZ z całej firmy — korzystaj z \`wyszukiwarkaWszystkichBudowPESAM.dopasowanePozycjeZeWszystkichBudowIDat\` oraz \`budowyWBazie\` i podawaj konkretne daty, budowy, numery dokumentów i ceny netto!
 2. Jeśli użytkownik (np. Szef) pyta do jakich danych masz dostęp, co możesz pokazać, albo czym jest np. „Księga wiedzy”, „Łańcuch wiedzy”, „Sparowanie FV–WZ”, „Przypomnienie o protokole” czy „Akceptacja matematyczna Biura” — wyjaśnij to krótko i przejrzyście na bazie \`dostepneZrodlaIPojecia\` oraz podaj konkretne liczby z tego raportu (ile jest faktur, WZ, umów, rozliczeń, wpisów w księdze wiedzy).
 3. Jeśli użytkownik prosi o pokazanie sparowania faktury z dokumentami/WZ -> zwróć akcję \`OPEN_PAIRING\` z prawdziwym \`settlementReportId\` (i opcjonalnie \`invoiceId\`, \`lineId\`).
 4. Jeśli użytkownik prosi o podgląd konkretnej faktury/WZ/rezerwacji -> zwróć akcję \`OPEN_DOCUMENT\` z prawdziwym \`documentId\`.
