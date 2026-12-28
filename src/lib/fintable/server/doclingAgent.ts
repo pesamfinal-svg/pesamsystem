@@ -392,7 +392,7 @@ function findMatchingTemplateFromMarkdown(
     const exactType = byNip.find((t) => t.documentType === inferredDocType);
     if (exactType) return exactType;
   }
-  return byNip[0] ?? null;
+  return null;
 }
 
 function buildTemplateGuidancePrompt(template: ContractorTemplate | null): string {

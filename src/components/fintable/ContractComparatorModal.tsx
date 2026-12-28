@@ -235,7 +235,6 @@ export function ContractComparatorModal({
     let cancelled = false;
     let createdBlobUrl: string | null = null;
     setLoadingSource(true);
-    setPdfPages([]);
 
     (async () => {
       try {
@@ -296,6 +295,7 @@ export function ContractComparatorModal({
   useEffect(() => {
     if (!open || !sourceUrl || !sourceMime.toLowerCase().includes('pdf')) return;
     let cancelled = false;
+    setPdfPages([]);
     setRenderingPdf(true);
     setPdfRenderFailed(false);
     (async () => {
@@ -354,7 +354,13 @@ export function ContractComparatorModal({
             textChunks,
           });
         }
-        if (!cancelled) setPdfPages(rendered);
+        if (!cancelled) {
+          if (rendered.length > 0) {
+            setPdfPages(rendered);
+          } else {
+            setPdfRenderFailed(true);
+          }
+        }
       } catch (err) {
         console.warn('[ContractComparatorModal] PDF render fallback:', err);
         if (!cancelled) setPdfRenderFailed(true);
