@@ -3239,6 +3239,11 @@ function FinTableWorkspace() {
             ? constructionSites.find((s) => s.id === rawAiSiteMatch.matchedSiteId) ?? null
             : null;
         const resolvedSiteForWizard = chosenSite ?? autoMatchedSite;
+        const hasAssignedSite = Boolean(
+          resolvedSiteForWizard ||
+            (typeof savedRecordForWizard?.polaDodatkowe?.przypisanaBudowa === 'string' &&
+              savedRecordForWizard.polaDodatkowe.przypisanaBudowa.trim())
+        );
 
         let computedSiteAliasHint: DocumentIngestWizardSession['siteAliasHint'] = null;
         if (resolvedSiteForWizard && rawAiSiteMatch?.rawText?.trim()) {
@@ -3355,7 +3360,7 @@ function FinTableWorkspace() {
               })();
             };
 
-            if (!resolvedSiteForWizard) {
+            if (!hasAssignedSite) {
               setIngestWizardSession({
                 documentRecord: savedRecordForWizard,
                 template: savedTemplateForWizard,
@@ -3374,7 +3379,7 @@ function FinTableWorkspace() {
           } else {
             // Księgowość / Biuro / Admin: otwórz jeden Modal Kreatora tylko gdy wymagana jest decyzja
             const needsWizard =
-              !resolvedSiteForWizard ||
+              !hasAssignedSite ||
               Boolean(computedSiteAliasHint) ||
               Boolean(draftInfo) ||
               needsSignaturePolicy;
@@ -3386,7 +3391,7 @@ function FinTableWorkspace() {
                 mathSummary: data.mathReport.summaryMessage,
                 isFieldOnly: false,
                 initialSiteId: resolvedSiteForWizard?.id || '',
-                needsSiteSelection: !resolvedSiteForWizard,
+                needsSiteSelection: !hasAssignedSite,
                 siteAliasHint: computedSiteAliasHint,
                 draftTemplateInfo: draftInfo,
                 needsSignaturePolicy,

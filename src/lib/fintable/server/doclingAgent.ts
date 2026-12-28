@@ -112,6 +112,8 @@ function findMatchingTemplateFromMarkdown(
   if (nipCandidates.size === 0) return null;
 
   const upperMd = markdown.slice(0, 4000).toUpperCase();
+  // KRYTYCZNE: sprawdzaj FAKTURA / KOREKTA / PROFORMA PRZED WZ,
+  // bo faktury VAT bardzo często zawierają sekcję „Lista dokumentów WZ:”.
   const inferredDocType: DocumentType | null =
     /\bKOREKT|KORYGUJ/.test(upperMd)
       ? 'KOREKTA'
@@ -119,10 +121,10 @@ function findMatchingTemplateFromMarkdown(
         ? 'FAKTURA_ZALICZKOWA'
         : /\bPRO\s*FORMA|PROFORMA\b/.test(upperMd)
           ? 'PROFORMA'
-          : /\bWZ\b|WYDANIE\s+ZEWN|WYDANIE\s*-\s*PRZELEW/.test(upperMd)
-            ? 'WZ'
-            : /\bFAKTURA\b|\bFV\b|\bFS\b/.test(upperMd)
-              ? 'FAKTURA_VAT'
+          : /\bFAKTURA\s*VAT\b|\bFAKTURA\b|\bFV\b|\bFS\b/.test(upperMd)
+            ? 'FAKTURA_VAT'
+            : /\bWYDANIE\s+ZEWN|\bWYDANIE\s*-\s*PRZELEW|\bWZ\b/.test(upperMd)
+              ? 'WZ'
               : null;
 
   const byNip = knownTemplates.filter((t) => nipCandidates.has(normalizeNip(t.contractorNip)));
@@ -271,6 +273,11 @@ interface MappedDoclingPayload {
   vatAggregationMode?: string;
   rawHeaders?: string[];
   siteHintText?: string;
+  ksefNumber?: string;
+  relatedWzNumbers?: string[];
+  paymentMethod?: string;
+  paymentDueDate?: string;
+  bankAccount?: string;
   lineItems?: Array<{
     lineNo?: number;
     productName?: string;
@@ -326,6 +333,11 @@ const DOCLING_MAPPER_SCHEMA = {
     vatAggregationMode: { type: Type.STRING },
     rawHeaders: { type: Type.ARRAY, items: { type: Type.STRING } },
     siteHintText: { type: Type.STRING },
+    ksefNumber: { type: Type.STRING },
+    relatedWzNumbers: { type: Type.ARRAY, items: { type: Type.STRING } },
+    paymentMethod: { type: Type.STRING },
+    paymentDueDate: { type: Type.STRING },
+    bankAccount: { type: Type.STRING },
     lineItems: {
       type: Type.ARRAY,
       items: {
@@ -396,6 +408,9 @@ async function mapDoclingMarkdownToPesamJson(params: {
     '- mathMode: NETTO_DRIVEN lub BRUTTO_DRIVEN.',
     '- vatAggregationMode: PER_BUCKET lub PER_LINE.',
     '- seller: zawsze faktyczny sprzedawca/wystawca dokumentu (NIGDY nabywca ani nazwa budowy).',
+    '- ksefNumber: numer KSeF, jeśli jest na dokumencie.',
+    '- relatedWzNumbers: lista WSZYSTKICH numerów powiązanych dokumentów WZ/WZT z sekcji „Lista dokumentów WZ” lub uwag.',
+    '- paymentMethod, paymentDueDate (YYYY-MM-DD), bankAccount: jeśli obecne na dokumencie.',
     '- siteHintText: jeśli w dokumencie podano nazwę budowy / obiektu / adres dostawy / komentarz wskazujący budowę, wpisz ten krótki fragment.',
     '- lineItems: przenieś WSZYSTKIE wiersze z tabeli pozycji (zachowaj dokładne liczby, ilości, jednostki, rabaty, ceny i wartości).',
     `Nazwa pliku: ${params.fileName}`,
@@ -509,6 +524,18 @@ function normalizeDoclingDocument(
         ? matchedTemplate.columns.map((c) => c.sourceHeader)
         : ['Lp.', 'Nazwa towaru/usługi', 'Ilość', 'J.m.', 'VAT', 'Cena netto', 'Wartość netto'];
 
+  const wzList = Array.isArray(raw.relatedWzNumbers)
+    ? raw.relatedWzNumbers.map((w) => String(w).trim()).filter(Boolean)
+    : [];
+  const customMetadata: Record<string, string | number | boolean | null> = {
+    ocrEngine: 'docling',
+    ...(raw.ksefNumber?.trim() ? { numerKsef: raw.ksefNumber.trim() } : {}),
+    ...(wzList.length > 0 ? { powiazaneWz: wzList.join(', ') } : {}),
+    ...(raw.paymentMethod?.trim() ? { formaPlatnosci: raw.paymentMethod.trim() } : {}),
+    ...(raw.paymentDueDate?.trim() ? { terminPlatnosci: raw.paymentDueDate.trim() } : {}),
+    ...(raw.bankAccount?.trim() ? { numerKonta: raw.bankAccount.trim() } : {}),
+  };
+
   return {
     documentType,
     documentNumber: String(raw.documentNumber || '').trim() || fallbackFileName,
@@ -544,9 +571,7 @@ function normalizeDoclingDocument(
         : {}),
       vatBuckets,
     },
-    customMetadata: {
-      ocrEngine: 'docling',
-    },
+    customMetadata,
   };
 }
 
