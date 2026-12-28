@@ -250,7 +250,7 @@ export function DocumentIngestWizardModal({
 
   return (
     <div
-      className="fixed inset-0 z-[90] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3"
+      className="fixed inset-0 z-[2000] bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3"
       onClick={(e) => {
         if (e.target === e.currentTarget && !saving && !session.needsSiteSelection) {
           onClose();

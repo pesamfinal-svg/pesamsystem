@@ -1023,17 +1023,18 @@ export async function runDoclingFinancialDocumentAgent(
   const doclingMs = Math.max(1, Date.now() - doclingStart);
 
   // 1b. Wykrywanie umów / aneksów / protokołów odbioru -> przekazanie do Specjalisty ds. Umów (jak w starym systemie)
-  const headText = doclingRes.markdown.slice(0, 3000);
-  const headUpper = headText.toUpperCase();
+  // Uwaga: hasFinancialHeader sprawdzamy TYLKO w nagłówku (pierwsze 350 znaków), bo umowy często wspominają o „fakturach częściowych” w § 4!
+  const titleHead = doclingRes.markdown.slice(0, 350);
+  const bodyHead = doclingRes.markdown.slice(0, 3000);
   const hasFinancialHeader =
-    /\bFAKTURA\b|\bPARAGON\b|\bPRO\s*FORMA\b|\bPROFORMA\b|\bWYDANIE\s+ZEWN|\bWZ\s*[\d/]/i.test(
-      headUpper
+    /\bFAKTURA\s*VAT\b|\bFAKTURA\b|\bPARAGON\b|\bPRO\s*FORMA\b|\bPROFORMA\b|\bWYDANIE\s+ZEWN|\bWZ[T]?\s*[\d/]/i.test(
+      titleHead
     );
   const hasContractOrProtocolHeader =
     /\bUMOWA\b|\bANEKS\s+DO\s+UMOWY\b|\bPROTOK[ÓO]Ł\s+(?:ODBIORU|KOŃCOWY|CZĘŚCIOWY|ROZLICZENIOWY)|\bZLECENIE\s+(?:ROB[ÓO]T|USŁUG)/i.test(
-      headUpper
+      titleHead
     );
-  const hasLegalSections = /§\s*\d|PARAGRAF\s+\d|ZAMAWIAJĄCY|WYKONAWCA/i.test(headText);
+  const hasLegalSections = /§\s*\d|PARAGRAF\s+\d|ZAMAWIAJĄCY|WYKONAWCA/i.test(bodyHead);
 
   if (hasContractOrProtocolHeader && hasLegalSections && !hasFinancialHeader) {
     const firstLine =
