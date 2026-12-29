@@ -13,9 +13,7 @@ import {
   Copy,
   Download,
   FileSpreadsheet,
-  FileText,
   ListChecks,
-  Loader2,
   MessageSquare,
   Search,
   Send,
@@ -31,6 +29,7 @@ import { fmtMoney } from '@/lib/fintable/mathEngine';
 import { buildDocumentDecisions } from '@/lib/fintable/documentDecisions';
 import { DocumentDecisionCard } from './DocumentDecisionCard';
 import { DocumentNotesSection } from './DocumentNotesSection';
+import { DocumentScanViewer } from './DocumentScanViewer';
 import type { ContextDocumentRecord } from '@/lib/fintable/contextDocumentTypes';
 import type {
   ColumnInterpretationKind,
@@ -154,7 +153,6 @@ export function DocumentDeskDrawer({
   const [activeTab, setActiveTab] = useState<DeskDrawerTab>(initialTab);
   const decisionSummary = buildDocumentDecisions({ record, matchedTemplate, contextDocuments });
   const sigRequiredMissing = decisionSummary.signature.status === 'REQUIRED_MISSING';
-  const [zoom, setZoom] = useState(1);
   const [customNoteForCol, setCustomNoteForCol] = useState<string | null>(null);
   const [customNoteDraft, setCustomNoteDraft] = useState('');
   const [savingColKey, setSavingColKey] = useState<string | null>(null);
@@ -216,7 +214,6 @@ export function DocumentDeskDrawer({
   useEffect(() => {
     let active = true;
     let objectUrl: string | null = null;
-    setZoom(1);
     setLoadingPreview(true);
     setShowCorrectionInput(false);
     setShowReassignSite(false);
@@ -448,68 +445,13 @@ export function DocumentDeskDrawer({
         <div className="flex-1 min-h-0 flex flex-col lg:flex-row overflow-hidden">
           {/* LEFT HALF: FULL-HEIGHT SCAN */}
           <section className="lg:w-[52%] h-[42vh] lg:h-full border-b lg:border-b-0 lg:border-r border-slate-200 bg-slate-100 flex flex-col min-h-0 relative">
-            <div className="shrink-0 px-3 py-1.5 border-b border-slate-200 bg-slate-50 flex items-center justify-between text-[11px]">
-              <span className="font-semibold text-slate-600 truncate">
-                Oryginał dokumentu
-                {record.meta.originalFileName ? ` · ${record.meta.originalFileName}` : ''}
-              </span>
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  onClick={() => setZoom((z) => Math.max(0.6, Number((z - 0.2).toFixed(1))))}
-                  className="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 cursor-pointer"
-                >
-                  −
-                </button>
-                <span className="font-mono w-10 text-center">{Math.round(zoom * 100)}%</span>
-                <button
-                  type="button"
-                  onClick={() => setZoom((z) => Math.min(2.6, Number((z + 0.2).toFixed(1))))}
-                  className="px-2 py-0.5 rounded border border-slate-200 bg-white hover:bg-slate-100 cursor-pointer"
-                >
-                  +
-                </button>
-              </div>
-            </div>
-
-            <div
-              className="flex-1 min-h-0 overflow-auto flex items-start justify-center p-3"
-              onWheel={(e) => {
-                if (e.ctrlKey || e.metaKey) {
-                  e.preventDefault();
-                  setZoom((z) =>
-                    Math.max(0.6, Math.min(2.6, Number((z + (e.deltaY < 0 ? 0.15 : -0.15)).toFixed(2))))
-                  );
-                }
-              }}
-            >
-              {loadingPreview ? (
-                <div className="m-auto flex items-center gap-2 text-xs text-slate-500">
-                  <Loader2 className="w-4 h-4 animate-spin" />
-                  Ładowanie oryginału...
-                </div>
-              ) : previewUrl ? (
-                previewMime.includes('pdf') ? (
-                  <iframe
-                    src={previewUrl}
-                    title={record.dokument.numer}
-                    className="w-full h-full border-0 rounded bg-white shadow"
-                  />
-                ) : (
-                  <img
-                    src={previewUrl}
-                    alt={record.dokument.numer}
-                    style={{ transform: `scale(${zoom})`, transformOrigin: 'top center' }}
-                    className="max-w-full rounded shadow-sm bg-white transition-transform"
-                  />
-                )
-              ) : (
-                <div className="m-auto text-center text-xs text-slate-500 space-y-1.5">
-                  <FileText className="w-8 h-8 text-slate-300 mx-auto" />
-                  <div>Brak lokalnego pliku obrazu — sprawdź pozycje lub zakładkę OCR / JSON.</div>
-                </div>
-              )}
-            </div>
+            <DocumentScanViewer
+              previewUrl={previewUrl}
+              previewMime={previewMime}
+              fileName={record.meta.originalFileName}
+              title={record.dokument.numer}
+              loading={loadingPreview}
+            />
           </section>
 
           {/* RIGHT HALF: TABS (Przegląd & Obieg | Pozycje | OCR & JSON) */}
