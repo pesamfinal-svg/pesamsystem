@@ -221,7 +221,16 @@ class MainViewModel(private val container: AppContainer) : ViewModel() {
     fun clearCache() {
         viewModelScope.launch {
             repo.clearOfflineCache()
-            _toastMessage.value = "Wyczyszczono pamięć podręczną."
+            val refreshed = try {
+                repo.loadSites(forceRefresh = true)
+            } catch (_: Exception) {
+                emptyList()
+            }
+            _toastMessage.value = if (refreshed.isNotEmpty()) {
+                "Wyczyszczono pamięć podręczną i pobrano ${refreshed.size} budów."
+            } else {
+                "Wyczyszczono pamięć podręczną."
+            }
         }
     }
 

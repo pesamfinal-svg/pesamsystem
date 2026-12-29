@@ -440,7 +440,7 @@ class PesamRepository(
     suspend fun loadSites(forceRefresh: Boolean = false): List<Site> {
         if (forceRefresh || firebase.isFirebaseConfigured()) {
             try {
-                val remote = firebase.fetchSites()
+                val remote = firebase.fetchSites(fromServer = forceRefresh)
                 if (remote.isNotEmpty()) {
                     putCacheList(OfflineCacheEntity.KEY_SITES, Site::class.java, remote)
                     return remote

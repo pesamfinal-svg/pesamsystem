@@ -61,6 +61,9 @@ data class MeldunekUiState(
     val selectedTrack: MeldunekTrack = MeldunekTrack.WZ,
     val selectedMode: MeldunekMode = MeldunekMode.WZ_PHOTO,
     val sites: List<Site> = emptyList(),
+    val assignedSiteIds: List<String> = emptyList(),
+    val isRefreshingSites: Boolean = false,
+    val sitesError: String? = null,
     val selectedSite: Site? = null,
     val customSiteName: String = "",
     val eventDate: String = SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date()),
@@ -163,12 +166,43 @@ class MeldunekViewModel(private val container: AppContainer) : ViewModel() {
     val uiState: StateFlow<MeldunekUiState> = _uiState.asStateFlow()
 
     init {
-        viewModelScope.launch {
-            val sites = repo.loadSites()
-            _uiState.value = _uiState.value.copy(sites = sites)
-        }
+        refreshSites(forceRefresh = true)
         refreshMyToday()
         refreshRecoveryQueue()
+    }
+
+    fun onUserAuthenticated(assignedSiteIds: List<String>) {
+        _uiState.value = _uiState.value.copy(assignedSiteIds = assignedSiteIds)
+        refreshSites(forceRefresh = true)
+    }
+
+    fun refreshSites(forceRefresh: Boolean = true) {
+        viewModelScope.launch {
+            _uiState.value = _uiState.value.copy(isRefreshingSites = true, sitesError = null)
+            try {
+                val sites = repo.loadSites(forceRefresh = forceRefresh)
+                val assignedIds = _uiState.value.assignedSiteIds.ifEmpty {
+                    try {
+                        container.firebaseGateway.loadCurrentUserProfile()?.assignedSites.orEmpty()
+                    } catch (_: Exception) {
+                        emptyList()
+                    }
+                }
+                _uiState.value = _uiState.value.copy(
+                    sites = sites,
+                    assignedSiteIds = assignedIds,
+                    isRefreshingSites = false,
+                    sitesError = if (sites.isEmpty()) {
+                        "Nie udało się pobrać budów. Sprawdź połączenie i kliknij „Pobierz aktualne budowy”."
+                    } else null
+                )
+            } catch (e: Exception) {
+                _uiState.value = _uiState.value.copy(
+                    isRefreshingSites = false,
+                    sitesError = "Błąd pobierania budów: ${e.localizedMessage ?: "brak połączenia"}"
+                )
+            }
+        }
     }
 
     private fun pushStep(next: MeldunekWizardStep, stateTransform: (MeldunekUiState) -> MeldunekUiState = { it }) {
@@ -202,10 +236,14 @@ class MeldunekViewModel(private val container: AppContainer) : ViewModel() {
         val cur = _uiState.value
         _uiState.value = MeldunekUiState(
             sites = cur.sites,
+            assignedSiteIds = cur.assignedSiteIds,
             myToday = cur.myToday,
             recoveryItems = cur.recoveryItems,
             equipmentCatalog = cur.equipmentCatalog
         )
+        if (cur.sites.isEmpty()) {
+            refreshSites(forceRefresh = true)
+        }
         refreshMyToday()
         refreshRecoveryQueue()
     }

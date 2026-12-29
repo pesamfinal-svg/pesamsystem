@@ -571,12 +571,22 @@ fun MeldunekScreen(
 
                 MeldunekWizardStep.SITE_PICKER -> {
                     var siteQuery by remember { mutableStateOf("") }
-                    val filteredSites = remember(state.sites, siteQuery) {
+                    LaunchedEffect(Unit) {
+                        if (state.sites.isEmpty() && !state.isRefreshingSites) {
+                            viewModel.refreshSites(forceRefresh = true)
+                        }
+                    }
+                    val sortedFilteredSites = remember(state.sites, state.assignedSiteIds, siteQuery) {
                         val q = siteQuery.trim()
-                        if (q.isBlank()) state.sites
+                        val assignedSet = state.assignedSiteIds.toSet()
+                        val base = if (q.isBlank()) state.sites
                         else state.sites.filter {
                             it.name.contains(q, ignoreCase = true) || it.address.contains(q, ignoreCase = true)
                         }
+                        base.sortedWith(
+                            compareByDescending<pl.pesam.plac.domain.Site> { it.id in assignedSet }
+                                .thenBy { it.name.lowercase() }
+                        )
                     }
 
                     LazyColumn(
@@ -585,8 +595,52 @@ fun MeldunekScreen(
                         verticalArrangement = Arrangement.spacedBy(10.dp)
                     ) {
                         item {
-                            Text("Na jaką budowę?", style = MaterialTheme.typography.displaySmall, color = Slate50)
-                            Text("Dotknij budowę, aby przejść dalej", style = MaterialTheme.typography.bodyMedium, color = Slate400)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.SpaceBetween
+                            ) {
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text("Na jaką budowę?", style = MaterialTheme.typography.displaySmall, color = Slate50)
+                                    Text("Dotknij budowę, aby przejść dalej", style = MaterialTheme.typography.bodyMedium, color = Slate400)
+                                }
+                                Surface(
+                                    modifier = Modifier
+                                        .clip(RoundedCornerShape(12.dp))
+                                        .clickable(enabled = !state.isRefreshingSites) {
+                                            viewModel.refreshSites(forceRefresh = true)
+                                        },
+                                    shape = RoundedCornerShape(12.dp),
+                                    color = Slate800,
+                                    border = BorderStroke(1.dp, Slate700)
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                    ) {
+                                        if (state.isRefreshingSites) {
+                                            CircularProgressIndicator(
+                                                modifier = Modifier.size(16.dp),
+                                                strokeWidth = 2.dp,
+                                                color = accentColor
+                                            )
+                                        } else {
+                                            Icon(
+                                                Icons.Default.Refresh,
+                                                contentDescription = "Pobierz aktualne budowy",
+                                                tint = accentColor,
+                                                modifier = Modifier.size(18.dp)
+                                            )
+                                        }
+                                        Text(
+                                            text = if (state.isRefreshingSites) "Pobieranie..." else "Odśwież",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = Slate100
+                                        )
+                                    }
+                                }
+                            }
                         }
 
                         if (state.selectedTrack == MeldunekTrack.PARAGON) {
@@ -628,7 +682,41 @@ fun MeldunekScreen(
                             )
                         }
 
-                        items(filteredSites, key = { it.id }) { site ->
+                        if (!state.sitesError.isNullOrBlank()) {
+                            item {
+                                PesamBanner(
+                                    message = state.sitesError!!,
+                                    isError = state.sites.isEmpty()
+                                )
+                            }
+                        }
+
+                        if (sortedFilteredSites.isEmpty() && !state.isRefreshingSites) {
+                            item {
+                                PesamCard {
+                                    Column(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalArrangement = Arrangement.spacedBy(10.dp),
+                                        horizontalAlignment = Alignment.CenterHorizontally
+                                    ) {
+                                        Text(
+                                            text = if (state.sites.isEmpty()) "Brak pobranych budów" else "Brak budów pasujących do wyszukiwania",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = Slate100
+                                        )
+                                        PesamPrimaryButton(
+                                            text = "Pobierz aktualne budowy",
+                                            onClick = { viewModel.refreshSites(forceRefresh = true) },
+                                            accentColor = accentColor,
+                                            icon = Icons.Default.Refresh
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        items(sortedFilteredSites, key = { it.id }) { site ->
+                            val isAssigned = site.id in state.assignedSiteIds
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -636,16 +724,51 @@ fun MeldunekScreen(
                                     .clip(RoundedCornerShape(16.dp))
                                     .clickable { viewModel.selectSiteAndAdvance(site) },
                                 shape = RoundedCornerShape(16.dp),
-                                color = Slate900,
-                                border = BorderStroke(1.dp, Slate700)
+                                color = if (isAssigned) accentColor.copy(alpha = 0.12f) else Slate900,
+                                border = BorderStroke(
+                                    width = if (isAssigned) 1.5.dp else 1.dp,
+                                    color = if (isAssigned) accentColor.copy(alpha = 0.7f) else Slate700
+                                )
                             ) {
                                 Column(modifier = Modifier.padding(horizontal = 16.dp, vertical = 14.dp)) {
-                                    Text("🏗️ ${site.name}", style = MaterialTheme.typography.titleMedium, color = Slate50)
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.SpaceBetween
+                                    ) {
+                                        Text(
+                                            text = "🏗️ ${site.name}",
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = Slate50,
+                                            modifier = Modifier.weight(1f)
+                                        )
+                                        if (isAssigned) {
+                                            Surface(
+                                                shape = RoundedCornerShape(8.dp),
+                                                color = accentColor.copy(alpha = 0.22f)
+                                            ) {
+                                                Text(
+                                                    text = "Twoja budowa",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = accentColor,
+                                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                                )
+                                            }
+                                        }
+                                    }
                                     if (site.address.isNotBlank()) {
                                         Text(site.address, style = MaterialTheme.typography.bodySmall, color = Slate400)
                                     }
                                 }
                             }
+                        }
+
+                        item {
+                            PesamSecondaryButton(
+                                text = if (state.isRefreshingSites) "Pobieranie aktualnych budów..." else "🔄 Pobierz aktualne budowy z systemu",
+                                onClick = { viewModel.refreshSites(forceRefresh = true) },
+                                enabled = !state.isRefreshingSites
+                            )
                         }
 
                         item {

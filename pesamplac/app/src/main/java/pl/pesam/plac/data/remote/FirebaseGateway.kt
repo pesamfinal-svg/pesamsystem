@@ -6,6 +6,7 @@ import com.google.firebase.FirebaseApp
 import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.Query
+import com.google.firebase.firestore.Source
 import com.google.firebase.storage.FirebaseStorage
 import com.google.firebase.storage.StorageMetadata
 import kotlinx.coroutines.tasks.await
@@ -163,9 +164,17 @@ class FirebaseGateway(private val context: Context) {
         authOrNull()?.signOut()
     }
 
-    suspend fun fetchSites(): List<Site> {
+    suspend fun fetchSites(fromServer: Boolean = false): List<Site> {
         val db = firestoreOrNull() ?: return emptyList()
-        val snap = db.collection("sites").get().await()
+        val snap = if (fromServer) {
+            try {
+                db.collection("sites").get(Source.SERVER).await()
+            } catch (_: Exception) {
+                db.collection("sites").get(Source.DEFAULT).await()
+            }
+        } else {
+            db.collection("sites").get().await()
+        }
         return snap.documents.mapNotNull { doc ->
             val name = doc.getString("name") ?: doc.getString("siteName") ?: return@mapNotNull null
             Site(

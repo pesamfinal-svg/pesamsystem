@@ -102,19 +102,15 @@ fun DocumentScannerLauncher(
             scanner.getStartScanIntent(activity)
                 .addOnSuccessListener { intentSender ->
                     try {
-                        SystemTorchController.turnOn(context)
                         scannerLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
                     } catch (_: Exception) {
-                        SystemTorchController.turnOff(context)
                         fallbackToSystemCamera = true
                     }
                 }
                 .addOnFailureListener {
-                    SystemTorchController.turnOff(context)
                     fallbackToSystemCamera = true
                 }
         } catch (_: Exception) {
-            SystemTorchController.turnOff(context)
             fallbackToSystemCamera = true
         }
     }
@@ -192,10 +188,8 @@ fun CameraCaptureDialog(
                     "${context.packageName}.fileprovider",
                     outFile
                 )
-                SystemTorchController.turnOn(context)
                 takePictureLauncher.launch(uri)
             } catch (_: Exception) {
-                SystemTorchController.turnOff(context)
                 pendingFile?.delete()
                 pendingFile = null
                 onDismiss()

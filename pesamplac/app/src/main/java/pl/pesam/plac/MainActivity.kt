@@ -140,7 +140,9 @@ private fun PesamPlacRoot(
     var messengerUnreadCount by remember { mutableStateOf(0) }
 
     LaunchedEffect(authState.user?.uid) {
-        if (authState.user != null) {
+        val currentUser = authState.user
+        if (currentUser != null) {
+            meldunekVm.onUserAuthenticated(currentUser.assignedSites)
             container.repository.syncFcmToken()
             try {
                 val res = container.apiService.getMessengerMessages()
@@ -309,7 +311,10 @@ private fun PesamPlacRoot(
             onSaveUrl = { mainVm.saveServerUrl(it) },
             onToggleAutoEnhance = { mainVm.setAutoEnhanceDoc(it) },
             onRefreshServerConfig = { mainVm.refreshConfig() },
-            onClearCache = { mainVm.clearCache() },
+            onClearCache = {
+                mainVm.clearCache()
+                meldunekVm.refreshSites(forceRefresh = true)
+            },
             onDismiss = { showSettings = false }
         )
     }
