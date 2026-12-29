@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   buildTemplateGuidancePrompt,
   normalizeDoclingDocument,
+  validateDoclingTableCompleteness,
   validateMappedDoclingPayload,
 } from './doclingNormalization';
 import { detectDocumentShortage } from './documentEnrichmentJs';
@@ -454,4 +455,127 @@ test('Document AI parity 7: validateMappedDoclingPayload rejects empty/zero shel
     ).valid,
     true
   );
+});
+
+test('Document AI parity 8: validateDoclingTableCompleteness catches missing net/gross/totalGross/Brak on Ogrodnik WZP/1614/2026/D', () => {
+  const headers = [
+    'Lp',
+    'Kod',
+    'Nazwa towaru',
+    'Ilość',
+    'jm.',
+    'Cena sprzed. netto',
+    'Wartość w cenach sprzed. netto',
+    'Cena sprzed. brutto',
+    'Wartość w cenach sprzed. brutto',
+    'Odchyl. na VAT',
+    'Brak',
+  ];
+  const incompleteDoc = normalizeDoclingDocument(
+    {
+      documentType: 'WZ',
+      documentNumber: 'WZP/1614/2026/D',
+      issueDate: '2026-11-16',
+      currency: 'PLN',
+      mathMode: 'NETTO_DRIVEN',
+      seller: { name: 'Ogrodnik Ruciak i Wspólnicy Sp.J.', nip: '8722386467' },
+      buyer: { name: 'PESAM', nip: '8720004013' },
+      rawHeaders: headers,
+      lineItems: [
+        {
+          lineNo: 1,
+          productName: 'CZYŚCIK DO PIANY PU SILPAC 5',
+          quantity: 1,
+          unit: 'szt.',
+          unitNetPrice: 19.24,
+          vatValue: 4.42,
+        },
+      ],
+      summary: { totalNet: 19.24, totalVat: 4.42, vatBuckets: [] },
+    },
+    'WZP_1614.png',
+    null,
+    { parsedHeaders: headers }
+  );
+
+  const badReport = validateDoclingTableCompleteness(incompleteDoc, {
+    primaryTableHeaders: headers,
+    primaryTableRows: [['1', '86888', 'CZYŚCIK', '1,000', 'szt.', '19,24', '19,24', '23,66', '23,66', '4,42', '1,00']],
+    markdown: 'Wart. w cenach sprzed. brutto: 23,66',
+  });
+  assert.equal(badReport.isComplete, false);
+  assert.ok(badReport.missingIssues.some((i) => i.includes('netValue')));
+  assert.ok(badReport.missingIssues.some((i) => i.includes('unitGrossPrice')));
+  assert.ok(badReport.missingIssues.some((i) => i.includes('grossValue')));
+  assert.ok(badReport.missingIssues.some((i) => i.includes('totalGross')));
+  assert.ok(badReport.missingIssues.some((i) => i.includes('Brak')));
+
+  const completeDoc = normalizeDoclingDocument(
+    {
+      documentType: 'WZ',
+      documentNumber: 'WZP/1614/2026/D',
+      issueDate: '2026-11-16',
+      currency: 'PLN',
+      mathMode: 'NETTO_DRIVEN',
+      seller: { name: 'Ogrodnik Ruciak i Wspólnicy Sp.J.', nip: '8722386467' },
+      buyer: { name: 'PESAM', nip: '8720004013' },
+      rawHeaders: headers,
+      lineItems: [
+        {
+          lineNo: 1,
+          productName: 'CZYŚCIK DO PIANY PU SILPAC 5',
+          quantity: 1,
+          unit: 'szt.',
+          unitNetPrice: 19.24,
+          netValue: 19.24,
+          unitGrossPrice: 23.66,
+          grossValue: 23.66,
+          vatValue: 4.42,
+          extraFields: [{ header: 'Brak', value: '1,00' }],
+        },
+      ],
+      summary: { totalNet: 19.24, totalVat: 4.42, totalGross: 23.66, vatBuckets: [] },
+    },
+    'WZP_1614.png',
+    null,
+    { parsedHeaders: headers }
+  );
+
+  const okReport = validateDoclingTableCompleteness(completeDoc, {
+    primaryTableHeaders: headers,
+    primaryTableRows: [['1', '86888', 'CZYŚCIK', '1,000', 'szt.', '19,24', '19,24', '23,66', '23,66', '4,42', '1,00']],
+    markdown: 'Wart. w cenach sprzed. brutto: 23,66',
+  });
+  assert.equal(okReport.isComplete, true);
+  assert.equal(okReport.missingIssues.length, 0);
+});
+
+test('Document AI parity 9: checkHeaderFingerprint symmetrically matches 8 split incoming vs 6 merged template headers', () => {
+  const mergedTemplateHeaders = [
+    'Lp. Nazwa towaru/usługi',
+    'Kod CN/ PKWiU',
+    'Ilość j.m.',
+    'Cena netto',
+    'VAT',
+    'Wartość netto',
+  ];
+  const splitIncomingHeaders = [
+    'Lp.',
+    'Nazwa towaru/usługi',
+    'Kod CN/ PKWiU',
+    'Ilość',
+    'j.m.',
+    'Cena netto',
+    'VAT',
+    'Wartość netto',
+  ];
+
+  const matchRes = checkHeaderFingerprint(splitIncomingHeaders, mergedTemplateHeaders);
+  assert.equal(matchRes.matches, true);
+  assert.equal(matchRes.matchTier, 'OCR_TOLERANT');
+
+  // Must still reject 2 genuinely new columns
+  const genuineDriftHeaders = [...mergedTemplateHeaders, 'Rabat %', 'GTIN'];
+  const driftRes = checkHeaderFingerprint(genuineDriftHeaders, mergedTemplateHeaders);
+  assert.equal(driftRes.matches, false);
 });

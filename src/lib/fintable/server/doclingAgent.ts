@@ -10,6 +10,7 @@ import {
   buildTemplateGuidancePrompt,
   normalizeDoclingDocument,
   VALID_DOC_TYPES,
+  validateDoclingTableCompleteness,
   validateMappedDoclingPayload,
   type MappedDoclingPayload,
 } from '@/lib/fintable/doclingNormalization';
@@ -393,7 +394,8 @@ async function extractDocumentStructure(params: {
 
 function buildMathFeedbackPrompt(
   mathReport: MathVerificationReport,
-  lineItemCount?: number
+  lineItemCount?: number,
+  completenessIssues?: string[]
 ): string {
   const failingChecks = mathReport.checks
     .filter((c) => !c.passed)
@@ -408,13 +410,22 @@ function buildMathFeedbackPrompt(
       ? 'KRYTYCZNE: Poprzedni odczyt zwrócił 0 pozycji lub zerowe kwoty! Przeczytaj uważnie WSZYSTKIE wiersze z głównej tabeli pozycji na oryginalnym skanie i w blokach Document AI.'
       : '';
 
+  const missingBlock =
+    completenessIssues && completenessIssues.length > 0
+      ? [
+          'BRAKUJĄCE POLA Z WYDRUKU (UZUPEŁNIJ OBOWIĄZKOWO Z ORYGINALNEGO SKANU I TABELI):',
+          ...completenessIssues.slice(0, 12).map((iss) => `- ${iss}`),
+        ].join('\n')
+      : '';
+
   return [
     '',
-    '=== POPRAWKA MATEMATYCZNA (WYKRYTO ROZBIEŻNOŚĆ W BIG.JS) ===',
+    '=== POPRAWKA MATEMATYCZNA I KOMPLETNOŚCI TABELI (WYKRYTO BRAKI / ROZBIEŻNOŚCI) ===',
     `Status: ${mathReport.documentStatus} | deltaNet=${mathReport.deltaNet} | deltaVat=${mathReport.deltaVat} | deltaGross=${mathReport.deltaGross}`,
     zeroItemsWarning,
-    'Sprawdź ponownie wszystkie ilości, ceny jednostkowe, rabaty, stawki VAT oraz sumy w tabeli z Markdownu Doclinga i popraw błędne wiersze:',
-    failingChecks || '- Rozbieżność w sumach podsumowania względem wierszy.',
+    missingBlock,
+    'Sprawdź ponownie wszystkie ilości, ceny jednostkowe (netto i brutto), wartości (netto i brutto), kolumny dodatkowe (np. Brak, GTIN), rabaty, stawki VAT oraz sumy podsumowania (totalNet, totalVat, totalGross):',
+    failingChecks || (missingBlock ? '' : '- Rozbieżność w sumach podsumowania względem wierszy.'),
   ]
     .filter(Boolean)
     .join('\n');
@@ -804,6 +815,7 @@ async function mapDoclingMarkdownToPesamJson(params: {
   includeSchemaSynthesis?: boolean;
   attachMedia?: { base64: string; mimeType: string } | null;
   mathFeedbackReport?: MathVerificationReport | null;
+  completenessIssues?: string[];
   lineItemCount?: number;
   thinkingLevel?: ThinkingLevel;
   hasItemsTable?: boolean;
@@ -851,7 +863,11 @@ async function mapDoclingMarkdownToPesamJson(params: {
     `Nazwa pliku: ${params.fileName}`,
     buildTemplateGuidancePrompt(params.matchedTemplate),
     params.mathFeedbackReport
-      ? buildMathFeedbackPrompt(params.mathFeedbackReport, params.lineItemCount)
+      ? buildMathFeedbackPrompt(
+          params.mathFeedbackReport,
+          params.lineItemCount,
+          params.completenessIssues
+        )
       : '',
     '',
     '=== USTRUKTURYZOWANA TREŚĆ Z DOCUMENT AI ===',
@@ -1584,14 +1600,22 @@ export async function runDoclingFinancialDocumentAgent(
     branchTaken: useFastTemplatePath ? 'fast_path' : 'module1_heavy',
   });
   let finalMathReport = verifyDocumentMath(normalizedDoc, matchedTemplate);
+  let completenessReport = validateDoclingTableCompleteness(normalizedDoc, {
+    primaryTableHeaders: parsedLayout?.primaryItemsTable?.headers,
+    primaryTableRows: parsedLayout?.primaryItemsTable?.rows,
+    markdown: extractionRes.markdown,
+  });
 
-  if (!finalMathReport.isVerified) {
+  if (!finalMathReport.isVerified || !completenessReport.isComplete) {
     const repairStart = Date.now();
     circuitBreakerEscalated = true;
+    const cbReasonLabel = !finalMathReport.isVerified
+      ? `rozbieżność matematyczna (${finalMathReport.documentStatus})`
+      : `niekompletne kolumny wydruku (${completenessReport.missingIssues.length} brak.)`;
     emitProgress({
       nodeId: 'frozen_audit',
       status: 'warning',
-      detail: `Rozbieżność matematyczna (${finalMathReport.documentStatus}) → Circuit Breaker`,
+      detail: `${cbReasonLabel} → Circuit Breaker`,
       engine: 'big.js · 0 zł AI',
       branchTaken: routingPath === 'FAST_PATH' ? 'fast_path' : 'module1_heavy',
       circuitBreakerEscalated: true,
@@ -1600,7 +1624,7 @@ export async function runDoclingFinancialDocumentAgent(
     emitProgress({
       nodeId: 'module1_heavy',
       status: 'active',
-      detail: `Circuit Breaker: rozbieżność matematyczna (${finalMathReport.documentStatus}) — weryfikacja wizualna z oryginalnym skanem (${HEAVY_MODELS[0]})...`,
+      detail: `Circuit Breaker: ${cbReasonLabel} — weryfikacja wizualna z oryginalnym skanem (${HEAVY_MODELS[0]})...`,
       engine: HEAVY_MODELS[0],
       branchTaken: routingPath === 'FAST_PATH' ? 'fast_path' : 'module1_heavy',
       circuitBreakerEscalated: true,
@@ -1615,6 +1639,7 @@ export async function runDoclingFinancialDocumentAgent(
         includeSchemaSynthesis: true,
         attachMedia: { base64: cleanBase64, mimeType: originalResolvedMime },
         mathFeedbackReport: finalMathReport,
+        completenessIssues: completenessReport.missingIssues,
         lineItemCount: normalizedDoc.lineItems.length,
         thinkingLevel: ThinkingLevel.MEDIUM,
         hasItemsTable,
@@ -1633,15 +1658,25 @@ export async function runDoclingFinancialDocumentAgent(
         }
       );
       const candidateMath = verifyDocumentMath(candidateDoc, matchedTemplate);
-      if (
-        candidateMath.isVerified ||
-        candidateDoc.lineItems.length > normalizedDoc.lineItems.length ||
-        (candidateDoc.lineItems.length > 0 &&
-          candidateMath.confidenceScore > finalMathReport.confidenceScore)
-      ) {
+      const candidateCompleteness = validateDoclingTableCompleteness(candidateDoc, {
+        primaryTableHeaders: parsedLayout?.primaryItemsTable?.headers,
+        primaryTableRows: parsedLayout?.primaryItemsTable?.rows,
+        markdown: extractionRes.markdown,
+      });
+      const improvedCompleteness =
+        candidateCompleteness.missingIssues.length < completenessReport.missingIssues.length;
+      const shouldAdoptCandidate =
+        (candidateMath.isVerified && (!finalMathReport.isVerified || improvedCompleteness)) ||
+        (!finalMathReport.isVerified &&
+          (candidateDoc.lineItems.length > normalizedDoc.lineItems.length ||
+            (candidateDoc.lineItems.length > 0 &&
+              candidateMath.confidenceScore > finalMathReport.confidenceScore)));
+
+      if (shouldAdoptCandidate) {
         payload = retryMap.payload;
         normalizedDoc = candidateDoc;
         finalMathReport = candidateMath;
+        completenessReport = candidateCompleteness;
         modelUsed = retryMap.modelUsed;
         routingPath = 'ESCALATED_AFTER_CIRCUIT_BREAKER';
       }

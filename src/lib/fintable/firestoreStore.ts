@@ -140,6 +140,19 @@ export async function saveTemplateToFirestore(
   template: ContractorTemplate,
   isExistingInFirestore: boolean
 ): Promise<ContractorTemplate> {
+  const cleanNip = normalizeNip(template.contractorNip);
+  const cleanName = (template.contractorName ?? '').trim();
+  if (
+    !/^\d{10}$/.test(cleanNip) ||
+    !cleanName ||
+    /^nieznany sprzedawca$/i.test(cleanName)
+  ) {
+    console.warn(
+      `[saveTemplateToFirestore] Pominięto zapis wzorca bez poprawnego NIP-u lub nazwy sprzedawcy (id=${template.id}, nip=${cleanNip || 'BRAK'}, name=${cleanName || 'brak'}).`
+    );
+    return template;
+  }
+
   const safeId = sanitizeId(template.id);
   const path = `contractorTemplates/${safeId}`;
   const docRef = doc(db, 'contractorTemplates', safeId);

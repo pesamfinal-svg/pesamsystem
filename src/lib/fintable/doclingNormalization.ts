@@ -178,6 +178,134 @@ export function validateMappedDoclingPayload(
   return { valid: true };
 }
 
+export interface DoclingCompletenessReport {
+  isComplete: boolean;
+  missingIssues: string[];
+}
+
+/**
+ * Checks whether printed financial & custom columns present in the document headers
+ * (e.g. Wartość netto, Cena brutto, Wartość brutto, Brak, GTIN, summary.totalGross)
+ * were actually extracted instead of left undefined/zero.
+ */
+export function validateDoclingTableCompleteness(
+  doc: ExtractedFinancialDocument,
+  options?: {
+    primaryTableHeaders?: string[];
+    primaryTableRows?: string[][];
+    markdown?: string;
+  }
+): DoclingCompletenessReport {
+  const missingIssues: string[] = [];
+  if (doc.mathMode === 'QUANTITY_ONLY' || doc.lineItems.length === 0) {
+    return { isComplete: true, missingIssues };
+  }
+
+  const allHeaders = Array.from(
+    new Set([...(doc.rawHeaders ?? []), ...(options?.primaryTableHeaders ?? [])])
+  );
+  const normHeaders = allHeaders.map((h) => h.toLowerCase().trim());
+
+  const hasNetValueCol = normHeaders.some(
+    (h) => /(warto[śs][ćc]|wart\.|kwota)/.test(h) && h.includes('netto')
+  );
+  const hasUnitGrossCol = normHeaders.some(
+    (h) => h.includes('cena') && h.includes('brutto')
+  );
+  const hasGrossValueCol = normHeaders.some(
+    (h) => /(warto[śs][ćc]|wart\.|kwota)/.test(h) && h.includes('brutto')
+  );
+  const hasSummaryGrossInText = Boolean(
+    hasGrossValueCol ||
+      hasUnitGrossCol ||
+      /(?:razem\s+do\s+zap[łl]aty|wart\.\s*w\s*cenach\s*sprzed\.\s*brutto|warto[śs][ćc]\s+brutto|do\s+zap[łl]aty)/i.test(
+        options?.markdown ?? ''
+      )
+  );
+
+  const hasAnyPositivePriceOrSummary =
+    (doc.summary.totalNet ?? 0) > 0 ||
+    (doc.summary.totalGross ?? 0) > 0 ||
+    doc.lineItems.some(
+      (l) => (l.unitNetPrice ?? 0) > 0 || (l.netValue ?? 0) > 0 || (l.grossValue ?? 0) > 0
+    );
+
+  doc.lineItems.forEach((line, idx) => {
+    const lineNo = line.lineNo ?? idx + 1;
+    const nonZeroQty = line.quantity !== 0;
+    if (
+      hasNetValueCol &&
+      nonZeroQty &&
+      hasAnyPositivePriceOrSummary &&
+      (line.netValue === undefined || (line.netValue === 0 && (line.unitNetPrice ?? 0) > 0))
+    ) {
+      missingIssues.push(
+        `Poz. ${lineNo} (${line.productName}): brak wartości netto (\`netValue\`) mimo obecności kolumny Wartość netto na wydruku.`
+      );
+    }
+    if (
+      hasUnitGrossCol &&
+      nonZeroQty &&
+      hasAnyPositivePriceOrSummary &&
+      (line.unitGrossPrice === undefined ||
+        (line.unitGrossPrice === 0 && ((line.unitNetPrice ?? 0) > 0 || (line.grossValue ?? 0) > 0)))
+    ) {
+      missingIssues.push(
+        `Poz. ${lineNo} (${line.productName}): brak ceny brutto (\`unitGrossPrice\`) mimo obecności kolumny Cena brutto na wydruku.`
+      );
+    }
+    if (
+      hasGrossValueCol &&
+      nonZeroQty &&
+      hasAnyPositivePriceOrSummary &&
+      (line.grossValue === undefined ||
+        (line.grossValue === 0 && ((line.unitNetPrice ?? 0) > 0 || (line.netValue ?? 0) > 0)))
+    ) {
+      missingIssues.push(
+        `Poz. ${lineNo} (${line.productName}): brak wartości brutto (\`grossValue\`) mimo obecności kolumny Wartość brutto na wydruku.`
+      );
+    }
+  });
+
+  if (hasSummaryGrossInText && hasAnyPositivePriceOrSummary && doc.summary.totalGross === undefined) {
+    missingIssues.push(
+      'Brak kwoty Razem Brutto (`summary.totalGross`) w podsumowaniu dokumentu — odczytaj ją z sekcji Razem / Wart. w cenach sprzed. brutto / Do zapłaty.'
+    );
+  }
+
+  // Check notable custom printed columns (e.g. Brak, Niedobór, GTIN, EAN) that have values in Document AI table rows
+  const notableCustomRe = /\b(brak|niedob[oó]r|gtin|ean(?:-?\d+)?|kod\s+kreskow)\b/i;
+  const parsedHeaders = options?.primaryTableHeaders ?? [];
+  const parsedRows = options?.primaryTableRows ?? [];
+
+  for (const hdr of allHeaders) {
+    if (!notableCustomRe.test(hdr)) continue;
+    const hdrNorm = normalizeHeaderText(hdr);
+    const colIdx = parsedHeaders.findIndex((ph) => normalizeHeaderText(ph) === hdrNorm);
+    const hasValueInLayoutRows =
+      colIdx >= 0 && parsedRows.some((r) => Boolean((r[colIdx] ?? '').trim()));
+    // For "Brak" / "Niedobór", even if Layout Parser missed the cell, require checking extraFields when header is printed
+    const shouldVerifyCustomCol = hasValueInLayoutRows || /\b(brak|niedob[oó]r)\b/i.test(hdr);
+    if (!shouldVerifyCustomCol) continue;
+
+    const anyLineHasCustom = doc.lineItems.some((l) =>
+      Object.entries(l.customFields ?? {}).some(
+        ([k, v]) => normalizeHeaderText(k) === hdrNorm && String(v ?? '').trim() !== ''
+      )
+    );
+    if (!anyLineHasCustom) {
+      missingIssues.push(
+        `Kolumna "${hdr}" jest obecna na wydruku, ale nie przepisano żadnej jej wartości do \`extraFields\` — sprawdź każdą pozycję i wpisz \`{ "header": "${hdr}", "value": "<wartość>" }\`.`
+      );
+    }
+  }
+
+  return {
+    isComplete: missingIssues.length === 0,
+    missingIssues,
+  };
+}
+
 function isStrictTokenSubsetOfMergedHeader(
   candidateHeader: string,
   rawHeaders: string[],

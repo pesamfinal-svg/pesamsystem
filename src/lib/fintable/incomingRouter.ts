@@ -337,8 +337,8 @@ export function checkHeaderFingerprint(
     }
   }
 
-  // Incoming has MORE columns by 1: allow ONLY if template had a merged header split by OCR
-  if (inc.length > tpl.length && inc.length - tpl.length === 1) {
+  // Incoming has MORE columns by 1-2: allow ONLY if template had merged headers split by OCR
+  if (inc.length > tpl.length && inc.length - tpl.length <= 2) {
     let i = 0;
     let j = 0;
     while (i < inc.length && j < tpl.length) {
