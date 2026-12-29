@@ -142,6 +142,7 @@ import type {
   CustomMetadataRule,
   DocumentAuditRecord,
   DocumentClassificationProfile,
+  DocumentGatekeeperClassification,
   DocumentType,
   EmployeeProfile,
   EmployeeSignatureReference,
@@ -165,6 +166,7 @@ import type {
   SettlementRunResult,
   SettlementSchema,
   SignaturePolicyConfig,
+  SiteDossierCustomEntry,
   SitePurchaseRule,
   StoredOsDesktop,
   UserOsSettings,
@@ -491,6 +493,13 @@ function FinTableWorkspace() {
   const [savingIngestWizard, setSavingIngestWizard] = useState(false);
   const [contextDocuments, setContextDocuments] = useState<ContextDocumentRecord[]>([]);
   const [activeContextDoc, setActiveContextDoc] = useState<ContextDocumentRecord | null>(null);
+  const [activeSiteKnowledge, setActiveSiteKnowledge] = useState<{
+    siteName: string;
+    taxonomyKey: string;
+    categoryLabel: string;
+    entry?: SiteDossierCustomEntry;
+    classification?: DocumentGatekeeperClassification;
+  } | null>(null);
   const reanalyzeCarryoverRef = useRef<{
     replaceDocId: string;
     originalRecord?: IncomingDocumentRecord;
@@ -2223,6 +2232,7 @@ function FinTableWorkspace() {
   const resetUploadWorkspaceState = useCallback(() => {
     setDocumentState(null);
     setActiveContextDoc(null);
+    setActiveSiteKnowledge(null);
     setUploadedFileName(null);
     setUploadedMimeType(null);
     setUploadedPreviewUrl(null);
@@ -2789,6 +2799,7 @@ function FinTableWorkspace() {
       setIsAnalyzing(true);
       setAgentError(null);
       setActiveContextDoc(null);
+      setActiveSiteKnowledge(null);
       setPipelineState(createInitialPipelineState(displayFileName));
 
       try {
@@ -2837,6 +2848,8 @@ function FinTableWorkspace() {
           siteName: string;
           taxonomyKey: string;
           categoryLabel: string;
+          entry?: SiteDossierCustomEntry;
+          classification?: DocumentGatekeeperClassification;
           trace: AgentTraceStep[];
           totalDurationMs: number;
         } | null = null;
@@ -2867,6 +2880,8 @@ function FinTableWorkspace() {
               siteName: evt.siteName,
               taxonomyKey: evt.taxonomyKey,
               categoryLabel: evt.categoryLabel,
+              entry: evt.entry,
+              classification: evt.classification,
               trace: evt.trace,
               totalDurationMs: evt.totalDurationMs,
             };
@@ -2925,13 +2940,32 @@ function FinTableWorkspace() {
           siteName: string;
           taxonomyKey: string;
           categoryLabel: string;
+          entry?: SiteDossierCustomEntry;
+          classification?: DocumentGatekeeperClassification;
           trace: AgentTraceStep[];
           totalDurationMs: number;
         } | null;
         if (siteKnowResult) {
           setPipelineState((prev) => (prev ? { ...prev, finishedAtMs: Date.now() } : prev));
+          setDocumentState(null);
+          setActiveContextDoc(null);
+          setActiveSiteKnowledge({
+            siteName: siteKnowResult.siteName,
+            taxonomyKey: siteKnowResult.taxonomyKey,
+            categoryLabel: siteKnowResult.categoryLabel,
+            entry: siteKnowResult.entry,
+            classification: siteKnowResult.classification,
+          });
           setAgentTrace(siteKnowResult.trace);
           setTotalDurationMs(siteKnowResult.totalDurationMs);
+          setModelStrategyUsed(
+            siteKnowResult.trace?.[siteKnowResult.trace.length - 1]?.modelUsed ||
+              siteKnowResult.trace?.[0]?.modelUsed ||
+              'gemini-3.5-flash'
+          );
+          if (typeof window !== 'undefined') {
+            window.dispatchEvent(new Event('pesam-site-dossiers-updated'));
+          }
           showBanner(
             `Zapisano w Teczce Budowy „${siteKnowResult.siteName}” → ${siteKnowResult.categoryLabel} (sekcja: ${siteKnowResult.taxonomyKey}, dokument niekosztowy).`
           );
@@ -3748,6 +3782,7 @@ function FinTableWorkspace() {
 
   const handleClearFile = () => {
     setActiveContextDoc(null);
+    setActiveSiteKnowledge(null);
     setUploadedFileName(null);
     setUploadedMimeType(null);
     setUploadedPreviewUrl(null);
@@ -5012,6 +5047,84 @@ function FinTableWorkspace() {
             </div>
           ) : (
             <div className="space-y-4">
+              {activeSiteKnowledge ? (
+                <section
+                  aria-label="Zapisano do Teczki Budowy"
+                  className="bg-white border border-emerald-200 rounded-xl p-5 space-y-4 shadow-2xs"
+                >
+                  <div className="flex flex-wrap items-start justify-between gap-3">
+                    <div className="space-y-1">
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        <span className="px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-900 text-[10px] font-black border border-emerald-200">
+                          SZUFLADA 3 · NIEKOSZTOWY
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-indigo-50 text-indigo-900 text-[10px] font-bold border border-indigo-200">
+                          {activeSiteKnowledge.siteName}
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-700 text-[10px] font-mono">
+                          {activeSiteKnowledge.taxonomyKey}
+                        </span>
+                        {activeSiteKnowledge.classification && (
+                          <span className="px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 text-[10px] font-bold border border-emerald-200">
+                            Bramkarz: {Math.round(activeSiteKnowledge.classification.confidence)}%
+                          </span>
+                        )}
+                      </div>
+                      <h2 className="text-base font-extrabold text-slate-900">
+                        {activeSiteKnowledge.entry?.title || activeSiteKnowledge.categoryLabel}
+                      </h2>
+                      <p className="text-xs text-slate-600">
+                        Kategoria: <strong className="text-slate-800">{activeSiteKnowledge.categoryLabel}</strong> · zapisano w Teczce Budowy oraz Łańcuchu SHA-256 (nie trafia do kosztów ani faktur).
+                      </p>
+                    </div>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={handleClearFile}
+                        className="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700 cursor-pointer"
+                      >
+                        Nowy dokument
+                      </button>
+                    </div>
+                  </div>
+
+                  {activeSiteKnowledge.entry?.summary && (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3 text-xs text-slate-800 leading-relaxed">
+                      {activeSiteKnowledge.entry.summary}
+                    </div>
+                  )}
+
+                  {activeSiteKnowledge.entry?.extractedFields &&
+                    Object.keys(activeSiteKnowledge.entry.extractedFields).length > 0 && (
+                      <div className="space-y-1.5">
+                        <div className="text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                          Wyodrębnione pola (JSON → Rozliczeniowiec i Raportowiec)
+                        </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          {Object.entries(activeSiteKnowledge.entry.extractedFields).map(([k, v]) => (
+                            <div
+                              key={k}
+                              className="rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs"
+                            >
+                              <div className="text-[10px] font-mono text-slate-500">{k}</div>
+                              <div className="font-semibold text-slate-900 break-words mt-0.5">
+                                {v === null || v === undefined || String(v).trim() === ''
+                                  ? '—'
+                                  : String(v)}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    )}
+
+                  <div className="pt-1 flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600 border-t border-slate-100">
+                    <span>
+                      Gdzie szukać później: <strong>Dokumenty i Obieg → Wiedza i notatki</strong> lub <strong>Budowy → {activeSiteKnowledge.siteName} → Teczka</strong>.
+                    </span>
+                  </div>
+                </section>
+              ) : (
               <section
                 aria-label="Oczekiwanie na dokument"
                 className="bg-white border border-slate-200 rounded-lg p-8 text-center space-y-4"
@@ -5052,6 +5165,7 @@ function FinTableWorkspace() {
                   </div>
                 </div>
               </section>
+              )}
 
               {agentTrace.length > 0 && (
                 <AgentTracePanel

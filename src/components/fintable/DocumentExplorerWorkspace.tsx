@@ -2,6 +2,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  BookOpen,
   Building2,
   Check,
   ChevronDown,
@@ -69,6 +70,8 @@ import type {
   IncomingDocumentRecord,
   OperatorPermissions,
   OperatorProfile,
+  SiteDossierCustomEntry,
+  SiteDossierRecord,
 } from '@/lib/fintable/types';
 import { DocumentContextMenu, type DocumentContextMenuState } from './DocumentContextMenu';
 import { DocumentDeskDrawer, type DeskDrawerTab } from './DocumentDeskDrawer';
@@ -186,7 +189,15 @@ export function DocumentExplorerWorkspace({
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<'folders' | 'sites' | 'contractors'>('folders');
   const [sidebarSearch, setSidebarSearch] = useState('');
-  const [workspaceMode, setWorkspaceMode] = useState<'documents' | 'materials' | 'signatures' | 'contracts'>('documents');
+  const [workspaceMode, setWorkspaceMode] = useState<'documents' | 'materials' | 'signatures' | 'contracts' | 'knowledge'>('documents');
+  const [siteDossiers, setSiteDossiers] = useState<SiteDossierRecord[]>([]);
+  const [loadingDossiers, setLoadingDossiers] = useState(false);
+  const [knowledgeSearch, setKnowledgeSearch] = useState('');
+  const [knowledgeSiteFilter, setKnowledgeSiteFilter] = useState<string>('ALL');
+  const [knowledgeConfidenceModal, setKnowledgeConfidenceModal] = useState<{
+    documentNumber: string;
+    classification: NonNullable<SiteDossierCustomEntry['klasyfikacjaBramkarza']>;
+  } | null>(null);
   const [deletedContractIds, setDeletedContractIds] = useState<Set<string>>(() => new Set());
   const [contractOverrides, setContractOverrides] = useState<Record<string, ContextDocumentRecord>>({});
   const [deletingContractId, setDeletingContractId] = useState<string | null>(null);
@@ -256,6 +267,62 @@ export function DocumentExplorerWorkspace({
     if (toastTimerRef.current) window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToastMsg(null), 2600);
   }, []);
+
+  const loadSiteDossiers = useCallback(async () => {
+    if (!getAuthToken) return;
+    setLoadingDossiers(true);
+    try {
+      const token = await getAuthToken();
+      const res = await fetch('/api/fintable/os/site-dossiers', {
+        headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+      });
+      if (!res.ok) return;
+      const json = (await res.json()) as { success?: boolean; dossiers?: SiteDossierRecord[] };
+      if (json.success && Array.isArray(json.dossiers)) {
+        setSiteDossiers(json.dossiers);
+      }
+    } catch {
+      // silent fail-soft
+    } finally {
+      setLoadingDossiers(false);
+    }
+  }, [getAuthToken]);
+
+  useEffect(() => {
+    void loadSiteDossiers();
+    const onUpdated = () => void loadSiteDossiers();
+    window.addEventListener('pesam-site-dossiers-updated', onUpdated);
+    window.addEventListener('pesam-acceptances-updated', onUpdated);
+    return () => {
+      window.removeEventListener('pesam-site-dossiers-updated', onUpdated);
+      window.removeEventListener('pesam-acceptances-updated', onUpdated);
+    };
+  }, [loadSiteDossiers]);
+
+  const knowledgeEntries = useMemo(() => {
+    const out: Array<{
+      siteName: string;
+      taxonomyKey: string;
+      sectionLabel: string;
+      entry: SiteDossierCustomEntry;
+    }> = [];
+    for (const d of siteDossiers) {
+      const sName = d.meta?.siteName || d.id;
+      for (const sec of Object.values(d.sekcjeDodatkowe || {})) {
+        for (const entry of sec.entries || []) {
+          out.push({
+            siteName: sName,
+            taxonomyKey: sec.taxonomyKey,
+            sectionLabel: sec.label || sec.taxonomyKey,
+            entry,
+          });
+        }
+      }
+    }
+    return out.sort((a, b) =>
+      String(b.entry.createdAtIso || '').localeCompare(String(a.entry.createdAtIso || ''))
+    );
+  }, [siteDossiers]);
 
   const openSendToManagerModal = useCallback(
     (rec: IncomingDocumentRecord) => {
@@ -1098,6 +1165,7 @@ export function DocumentExplorerWorkspace({
                 {queueFolders.map((f) => {
                   const isActive =
                     workspaceMode !== 'contracts' &&
+                    workspaceMode !== 'knowledge' &&
                     activeFolder === f.id &&
                     selectedSite === 'ALL' &&
                     selectedContractorKey === 'ALL';
@@ -1146,7 +1214,7 @@ export function DocumentExplorerWorkspace({
                   );
                 })}
 
-                <div className="pt-2 mt-2 border-t border-slate-200/80">
+                <div className="pt-2 mt-2 border-t border-slate-200/80 space-y-1.5">
                   <button
                     type="button"
                     onClick={() => {
@@ -1176,6 +1244,39 @@ export function DocumentExplorerWorkspace({
                       }`}
                     >
                       {groupedContracts.length}
+                    </span>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWorkspaceMode('knowledge');
+                      setSelectedSite('ALL');
+                      setSelectedContractorKey('ALL');
+                      void loadSiteDossiers();
+                    }}
+                    className={`w-full px-2.5 py-2 rounded-lg border flex items-center justify-between gap-2 transition cursor-pointer ${
+                      workspaceMode === 'knowledge'
+                        ? 'bg-emerald-600 text-white border-emerald-700 font-bold shadow-xs'
+                        : 'bg-white text-emerald-900 border-emerald-300 hover:bg-emerald-50 font-semibold'
+                    }`}
+                  >
+                    <span className="flex items-center gap-2 min-w-0 truncate">
+                      <BookOpen
+                        className={`w-3.5 h-3.5 shrink-0 ${
+                          workspaceMode === 'knowledge' ? 'text-white' : 'text-emerald-600'
+                        }`}
+                      />
+                      <span className="truncate">Wiedza i notatki</span>
+                    </span>
+                    <span
+                      className={`px-1.5 py-0.2 rounded-full font-mono text-[10px] font-bold tabular-nums shrink-0 ${
+                        workspaceMode === 'knowledge'
+                          ? 'bg-white/25 text-white'
+                          : 'bg-emerald-100 text-emerald-900'
+                      }`}
+                    >
+                      {knowledgeEntries.length}
                     </span>
                   </button>
                 </div>
@@ -1541,8 +1642,22 @@ export function DocumentExplorerWorkspace({
                     const isChecked = selectedContractIds.has(ctx.meta.documentId);
                     const isBusy = deletingContractId === ctx.meta.documentId;
 
-                    // Live execution progress computed from real invoices matching NIP + site
+                    // Live execution progress computed from real invoices matching NIP (or seller name fallback) + site
                     const ctxNipDigits = String(ctx.dostawca.nip || '').replace(/\D/g, '');
+                    const hasValidCtxNip = ctxNipDigits.length === 10;
+                    const normalizeSellerForMatch = (raw: string): string =>
+                      raw
+                        .toLowerCase()
+                        .normalize('NFD')
+                        .replace(/[\u0300-\u036f]/g, '')
+                        .replace(/[^a-z0-9]+/g, ' ')
+                        .trim();
+                    const ctxSellerNorm = normalizeSellerForMatch(String(ctx.dostawca.nazwa || ''));
+                    const hasValidCtxSeller =
+                      ctxSellerNorm.length >= 3 &&
+                      ctxSellerNorm !== 'brak' &&
+                      ctxSellerNorm !== 'nieznany' &&
+                      ctxSellerNorm !== 'nieznany sprzedawca';
                     const ctxSiteNorm = String(ctx.budowa.przypisanaBudowa || '').trim().toLowerCase();
                     const totalContractQty = (ctx.tabelaPozycjiUmownych ?? []).reduce(
                       (sum, it) => sum + (typeof it.ilosc === 'number' && Number.isFinite(it.ilosc) ? it.ilosc : 0),
@@ -1556,9 +1671,18 @@ export function DocumentExplorerWorkspace({
                       if (t !== 'FAKTURA_VAT' && t !== 'FAKTURA_ZALICZKOWA') return false;
                       const recNip = String(rec.dostawca?.nip || '').replace(/\D/g, '');
                       const recSite = String(rec.polaDodatkowe?.przypisanaBudowa || '').trim().toLowerCase();
-                      if (ctxNipDigits && ctxNipDigits !== '0' && recNip !== ctxNipDigits) return false;
                       if (ctxSiteNorm && recSite && recSite !== ctxSiteNorm) return false;
-                      return Boolean(ctxNipDigits || (ctxSiteNorm && recSite === ctxSiteNorm));
+                      if (hasValidCtxNip) {
+                        return recNip === ctxNipDigits;
+                      }
+                      if (!hasValidCtxSeller) return false;
+                      const recSellerNorm = normalizeSellerForMatch(String(rec.dostawca?.nazwa || ''));
+                      if (!recSellerNorm || recSellerNorm.length < 3) return false;
+                      return (
+                        recSellerNorm === ctxSellerNorm ||
+                        recSellerNorm.includes(ctxSellerNorm) ||
+                        ctxSellerNorm.includes(recSellerNorm)
+                      );
                     });
                     const invoicedNet = matchedInvoices.reduce(
                       (sum, inv) => sum + Number(inv.podsumowanie?.razemNetto ?? 0),
@@ -1807,6 +1931,174 @@ export function DocumentExplorerWorkspace({
             </div>
           );
         })()}
+        {workspaceMode === 'knowledge' && (() => {
+          const q = knowledgeSearch.trim().toLowerCase();
+          const sitesList = Array.from(new Set(knowledgeEntries.map((item) => item.siteName))).sort((a, b) =>
+            a.localeCompare(b, 'pl')
+          );
+          const filtered = knowledgeEntries.filter((item) => {
+            if (knowledgeSiteFilter !== 'ALL' && item.siteName !== knowledgeSiteFilter) return false;
+            if (!q) return true;
+            const fieldsStr = Object.entries(item.entry.extractedFields || {})
+              .map(([k, v]) => `${k} ${v ?? ''}`)
+              .join(' ');
+            const hay = `${item.siteName} ${item.sectionLabel} ${item.taxonomyKey} ${item.entry.title} ${item.entry.summary} ${item.entry.klasyfikacjaBramkarza?.categoryLabel || ''} ${fieldsStr}`.toLowerCase();
+            return hay.includes(q);
+          });
+
+          return (
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+              <div className="shrink-0 px-3 py-2.5 border-b border-emerald-200 bg-emerald-50/60 flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={knowledgeSearch}
+                    onChange={(e) => setKnowledgeSearch(e.target.value)}
+                    placeholder="Szukaj reklamacji, maili z negocjacji, notatek, budowy..."
+                    className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-emerald-300 bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-emerald-500/25"
+                  />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void loadSiteDossiers()}
+                  disabled={loadingDossiers}
+                  className="px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 text-[11px] font-bold text-emerald-900 cursor-pointer disabled:opacity-60"
+                >
+                  {loadingDossiers ? 'Odświeżam...' : 'Odśwież'}
+                </button>
+                <span className="text-[11px] font-bold text-emerald-900 px-2.5 py-1 rounded-full bg-emerald-100 border border-emerald-200">
+                  {filtered.length} {filtered.length === 1 ? 'wpis w teczkach' : 'wpisów w teczkach'}
+                </span>
+              </div>
+
+              {sitesList.length > 1 && (
+                <div className="shrink-0 px-3 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setKnowledgeSiteFilter('ALL')}
+                    className={`px-2.5 py-1 rounded-full text-[11px] font-bold border cursor-pointer ${
+                      knowledgeSiteFilter === 'ALL'
+                        ? 'bg-emerald-600 text-white border-emerald-700'
+                        : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    Wszystkie budowy
+                  </button>
+                  {sitesList.map((s) => (
+                    <button
+                      key={s}
+                      type="button"
+                      onClick={() => setKnowledgeSiteFilter(s)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-bold border cursor-pointer ${
+                        knowledgeSiteFilter === s
+                          ? 'bg-emerald-600 text-white border-emerald-700'
+                          : 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {s}
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              <div className="flex-1 min-h-0 overflow-y-auto p-3 space-y-2.5 bg-slate-50/50">
+                {loadingDossiers && knowledgeEntries.length === 0 ? (
+                  <div className="p-12 text-center text-xs text-slate-500 flex flex-col items-center gap-2">
+                    <Loader2 className="w-6 h-6 animate-spin text-emerald-600" />
+                    <div>Ładowanie teczek wiedzy budów...</div>
+                  </div>
+                ) : filtered.length === 0 ? (
+                  <div className="p-12 text-center text-xs text-slate-500 space-y-2">
+                    <BookOpen className="w-8 h-8 text-slate-300 mx-auto" />
+                    <div className="font-semibold text-slate-700">
+                      Brak wpisów Szuflady 3 (wiedza i notatki)
+                    </div>
+                    <div>
+                      Wgraj maila z negocjacji, reklamację dostawy lub notatkę — Bramkarz zapisze ją tutaj oraz w Teczce Budowy (bez księgowania kosztu).
+                    </div>
+                  </div>
+                ) : (
+                  filtered.map(({ siteName, taxonomyKey, sectionLabel, entry }) => {
+                    const gk = entry.klasyfikacjaBramkarza;
+                    const fields = Object.entries(entry.extractedFields || {}).filter(
+                      ([, v]) => v !== null && v !== undefined && String(v).trim() !== ''
+                    );
+                    const dateLabel = entry.createdAtIso
+                      ? entry.createdAtIso.slice(0, 16).replace('T', ' ')
+                      : '—';
+
+                    return (
+                      <div
+                        key={`${siteName}_${taxonomyKey}_${entry.id}`}
+                        className="rounded-2xl border border-emerald-200 bg-white p-3.5 space-y-2.5 shadow-2xs hover:border-emerald-300 transition"
+                      >
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div className="min-w-0 space-y-1 flex-1">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="px-2 py-0.5 rounded bg-emerald-600 text-white text-[10px] font-black">
+                                {gk?.categoryLabel || sectionLabel}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full bg-indigo-50 border border-indigo-200 text-indigo-900 text-[10px] font-bold">
+                                {siteName}
+                              </span>
+                              <span className="px-2 py-0.5 rounded-full bg-slate-100 text-slate-600 text-[10px] font-mono">
+                                {taxonomyKey}
+                              </span>
+                              {gk && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    setKnowledgeConfidenceModal({
+                                      documentNumber: entry.title,
+                                      classification: gk,
+                                    })
+                                  }
+                                  className={`px-1.5 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer transition ${
+                                    gk.confidence >= 80
+                                      ? 'bg-emerald-50 text-emerald-800 border-emerald-200 hover:bg-emerald-100'
+                                      : 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+                                  }`}
+                                >
+                                  {Math.round(gk.confidence)}%
+                                </button>
+                              )}
+                            </div>
+                            <div className="text-sm font-black text-slate-900">{entry.title}</div>
+                            <div className="text-[11px] text-slate-500">
+                              {dateLabel} · {entry.createdBy || entry.source} · dokument niekosztowy (`ksiegujJakoKoszt: false`)
+                            </div>
+                          </div>
+                        </div>
+
+                        {entry.summary && (
+                          <div className="text-xs text-slate-700 leading-relaxed bg-slate-50 border border-slate-100 rounded-xl p-2.5">
+                            {entry.summary}
+                          </div>
+                        )}
+
+                        {fields.length > 0 && (
+                          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-1.5">
+                            {fields.map(([k, v]) => (
+                              <div
+                                key={k}
+                                className="rounded-lg border border-slate-200 bg-slate-50/70 px-2.5 py-1.5 text-[11px]"
+                              >
+                                <div className="text-[10px] font-mono text-slate-500 truncate">{k}</div>
+                                <div className="font-semibold text-slate-900 break-words">{String(v)}</div>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          );
+        })()}
+
         {workspaceMode === 'materials' && (
           <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
             <div className="shrink-0 px-3 py-2.5 border-b border-slate-200 flex items-center gap-2">
@@ -3019,6 +3311,13 @@ export function DocumentExplorerWorkspace({
           documentNumber={gatekeeperInfoRecord.dokument.numer}
           classification={gatekeeperInfoRecord.meta.klasyfikacjaBramkarza}
           onClose={() => setGatekeeperInfoRecord(null)}
+        />
+      )}
+      {knowledgeConfidenceModal && (
+        <GatekeeperConfidenceModal
+          documentNumber={knowledgeConfidenceModal.documentNumber}
+          classification={knowledgeConfidenceModal.classification}
+          onClose={() => setKnowledgeConfidenceModal(null)}
         />
       )}
     </div>
