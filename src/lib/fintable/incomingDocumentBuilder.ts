@@ -13,6 +13,7 @@ import {
 import { getTemplateLifecycleStatus, getTemplateSchemaVersion } from './incomingRouter';
 import { normalizeNip } from './mathEngine';
 import type {
+  AgentTraceStep,
   CanonicalColumnField,
   ConstructionSite,
   ContractorTemplate,
@@ -117,6 +118,8 @@ export function buildIncomingDocumentRecord(input: {
   canDecideManagerSignature?: boolean;
   explicitSignatureDecision?: ExplicitSignatureDecisionInput | null;
   isDriverUpload?: boolean;
+  agentTrace?: AgentTraceStep[];
+  totalDurationMs?: number;
 }): IncomingDocumentRecord {
   const { document, mathReport, template, routingPath, modelStrategy, routerDiagnostics } = input;
   const processedAtIso = input.processedAtIso ?? new Date().toISOString();
@@ -257,6 +260,10 @@ export function buildIncomingDocumentRecord(input: {
     kontrolaZasadBudowy,
     polaDodatkowe,
     ...(document.doclingMarkdown ? { doclingMarkdown: document.doclingMarkdown } : {}),
+    ...(input.agentTrace && input.agentTrace.length > 0 ? { agentTrace: input.agentTrace } : {}),
+    ...(typeof input.totalDurationMs === 'number' && input.totalDurationMs > 0
+      ? { totalDurationMs: input.totalDurationMs }
+      : {}),
   };
 
   // Lekkie, 100% deterministyczne wzbogacenia JS (0 ms, 0 zł AI) — bez dociążania promptu OCR

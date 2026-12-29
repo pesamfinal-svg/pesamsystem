@@ -794,6 +794,8 @@ export interface IncomingDocumentRecord {
   notatkiKomunikatora?: DocumentMessengerNote[];
   polaDodatkowe: Record<string, string | number | boolean | null>;
   doclingMarkdown?: string;
+  agentTrace?: AgentTraceStep[];
+  totalDurationMs?: number;
 }
 
 export interface AgentAnalysisResult {

@@ -1614,6 +1614,10 @@ export async function runDoclingFinancialDocumentAgent(
     durationMs: Math.max(1, Date.now() - mod2Start),
   });
 
+  const totalDurationMs = Date.now() - startAll;
+  incomingDocumentRecord.agentTrace = trace;
+  incomingDocumentRecord.totalDurationMs = totalDurationMs;
+
   return {
     document: normalizedDoc,
     mathReport: finalMathReport,
@@ -1621,7 +1625,7 @@ export async function runDoclingFinancialDocumentAgent(
     matchedExistingTemplateId: matchedTemplate?.id ?? null,
     trace,
     modelStrategy: modelStrategyLabel,
-    totalDurationMs: Date.now() - startAll,
+    totalDurationMs,
     routingPath,
     routerDiagnostics: finalRouterDiagnostics,
     incomingDocumentRecord,

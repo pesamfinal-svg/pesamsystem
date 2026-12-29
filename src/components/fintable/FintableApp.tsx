@@ -2388,6 +2388,10 @@ function FinTableWorkspace() {
       setOpenedFromWorkspace(activeWorkspace === 'upload' ? null : activeWorkspace);
       setActiveIncomingDocId(rec.meta.documentId);
       setDocumentState(rehydratedDoc);
+      setAgentTrace(Array.isArray(rec.agentTrace) ? rec.agentTrace : []);
+      setTotalDurationMs(typeof rec.totalDurationMs === 'number' ? rec.totalDurationMs : 0);
+      setModelStrategyUsed(rec.meta.modelStrategy || 'economical');
+      setPipelineState(null);
       setSelectedLineNo(lineNo ?? null);
       setMagnifierHighlight(null);
       setHasPendingDocumentEdits(false);
@@ -2400,7 +2404,7 @@ function FinTableWorkspace() {
         setActiveTab('analyzer');
       }
 
-      // Hydrate original scan/PDF from IndexedDB so Kartka dokumentu displays immediately on the left
+      // Hydrate original scan/PDF from IndexedDB first, then fallback to Firebase Storage / Drive
       const storedFile = await getDocumentOriginalFile(rec.meta.documentId);
       if (storedFile && storedFile.dataUrl) {
         setUploadedFileName(storedFile.fileName || rec.meta.originalFileName || rec.dokument.numer);
@@ -2411,10 +2415,55 @@ function FinTableWorkspace() {
           mimeType: storedFile.mimeType || rec.meta.originalMimeType || 'image/png',
         });
       } else {
+        const storagePath =
+          typeof rec.polaDodatkowe?.storagePath === 'string'
+            ? rec.polaDodatkowe.storagePath.trim()
+            : '';
+        const driveFileId =
+          typeof rec.polaDodatkowe?.driveFileId === 'string'
+            ? rec.polaDodatkowe.driveFileId.trim()
+            : '';
+        const canFetchCloud =
+          (storagePath.startsWith('biuro_originals/') && !storagePath.includes('..')) ||
+          driveFileId.length >= 10;
+
         setUploadedFileName(rec.meta.originalFileName || rec.dokument.numer);
         setUploadedMimeType(rec.meta.originalMimeType || null);
         setUploadedPreviewUrl(null);
         setUploadedFileData(null);
+
+        if (canFetchCloud) {
+          try {
+            const token = await getFintableAuthToken();
+            const qs = new URLSearchParams();
+            if (driveFileId) qs.set('driveFileId', driveFileId);
+            if (storagePath) qs.set('path', storagePath);
+            const res = await fetch(
+              `/api/shared/document-preview?${qs.toString()}`,
+              token ? { headers: { Authorization: `Bearer ${token}` } } : undefined
+            );
+            if (res.ok) {
+              const blob = await res.blob();
+              const dataUrl = await new Promise<string>((resolve, reject) => {
+                const reader = new FileReader();
+                reader.onload = () => resolve(String(reader.result || ''));
+                reader.onerror = () => reject(reader.error);
+                reader.readAsDataURL(blob);
+              });
+              if (dataUrl) {
+                const resolvedMime = blob.type || rec.meta.originalMimeType || 'image/jpeg';
+                setUploadedMimeType(resolvedMime);
+                setUploadedPreviewUrl(dataUrl);
+                setUploadedFileData({
+                  base64: dataUrl,
+                  mimeType: resolvedMime,
+                });
+              }
+            }
+          } catch {
+            // Leave placeholder if remote original cannot be loaded
+          }
+        }
       }
 
       setActionBanner(
@@ -2422,7 +2471,7 @@ function FinTableWorkspace() {
       );
       setTimeout(() => setActionBanner(null), 4000);
     },
-    [incomingDocuments, templates, constructionSites, activeWorkspace]
+    [incomingDocuments, templates, constructionSites, activeWorkspace, getFintableAuthToken]
   );
 
   const handleSendDocumentToAccounting = useCallback(
@@ -3008,6 +3057,16 @@ function FinTableWorkspace() {
                 }
               : {}),
             ...(preselectedApproval ? { obiegPodpisow: preselectedApproval } : {}),
+            ...(baseRec.agentTrace?.length
+              ? { agentTrace: baseRec.agentTrace }
+              : data.trace?.length
+                ? { agentTrace: data.trace }
+                : {}),
+            ...(typeof baseRec.totalDurationMs === 'number' && baseRec.totalDurationMs > 0
+              ? { totalDurationMs: baseRec.totalDurationMs }
+              : typeof data.totalDurationMs === 'number' && data.totalDurationMs > 0
+                ? { totalDurationMs: data.totalDurationMs }
+                : {}),
             polaDodatkowe: {
               ...(carryover?.polaDodatkowe || {}),
               ...(baseRec.polaDodatkowe || {}),

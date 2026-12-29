@@ -4,6 +4,7 @@ import { FieldValue } from 'firebase-admin/firestore';
 import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { runFinancialDocumentAgent } from '@/lib/fintable/server/agentEngine';
+import { runDoclingFinancialDocumentAgent } from '@/lib/fintable/server/doclingAgent';
 import { verifyDocumentMath, normalizeNip } from '@/lib/fintable/mathEngine';
 import { synthesizeContractorTemplate } from '@/lib/fintable/templateSynthesizer';
 import { buildDocumentBusinessKey } from '@/lib/fintable/documentDeduplication';
@@ -127,6 +128,21 @@ function mapFintableToCanonical(
       currency: doc.currency === 'EUR' ? 'EUR' : 'PLN',
     },
   };
+}
+
+async function loadDefaultOcrEngine(): Promise<'standard' | 'docling'> {
+  try {
+    const snap = await adminDb.collection('qdlaty_os_config').doc('ocrSettings').get();
+    if (snap.exists) {
+      const data = snap.data() as { defaultEngine?: string } | undefined;
+      if (data?.defaultEngine === 'docling' || data?.defaultEngine === 'document_ai') {
+        return 'docling';
+      }
+    }
+  } catch {
+    // Fallback to standard engine if config cannot be read
+  }
+  return 'standard';
 }
 
 async function loadActiveSites(): Promise<ConstructionSite[]> {
@@ -520,6 +536,8 @@ async function persistDocuments(opts: {
       processedAtIso: nowIso,
       uploadedBy: uploader.operatorProfile,
       assignedSite,
+      agentTrace: agentRes?.trace,
+      totalDurationMs: agentRes?.totalDurationMs,
     });
 
     // Enforce exact site-manager vs driver signature workflow
@@ -924,9 +942,10 @@ export async function POST(req: Request) {
     let payloads: CanonicalIngestPayload[] = [];
     const extractedDocs: ExtractedFinancialDocument[] = [];
     const agentResults: AgentAnalysisResult[] = [];
-    const fileBuffersForBackground: Array<{ base64: string; mimeType: string }> = [];
+    const fileBuffersForBackground: Array<{ base64: string; mimeType: string; fileName: string }> = [];
     let cachedSites: ConstructionSite[] = [];
     let cachedTemplates: ContractorTemplate[] = [];
+    let resolvedDefaultOcrEngine: 'standard' | 'docling' = 'standard';
     let anyDeferredSchema = false;
 
     if (preParsedPayloadsRaw) {
@@ -1002,9 +1021,12 @@ export async function POST(req: Request) {
             generatedTemplate: cachedData.generatedTemplate as ContractorTemplate,
             matchedExistingTemplateId:
               (cachedData.matchedExistingTemplateId as string | null) ?? null,
-            trace: [],
+            trace: Array.isArray(cachedData.trace)
+              ? (cachedData.trace as AgentAnalysisResult['trace'])
+              : [],
             modelStrategy: String(cachedData.modelStrategy || 'plac-fast-path'),
-            totalDurationMs: 0,
+            totalDurationMs:
+              typeof cachedData.totalDurationMs === 'number' ? cachedData.totalDurationMs : 0,
             routingPath:
               (cachedData.routingPath as AgentAnalysisResult['routingPath']) || 'FAST_PATH',
             routerDiagnostics:
@@ -1025,28 +1047,44 @@ export async function POST(req: Request) {
       if (files.length === 0) {
         return NextResponse.json({ error: 'Brak plików do analizy.' }, { status: 400 });
       }
-      const [sites, knownTemplates] = await Promise.all([
+      const [sites, knownTemplates, defaultOcrEngine] = await Promise.all([
         loadActiveSites(),
         loadKnownTemplates(),
+        loadDefaultOcrEngine(),
       ]);
       cachedSites = sites;
       cachedTemplates = knownTemplates;
+      resolvedDefaultOcrEngine = defaultOcrEngine;
 
       for (const file of files) {
         const buffer = Buffer.from(await file.arrayBuffer());
         const base64 = buffer.toString('base64');
         const mimeType = file.type || 'image/jpeg';
-        fileBuffersForBackground.push({ base64, mimeType });
+        const fileName = file.name || 'dokument.jpg';
+        fileBuffersForBackground.push({ base64, mimeType, fileName });
 
-        const agentRes = await runFinancialDocumentAgent({
-          imageBase64: base64,
-          mimeType,
-          knownTemplates,
-          constructionSites: sites,
-          strategy: 'economical',
-          uploadedBy: uploader.operatorProfile,
-          fastPathOnly: previewOnly,
-        });
+        const agentRes =
+          defaultOcrEngine === 'docling'
+            ? await runDoclingFinancialDocumentAgent({
+                imageBase64: base64,
+                mimeType,
+                fileName,
+                knownTemplates,
+                constructionSites: sites,
+                preselectedSiteId: explicitSiteId || undefined,
+                strategy: 'economical',
+                uploadedBy: uploader.operatorProfile,
+                allowContextSpecialistHandoff: false,
+              })
+            : await runFinancialDocumentAgent({
+                imageBase64: base64,
+                mimeType,
+                knownTemplates,
+                constructionSites: sites,
+                strategy: 'economical',
+                uploadedBy: uploader.operatorProfile,
+                fastPathOnly: previewOnly,
+              });
 
         agentResults.push(agentRes);
         extractedDocs.push(agentRes.document);
@@ -1101,15 +1139,28 @@ export async function POST(req: Request) {
             if (!targetFtId || !fb) continue;
 
             try {
-              const fullRes = await runFinancialDocumentAgent({
-                imageBase64: fb.base64,
-                mimeType: fb.mimeType,
-                knownTemplates: cachedTemplates,
-                constructionSites: cachedSites,
-                strategy: 'economical',
-                uploadedBy: uploader.operatorProfile,
-                fastPathOnly: false,
-              });
+              const fullRes =
+                resolvedDefaultOcrEngine === 'docling'
+                  ? await runDoclingFinancialDocumentAgent({
+                      imageBase64: fb.base64,
+                      mimeType: fb.mimeType,
+                      fileName: fb.fileName,
+                      knownTemplates: cachedTemplates,
+                      constructionSites: cachedSites,
+                      preselectedSiteId: explicitSiteId || undefined,
+                      strategy: 'economical',
+                      uploadedBy: uploader.operatorProfile,
+                      allowContextSpecialistHandoff: false,
+                    })
+                  : await runFinancialDocumentAgent({
+                      imageBase64: fb.base64,
+                      mimeType: fb.mimeType,
+                      knownTemplates: cachedTemplates,
+                      constructionSites: cachedSites,
+                      strategy: 'economical',
+                      uploadedBy: uploader.operatorProfile,
+                      fastPathOnly: false,
+                    });
 
               const doneIso = new Date().toISOString();
               const existingSnap = await adminDb
@@ -1153,6 +1204,8 @@ export async function POST(req: Request) {
                         : {}),
                     }
                   : null,
+                agentTrace: fullRes.trace,
+                totalDurationMs: fullRes.totalDurationMs,
               });
 
               fullRecord.meta.documentId = targetFtId;
@@ -1339,6 +1392,8 @@ export async function POST(req: Request) {
               mathReport: aRes.mathReport,
               generatedTemplate: aRes.generatedTemplate,
               matchedExistingTemplateId: aRes.matchedExistingTemplateId ?? null,
+              trace: aRes.trace ?? [],
+              totalDurationMs: aRes.totalDurationMs ?? 0,
               routingPath: aRes.routingPath ?? 'FAST_PATH',
               modelStrategy: aRes.modelStrategy,
               routerDiagnostics: aRes.routerDiagnostics,

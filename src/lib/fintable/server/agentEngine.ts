@@ -3273,6 +3273,10 @@ Dane dokumentu:
     durationMs: Math.max(1, Date.now() - synthStart),
   });
 
+  const totalDurationMs = Date.now() - startAll;
+  incomingDocumentRecord.agentTrace = trace;
+  incomingDocumentRecord.totalDurationMs = totalDurationMs;
+
   return {
     document: normalizedDoc,
     mathReport: finalMathReport,
@@ -3280,7 +3284,7 @@ Dane dokumentu:
     matchedExistingTemplateId: matchedTemplate?.id ?? null,
     trace,
     modelStrategy: modelStrategyLabel,
-    totalDurationMs: Date.now() - startAll,
+    totalDurationMs,
     routingPath,
     routerDiagnostics: routing.diagnostics,
     incomingDocumentRecord,
