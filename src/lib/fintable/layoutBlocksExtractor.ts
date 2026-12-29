@@ -40,7 +40,7 @@ export interface ExtractedLayoutTable {
   colCount: number;
   pageStart?: number;
   pageEnd?: number;
-  kind: 'ITEMS' | 'VAT_SUMMARY';
+  kind: 'ITEMS' | 'VAT_SUMMARY' | 'AUXILIARY';
   markdown: string;
 }
 
@@ -54,6 +54,7 @@ export interface ParsedLayoutDocument {
   itemsTables: ExtractedLayoutTable[];
   primaryItemsTable: ExtractedLayoutTable | null;
   vatSummaryTables: ExtractedLayoutTable[];
+  auxiliaryTables: ExtractedLayoutTable[];
   primaryRawHeaders: string[];
   preTableNotes: string[];
   postTableNotes: string[];
@@ -66,7 +67,7 @@ export interface ParsedLayoutDocument {
 const DEFAULT_OWN_BUYER_NIPS = ['8720004013'];
 const GENERIC_FILENAME_RE = /^(ocr_|scan_|img_|skan_|zdjecie_|zrzut_|dokument|image|photo)/i;
 const DOC_TITLE_KEYWORD_RE =
-  /\b(wydanie\s+zewn|wydanie\s*-?\s*przelew|faktura|korekta|pro\s*forma|proforma|paragon|rachunek|list\s+przewozowy|cmr|kwit\s+wagowy|umowa|aneks|protok[oó][lł]|zlecenie)\b/i;
+  /\b(wydanie\s+zewn|wydanie\s*-?\s*przelew|faktura|korekta|pro\s*forma|proforma|paragon|rachunek|list\s+przewozowy|cmr|kwit\s+wagowy|umowa|aneks|protok[oó][lł]|zlecenie|rezerwacj[aę]|potwierdzenie\s+zam[oó]wienia)\b/i;
 
 function isJpegMagic(bytes: Uint8Array): boolean {
   return bytes.length >= 3 && bytes[0] === 0xff && bytes[1] === 0xd8 && bytes[2] === 0xff;
@@ -205,7 +206,26 @@ function formatMarkdownTable(headers: string[], rows: string[][], colCount: numb
   return lines.join('\n');
 }
 
-function classifyTableKind(headers: string[], bodyRows: string[][]): 'ITEMS' | 'VAT_SUMMARY' {
+const HEADER_ROW_TOKEN_RE =
+  /\b(NAZWA|TOWAR|TOWARU|USLUG|USLUGI|ASORTYMENT|ILOSC|CENA|NETTO|BRUTTO|VAT|STAWKA|PKWIU|LP|FORMA\s+PLATNOSCI|TERMIN\s+PLATNOSCI|KWOTA\s+DO\s+ZAPLATY|NUMER\s+DOKUMENTU|DATA)\b/;
+
+function looksLikeTableHeaderRow(row: string[]): boolean {
+  const nonEmpty = row.map((c) => normalizeHeaderText(c)).filter(Boolean);
+  if (nonEmpty.length === 0) return false;
+  let hits = 0;
+  for (const cell of nonEmpty) {
+    if (HEADER_ROW_TOKEN_RE.test(cell)) hits++;
+  }
+  return (
+    hits >= 2 ||
+    (nonEmpty.length === 1 && hits === 1 && /^(LP|NAZWA|DATA|VAT)\b/.test(nonEmpty[0]))
+  );
+}
+
+function classifyTableKind(
+  headers: string[],
+  bodyRows: string[][]
+): 'ITEMS' | 'VAT_SUMMARY' | 'AUXILIARY' {
   const normHeaders = headers.map((h) => normalizeHeaderText(h)).filter(Boolean);
   const joinedHeaders = normHeaders.join(' ');
   const firstBodyCell = normalizeHeaderText(bodyRows[0]?.[0] ?? '');
@@ -215,7 +235,7 @@ function classifyTableKind(headers: string[], bodyRows: string[][]): 'ITEMS' | '
   }
 
   const hasItemColumns =
-    /\b(NAZWA|TOWAR|TOWARU|USLUG|USLUGI|ASORTYMENT|ILOSC|J M|JM|JEDN|PKWIU|LP)\b/.test(
+    /\b(NAZWA|TOWAR|TOWARU|USLUG|USLUGI|ASORTYMENT|ILOSC|J M|JM|JEDN|PKWIU|LP|CENA)\b/.test(
       joinedHeaders
     );
   const hasVatSummaryColumns =
@@ -223,6 +243,29 @@ function classifyTableKind(headers: string[], bodyRows: string[][]): 'ITEMS' | '
 
   if (!hasItemColumns && hasVatSummaryColumns) {
     return 'VAT_SUMMARY';
+  }
+
+  if (!hasItemColumns) {
+    const joinedAll = [
+      joinedHeaders,
+      ...bodyRows.map((r) => r.map((c) => normalizeHeaderText(c)).filter(Boolean).join(' ')),
+    ]
+      .filter(Boolean)
+      .join(' ');
+
+    const isPaymentTable =
+      /\b(FORMA PLATNOSCI|TERMIN PLATNOSCI|KWOTA DO ZAPLATY)\b/.test(joinedAll);
+    const colCount = Math.max(headers.length, bodyRows[0]?.length ?? 0);
+    const isWzRefList =
+      colCount === 2 &&
+      /\bDATA\b/.test(joinedHeaders) &&
+      /\bNUMER DOKUMENTU\b/.test(joinedHeaders);
+    const isSignatureTable =
+      /\b(PODPIS|DATA ODBIORU|DATA WYDANIA|OSOBY UPRAWNIONEJ)\b/.test(joinedAll);
+
+    if (isPaymentTable || isWzRefList || isSignatureTable) {
+      return 'AUXILIARY';
+    }
   }
 
   return 'ITEMS';
@@ -313,6 +356,7 @@ export function parseDocumentLayoutBlocks(
   const postTableNotes: string[] = [];
   const itemsTables: ExtractedLayoutTable[] = [];
   const vatSummaryTables: ExtractedLayoutTable[] = [];
+  const auxiliaryTables: ExtractedLayoutTable[] = [];
   const fullMarkdownParts: string[] = [];
   let maxPage = 1;
   let seenAnyTable = false;
@@ -399,13 +443,20 @@ export function parseDocumentLayoutBlocks(
         if (colCount > 0 && allRows.length > 0) {
           const padRow = (r: string[]) =>
             Array.from({ length: colCount }, (_, i) => r[i] ?? '');
+          const promotedHeaderFromBody =
+            headerRowsRaw.length === 0 &&
+            bodyRowsRaw.length >= 2 &&
+            looksLikeTableHeaderRow(bodyRowsRaw[0]);
+          const hasExplicitHeader = headerRowsRaw.length > 0 || promotedHeaderFromBody;
           const rawHeaderRow =
             headerRowsRaw.length > 0
               ? headerRowsRaw[headerRowsRaw.length - 1]
-              : [];
-          const hasExplicitHeader = headerRowsRaw.length > 0;
+              : promotedHeaderFromBody
+                ? bodyRowsRaw[0]
+                : [];
+          const effectiveBodyRows = promotedHeaderFromBody ? bodyRowsRaw.slice(1) : bodyRowsRaw;
           const headers = padRow(hasExplicitHeader ? rawHeaderRow : []);
-          const rows = (hasExplicitHeader ? bodyRowsRaw : bodyRowsRaw).map(padRow);
+          const rows = effectiveBodyRows.map(padRow);
           const kind = classifyTableKind(
             hasExplicitHeader ? headers : [],
             rows
@@ -422,6 +473,8 @@ export function parseDocumentLayoutBlocks(
           };
           if (kind === 'VAT_SUMMARY') {
             vatSummaryTables.push(tableObj);
+          } else if (kind === 'AUXILIARY') {
+            auxiliaryTables.push(tableObj);
           } else {
             itemsTables.push(tableObj);
           }
@@ -523,6 +576,12 @@ export function parseDocumentLayoutBlocks(
     );
   }
 
+  if (auxiliaryTables.length > 0) {
+    contextSections.push(
+      `[3b. TABELE POMOCNICZE (PŁATNOŚCI / LISTA WZ / PODPISY)]\n${auxiliaryTables.map((t) => t.markdown).join('\n\n')}`
+    );
+  }
+
   if (postTableNotes.length > 0) {
     contextSections.push(`[4. STOPKA, UWAGI I PODPISY]\n${postTableNotes.join('\n')}`);
   }
@@ -540,10 +599,11 @@ export function parseDocumentLayoutBlocks(
     itemsTables,
     primaryItemsTable,
     vatSummaryTables,
+    auxiliaryTables,
     primaryRawHeaders,
     preTableNotes,
     postTableNotes,
-    tableCount: itemsTables.length + vatSummaryTables.length,
+    tableCount: itemsTables.length + vatSummaryTables.length + auxiliaryTables.length,
     pageCount: Math.max(1, maxPage),
     markdown,
     structuredPromptContext,

@@ -212,3 +212,209 @@ test('canWrapImageInPdfForLayoutParser validates magic bytes and wrapImageInSing
   const pdfHeader = Buffer.from(wrappedBase64, 'base64').subarray(0, 5).toString('ascii');
   assert.equal(pdfHeader, '%PDF-');
 });
+
+test('parseDocumentLayoutBlocks classifies 5-table Comarch Optima invoice (FA/350/11/2026/DE) and recovers bodyRows[0] header', () => {
+  const blocks: LayoutBlockLike[] = [
+    {
+      blockId: '1',
+      textBlock: {
+        text: 'Sprzedawca: PRZEDSIĘBIORSTWO HANDLOWO USŁUGOWE CMB DĘBICA SP. Z O.O. NIP: 8722410651',
+        type: 'paragraph',
+      },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+    {
+      blockId: '2',
+      textBlock: { text: 'Faktura VAT', type: 'heading-1' },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+    {
+      blockId: '3',
+      textBlock: { text: 'Numer dokumentu: FA/350/11/2026/DE', type: 'paragraph' },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+    {
+      blockId: '4',
+      textBlock: {
+        text: 'Nabywca: PESAM SPÓŁKA Z O.O. SP. K. NIP: 8720004013',
+        type: 'paragraph',
+      },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+    // Table 1: Items table with headerRows omitted (header sits in bodyRows[0]) and merged headers
+    {
+      blockId: '5',
+      tableBlock: {
+        headerRows: [],
+        bodyRows: [
+          {
+            cells: [
+              { blocks: [{ textBlock: { text: 'Lp. Nazwa towaru/usługi' } }] },
+              { blocks: [{ textBlock: { text: 'Kod CN/ PKWiU' } }] },
+              { blocks: [{ textBlock: { text: 'Ilość j.m.' } }] },
+              { blocks: [{ textBlock: { text: 'Cena netto' } }] },
+              { blocks: [{ textBlock: { text: 'VAT' } }] },
+              { blocks: [{ textBlock: { text: 'Wartość netto' } }] },
+            ],
+          },
+          {
+            cells: [
+              { blocks: [{ textBlock: { text: '1. PAPA PODKŁADOWA NEXLER PYE G40 MEDIUM (G200 S40) /7,5m/' } }] },
+              { blocks: [] },
+              { blocks: [{ textBlock: { text: '22,5 mkw' } }] },
+              { blocks: [{ textBlock: { text: '15,51' } }] },
+              { blocks: [{ textBlock: { text: '23%' } }] },
+              { blocks: [{ textBlock: { text: '348,98' } }] },
+            ],
+          },
+        ],
+      },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+    // Table 2: Payment terms (AUXILIARY)
+    {
+      blockId: '6',
+      tableBlock: {
+        headerRows: [],
+        bodyRows: [
+          {
+            cells: [
+              { blocks: [{ textBlock: { text: 'Forma płatności' } }] },
+              { blocks: [{ textBlock: { text: 'Termin płatności' } }] },
+              { blocks: [{ textBlock: { text: 'Kwota do zapłaty' } }] },
+            ],
+          },
+          {
+            cells: [
+              { blocks: [{ textBlock: { text: 'przelew' } }] },
+              { blocks: [{ textBlock: { text: '17-12-2026' } }] },
+              { blocks: [{ textBlock: { text: '429,25 PLN' } }] },
+            ],
+          },
+        ],
+      },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+    // Table 3: VAT summary (VAT_SUMMARY)
+    {
+      blockId: '7',
+      tableBlock: {
+        headerRows: [
+          {
+            cells: [
+              { blocks: [] },
+              { blocks: [{ textBlock: { text: 'VAT' } }] },
+              { blocks: [{ textBlock: { text: 'Wartość netto' } }] },
+              { blocks: [{ textBlock: { text: 'Kwota VAT' } }] },
+              { blocks: [{ textBlock: { text: 'Wartość brutto' } }] },
+            ],
+          },
+        ],
+        bodyRows: [
+          {
+            cells: [
+              { blocks: [{ textBlock: { text: 'W tym:' } }] },
+              { blocks: [{ textBlock: { text: '23%' } }] },
+              { blocks: [{ textBlock: { text: '348,98' } }] },
+              { blocks: [{ textBlock: { text: '80,27' } }] },
+              { blocks: [{ textBlock: { text: '429,25' } }] },
+            ],
+          },
+          {
+            cells: [
+              { blocks: [{ textBlock: { text: 'Suma:' } }] },
+              { blocks: [] },
+              { blocks: [{ textBlock: { text: '348,98' } }] },
+              { blocks: [{ textBlock: { text: '80,27' } }] },
+              { blocks: [{ textBlock: { text: '429,25' } }] },
+            ],
+          },
+        ],
+      },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+    // Table 4: WZ reference list (AUXILIARY)
+    {
+      blockId: '8',
+      tableBlock: {
+        headerRows: [],
+        bodyRows: [
+          {
+            cells: [
+              { blocks: [{ textBlock: { text: 'Data' } }] },
+              { blocks: [{ textBlock: { text: 'Numer dokumentu' } }] },
+            ],
+          },
+          {
+            cells: [
+              { blocks: [{ textBlock: { text: '06-11-2026' } }] },
+              { blocks: [{ textBlock: { text: 'WZT/330/11/2026/DE' } }] },
+            ],
+          },
+        ],
+      },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+    // Table 5: Signatures block (AUXILIARY, no header)
+    {
+      blockId: '9',
+      tableBlock: {
+        headerRows: [],
+        bodyRows: [
+          {
+            cells: [
+              { blocks: [{ textBlock: { text: 'Dawid Starzec' } }] },
+              { blocks: [] },
+              { blocks: [] },
+            ],
+          },
+          {
+            cells: [
+              { blocks: [{ textBlock: { text: 'Podpis osoby uprawnionej do wystawienia faktury' } }] },
+              { blocks: [{ textBlock: { text: 'Data odbioru' } }] },
+              { blocks: [{ textBlock: { text: 'Podpis osoby upoważnionej do odbioru faktury' } }] },
+            ],
+          },
+        ],
+      },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+  ];
+
+  const parsed = parseDocumentLayoutBlocks(blocks, {
+    fallbackFileName: 'FA_350_11_2026_DE_Wzór_standard.PDF',
+  });
+
+  assert.equal(parsed.itemsTables.length, 1);
+  assert.equal(parsed.vatSummaryTables.length, 1);
+  assert.equal(parsed.auxiliaryTables.length, 3);
+  assert.equal(parsed.tableCount, 5);
+  assert.deepEqual(parsed.primaryRawHeaders, [
+    'Lp. Nazwa towaru/usługi',
+    'Kod CN/ PKWiU',
+    'Ilość j.m.',
+    'Cena netto',
+    'VAT',
+    'Wartość netto',
+  ]);
+  assert.equal(parsed.primaryItemsTable?.rows.length, 1);
+  assert.ok(parsed.structuredPromptContext.includes('[2. GŁÓWNA TABELA POZYCJI]'));
+  assert.ok(parsed.structuredPromptContext.includes('[3. TABELA PODSUMOWANIA VAT]'));
+  assert.ok(
+    parsed.structuredPromptContext.includes('[3b. TABELE POMOCNICZE (PŁATNOŚCI / LISTA WZ / PODPISY)]')
+  );
+  assert.ok(parsed.structuredPromptContext.includes('WZT/330/11/2026/DE'));
+  assert.ok(parsed.structuredPromptContext.includes('17-12-2026'));
+});
+
+test('parseDocumentLayoutBlocks extracts Rezerwacja towaru as rawTitleHeader', () => {
+  const blocks: LayoutBlockLike[] = [
+    {
+      blockId: '1',
+      textBlock: { text: 'Rezerwacja towaru nr REZ/12/2026', type: 'heading-2' },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+  ];
+  const parsed = parseDocumentLayoutBlocks(blocks, { fallbackFileName: 'scan_123.pdf' });
+  assert.equal(parsed.rawTitleHeader, 'Rezerwacja towaru nr REZ/12/2026');
+});

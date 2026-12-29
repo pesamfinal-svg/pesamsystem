@@ -1,14 +1,16 @@
 import { DocumentProcessorServiceClient } from '@google-cloud/documentai';
-import { Type } from '@google/genai';
+import { ThinkingLevel, Type } from '@google/genai';
 import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import {
   createFallbackReviewAssignment,
   tryDeterministicConstructionCategory,
 } from '@/lib/fintable/categoryCatalog';
+import { shouldHandoffToContextDocumentSpecialist } from '@/lib/fintable/contextDocumentTypes';
 import {
   buildTemplateGuidancePrompt,
   normalizeDoclingDocument,
   VALID_DOC_TYPES,
+  validateMappedDoclingPayload,
   type MappedDoclingPayload,
 } from '@/lib/fintable/doclingNormalization';
 import { materializeVirtualLineFields } from '@/lib/fintable/formulaEvaluator';
@@ -389,20 +391,33 @@ async function extractDocumentStructure(params: {
   };
 }
 
-function buildMathFeedbackPrompt(mathReport: MathVerificationReport): string {
+function buildMathFeedbackPrompt(
+  mathReport: MathVerificationReport,
+  lineItemCount?: number
+): string {
   const failingChecks = mathReport.checks
     .filter((c) => !c.passed)
     .slice(0, 12)
     .map((c) => `- ${c.label}: oczekiwano ${c.expected}, na dokumencie ${c.actual} (delta: ${c.delta})`)
     .join('\n');
 
+  const zeroItemsWarning =
+    (lineItemCount !== undefined && lineItemCount === 0) ||
+    mathReport.checks.length === 0 ||
+    (mathReport.computedTotalNet === 0 && mathReport.computedTotalGross === 0)
+      ? 'KRYTYCZNE: Poprzedni odczyt zwrócił 0 pozycji lub zerowe kwoty! Przeczytaj uważnie WSZYSTKIE wiersze z głównej tabeli pozycji na oryginalnym skanie i w blokach Document AI.'
+      : '';
+
   return [
     '',
     '=== POPRAWKA MATEMATYCZNA (WYKRYTO ROZBIEŻNOŚĆ W BIG.JS) ===',
     `Status: ${mathReport.documentStatus} | deltaNet=${mathReport.deltaNet} | deltaVat=${mathReport.deltaVat} | deltaGross=${mathReport.deltaGross}`,
+    zeroItemsWarning,
     'Sprawdź ponownie wszystkie ilości, ceny jednostkowe, rabaty, stawki VAT oraz sumy w tabeli z Markdownu Doclinga i popraw błędne wiersze:',
     failingChecks || '- Rozbieżność w sumach podsumowania względem wierszy.',
-  ].join('\n');
+  ]
+    .filter(Boolean)
+    .join('\n');
 }
 
 async function callDoclingServe(params: {
@@ -559,7 +574,7 @@ async function runContextualLayoutTriage(params: {
   const prompt = [
     'Jesteś szybkim klasyfikatorem kontekstowym dokumentów budowlanych i księgowych PESAM.',
     'Oceń z CAŁEGO kontekstu dokumentu (nagłówek, numer nawet jeśli OCR przekręcił literkę np. WT zamiast WZT, kolumny tabeli, obecność magazynu/daty wydania vs terminu płatności/konta bankowego/KSeF, paragrafy umowy §, podpisy wydania/odbioru):',
-    '- isContractOrProtocol: true WYŁĄCZNIE dla UMOWY, ANEKSU, ZLECENIA ROBÓT/USŁUG, PROTOKÓŁU ODBIORU lub OFERTY bez tabeli faktury/WZ. Dla każdej Faktury, Zaliczkowej, WZ, Korekty, Proformy, Rachunku i Paragonu ustaw false.',
+    '- isContractOrProtocol: true WYŁĄCZNIE dla UMOWY, ANEKSU, ZLECENIA ROBÓT/USŁUG, PROTOKÓŁU ODBIORU lub OFERTY bez tabeli faktury/WZ. Dla każdej Faktury, Zaliczkowej, WZ, Korekty, Proformy, Rachunku, Paragonu oraz Rezerwacji towaru / Potwierdzenia zamówienia ustaw false.',
     '- contractOrProtocolReason: krótki opis jeśli isContractOrProtocol=true.',
     '- documentType: jedno z FAKTURA_VAT, FAKTURA_ZALICZKOWA, WZ, KOREKTA, PARAGON, RACHUNEK, PROFORMA, INNY.',
     '- documentNumber: dokładny numer dokumentu (jeśli obecny).',
@@ -627,6 +642,7 @@ const DOCLING_MAPPER_BASE_PROPERTIES = {
       nip: { type: Type.STRING },
       address: { type: Type.STRING },
     },
+    required: ['name'],
   },
   buyer: {
     type: Type.OBJECT,
@@ -681,9 +697,11 @@ const DOCLING_MAPPER_BASE_PROPERTIES = {
               header: { type: Type.STRING },
               value: { type: Type.STRING },
             },
+            required: ['header', 'value'],
           },
         },
       },
+      required: ['lineNo', 'productName', 'quantity', 'unit'],
     },
   },
   summary: {
@@ -702,15 +720,27 @@ const DOCLING_MAPPER_BASE_PROPERTIES = {
             vatTotal: { type: Type.NUMBER },
             grossTotal: { type: Type.NUMBER },
           },
+          required: ['vatRateLabel', 'netTotal', 'vatTotal', 'grossTotal'],
         },
       },
     },
+    required: ['vatBuckets'],
   },
 };
 
 const DOCLING_MAPPER_SCHEMA = {
   type: Type.OBJECT,
   properties: DOCLING_MAPPER_BASE_PROPERTIES,
+  required: [
+    'isContractOrProtocol',
+    'documentType',
+    'documentNumber',
+    'seller',
+    'mathMode',
+    'rawHeaders',
+    'lineItems',
+    'summary',
+  ],
 };
 
 const DOCLING_FIRST_SCAN_SCHEMA = {
@@ -752,6 +782,18 @@ const DOCLING_FIRST_SCAN_SCHEMA = {
       },
     },
   },
+  required: [
+    'isContractOrProtocol',
+    'documentType',
+    'documentNumber',
+    'seller',
+    'mathMode',
+    'rawHeaders',
+    'lineItems',
+    'summary',
+    'proposedColumns',
+    'proposedMathProfile',
+  ],
 };
 
 async function mapDoclingMarkdownToPesamJson(params: {
@@ -762,6 +804,10 @@ async function mapDoclingMarkdownToPesamJson(params: {
   includeSchemaSynthesis?: boolean;
   attachMedia?: { base64: string; mimeType: string } | null;
   mathFeedbackReport?: MathVerificationReport | null;
+  lineItemCount?: number;
+  thinkingLevel?: ThinkingLevel;
+  hasItemsTable?: boolean;
+  hasMonetaryTotals?: boolean;
 }): Promise<{ payload: MappedDoclingPayload; modelUsed: string }> {
   const ai = getVertexAiClient();
   const truncatedCtx =
@@ -784,7 +830,7 @@ async function mapDoclingMarkdownToPesamJson(params: {
       : 'Otrzymujesz ustrukturyzowany wynik z Google Cloud Document AI (bloki nagłówka, tabela pozycji z indeksami kolumn i tabela VAT).',
     'Twoim zadaniem jest precyzyjne zmapowanie danych na strukturę JSON bez wymyślania wartości.',
     'Zasady:',
-    '- isContractOrProtocol: OCEŃ KONTEKSTOWO CAŁY DOKUMENT. Ustaw true WYŁĄCZNIE gdy głównym dokumentem jest dokument prawno-umowny lub odbiorowy bez tabeli faktury/WZ: UMOWA (np. „Umowa o wykonanie robót…”, paragrafy § 1, § 2…), ANEKS DO UMOWY, ZLECENIE ROBÓT/USŁUG, PROTOKÓŁ ODBIORU lub OFERTA/WARUNKI HANDLOWE — nawet jeśli w treści paragrafów wspomniano o „rozliczaniu fakturami” i nawet jeśli dla tego NIP-u podano poniżej znany schemat faktury! Dla każdej faktycznej Faktury VAT, Zaliczkowej, WZ, Korekty, Proformy, Rachunku i Paragonu ustaw false.',
+    '- isContractOrProtocol: OCEŃ KONTEKSTOWO CAŁY DOKUMENT. Ustaw true WYŁĄCZNIE gdy głównym dokumentem jest dokument prawno-umowny lub odbiorowy bez tabeli faktury/WZ: UMOWA (np. „Umowa o wykonanie robót…”, paragrafy § 1, § 2…), ANEKS DO UMOWY, ZLECENIE ROBÓT/USŁUG, PROTOKÓŁ ODBIORU lub OFERTA/WARUNKI HANDLOWE — nawet jeśli w treści paragrafów wspomniano o „rozliczaniu fakturami” i nawet jeśli dla tego NIP-u podano poniżej znany schemat faktury! Dla każdej faktycznej Faktury VAT, Zaliczkowej, WZ, Korekty, Proformy, Rachunku, Paragonu oraz Rezerwacji towaru / Potwierdzenia zamówienia (typ INNY, documentSubtype: „Rezerwacja towaru”) ustaw false.',
     '- contractOrProtocolReason: jeśli isContractOrProtocol=true, wpisz krótko jaki to dokument (np. „Umowa o wykonanie robót murarskich”).',
     '- documentType: jedno z FAKTURA_VAT, FAKTURA_ZALICZKOWA, WZ, KOREKTA, PARAGON, RACHUNEK, PROFORMA, INNY.',
     '- rawHeaders: dokładna lista nagłówków głównej tabeli pozycji (1 fizyczna kolumna = 1 element).',
@@ -804,7 +850,9 @@ async function mapDoclingMarkdownToPesamJson(params: {
     ...schemaSynthesisInstructions,
     `Nazwa pliku: ${params.fileName}`,
     buildTemplateGuidancePrompt(params.matchedTemplate),
-    params.mathFeedbackReport ? buildMathFeedbackPrompt(params.mathFeedbackReport) : '',
+    params.mathFeedbackReport
+      ? buildMathFeedbackPrompt(params.mathFeedbackReport, params.lineItemCount)
+      : '',
     '',
     '=== USTRUKTURYZOWANA TREŚĆ Z DOCUMENT AI ===',
     truncatedCtx,
@@ -834,6 +882,7 @@ async function mapDoclingMarkdownToPesamJson(params: {
     : DOCLING_MAPPER_SCHEMA;
 
   let lastError: unknown = null;
+  let lastIncomplete: { payload: MappedDoclingPayload; modelUsed: string } | null = null;
 
   for (const model of params.modelsToTry) {
     try {
@@ -844,15 +893,35 @@ async function mapDoclingMarkdownToPesamJson(params: {
           responseMimeType: 'application/json',
           responseSchema,
           temperature: 0,
+          maxOutputTokens: 16384,
+          ...(model === 'gemini-4-hydrogen'
+            ? {
+                thinkingConfig: {
+                  thinkingLevel: params.thinkingLevel ?? ThinkingLevel.LOW,
+                },
+              }
+            : {}),
         },
       });
       const text = response.text?.trim() || '';
       if (!text) throw new Error('Pusta odpowiedź mappera JSON.');
       const parsed = JSON.parse(text) as MappedDoclingPayload;
+      const validation = validateMappedDoclingPayload(parsed, {
+        hasItemsTable: Boolean(params.hasItemsTable),
+        hasMonetaryTotals: Boolean(params.hasMonetaryTotals),
+      });
+      if (!validation.valid) {
+        lastIncomplete = { payload: parsed, modelUsed: model };
+        throw new Error(validation.reason || 'Niekompletny wynik mapowania Document AI.');
+      }
       return { payload: parsed, modelUsed: model };
     } catch (err) {
       lastError = err;
     }
+  }
+
+  if (lastIncomplete) {
+    return lastIncomplete;
   }
 
   throw lastError instanceof Error
@@ -1207,7 +1276,7 @@ export async function runDoclingFinancialDocumentAgent(
       });
 
   const hasContractKeywordsInBlocks =
-    /\b(umowa|aneks|protok[oó][lł]\s+odbioru|zlecenie\s+rob[oó]t|§\s*\d+)/i.test(
+    /\b(umowa|aneks|zlecenie\s+(?:nr|wykonania|rob[oó]t|us[łl]ug)|protok[oó][łl]\s+(?:odbioru|cz[eę][sś]ciow|ko[nń]cow|obmiaru)|oferta\s+(?:handlowa|cenowa)|warunki\s+handlowe|§\s*\d+)/i.test(
       extractionRes.markdown.slice(0, 3500)
     );
   const shouldRunContextTriage =
@@ -1289,9 +1358,21 @@ export async function runDoclingFinancialDocumentAgent(
   const useFastTemplatePath =
     Boolean(routingDecision.allowFastPath && routedTemplate) && strategy === 'economical';
 
-  const HEAVY_MODELS = [AI_MODELS.PRO_ARBITER, 'gemini-4-hydrogen', AI_MODELS.VISION_PRIMARY];
+  const HEAVY_MODELS = ['gemini-4-hydrogen', AI_MODELS.VISION_PRIMARY, AI_MODELS.PRO_ARBITER];
   const FAST_MODELS = [AI_MODELS.VISION_PRIMARY, AI_MODELS.VISION_FALLBACK];
   const initialModels = useFastTemplatePath ? FAST_MODELS : HEAVY_MODELS;
+
+  const hasItemsTable = Boolean(
+    parsedLayout
+      ? parsedLayout.primaryItemsTable && parsedLayout.primaryItemsTable.rows.length > 0
+      : extractionRes.tableCount > 0
+  );
+  const hasMonetaryTotals = Boolean(
+    (parsedLayout?.vatSummaryTables.length ?? 0) > 0 ||
+      /(?:razem\s+do\s+zap[łl]aty|warto[śs][ćc]\s+brutto|kwota\s+vat|suma\s*:?\s*\d)/i.test(
+        extractionRes.markdown
+      )
+  );
 
   trace.push({
     stepNo: trace.length + 1,
@@ -1307,8 +1388,8 @@ export async function runDoclingFinancialDocumentAgent(
       useFastTemplatePath && routedTemplate
         ? `Znaleziono aktywny schemat: ${routedTemplate.contractorName} (${routedTemplate.documentType}) → FAST_PATH (${AI_MODELS.VISION_PRIMARY})`
         : driftedFromTemplate
-          ? `Wykryto zmianę układu kolumn (layout drift) dla ${driftedFromTemplate.contractorName} → nowa wersja (${AI_MODELS.PRO_ARBITER})`
-          : `Nowy kontrahent / DRAFT / tryb precyzyjny → budowa schematu (${AI_MODELS.PRO_ARBITER})`
+          ? `Wykryto zmianę układu kolumn (layout drift) dla ${driftedFromTemplate.contractorName} → nowa wersja (${HEAVY_MODELS[0]})`
+          : `Nowy kontrahent / DRAFT / tryb precyzyjny → budowa schematu (${HEAVY_MODELS[0]})`
     }`,
     status: 'success',
   });
@@ -1319,15 +1400,58 @@ export async function runDoclingFinancialDocumentAgent(
     detail:
       useFastTemplatePath && routedTemplate
         ? `${engineDisplayName} + znany schemat (${routedTemplate.contractorName}) → szybki odczyt ${AI_MODELS.VISION_PRIMARY}`
-        : `${engineDisplayName}: ${extractionRes.tableCount} tabel(e), typ ${routingDecision.resolvedDocType} → budowa schematu (${AI_MODELS.PRO_ARBITER})`,
+        : `${engineDisplayName}: ${extractionRes.tableCount} tabel(e), typ ${routingDecision.resolvedDocType} → budowa schematu (${HEAVY_MODELS[0]})`,
     engine: engineUsed,
     branchTaken: useFastTemplatePath ? 'fast_path' : 'module1_heavy',
     durationMs: extractMs,
   });
 
+  if (input.allowContextSpecialistHandoff !== false) {
+    const handoffCheck = shouldHandoffToContextDocumentSpecialist({
+      detectedDocType: routingDecision.resolvedDocType,
+      rawTitleHeader: parsedLayout?.rawTitleHeader,
+      documentNumber: parsedLayout?.documentNumberCandidate,
+      rawHeaders: parsedLayout?.primaryRawHeaders,
+    });
+    if (handoffCheck.shouldHandoff) {
+      trace.push({
+        stepNo: trace.length + 1,
+        skillName: 'Bramka dokumentów umownych → Specjalista ds. Umów',
+        toolName: 'should_handoff_to_context_specialist',
+        modelUsed: 'deterministic-gate (0 zł AI)',
+        durationMs: 1,
+        inputSummary: `Tytuł: "${parsedLayout?.rawTitleHeader || safeFileName}" · Typ: ${routingDecision.resolvedDocType}`,
+        outputSummary: `${handoffCheck.reason} — przekazuję do Specjalisty ds. Umów`,
+        status: 'success',
+      });
+      throw new ContextSpecialistHandoffSignal({
+        reason: handoffCheck.reason,
+        stage1Trace: [...trace],
+        rawTitleHeader: (parsedLayout?.rawTitleHeader || safeFileName).slice(0, 120),
+      });
+    }
+  }
+
+  // Oznacz nieużywaną gałąź jako skipped (1:1 ze Standard)
+  if (useFastTemplatePath) {
+    emitProgress({
+      nodeId: 'module1_heavy',
+      status: 'skipped',
+      detail: `Pominięto — aktywny wzorzec obsługuje szybki ${AI_MODELS.VISION_PRIMARY}`,
+      branchTaken: 'fast_path',
+    });
+  } else {
+    emitProgress({
+      nodeId: 'fast_path_flash',
+      status: 'skipped',
+      detail: 'Brak aktywnego wzorca / tryb precyzyjny — pominięto szybką ścieżkę',
+      branchTaken: 'module1_heavy',
+    });
+  }
+
   // 3. Dwubiegowe mapowanie:
   //    - FAST_PATH: bloki JSON + aktywny schemat kontrahenta -> gemini-3.5-flash (bez wysyłania obrazu)
-  //    - FIRST_SCAN_HEAVY: bloki JSON + oryginalny obraz/PDF -> model Pro (buduje pełny schemat PESAM)
+  //    - FIRST_SCAN_HEAVY: bloki JSON + oryginalny obraz/PDF -> gemini-4-hydrogen (buduje pełny schemat PESAM)
   const mapStart = Date.now();
   const mapperNodeId = useFastTemplatePath ? 'fast_path_flash' : 'module1_heavy';
   emitProgress({
@@ -1338,6 +1462,7 @@ export async function runDoclingFinancialDocumentAgent(
         ? `FAST_PATH: szybkie mapowanie bloków Document AI wg schematu ${routedTemplate.contractorName}...`
         : 'FIRST_SCAN: multimodalne mapowanie bloków i budowa schematu kontrahenta...',
     engine: initialModels[0],
+    branchTaken: useFastTemplatePath ? 'fast_path' : 'module1_heavy',
   });
 
   const firstMap = await mapDoclingMarkdownToPesamJson({
@@ -1349,6 +1474,9 @@ export async function runDoclingFinancialDocumentAgent(
     attachMedia: useFastTemplatePath
       ? null
       : { base64: cleanBase64, mimeType: originalResolvedMime },
+    thinkingLevel: useFastTemplatePath ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
+    hasItemsTable,
+    hasMonetaryTotals,
   });
 
   // Kontekstowe przekazanie umowy/aneksu/protokołu do Specjalisty ds. Umów (identycznie jak w starym systemie)
@@ -1448,15 +1576,33 @@ export async function runDoclingFinancialDocumentAgent(
 
   // 4. Weryfikacja matematyczna (big.js) + Multimodalny Circuit Breaker (max 1 próba naprawy z oryginalnym obrazem!)
   const mathStart = Date.now();
+  emitProgress({
+    nodeId: 'frozen_audit',
+    status: 'active',
+    detail: 'Audyt matematyczny big.js (0 zł AI)...',
+    engine: 'big.js · 0 zł AI',
+    branchTaken: useFastTemplatePath ? 'fast_path' : 'module1_heavy',
+  });
   let finalMathReport = verifyDocumentMath(normalizedDoc, matchedTemplate);
 
   if (!finalMathReport.isVerified) {
     const repairStart = Date.now();
+    circuitBreakerEscalated = true;
+    emitProgress({
+      nodeId: 'frozen_audit',
+      status: 'warning',
+      detail: `Rozbieżność matematyczna (${finalMathReport.documentStatus}) → Circuit Breaker`,
+      engine: 'big.js · 0 zł AI',
+      branchTaken: routingPath === 'FAST_PATH' ? 'fast_path' : 'module1_heavy',
+      circuitBreakerEscalated: true,
+      durationMs: Math.max(1, Date.now() - mathStart),
+    });
     emitProgress({
       nodeId: 'module1_heavy',
       status: 'active',
-      detail: `Circuit Breaker: rozbieżność matematyczna (${finalMathReport.documentStatus}) — weryfikacja wizualna z oryginalnym skanem (${AI_MODELS.PRO_ARBITER})...`,
-      engine: AI_MODELS.PRO_ARBITER,
+      detail: `Circuit Breaker: rozbieżność matematyczna (${finalMathReport.documentStatus}) — weryfikacja wizualna z oryginalnym skanem (${HEAVY_MODELS[0]})...`,
+      engine: HEAVY_MODELS[0],
+      branchTaken: routingPath === 'FAST_PATH' ? 'fast_path' : 'module1_heavy',
       circuitBreakerEscalated: true,
     });
 
@@ -1469,6 +1615,10 @@ export async function runDoclingFinancialDocumentAgent(
         includeSchemaSynthesis: true,
         attachMedia: { base64: cleanBase64, mimeType: originalResolvedMime },
         mathFeedbackReport: finalMathReport,
+        lineItemCount: normalizedDoc.lineItems.length,
+        thinkingLevel: ThinkingLevel.MEDIUM,
+        hasItemsTable,
+        hasMonetaryTotals,
       });
       const candidateDoc = normalizeDoclingDocument(
         retryMap.payload,
@@ -1485,39 +1635,72 @@ export async function runDoclingFinancialDocumentAgent(
       const candidateMath = verifyDocumentMath(candidateDoc, matchedTemplate);
       if (
         candidateMath.isVerified ||
-        candidateMath.confidenceScore >= finalMathReport.confidenceScore
+        candidateDoc.lineItems.length > normalizedDoc.lineItems.length ||
+        (candidateDoc.lineItems.length > 0 &&
+          candidateMath.confidenceScore > finalMathReport.confidenceScore)
       ) {
         payload = retryMap.payload;
         normalizedDoc = candidateDoc;
         finalMathReport = candidateMath;
         modelUsed = retryMap.modelUsed;
         routingPath = 'ESCALATED_AFTER_CIRCUIT_BREAKER';
-        circuitBreakerEscalated = true;
       }
 
+      const repairMs = Math.max(1, Date.now() - repairStart);
       trace.push({
         stepNo: trace.length + 1,
         skillName: `Circuit Breaker: Korekta multimodalna (${retryMap.modelUsed} + oryginalny skan)`,
         toolName: 'document_ai_circuit_breaker_repair',
         modelUsed: retryMap.modelUsed,
-        durationMs: Math.max(1, Date.now() - repairStart),
+        durationMs: repairMs,
         inputSummary: `Poprawa po błędzie matematycznym (${finalMathReport.documentStatus})`,
         outputSummary: `${finalMathReport.documentStatus} · Netto: ${finalMathReport.computedTotalNet.toFixed(2)} · Brutto: ${finalMathReport.computedTotalGross.toFixed(2)}`,
         status: finalMathReport.isVerified ? 'success' : 'warning',
       });
+
+      emitProgress({
+        nodeId: 'module1_heavy',
+        status: finalMathReport.isVerified ? 'done' : 'warning',
+        detail: `Circuit Breaker: ${finalMathReport.documentStatus} (${normalizedDoc.lineItems.length} poz.)`,
+        engine: retryMap.modelUsed,
+        branchTaken: routingPath === 'FAST_PATH' ? 'fast_path' : 'module1_heavy',
+        circuitBreakerEscalated: true,
+        durationMs: repairMs,
+      });
     } catch (repairErr) {
+      const repairMs = Math.max(1, Date.now() - repairStart);
       trace.push({
         stepNo: trace.length + 1,
-        skillName: `Circuit Breaker: Korekta multimodalna (${AI_MODELS.PRO_ARBITER})`,
+        skillName: `Circuit Breaker: Korekta multimodalna (${HEAVY_MODELS[0]})`,
         toolName: 'document_ai_circuit_breaker_repair',
-        modelUsed: AI_MODELS.PRO_ARBITER,
-        durationMs: Math.max(1, Date.now() - repairStart),
+        modelUsed: HEAVY_MODELS[0],
+        durationMs: repairMs,
         inputSummary: 'Próba auto-poprawy rozbieżności',
         outputSummary: `Nie udało się poprawić: ${repairErr instanceof Error ? repairErr.message : String(repairErr)}`,
         status: 'warning',
       });
+
+      emitProgress({
+        nodeId: 'module1_heavy',
+        status: 'warning',
+        detail: `Circuit Breaker: nie udało się poprawić (${repairErr instanceof Error ? repairErr.message.slice(0, 80) : 'błąd'})`,
+        engine: HEAVY_MODELS[0],
+        branchTaken: routingPath === 'FAST_PATH' ? 'fast_path' : 'module1_heavy',
+        circuitBreakerEscalated: true,
+        durationMs: repairMs,
+      });
     }
   }
+
+  emitProgress({
+    nodeId: 'frozen_audit',
+    status: finalMathReport.isVerified ? 'done' : 'warning',
+    detail: `${finalMathReport.documentStatus} · Netto: ${finalMathReport.computedTotalNet.toFixed(2)} · VAT: ${finalMathReport.computedTotalVat.toFixed(2)} · Brutto: ${finalMathReport.computedTotalGross.toFixed(2)}`,
+    engine: 'big.js · 0 zł AI',
+    branchTaken: routingPath === 'FAST_PATH' ? 'fast_path' : 'module1_heavy',
+    circuitBreakerEscalated,
+    durationMs: Math.max(1, Date.now() - mathStart),
+  });
 
   // Kategoryzacja 16+2 (3-warstwowa) i semantyczne dopasowanie budowy (embeddingi + strażnik NEEDS_CONFIRMATION)
   const sites = Array.isArray(input.constructionSites) ? input.constructionSites : [];

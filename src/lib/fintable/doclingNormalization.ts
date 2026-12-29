@@ -1,3 +1,4 @@
+import { checkHeaderFingerprint, normalizeHeaderText } from './incomingRouter';
 import { normalizeNip, parsePolishNumber, parseVatRate } from './mathEngine';
 import type {
   CanonicalColumnField,
@@ -137,6 +138,67 @@ export function toOptionalNum(val: unknown): number | undefined {
   if (val === null || val === undefined || val === '') return undefined;
   const parsed = typeof val === 'number' ? val : parsePolishNumber(String(val));
   return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : undefined;
+}
+
+export function validateMappedDoclingPayload(
+  payload: MappedDoclingPayload,
+  opts: { hasItemsTable: boolean; hasMonetaryTotals: boolean }
+): { valid: boolean; reason?: string } {
+  if (payload.isContractOrProtocol === true) {
+    return { valid: true };
+  }
+
+  const lines = Array.isArray(payload.lineItems) ? payload.lineItems : [];
+  if (opts.hasItemsTable && lines.length === 0) {
+    return {
+      valid: false,
+      reason: 'Model zwrócił 0 pozycji mimo wykrytej tabeli pozycji w Document AI.',
+    };
+  }
+
+  if (opts.hasMonetaryTotals && payload.mathMode !== 'QUANTITY_ONLY') {
+    const hasLineAmount = lines.some((l) =>
+      [l.netValue, l.grossValue, l.unitNetPrice, l.unitGrossPrice].some((v) => {
+        const n = toOptionalNum(v);
+        return n !== undefined && Math.abs(n) > 0;
+      })
+    );
+    const summaryNet = toOptionalNum(payload.summary?.totalNet) ?? 0;
+    const summaryGross = toOptionalNum(payload.summary?.totalGross) ?? 0;
+    const hasSummaryAmount = Math.abs(summaryNet) > 0 || Math.abs(summaryGross) > 0;
+
+    if (!hasLineAmount && !hasSummaryAmount) {
+      return {
+        valid: false,
+        reason: 'Model zwrócił zerowe/puste kwoty mimo tabeli VAT w Document AI.',
+      };
+    }
+  }
+
+  return { valid: true };
+}
+
+function isStrictTokenSubsetOfMergedHeader(
+  candidateHeader: string,
+  rawHeaders: string[],
+  exactNormSet: ReadonlySet<string>
+): boolean {
+  const candNorm = normalizeHeaderText(candidateHeader);
+  if (!candNorm || exactNormSet.has(candNorm)) return false;
+  const candTokens = candNorm.split(' ').filter(Boolean);
+  if (candTokens.length === 0) return false;
+
+  for (const rawHdr of rawHeaders) {
+    const rawNorm = normalizeHeaderText(rawHdr);
+    if (!rawNorm || rawNorm === candNorm) continue;
+    const rawTokens = rawNorm.split(' ').filter(Boolean);
+    if (rawTokens.length <= candTokens.length) continue;
+    const rawTokenSet = new Set(rawTokens);
+    if (candTokens.every((t) => rawTokenSet.has(t))) {
+      return true;
+    }
+  }
+  return false;
 }
 
 const BARCODE_HEADER_RE = /\b(gtin|ean(?:-?\d+)?|barcode)\b|kod\s+kreskow/i;
@@ -316,28 +378,7 @@ export function normalizeDoclingDocument(
     };
   });
 
-  const matchedPrintedHeaders =
-    effectiveTemplate?.columns
-      ?.filter((c) => c.columnSource !== 'VIRTUAL')
-      .map((c) => c.sourceHeader)
-      .filter(Boolean) ?? [];
-
-  const rawHeaders =
-    matchedPrintedHeaders.length > 0
-      ? matchedPrintedHeaders
-      : options?.parsedHeaders && options.parsedHeaders.length > 0
-        ? options.parsedHeaders
-        : Array.isArray(raw.rawHeaders) && raw.rawHeaders.length > 0
-          ? raw.rawHeaders.flatMap((h) => {
-              const clean = String(h).trim();
-              if (/^vat\s+warto[śs][ćc]\s+netto$/i.test(clean)) {
-                return ['VAT', 'Wartość netto'];
-              }
-              return clean ? [clean] : [];
-            })
-          : ['Lp.', 'Nazwa towaru/usługi', 'Ilość', 'J.m.', 'VAT', 'Cena netto', 'Wartość netto'];
-
-  const proposedColumns: VirtualColumnMapping[] | undefined = Array.isArray(raw.proposedColumns)
+  const rawProposedColumns: VirtualColumnMapping[] | undefined = Array.isArray(raw.proposedColumns)
     ? raw.proposedColumns
         .map((c): VirtualColumnMapping | null => {
           const sourceHeader = String(c?.sourceHeader ?? '').trim().slice(0, 120);
@@ -361,6 +402,61 @@ export function normalizeDoclingDocument(
         })
         .filter((c): c is VirtualColumnMapping => c !== null)
     : undefined;
+
+  const matchedPrintedHeaders =
+    effectiveTemplate?.columns
+      ?.filter((c) => c.columnSource !== 'VIRTUAL')
+      .map((c) => c.sourceHeader)
+      .filter(Boolean) ?? [];
+
+  const proposedPrintedHeaders = (rawProposedColumns ?? [])
+    .filter((c) => c.columnSource !== 'VIRTUAL')
+    .map((c) => c.sourceHeader)
+    .filter(Boolean);
+
+  let rawHeaders: string[];
+  let proposedColumns: VirtualColumnMapping[] | undefined = rawProposedColumns;
+
+  if (matchedPrintedHeaders.length > 0) {
+    rawHeaders = matchedPrintedHeaders;
+    proposedColumns = undefined;
+  } else if (options?.parsedHeaders && options.parsedHeaders.length > 0) {
+    if (
+      proposedPrintedHeaders.length > 0 &&
+      proposedPrintedHeaders.length >= options.parsedHeaders.length &&
+      checkHeaderFingerprint(options.parsedHeaders, proposedPrintedHeaders).matches
+    ) {
+      rawHeaders = proposedPrintedHeaders;
+    } else {
+      rawHeaders = options.parsedHeaders;
+      if (rawProposedColumns && rawProposedColumns.length > 0) {
+        const exactNormSet = new Set(rawHeaders.map(normalizeHeaderText).filter(Boolean));
+        proposedColumns = rawProposedColumns.filter(
+          (col) =>
+            col.columnSource === 'VIRTUAL' ||
+            !isStrictTokenSubsetOfMergedHeader(col.sourceHeader, rawHeaders, exactNormSet)
+        );
+      }
+    }
+  } else if (Array.isArray(raw.rawHeaders) && raw.rawHeaders.length > 0) {
+    rawHeaders = raw.rawHeaders.flatMap((h) => {
+      const clean = String(h).trim();
+      if (/^vat\s+warto[śs][ćc]\s+netto$/i.test(clean)) {
+        return ['VAT', 'Wartość netto'];
+      }
+      return clean ? [clean] : [];
+    });
+  } else {
+    rawHeaders = [
+      'Lp.',
+      'Nazwa towaru/usługi',
+      'Ilość',
+      'J.m.',
+      'VAT',
+      'Cena netto',
+      'Wartość netto',
+    ];
+  }
 
   const proposedMathProfile: ContractorMathProfile | undefined =
     raw.proposedMathProfile &&

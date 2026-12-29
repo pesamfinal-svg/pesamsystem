@@ -3,12 +3,20 @@ import assert from 'node:assert/strict';
 import {
   buildTemplateGuidancePrompt,
   normalizeDoclingDocument,
+  validateMappedDoclingPayload,
 } from './doclingNormalization';
 import { detectDocumentShortage } from './documentEnrichmentJs';
 import { buildIncomingDocumentRecord } from './incomingDocumentBuilder';
-import { checkHeaderFingerprint, computeHeaderFingerprint } from './incomingRouter';
+import {
+  checkHeaderFingerprint,
+  computeHeaderFingerprint,
+  routeIncomingDocument,
+} from './incomingRouter';
 import { verifyDocumentMath } from './mathEngine';
-import { synthesizeContractorTemplate } from './templateSynthesizer';
+import {
+  approveTemplateVersion,
+  synthesizeContractorTemplate,
+} from './templateSynthesizer';
 import type { ContractorTemplate } from './types';
 
 function makeFvTemplate(): ContractorTemplate {
@@ -272,4 +280,178 @@ test('Document AI parity 4: added column (Rabat %) triggers drift and creates te
 
   assert.equal(v2Template.extractionRules.versioning?.schemaVersion, 2);
   assert.equal(v2Template.extractionRules.versioning?.lifecycleStatus, 'DRAFT');
+});
+
+test('Document AI parity 5: merged 6-col Layout Parser + split 8-col AI proposedColumns produce clean 8-col template matching both 6-col and 8-col FAST_PATH', () => {
+  const mergedParsedHeaders = [
+    'Lp. Nazwa towaru/usługi',
+    'Kod CN/ PKWiU',
+    'Ilość j.m.',
+    'Cena netto',
+    'VAT',
+    'Wartość netto',
+  ];
+  const splitAiCols = [
+    { sourceHeader: 'Lp.', canonicalField: 'lineNo', dataType: 'integer', required: true, verbalRule: 'Lp.', columnSource: 'PRINTED' },
+    { sourceHeader: 'Nazwa towaru/usługi', canonicalField: 'productName', dataType: 'string', required: true, verbalRule: 'Nazwa', columnSource: 'PRINTED' },
+    { sourceHeader: 'Kod CN/ PKWiU', canonicalField: 'codePkwiu', dataType: 'string', required: false, verbalRule: 'Kod', columnSource: 'PRINTED' },
+    { sourceHeader: 'Ilość', canonicalField: 'quantity', dataType: 'decimal', required: true, verbalRule: 'Ilość', columnSource: 'PRINTED' },
+    { sourceHeader: 'j.m.', canonicalField: 'unit', dataType: 'string', required: true, verbalRule: 'j.m.', columnSource: 'PRINTED' },
+    { sourceHeader: 'Cena netto', canonicalField: 'unitNetPrice', dataType: 'currency', required: true, verbalRule: 'Cena netto', columnSource: 'PRINTED' },
+    { sourceHeader: 'VAT', canonicalField: 'vatRate', dataType: 'percent', required: true, verbalRule: 'VAT', columnSource: 'PRINTED' },
+    { sourceHeader: 'Wartość netto', canonicalField: 'netValue', dataType: 'currency', required: true, verbalRule: 'Wartość netto', columnSource: 'PRINTED' },
+  ];
+
+  const doc = normalizeDoclingDocument(
+    {
+      documentType: 'FAKTURA_VAT',
+      documentNumber: 'FA/350/11/2026/DE',
+      issueDate: '2026-11-17',
+      currency: 'PLN',
+      seller: { name: 'CMB DĘBICA SP. Z O.O.', nip: '8722410651' },
+      buyer: { name: 'PESAM', nip: '8720004013' },
+      rawHeaders: splitAiCols.map((c) => c.sourceHeader),
+      proposedColumns: splitAiCols,
+      lineItems: [
+        {
+          lineNo: 1,
+          productName: 'PAPA PODKŁADOWA NEXLER PYE G40',
+          quantity: 22.5,
+          unit: 'mkw',
+          vatRateLabel: '23%',
+          unitNetPrice: 15.51,
+          netValue: 348.98,
+        },
+      ],
+      summary: {
+        totalNet: 348.98,
+        totalVat: 80.27,
+        totalGross: 429.25,
+        vatBuckets: [
+          { vatRateLabel: '23%', netTotal: 348.98, vatTotal: 80.27, grossTotal: 429.25 },
+        ],
+      },
+    },
+    'FA_350_11_2026_DE_Wzór_standard.PDF',
+    null,
+    { parsedHeaders: mergedParsedHeaders }
+  );
+
+  assert.equal(doc.rawHeaders.length, 8);
+  const mathReport = verifyDocumentMath(doc, null);
+  const draftTemplate = synthesizeContractorTemplate(doc, null, mathReport, {
+    rawTitleHeader: 'Faktura VAT',
+  });
+  const printedCols = draftTemplate.columns.filter((c) => c.columnSource !== 'VIRTUAL');
+  assert.equal(printedCols.length, 8);
+
+  const { approved } = approveTemplateVersion(draftTemplate, []);
+
+  // Future Document AI scan with 6 merged headers
+  const routeDocAi = routeIncomingDocument({
+    sellerNip: '8722410651',
+    buyerNip: '8720004013',
+    rawHeaderLine: 'Faktura VAT',
+    documentNumber: 'FA/351/11/2026/DE',
+    rawHeaders: mergedParsedHeaders,
+    knownTemplates: [approved],
+  });
+  assert.equal(routeDocAi.allowFastPath, true);
+  assert.equal(routeDocAi.matchedTemplate?.id, approved.id);
+
+  // Future Standard scan with 8 split headers
+  const routeStandard = routeIncomingDocument({
+    sellerNip: '8722410651',
+    buyerNip: '8720004013',
+    rawHeaderLine: 'Faktura VAT',
+    documentNumber: 'FA/352/11/2026/DE',
+    rawHeaders: splitAiCols.map((c) => c.sourceHeader),
+    knownTemplates: [approved],
+  });
+  assert.equal(routeStandard.allowFastPath, true);
+  assert.equal(routeStandard.matchedTemplate?.id, approved.id);
+});
+
+test('Document AI parity 6: QUANTITY_ONLY reservation (INNY) without prices passes validation and math audit', () => {
+  const payload = {
+    isContractOrProtocol: false,
+    documentType: 'INNY',
+    documentNumber: 'REZ/44/2026',
+    issueDate: '2026-12-29',
+    currency: 'PLN',
+    mathMode: 'QUANTITY_ONLY',
+    seller: { name: 'Hurtownia Budowlana', nip: '8721112233' },
+    buyer: { name: 'PESAM', nip: '8720004013' },
+    rawHeaders: ['Lp.', 'Nazwa', 'Ilość', 'j.m.'],
+    lineItems: [
+      {
+        lineNo: 1,
+        productName: 'Styropian EPS 100',
+        quantity: 40,
+        unit: 'op.',
+      },
+    ],
+    summary: { vatBuckets: [] },
+  };
+
+  assert.equal(
+    validateMappedDoclingPayload(payload, { hasItemsTable: true, hasMonetaryTotals: false }).valid,
+    true
+  );
+
+  const doc = normalizeDoclingDocument(payload, 'rez_44.pdf', null, {
+    ocrEngineUsed: 'google-document-ai-layout',
+  });
+  assert.equal(doc.documentType, 'INNY');
+  assert.equal(doc.mathMode, 'QUANTITY_ONLY');
+  const report = verifyDocumentMath(doc, null);
+  assert.equal(report.isVerified, true);
+});
+
+test('Document AI parity 7: validateMappedDoclingPayload rejects empty/zero shells except contracts', () => {
+  // 0 items when table exists -> invalid
+  assert.equal(
+    validateMappedDoclingPayload(
+      { isContractOrProtocol: false, lineItems: [], summary: { vatBuckets: [] } },
+      { hasItemsTable: true, hasMonetaryTotals: true }
+    ).valid,
+    false
+  );
+
+  // 0 items for contract/protocol -> valid (goes to ContextDocumentSpecialist)
+  assert.equal(
+    validateMappedDoclingPayload(
+      { isContractOrProtocol: true, lineItems: [], summary: { vatBuckets: [] } },
+      { hasItemsTable: true, hasMonetaryTotals: true }
+    ).valid,
+    true
+  );
+
+  // Non-empty lineItems but all zero/missing amounts when monetary totals exist -> invalid
+  assert.equal(
+    validateMappedDoclingPayload(
+      {
+        isContractOrProtocol: false,
+        mathMode: 'NETTO_DRIVEN',
+        lineItems: [{ lineNo: 1, productName: 'Papa', quantity: 22.5, unit: 'mkw' }],
+        summary: { totalNet: 0, totalGross: 0, vatBuckets: [] },
+      },
+      { hasItemsTable: true, hasMonetaryTotals: true }
+    ).valid,
+    false
+  );
+
+  // Valid non-zero amount -> valid
+  assert.equal(
+    validateMappedDoclingPayload(
+      {
+        isContractOrProtocol: false,
+        mathMode: 'NETTO_DRIVEN',
+        lineItems: [{ lineNo: 1, productName: 'Papa', quantity: 22.5, unit: 'mkw', netValue: 348.98 }],
+        summary: { totalNet: 348.98, totalGross: 429.25, vatBuckets: [] },
+      },
+      { hasItemsTable: true, hasMonetaryTotals: true }
+    ).valid,
+    true
+  );
 });
