@@ -12,6 +12,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import pl.pesam.plac.AppContainer
 import pl.pesam.plac.data.media.AudioRecorderHelper
+import pl.pesam.plac.data.media.BlurryScanException
 import pl.pesam.plac.data.media.CompressionPreset
 import pl.pesam.plac.data.media.DocumentQuad
 import pl.pesam.plac.data.media.ImageProcessor
@@ -87,6 +88,8 @@ data class MeldunekUiState(
     val isSubmitting: Boolean = false,
     val submitSuccessMessage: String? = null,
     val errorMessage: String? = null,
+    val blurryRejectEventId: Long = 0L,
+    val blurryRejectMessage: String? = null,
     val equipmentQuery: String = "",
     val equipmentCatalog: List<EquipmentItem> = emptyList(),
     val myToday: List<DriverSubmission> = emptyList(),
@@ -436,6 +439,12 @@ class MeldunekViewModel(private val container: AppContainer) : ViewModel() {
     }
 
     fun skipAiPreviewToDocSummary() {
+        if (_uiState.value.pages.any { it.isBlurry }) {
+            _uiState.value = _uiState.value.copy(
+                errorMessage = "Wykryto rozmazany skan — usuń go i zrób wyraźne zdjęcie."
+            )
+            return
+        }
         if (_uiState.value.selectedTrack == MeldunekTrack.PARAGON) {
             openParagonManualPreview()
         } else {
@@ -499,6 +508,13 @@ class MeldunekViewModel(private val container: AppContainer) : ViewModel() {
         }
     }
 
+    fun consumeBlurryRejectEvent() {
+        _uiState.value = _uiState.value.copy(
+            blurryRejectEventId = 0L,
+            blurryRejectMessage = null
+        )
+    }
+
     fun onScannedPagesCaptured(
         context: Context,
         scannedFiles: List<File>,
@@ -511,27 +527,60 @@ class MeldunekViewModel(private val container: AppContainer) : ViewModel() {
                 val preset = _uiState.value.compressionPreset
                 val uid = container.firebaseGateway.currentUserUid()
                 val startIndex = _uiState.value.pages.size + 1
-                val newPages = withContext(Dispatchers.IO) {
-                    scannedFiles.mapIndexed { idx, file ->
-                        val page = ImageProcessor.processScannedDocumentFile(
-                            context = context,
-                            scannedFile = file,
-                            preset = preset,
-                            pageIndex = startIndex + idx,
-                            cameraConfig = cameraConfig,
-                            userId = uid
-                        )
-                        // Remove temp cache file after permanent HD copy is safely written to filesDir/hd_originals/<uid>/
-                        if (file.absolutePath != page.hdOriginalPath) {
+                var rejectedBlurryCount = 0
+                var lastBlurReason: String? = null
+
+                val acceptedPages = withContext(Dispatchers.IO) {
+                    val result = mutableListOf<PhotoPage>()
+                    var nextPageIndex = startIndex
+                    for (file in scannedFiles) {
+                        try {
+                            val page = ImageProcessor.processScannedDocumentFile(
+                                context = context,
+                                scannedFile = file,
+                                preset = preset,
+                                pageIndex = nextPageIndex,
+                                cameraConfig = cameraConfig,
+                                userId = uid,
+                                rejectBlurry = true
+                            )
+                            // Remove temp cache file after permanent HD copy is safely written
+                            if (file.absolutePath != page.hdOriginalPath) {
+                                file.delete()
+                            }
+                            result.add(page)
+                            nextPageIndex++
+                        } catch (blur: BlurryScanException) {
+                            // Hard Auto-Reject: delete blurry scan immediately so it can never be sent
                             file.delete()
+                            rejectedBlurryCount++
+                            lastBlurReason = blur.message
                         }
-                        page
                     }
+                    result
                 }
-                _uiState.value = _uiState.value.copy(
-                    pages = _uiState.value.pages + newPages,
-                    isProcessingImage = false
-                )
+
+                if (rejectedBlurryCount > 0) {
+                    val msg = if (rejectedBlurryCount == 1 && acceptedPages.isEmpty()) {
+                        lastBlurReason ?: "Skan odrzucony — zdjęcie jest rozmazane. Zrób ostre zdjęcie ponownie."
+                    } else if (acceptedPages.isEmpty()) {
+                        "Odrzucono $rejectedBlurryCount rozmazane skany. Zrób wyraźne zdjęcia ponownie."
+                    } else {
+                        "Dodano ${acceptedPages.size} wyraźne str., ale odrzucono $rejectedBlurryCount rozmazaną — zeskanuj ją ponownie."
+                    }
+                    _uiState.value = _uiState.value.copy(
+                        pages = _uiState.value.pages + acceptedPages,
+                        isProcessingImage = false,
+                        errorMessage = msg,
+                        blurryRejectMessage = msg,
+                        blurryRejectEventId = System.currentTimeMillis()
+                    )
+                } else {
+                    _uiState.value = _uiState.value.copy(
+                        pages = _uiState.value.pages + acceptedPages,
+                        isProcessingImage = false
+                    )
+                }
             } catch (e: Exception) {
                 _uiState.value = _uiState.value.copy(
                     isProcessingImage = false,
@@ -565,12 +614,22 @@ class MeldunekViewModel(private val container: AppContainer) : ViewModel() {
                         flatten = flatten,
                         enhancePaper = enhancePaper,
                         cameraConfig = cameraConfig,
-                        userId = uid
+                        userId = uid,
+                        rejectBlurry = true
                     )
                 }
                 _uiState.value = _uiState.value.copy(
                     pages = _uiState.value.pages + page,
                     isProcessingImage = false
+                )
+            } catch (blur: BlurryScanException) {
+                withContext(Dispatchers.IO) { hdFile.delete() }
+                val msg = blur.message ?: "Zdjęcie jest rozmazane — odrzucono. Zrób wyraźne zdjęcie."
+                _uiState.value = _uiState.value.copy(
+                    isProcessingImage = false,
+                    errorMessage = msg,
+                    blurryRejectMessage = msg,
+                    blurryRejectEventId = System.currentTimeMillis()
                 )
             } catch (e: Exception) {
                 _uiState.value = _uiState.value.copy(
@@ -600,6 +659,12 @@ class MeldunekViewModel(private val container: AppContainer) : ViewModel() {
             return
         }
         if (state.pages.isEmpty()) return
+        if (state.pages.any { it.isBlurry }) {
+            _uiState.value = state.copy(
+                errorMessage = "Wykryto rozmazany skan — usuń go i zrób wyraźne zdjęcie."
+            )
+            return
+        }
 
         viewModelScope.launch {
             _uiState.value = state.copy(isPreviewLoading = true, previewNotice = null, errorMessage = null)
@@ -708,6 +773,12 @@ class MeldunekViewModel(private val container: AppContainer) : ViewModel() {
         val state = _uiState.value
         val site = state.effectiveSite ?: run {
             _uiState.value = state.copy(errorMessage = "Wybierz budowę przed wysyłką.")
+            return
+        }
+        if (state.pages.any { it.isBlurry }) {
+            _uiState.value = state.copy(
+                errorMessage = "Nie można wysłać rozmazanego skanu — zrób wyraźne zdjęcie."
+            )
             return
         }
         viewModelScope.launch {

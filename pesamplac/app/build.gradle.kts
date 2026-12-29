@@ -1,4 +1,12 @@
 import com.google.gms.googleservices.GoogleServicesPlugin.MissingGoogleServicesStrategy
+import java.util.Properties
+
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+  if (keystorePropsFile.exists()) {
+    keystorePropsFile.inputStream().use { load(it) }
+  }
+}
 
 plugins {
   alias(libs.plugins.android.application)
@@ -15,14 +23,33 @@ android {
     applicationId = "pl.pesam.plac"
     minSdk = 24
     targetSdk = 36
-    versionCode = 7
-    versionName = "2.1.4"
+    versionCode = 8
+    versionName = "2.1.5"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }
 
+  signingConfigs {
+    create("release") {
+      val storePath = System.getenv("PESAM_KEYSTORE_PATH")
+        ?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("storeFile", "pesam_release_key.jks")
+      storeFile = file(storePath)
+      storePassword = System.getenv("PESAM_KEYSTORE_PASSWORD")
+        ?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("storePassword", "")
+      keyAlias = System.getenv("PESAM_KEY_ALIAS")
+        ?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("keyAlias", "pesam_release")
+      keyPassword = System.getenv("PESAM_KEY_PASSWORD")
+        ?.takeIf { it.isNotBlank() }
+        ?: keystoreProps.getProperty("keyPassword", "")
+    }
+  }
+
   buildTypes {
     release {
+      signingConfig = signingConfigs.getByName("release")
       isMinifyEnabled = false
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }

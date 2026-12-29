@@ -16,6 +16,7 @@ import java.util.Locale
 import java.util.UUID
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
 
 enum class CompressionPreset(val defaultMaxEdgePx: Int, val defaultJpegQuality: Int) {
@@ -32,10 +33,22 @@ data class PhotoQualityReport(
 )
 
 /**
+ * Thrown when a scanned/captured document fails the hard blur quality gate
+ * so unreadable scans can never be persisted or sent to AI/server.
+ */
+class BlurryScanException(
+    val blurScore: Double,
+    val threshold: Double
+) : IllegalArgumentException(
+    "Skan odrzucony — zdjęcie jest rozmazane (ostrość ${blurScore.roundToInt()}/${threshold.roundToInt()}). Zrób wyraźne zdjęcie."
+)
+
+/**
  * Handles dual-tier image capture processing:
- * 1) Keeps untouched 100% HD original JPEG in `filesDir/hd_originals/` for archive upload.
- * 2) Produces perspective-flattened, contrast-enhanced compressed JPEG in `filesDir/ocr_compressed/`
- *    for fast Fintable AI extraction.
+ * 1) Runs hard sharpness gate (`assessQuality`) on the raw capture BEFORE saving anything.
+ * 2) Keeps untouched 100% HD original JPEG in `filesDir/hd_originals/` for archive upload.
+ * 3) Produces auto-enhanced (gamma brightening, local paper whitening + contrast, text sharpening)
+ *    compressed JPEG in `filesDir/ocr_compressed/` for fast, accurate Fintable AI extraction.
  */
 object ImageProcessor {
 
@@ -121,6 +134,286 @@ object ImageProcessor {
         )
     }
 
+    /**
+     * Runs the 3-stage automatic document enhancement pipeline before sending to AI:
+     * 1. Auto-Brightening (Adaptive Gamma Correction) for dark/underexposed captures.
+     * 2. Background Whitening & Contrast (local illumination normalization + black/white stretch
+     *    that removes gray paper shadows while darkening black print and preserving colored stamps).
+     * 3. Text Sharpening (3x3 convolution filter sharpening invoice/WZ table characters).
+     */
+    fun enhanceDocumentForAi(
+        source: Bitmap,
+        quality: PhotoQualityReport? = null
+    ): Bitmap {
+        val w = source.width
+        val h = source.height
+        if (w < 4 || h < 4) return source.copy(Bitmap.Config.ARGB_8888, false)
+
+        val pixels = IntArray(w * h)
+        source.getPixels(pixels, 0, w, 0, 0, w, h)
+
+        // Stage 1: Auto-Rozjaśnianie (Adaptive Gamma Correction)
+        applyAutoGammaCorrectionInPlace(pixels, quality)
+
+        // Stage 2: Usuwanie szarego tła i podbicie kontrastu druku oraz pieczątek
+        whitenBackgroundAndEnhanceContrastInPlace(pixels, w, h)
+
+        // Stage 3: Wyostrzanie tekstu (3x3 sharpening matrix with low-RAM 3-row rolling buffer)
+        applyTextSharpeningInPlace(pixels, w, h)
+
+        val out = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        out.setPixels(pixels, 0, w, 0, 0, w, h)
+        return out
+    }
+
+    /**
+     * Stage 1: Measures image luminance distribution (mean & 85th percentile paper tone)
+     * and applies a fast 256-entry gamma LUT when the capture is dark.
+     */
+    internal fun applyAutoGammaCorrectionInPlace(
+        pixels: IntArray,
+        quality: PhotoQualityReport? = null
+    ) {
+        if (pixels.isEmpty()) return
+
+        val hist = IntArray(256)
+        var sumLuma = 0L
+        val stride = max(1, pixels.size / 65536)
+        var sampled = 0
+        var i = 0
+        while (i < pixels.size) {
+            val c = pixels[i]
+            val r = (c shr 16) and 0xFF
+            val g = (c shr 8) and 0xFF
+            val b = c and 0xFF
+            val y = ((77 * r + 150 * g + 29 * b) shr 8).coerceIn(0, 255)
+            hist[y]++
+            sumLuma += y
+            sampled++
+            i += stride
+        }
+        if (sampled == 0) return
+
+        val meanLuma = sumLuma.toDouble() / sampled.toDouble()
+        val p85Target = (sampled * 0.85).toInt()
+        var acc = 0
+        var p85 = 255
+        for (v in 0..255) {
+            acc += hist[v]
+            if (acc >= p85Target) {
+                p85 = v
+                break
+            }
+        }
+
+        val needsBrightening = (p85 < 200 || meanLuma < 150.0 || quality?.isDark == true) && p85 > 12
+        if (!needsBrightening) return
+
+        val ratio = p85.coerceIn(30, 200) / 200.0
+        val gamma = (0.48 + 0.46 * ratio).coerceIn(0.50, 0.94)
+
+        val lut = IntArray(256) { v ->
+            ((v / 255.0).pow(gamma) * 255.0).roundToInt().coerceIn(0, 255)
+        }
+
+        for (idx in pixels.indices) {
+            val c = pixels[idx]
+            val r = lut[(c shr 16) and 0xFF]
+            val g = lut[(c shr 8) and 0xFF]
+            val b = lut[c and 0xFF]
+            pixels[idx] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+        }
+    }
+
+    /**
+     * Stage 2: Estimates local paper illumination via a downscaled morphological dilation +
+     * smoothing grid, divides each pixel by its local background to whiten gray/shadowed paper,
+     * and applies a soft contrast curve to darken black ink and keep colored stamps crisp.
+     */
+    internal fun whitenBackgroundAndEnhanceContrastInPlace(
+        pixels: IntArray,
+        w: Int,
+        h: Int
+    ) {
+        val bgW = min(48, max(8, w / 24))
+        val bgH = min(64, max(8, (h.toFloat() * bgW / w.coerceAtLeast(1)).roundToInt()))
+
+        // Downsample pixels to low-res illumination grid
+        val smallBmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+        smallBmp.setPixels(pixels, 0, w, 0, 0, w, h)
+        val lowRes = Bitmap.createScaledBitmap(smallBmp, bgW, bgH, true)
+        smallBmp.recycle()
+
+        val bgPixels = IntArray(bgW * bgH)
+        lowRes.getPixels(bgPixels, 0, bgW, 0, 0, bgW, bgH)
+
+        // Two passes of 3x3 morphological dilation (local max) remove text/lines, leaving paper illumination
+        var dilated = dilate3x3(bgPixels, bgW, bgH)
+        dilated = dilate3x3(dilated, bgW, bgH)
+        // Smooth illumination map so there are no blocky transitions
+        val smoothed = boxBlur3x3(dilated, bgW, bgH)
+
+        val bgMapSmall = Bitmap.createBitmap(bgW, bgH, Bitmap.Config.ARGB_8888)
+        bgMapSmall.setPixels(smoothed, 0, bgW, 0, 0, bgW, bgH)
+        lowRes.recycle()
+
+        val bgMapFull = Bitmap.createScaledBitmap(bgMapSmall, w, h, true)
+        bgMapSmall.recycle()
+
+        val bgRow = IntArray(w)
+        // Contrast LUT: clip >= 228 to pure white (255), <= 28 to jet black (0), deepen mid-darks
+        val blackPoint = 28.0
+        val whitePoint = 228.0
+        val span = whitePoint - blackPoint
+        val contrastLut = IntArray(256) { v ->
+            when {
+                v <= blackPoint -> 0
+                v >= whitePoint -> 255
+                else -> {
+                    val norm = (v - blackPoint) / span
+                    (norm.pow(1.28) * 255.0).roundToInt().coerceIn(0, 255)
+                }
+            }
+        }
+
+        // Process row-by-row so we never allocate a second full-resolution IntArray
+        for (y in 0 until h) {
+            bgMapFull.getPixels(bgRow, 0, w, 0, y, w, 1)
+            val rowOffset = y * w
+            for (x in 0 until w) {
+                val c = pixels[rowOffset + x]
+                val bg = bgRow[x]
+
+                val bgR = max((bg shr 16) and 0xFF, 64)
+                val bgG = max((bg shr 8) and 0xFF, 64)
+                val bgB = max(bg and 0xFF, 64)
+
+                val nr = (((c shr 16) and 0xFF) * 255 / bgR).coerceIn(0, 255)
+                val ng = (((c shr 8) and 0xFF) * 255 / bgG).coerceIn(0, 255)
+                val nb = ((c and 0xFF) * 255 / bgB).coerceIn(0, 255)
+
+                val outR = contrastLut[nr]
+                val outG = contrastLut[ng]
+                val outB = contrastLut[nb]
+                pixels[rowOffset + x] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
+            }
+        }
+        bgMapFull.recycle()
+    }
+
+    /**
+     * Stage 3: 3x3 sharpening convolution kernel [0,-0.35,0 / -0.35,2.40,-0.35 / 0,-0.35,0]
+     * using a 3-row rolling buffer (~30 KB RAM) to sharpen invoice/WZ table fonts without halos.
+     */
+    internal fun applyTextSharpeningInPlace(
+        pixels: IntArray,
+        w: Int,
+        h: Int
+    ) {
+        if (w < 3 || h < 3) return
+
+        var prevRow = IntArray(w)
+        var currRow = IntArray(w)
+        var nextRow = IntArray(w)
+
+        System.arraycopy(pixels, 0, prevRow, 0, w)
+        System.arraycopy(pixels, w, currRow, 0, w)
+
+        for (y in 1 until h - 1) {
+            val nextOffset = (y + 1) * w
+            System.arraycopy(pixels, nextOffset, nextRow, 0, w)
+            val rowOffset = y * w
+
+            for (x in 1 until w - 1) {
+                val c = currRow[x]
+                val l = currRow[x - 1]
+                val r = currRow[x + 1]
+                val t = prevRow[x]
+                val b = nextRow[x]
+
+                val cR = (c shr 16) and 0xFF
+                val cG = (c shr 8) and 0xFF
+                val cB = c and 0xFF
+
+                val nR = ((l shr 16) and 0xFF) + ((r shr 16) and 0xFF) + ((t shr 16) and 0xFF) + ((b shr 16) and 0xFF)
+                val nG = ((l shr 8) and 0xFF) + ((r shr 8) and 0xFF) + ((t shr 8) and 0xFF) + ((b shr 8) and 0xFF)
+                val nB = (l and 0xFF) + (r and 0xFF) + (t and 0xFF) + (b and 0xFF)
+
+                val outR = ((cR * 240 - nR * 35) / 100).coerceIn(0, 255)
+                val outG = ((cG * 240 - nG * 35) / 100).coerceIn(0, 255)
+                val outB = ((cB * 240 - nB * 35) / 100).coerceIn(0, 255)
+
+                pixels[rowOffset + x] = (0xFF shl 24) or (outR shl 16) or (outG shl 8) or outB
+            }
+
+            // Rotate row buffers with zero allocations
+            val tmp = prevRow
+            prevRow = currRow
+            currRow = nextRow
+            nextRow = tmp
+        }
+    }
+
+    private fun dilate3x3(src: IntArray, w: Int, h: Int): IntArray {
+        val dst = IntArray(src.size)
+        for (y in 0 until h) {
+            val y0 = max(0, y - 1)
+            val y1 = min(h - 1, y + 1)
+            for (x in 0 until w) {
+                val x0 = max(0, x - 1)
+                val x1 = min(w - 1, x + 1)
+                var maxR = 0
+                var maxG = 0
+                var maxB = 0
+                for (yy in y0..y1) {
+                    val rowOff = yy * w
+                    for (xx in x0..x1) {
+                        val c = src[rowOff + xx]
+                        val r = (c shr 16) and 0xFF
+                        val g = (c shr 8) and 0xFF
+                        val b = c and 0xFF
+                        if (r > maxR) maxR = r
+                        if (g > maxG) maxG = g
+                        if (b > maxB) maxB = b
+                    }
+                }
+                dst[y * w + x] = (0xFF shl 24) or (maxR shl 16) or (maxG shl 8) or maxB
+            }
+        }
+        return dst
+    }
+
+    private fun boxBlur3x3(src: IntArray, w: Int, h: Int): IntArray {
+        val dst = IntArray(src.size)
+        for (y in 0 until h) {
+            val y0 = max(0, y - 1)
+            val y1 = min(h - 1, y + 1)
+            for (x in 0 until w) {
+                val x0 = max(0, x - 1)
+                val x1 = min(w - 1, x + 1)
+                var sumR = 0
+                var sumG = 0
+                var sumB = 0
+                var count = 0
+                for (yy in y0..y1) {
+                    val rowOff = yy * w
+                    for (xx in x0..x1) {
+                        val c = src[rowOff + xx]
+                        sumR += (c shr 16) and 0xFF
+                        sumG += (c shr 8) and 0xFF
+                        sumB += c and 0xFF
+                        count++
+                    }
+                }
+                val r = sumR / count
+                val g = sumG / count
+                val b = sumB / count
+                dst[y * w + x] = (0xFF shl 24) or (r shl 16) or (g shl 8) or b
+            }
+        }
+        return dst
+    }
+
     private const val DOC_TARGET_MAX_BYTES = 1050 * 1024 // ~1.05 MB crisp A4 quality for tables/fine print
     private const val DOC_HARD_CAP_BYTES = 1250 * 1024
     private const val DOC_FALLBACK_EDGE_PX = 1900
@@ -146,34 +439,40 @@ object ImageProcessor {
         preset: CompressionPreset,
         pageIndex: Int,
         cameraConfig: ServerCameraConfig = ServerCameraConfig(),
-        userId: String? = null
+        userId: String? = null,
+        rejectBlurry: Boolean = true
     ): PhotoPage {
         val source = decodeWithExifRotation(hdOriginalFile)
-        val detectedQuad = if (cameraConfig.autoCropBackground) {
-            DocumentFlattener.detectDocumentQuad(source)
-        } else {
-            DocumentQuad.FULL_FRAME
+        try {
+            val detectedQuad = if (cameraConfig.autoCropBackground) {
+                DocumentFlattener.detectDocumentQuad(source)
+            } else {
+                DocumentQuad.FULL_FRAME
+            }
+            return processBitmapInternal(
+                context = context,
+                sourceBitmap = source,
+                hdOriginalFile = hdOriginalFile,
+                preset = preset,
+                pageIndex = pageIndex,
+                quad = detectedQuad,
+                flatten = cameraConfig.autoFlattenDocument,
+                enhancePaper = cameraConfig.enhanceContrast,
+                cameraConfig = cameraConfig,
+                userId = userId,
+                rejectBlurry = rejectBlurry
+            )
+        } finally {
+            source.recycle()
         }
-        val result = processBitmapInternal(
-            context = context,
-            sourceBitmap = source,
-            hdOriginalFile = hdOriginalFile,
-            preset = preset,
-            pageIndex = pageIndex,
-            quad = detectedQuad,
-            flatten = cameraConfig.autoFlattenDocument,
-            enhancePaper = cameraConfig.enhanceContrast,
-            cameraConfig = cameraConfig,
-            userId = userId
-        )
-        source.recycle()
-        return result
     }
 
     /**
      * Processes a page already cropped & flattened by Google ML Kit Document Scanner:
-     * 1) Saves untouched HD scan to `filesDir/hd_originals/<uid>/`.
-     * 2) Produces a crisp ~200-300 KB JPEG in `filesDir/ocr_compressed/` for fast AI OCR.
+     * 1) Runs hard blur gate on the raw scan (throws [BlurryScanException] if unreadable).
+     * 2) Saves untouched HD scan to `filesDir/hd_originals/<uid>/`.
+     * 3) Runs automatic digital enhancement (gamma brightening, gray background whitening & contrast,
+     *    text sharpening) and compresses to `filesDir/ocr_compressed/` for fast, accurate AI OCR.
      */
     fun processScannedDocumentFile(
         context: Context,
@@ -181,23 +480,27 @@ object ImageProcessor {
         preset: CompressionPreset,
         pageIndex: Int,
         cameraConfig: ServerCameraConfig = ServerCameraConfig(),
-        userId: String? = null
+        userId: String? = null,
+        rejectBlurry: Boolean = true
     ): PhotoPage {
         val source = decodeWithExifRotation(scannedFile)
-        val result = processBitmapInternal(
-            context = context,
-            sourceBitmap = source,
-            hdOriginalFile = scannedFile,
-            preset = preset,
-            pageIndex = pageIndex,
-            quad = DocumentQuad.FULL_FRAME,
-            flatten = false,
-            enhancePaper = false,
-            cameraConfig = cameraConfig,
-            userId = userId
-        )
-        source.recycle()
-        return result
+        try {
+            return processBitmapInternal(
+                context = context,
+                sourceBitmap = source,
+                hdOriginalFile = scannedFile,
+                preset = preset,
+                pageIndex = pageIndex,
+                quad = DocumentQuad.FULL_FRAME,
+                flatten = false,
+                enhancePaper = cameraConfig.enhanceContrast,
+                cameraConfig = cameraConfig,
+                userId = userId,
+                rejectBlurry = rejectBlurry
+            )
+        } finally {
+            source.recycle()
+        }
     }
 
     fun processFileWithQuad(
@@ -209,23 +512,27 @@ object ImageProcessor {
         flatten: Boolean,
         enhancePaper: Boolean,
         cameraConfig: ServerCameraConfig = ServerCameraConfig(),
-        userId: String? = null
+        userId: String? = null,
+        rejectBlurry: Boolean = true
     ): PhotoPage {
         val source = decodeWithExifRotation(hdOriginalFile)
-        val result = processBitmapInternal(
-            context = context,
-            sourceBitmap = source,
-            hdOriginalFile = hdOriginalFile,
-            preset = preset,
-            pageIndex = pageIndex,
-            quad = quad,
-            flatten = flatten,
-            enhancePaper = enhancePaper,
-            cameraConfig = cameraConfig,
-            userId = userId
-        )
-        source.recycle()
-        return result
+        try {
+            return processBitmapInternal(
+                context = context,
+                sourceBitmap = source,
+                hdOriginalFile = hdOriginalFile,
+                preset = preset,
+                pageIndex = pageIndex,
+                quad = quad,
+                flatten = flatten,
+                enhancePaper = enhancePaper || cameraConfig.enhanceContrast,
+                cameraConfig = cameraConfig,
+                userId = userId,
+                rejectBlurry = rejectBlurry
+            )
+        } finally {
+            source.recycle()
+        }
     }
 
     private fun processBitmapInternal(
@@ -238,8 +545,15 @@ object ImageProcessor {
         flatten: Boolean,
         enhancePaper: Boolean,
         cameraConfig: ServerCameraConfig,
-        userId: String?
+        userId: String?,
+        rejectBlurry: Boolean
     ): PhotoPage {
+        // Hard Auto-Reject: assess raw sharpness BEFORE any sharpening or saving
+        val quality = assessQuality(sourceBitmap, cameraConfig)
+        if (rejectBlurry && quality.isBlurry) {
+            throw BlurryScanException(quality.blurScore, cameraConfig.blurThreshold)
+        }
+
         val ocrMaxEdge = if (preset == CompressionPreset.DOCUMENT) {
             min(cameraConfig.documentMaxEdgePx, 2400)
         } else {
@@ -258,8 +572,6 @@ object ImageProcessor {
             hdOriginalFile.copyTo(permanentHd, overwrite = true)
         }
 
-        val quality = assessQuality(sourceBitmap, cameraConfig)
-
         val flattened = if (flatten && !quad.isFullFrame()) {
             DocumentFlattener.flattenPerspective(sourceBitmap, quad, ocrMaxEdge)
         } else {
@@ -267,7 +579,7 @@ object ImageProcessor {
         }
 
         val finalBitmap = if (enhancePaper) {
-            DocumentFlattener.enhanceDocumentContrast(flattened).also {
+            enhanceDocumentForAi(flattened, quality).also {
                 if (flattened != sourceBitmap) flattened.recycle()
             }
         } else {

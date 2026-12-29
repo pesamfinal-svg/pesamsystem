@@ -9,6 +9,7 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.IntentSenderRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -20,6 +21,7 @@ import androidx.core.content.FileProvider
 import com.google.mlkit.vision.documentscanner.GmsDocumentScannerOptions
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanning
 import com.google.mlkit.vision.documentscanner.GmsDocumentScanningResult
+import pl.pesam.plac.data.media.SystemTorchController
 import java.io.File
 import java.io.FileOutputStream
 import java.util.UUID
@@ -40,6 +42,12 @@ fun DocumentScannerLauncher(
     var fallbackToSystemCamera by remember { mutableStateOf(false) }
     var launched by remember { mutableStateOf(false) }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            SystemTorchController.turnOff(context)
+        }
+    }
+
     if (fallbackToSystemCamera) {
         CameraCaptureDialog(
             onDismiss = onDismiss,
@@ -51,6 +59,7 @@ fun DocumentScannerLauncher(
     val scannerLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartIntentSenderForResult()
     ) { result ->
+        SystemTorchController.turnOff(context)
         if (result.resultCode == Activity.RESULT_OK) {
             val scanResult = GmsDocumentScanningResult.fromActivityResultIntent(result.data)
             val files = scanResult?.pages.orEmpty().mapNotNull { page ->
@@ -93,15 +102,19 @@ fun DocumentScannerLauncher(
             scanner.getStartScanIntent(activity)
                 .addOnSuccessListener { intentSender ->
                     try {
+                        SystemTorchController.turnOn(context)
                         scannerLauncher.launch(IntentSenderRequest.Builder(intentSender).build())
                     } catch (_: Exception) {
+                        SystemTorchController.turnOff(context)
                         fallbackToSystemCamera = true
                     }
                 }
                 .addOnFailureListener {
+                    SystemTorchController.turnOff(context)
                     fallbackToSystemCamera = true
                 }
         } catch (_: Exception) {
+            SystemTorchController.turnOff(context)
             fallbackToSystemCamera = true
         }
     }
@@ -136,9 +149,16 @@ fun CameraCaptureDialog(
     var launched by remember { mutableStateOf(false) }
     var pendingFile by remember { mutableStateOf<File?>(null) }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            SystemTorchController.turnOff(context)
+        }
+    }
+
     val takePictureLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.TakePicture()
     ) { saved ->
+        SystemTorchController.turnOff(context)
         val file = pendingFile
         pendingFile = null
         if (saved && file != null && file.exists() && file.length() > 0L) {
@@ -172,8 +192,10 @@ fun CameraCaptureDialog(
                     "${context.packageName}.fileprovider",
                     outFile
                 )
+                SystemTorchController.turnOn(context)
                 takePictureLauncher.launch(uri)
             } catch (_: Exception) {
+                SystemTorchController.turnOff(context)
                 pendingFile?.delete()
                 pendingFile = null
                 onDismiss()

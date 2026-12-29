@@ -3,6 +3,7 @@ package pl.pesam.plac.ui.screens
 import android.Manifest
 import android.content.pm.PackageManager
 import android.graphics.BitmapFactory
+import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -64,11 +65,13 @@ import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import kotlinx.coroutines.delay
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -156,6 +159,18 @@ fun MeldunekScreen(
 
     BackHandler(enabled = state.wizardStep != MeldunekWizardStep.START_MODES) {
         viewModel.navigateBack()
+    }
+
+    // Hard Auto-Reject: show short error message and automatically reopen scanner after blurry scan
+    LaunchedEffect(state.blurryRejectEventId) {
+        if (state.blurryRejectEventId > 0L) {
+            val msg = state.blurryRejectMessage
+                ?: "Skan odrzucony — zdjęcie jest rozmazane. Zrób ostre zdjęcie ponownie."
+            Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+            viewModel.consumeBlurryRejectEvent()
+            delay(850L)
+            showCamera = true
+        }
     }
 
     if (showCamera) {
@@ -716,7 +731,7 @@ fun MeldunekScreen(
                                 }
                             } else {
                                 PesamPrimaryButton(
-                                    text = if (state.pages.isEmpty()) "📷 Uruchom aparat (CameraX)" else "📷 Dodaj kolejną stronę (${state.pages.size})",
+                                    text = if (state.pages.isEmpty()) "📷 Dodaj skan dokumentu" else "📷 Dodaj kolejną stronę (${state.pages.size})",
                                     onClick = { showCamera = true },
                                     accentColor = accentColor,
                                     icon = Icons.Default.AddAPhoto
@@ -741,19 +756,22 @@ fun MeldunekScreen(
                                 }
                             }
                         } else {
+                            val hasBlurryPages = state.pages.any { it.isBlurry }
                             item {
                                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    PesamPrimaryButton(
-                                        text = if (state.selectedTrack == MeldunekTrack.PARAGON) "Odczytaj paragon (AI) →" else "Odczytaj przez Fintable AI →",
-                                        onClick = { viewModel.runAiPreview() },
-                                        enabled = state.pages.isNotEmpty() && !state.isProcessingImage,
-                                        accentColor = accentColor,
-                                        icon = Icons.Default.AutoAwesome
-                                    )
+                                    if (!hasBlurryPages) {
+                                        PesamPrimaryButton(
+                                            text = if (state.selectedTrack == MeldunekTrack.PARAGON) "Odczytaj paragon (AI) →" else "Odczytaj przez Fintable AI →",
+                                            onClick = { viewModel.runAiPreview() },
+                                            enabled = state.pages.isNotEmpty() && !state.isProcessingImage,
+                                            accentColor = accentColor,
+                                            icon = Icons.Default.AutoAwesome
+                                        )
+                                    }
                                     PesamSecondaryButton(
                                         text = if (state.selectedTrack == MeldunekTrack.PARAGON) "Wpisz kwotę ręcznie (bez zdjęcia / bez AI)" else "Pomiń podgląd AI (wyślij w tle / offline)",
                                         onClick = { viewModel.skipAiPreviewToDocSummary() },
-                                        enabled = (state.selectedTrack == MeldunekTrack.PARAGON || state.pages.isNotEmpty()) && !state.isProcessingImage
+                                        enabled = (state.selectedTrack == MeldunekTrack.PARAGON || (state.pages.isNotEmpty() && !hasBlurryPages)) && !state.isProcessingImage
                                     )
                                 }
                             }
