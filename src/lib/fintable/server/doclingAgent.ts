@@ -581,7 +581,16 @@ const CONTEXT_TRIAGE_SCHEMA = {
     documentNumber: { type: Type.STRING },
     sellerNip: { type: Type.STRING },
     sellerName: { type: Type.STRING },
+    rawHeaders: { type: Type.ARRAY, items: { type: Type.STRING } },
   },
+  required: [
+    'isContractOrProtocol',
+    'documentType',
+    'documentNumber',
+    'sellerNip',
+    'sellerName',
+    'rawHeaders',
+  ],
 };
 
 interface ContextualTriageResult {
@@ -591,48 +600,21 @@ interface ContextualTriageResult {
   documentNumber: string;
   sellerNip: string;
   sellerName: string;
+  rawHeaders: string[];
   modelUsed: string;
 }
 
 function buildCompactTriageContext(
-  parsedLayout: ParsedLayoutDocument | null,
+  _parsedLayout: ParsedLayoutDocument | null,
   markdown: string,
   fileName: string
 ): string {
-  if (!parsedLayout) {
-    return [`Nazwa pliku: ${fileName}`, markdown.slice(0, 5800)].join('\n\n');
-  }
-  const parts: string[] = [`Nazwa pliku: ${fileName}`];
-  parts.push(
-    [
-      'NAGŁÓWEK:',
-      parsedLayout.rawTitleHeader ? `Tytuł: ${parsedLayout.rawTitleHeader}` : '',
-      parsedLayout.documentNumberCandidate ? `Nr: ${parsedLayout.documentNumberCandidate}` : '',
-      parsedLayout.sellerSectionText ? `Sprzedawca:\n${parsedLayout.sellerSectionText.slice(0, 800)}` : '',
-      parsedLayout.buyerSectionText ? `Nabywca:\n${parsedLayout.buyerSectionText.slice(0, 600)}` : '',
-      parsedLayout.preTableNotes.length > 0
-        ? `Uwagi nagłówka:\n${parsedLayout.preTableNotes.join('\n').slice(0, 800)}`
-        : '',
-    ]
-      .filter(Boolean)
-      .join('\n')
-  );
-  if (parsedLayout.primaryItemsTable) {
-    const sampleRows = parsedLayout.primaryItemsTable.rows
-      .slice(0, 3)
-      .map((r) => `| ${r.join(' | ')} |`)
-      .join('\n');
-    parts.push(
-      `TABELA POZYCJI (nagłówki + max 3 wiersze):\n| ${parsedLayout.primaryItemsTable.headers.join(' | ')} |\n${sampleRows}`
-    );
-  }
-  if (parsedLayout.vatSummaryTables.length > 0) {
-    parts.push(`TABELA VAT:\n${parsedLayout.vatSummaryTables[0].markdown.slice(0, 800)}`);
-  }
-  if (parsedLayout.postTableNotes.length > 0) {
-    parts.push(`STOPKA I PODPISY:\n${parsedLayout.postTableNotes.join('\n').slice(0, 1200)}`);
-  }
-  return parts.join('\n\n').slice(0, 6000);
+  const cleanMd = markdown.trim();
+  const excerpt =
+    cleanMd.length <= 10_000
+      ? cleanMd
+      : `${cleanMd.slice(0, 8000)}\n\n[... pominięto środek długiego dokumentu ...]\n\n${cleanMd.slice(-2000)}`;
+  return [`Nazwa pliku: ${fileName}`, excerpt].join('\n\n');
 }
 
 async function runContextualLayoutTriage(params: {
@@ -648,19 +630,21 @@ async function runContextualLayoutTriage(params: {
   );
   const prompt = [
     'Jesteś szybkim klasyfikatorem kontekstowym dokumentów budowlanych i księgowych PESAM.',
-    'Oceń z CAŁEGO kontekstu dokumentu (nagłówek, numer nawet jeśli OCR przekręcił literkę np. WT zamiast WZT, kolumny tabeli, obecność magazynu/daty wydania vs terminu płatności/konta bankowego/KSeF, paragrafy umowy §, podpisy wydania/odbioru):',
+    'Otrzymujesz pełny tekst Markdown z Google Document AI (wszystkie sekcje i tabele po kolei).',
+    'Oceń z CAŁEGO kontekstu dokumentu (nagłówek, numer nawet jeśli OCR przekręcił literkę np. WT zamiast WZT, kolumny tabeli towarowej, obecność magazynu/daty wydania vs terminu płatności/konta bankowego/KSeF, paragrafy umowy §, podpisy wydania/odbioru):',
     '- isContractOrProtocol: true WYŁĄCZNIE dla UMOWY, ANEKSU, ZLECENIA ROBÓT/USŁUG, PROTOKÓŁU ODBIORU lub OFERTY bez tabeli faktury/WZ. Dla każdej Faktury, Zaliczkowej, WZ, Korekty, Proformy, Rachunku, Paragonu oraz Rezerwacji towaru / Potwierdzenia zamówienia ustaw false.',
-    '- contractOrProtocolReason: krótki opis jeśli isContractOrProtocol=true.',
+    '- contractOrProtocolReason: krótki opis jeśli isContractOrProtocol=true (w przeciwnym razie pusty napis "").',
     '- documentType: jedno z FAKTURA_VAT, FAKTURA_ZALICZKOWA, WZ, KOREKTA, PARAGON, RACHUNEK, PROFORMA, INNY.',
     '- documentNumber: dokładny numer dokumentu (jeśli obecny).',
-    '- sellerNip: 10-cyfrowy NIP sprzedawcy/wystawcy (NIGDY nabywcy PESAM 8720004013!).',
-    '- sellerName: nazwa sprzedawcy/wystawcy.',
+    '- sellerNip: 10-cyfrowy NIP sprzedawcy/wystawcy (NIGDY numer telefonu TEL/FAX, BDO, REGON ani NIP nabywcy PESAM 8720004013!).',
+    '- sellerName: pełna nazwa sprzedawcy/wystawcy.',
+    '- rawHeaders: dokładna lista nagłówków kolumn GŁÓWNEJ TABELI POZYCJI TOWAROWYCH/USŁUGOWYCH od lewej do prawej (ignoruj tabelki Odbiorca/Adres/NIP, tabelę płatności, listę dokumentów WZ, podsumowanie VAT i podpisy; jeśli brak tabeli pozycji np. umowa, zwróć []).',
     '',
-    '=== KONTEKST DOKUMENTU ===',
+    '=== PEŁNY MARKDOWN Z DOCUMENT AI ===',
     contextText,
   ].join('\n');
 
-  const models = [AI_MODELS.LITE_CLASSIFIER, AI_MODELS.VISION_PRIMARY];
+  const models = [AI_MODELS.VISION_PRIMARY, AI_MODELS.VISION_FALLBACK];
   let lastError: unknown = null;
   for (const model of models) {
     try {
@@ -671,6 +655,7 @@ async function runContextualLayoutTriage(params: {
           responseMimeType: 'application/json',
           responseSchema: CONTEXT_TRIAGE_SCHEMA,
           temperature: 0,
+          maxOutputTokens: 2048,
         },
       });
       const text = response.text?.trim() || '';
@@ -682,8 +667,12 @@ async function runContextualLayoutTriage(params: {
         documentNumber?: string;
         sellerNip?: string;
         sellerName?: string;
+        rawHeaders?: string[];
       };
       const rawType = String(parsed.documentType || '').trim().toUpperCase() as DocumentType;
+      const rawHeaders = Array.isArray(parsed.rawHeaders)
+        ? parsed.rawHeaders.map((h) => String(h ?? '').trim()).filter(Boolean)
+        : [];
       return {
         isContractOrProtocol: parsed.isContractOrProtocol === true,
         contractOrProtocolReason: String(parsed.contractOrProtocolReason || '').trim(),
@@ -691,6 +680,7 @@ async function runContextualLayoutTriage(params: {
         documentNumber: String(parsed.documentNumber || '').trim(),
         sellerNip: normalizeNip(String(parsed.sellerNip || '')),
         sellerName: String(parsed.sellerName || '').trim(),
+        rawHeaders,
         modelUsed: model,
       };
     } catch (err) {
@@ -1407,8 +1397,12 @@ export async function runDoclingFinancialDocumentAgent(
         ? 'Document AI (OCR)'
         : 'Docling Serve';
 
-  // 2. Oficjalny deterministyczny router PESAM + Kontekstowy Mini-Triage AI (gdy nagłówek/prefiks niepewny lub podejrzenie umowy)
+  // 2. Zawsze lekki AI Triage (gemini-3.5-flash na samym tekście Markdown, bez obrazu) + deterministyczny router PESAM
   const parsedLayout = extractionRes.parsedLayout;
+  let triageHeaders: string[] = [];
+  let triageSellerNip = '';
+  let triageSellerName = '';
+  let triageDocNumber = '';
   let routingDecision = parsedLayout
     ? routeIncomingDocument({
         sellerNip: parsedLayout.sellerNip,
@@ -1427,82 +1421,81 @@ export async function runDoclingFinancialDocumentAgent(
         knownTemplates: input.knownTemplates,
       });
 
-  const hasContractKeywordsInBlocks =
-    /\b(umowa|aneks|zlecenie\s+(?:nr|wykonania|rob[oó]t|us[łl]ug)|protok[oó][łl]\s+(?:odbioru|cz[eę][sś]ciow|ko[nń]cow|obmiaru)|oferta\s+(?:handlowa|cenowa)|warunki\s+handlowe|§\s*\d+)/i.test(
-      extractionRes.markdown.slice(0, 3500)
-    );
-  const shouldRunContextTriage =
-    routingDecision.diagnostics.docTypeStatus !== 'MATCHED' ||
-    !parsedLayout?.sellerNip ||
-    hasContractKeywordsInBlocks;
+  const triageStart = Date.now();
+  try {
+    const triage = await runContextualLayoutTriage({
+      parsedLayout,
+      markdown: extractionRes.markdown,
+      fileName: safeFileName,
+    });
+    const triageMs = Math.max(1, Date.now() - triageStart);
 
-  if (shouldRunContextTriage) {
-    const triageStart = Date.now();
-    try {
-      const triage = await runContextualLayoutTriage({
-        parsedLayout,
-        markdown: extractionRes.markdown,
-        fileName: safeFileName,
-      });
-      const triageMs = Math.max(1, Date.now() - triageStart);
-
-      if (triage.isContractOrProtocol && input.allowContextSpecialistHandoff !== false) {
-        const reason = triage.contractOrProtocolReason || triage.documentNumber || safeFileName;
-        trace.push({
-          stepNo: trace.length + 1,
-          skillName: 'Kontekstowy Mini-Triage AI → dokument umowny/protokół',
-          toolName: 'contextual_layout_triage',
-          modelUsed: triage.modelUsed,
-          durationMs: triageMs,
-          inputSummary: `Analiza kontekstu bloków ${engineDisplayName}`,
-          outputSummary: `Rozpoznano umowę/aneks/protokół („${reason.slice(0, 90)}”) — przekazuję do Specjalisty ds. Umów`,
-          status: 'success',
-        });
-        throw new ContextSpecialistHandoffSignal({
-          reason: `Kontekstowy Mini-Triage AI rozpoznał umowę/protokół: ${reason.slice(0, 90)}`,
-          stage1Trace: trace,
-          rawTitleHeader: reason.slice(0, 120),
-        });
-      }
-
-      routingDecision = routeIncomingDocument({
-        sellerNip: triage.sellerNip || parsedLayout?.sellerNip || '',
-        buyerNip: parsedLayout?.buyerNip || '8720004013',
-        sellerName: triage.sellerName || undefined,
-        rawHeaderLine: parsedLayout?.rawTitleHeader || '',
-        documentNumber: triage.documentNumber || parsedLayout?.documentNumberCandidate || safeFileName,
-        detectedDocType: triage.documentType ?? undefined,
-        rawHeaders: parsedLayout?.primaryRawHeaders || [],
-        knownTemplates: input.knownTemplates,
-      });
-
+    if (triage.isContractOrProtocol && input.allowContextSpecialistHandoff !== false) {
+      const reason = triage.contractOrProtocolReason || triage.documentNumber || safeFileName;
       trace.push({
         stepNo: trace.length + 1,
-        skillName: 'Kontekstowy Mini-Triage AI (przed doborem schematu)',
+        skillName: `AI Triage (${triage.modelUsed}) → dokument umowny/protokół`,
         toolName: 'contextual_layout_triage',
         modelUsed: triage.modelUsed,
         durationMs: triageMs,
-        inputSummary: `Niepewny nagłówek / prefiks / brak NIP / fraza umowna`,
-        outputSummary: `Kontekst rozpoznał: ${routingDecision.resolvedDocType} · NIP: ${
-          triage.sellerNip || parsedLayout?.sellerNip || 'brak'
-        }${routingDecision.allowFastPath ? ' → odblokowano FAST_PATH' : ''}`,
+        inputSummary: `Analiza pełnego Markdownu ${engineDisplayName}`,
+        outputSummary: `Rozpoznano umowę/aneks/protokół („${reason.slice(0, 90)}”) — przekazuję do Specjalisty ds. Umów`,
         status: 'success',
       });
-    } catch (triageErr) {
-      if (triageErr instanceof ContextSpecialistHandoffSignal) {
-        throw triageErr;
-      }
-      trace.push({
-        stepNo: trace.length + 1,
-        skillName: 'Kontekstowy Mini-Triage AI (fallback)',
-        toolName: 'contextual_layout_triage',
-        modelUsed: AI_MODELS.LITE_CLASSIFIER,
-        durationMs: Math.max(1, Date.now() - triageStart),
-        inputSummary: 'Próba kontekstowego rozpoznania typu',
-        outputSummary: `Kontynuacja standardową ścieżką (${triageErr instanceof Error ? triageErr.message : String(triageErr)})`,
-        status: 'warning',
+      throw new ContextSpecialistHandoffSignal({
+        reason: `AI Triage rozpoznał umowę/protokół: ${reason.slice(0, 90)}`,
+        stage1Trace: trace,
+        rawTitleHeader: reason.slice(0, 120),
       });
     }
+
+    triageHeaders = triage.rawHeaders;
+    triageSellerNip = triage.sellerNip;
+    triageSellerName = triage.sellerName;
+    triageDocNumber = triage.documentNumber;
+
+    const effectiveHeadersForRouting =
+      triageHeaders.length > 0 ? triageHeaders : parsedLayout?.primaryRawHeaders || [];
+
+    routingDecision = routeIncomingDocument({
+      sellerNip: triageSellerNip || parsedLayout?.sellerNip || '',
+      buyerNip: parsedLayout?.buyerNip || '8720004013',
+      sellerName: triageSellerName || undefined,
+      rawHeaderLine: parsedLayout?.rawTitleHeader || '',
+      documentNumber: triageDocNumber || parsedLayout?.documentNumberCandidate || safeFileName,
+      detectedDocType: triage.documentType ?? undefined,
+      rawHeaders: effectiveHeadersForRouting,
+      knownTemplates: input.knownTemplates,
+    });
+
+    trace.push({
+      stepNo: trace.length + 1,
+      skillName: `AI Triage (${triage.modelUsed} · sam tekst Markdown)`,
+      toolName: 'contextual_layout_triage',
+      modelUsed: triage.modelUsed,
+      durationMs: triageMs,
+      inputSummary: `Pełny Markdown (${extractionRes.markdown.length} znaków, bez obrazu)`,
+      outputSummary: `Typ: ${routingDecision.resolvedDocType} · NIP: ${
+        triageSellerNip || parsedLayout?.sellerNip || 'brak'
+      } · Kolumn: ${effectiveHeadersForRouting.length}${
+        routingDecision.allowFastPath ? ' → odblokowano FAST_PATH' : ''
+      }`,
+      status: 'success',
+    });
+  } catch (triageErr) {
+    if (triageErr instanceof ContextSpecialistHandoffSignal) {
+      throw triageErr;
+    }
+    trace.push({
+      stepNo: trace.length + 1,
+      skillName: 'AI Triage (fallback na parser bloków)',
+      toolName: 'contextual_layout_triage',
+      modelUsed: AI_MODELS.VISION_PRIMARY,
+      durationMs: Math.max(1, Date.now() - triageStart),
+      inputSummary: 'Próba kontekstowego rozpoznania NIP i kolumn',
+      outputSummary: `Kontynuacja na wyniku parsera (${triageErr instanceof Error ? triageErr.message : String(triageErr)})`,
+      status: 'warning',
+    });
   }
 
   const routedTemplate = routingDecision.matchedTemplate;
@@ -1684,11 +1677,13 @@ export async function runDoclingFinancialDocumentAgent(
   });
 
   const initialDetectedHeaders =
-    parsedLayout?.primaryRawHeaders && parsedLayout.primaryRawHeaders.length > 0
-      ? parsedLayout.primaryRawHeaders
-      : routedTemplate?.columns
-          ?.filter((c) => c.columnSource !== 'VIRTUAL')
-          .map((c) => c.sourceHeader) ?? [];
+    triageHeaders.length > 0
+      ? triageHeaders
+      : parsedLayout?.primaryRawHeaders && parsedLayout.primaryRawHeaders.length > 0
+        ? parsedLayout.primaryRawHeaders
+        : routedTemplate?.columns
+            ?.filter((c) => c.columnSource !== 'VIRTUAL')
+            .map((c) => c.sourceHeader) ?? [];
 
   const firstMap = await mapDoclingMarkdownToPesamJson({
     structuredContext: extractionRes.structuredPromptContext,

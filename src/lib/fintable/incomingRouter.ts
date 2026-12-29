@@ -48,22 +48,40 @@ export function normalizeNip10(raw: string | null | undefined): string {
 /**
  * Extracts all valid 10-digit NIP candidates from raw header/footer text
  * and filters out known buyer/own company NIPs so buyer NIP never masquerades as seller NIP.
+ * Always prioritizes explicitly labeled NIPs (NIP / VAT ID / PL) and ignores phone/BDO/REGON/KRS numbers.
  */
 export function extractSellerNipCandidates(
   rawText: string,
   ownBuyerNips: ReadonlySet<string> = new Set()
 ): string[] {
-  const regex = /(?:NIP|VAT\s*ID|PL)?[\s:.-]*(\d[\d\s-]{8,14}\d)/gi;
-  const found = new Set<string>();
+  const labeledRegex = /\b(?:NIP|VAT\s*ID|PL)[\s:.-]*(\d[\d\s-]{8,14}\d)/gi;
+  const labeledFound = new Set<string>();
   let match: RegExpExecArray | null;
 
-  while ((match = regex.exec(rawText)) !== null) {
+  while ((match = labeledRegex.exec(rawText)) !== null) {
     const nip = normalizeNip10(match[1]);
     if (nip && !ownBuyerNips.has(nip)) {
-      found.add(nip);
+      labeledFound.add(nip);
     }
   }
-  return Array.from(found);
+
+  if (labeledFound.size > 0) {
+    return Array.from(labeledFound);
+  }
+
+  const bareRegex = /(\d[\d\s-]{8,14}\d)/g;
+  const nonNipPrefixRe = /\b(?:TEL|TELEFON|FAX|KOM|BDO|REGON|KRS|NR\s*KONTA|RACHUNEK)[\s:.\-\/]*$/i;
+  const bareFound = new Set<string>();
+
+  while ((match = bareRegex.exec(rawText)) !== null) {
+    const prefix = rawText.slice(Math.max(0, match.index - 20), match.index);
+    if (nonNipPrefixRe.test(prefix)) continue;
+    const nip = normalizeNip10(match[1]);
+    if (nip && !ownBuyerNips.has(nip)) {
+      bareFound.add(nip);
+    }
+  }
+  return Array.from(bareFound);
 }
 
 /**

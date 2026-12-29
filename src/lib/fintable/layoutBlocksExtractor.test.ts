@@ -424,8 +424,8 @@ test('parseDocumentLayoutBlocks classifies Ogrodnik WZP/1614/2026/D Odbiorca tab
     {
       blockId: '1',
       textBlock: {
-        text: 'Ogrodnik Ruciak i Wspólnicy Sp.J. NIP: 8722386467 REGON: 180643439',
-        type: 'paragraph',
+        text: 'Ogrodnik Ruciak i Wspólnicy Sp.J. ul. Drogowców 4 39-200 Dębica TEL-014-6811-868 BDO 000174454 NIP: 8722386467 REGON: 180643439 KOPIA',
+        type: 'header',
       },
       pageSpan: { pageStart: 1, pageEnd: 1 },
     },
