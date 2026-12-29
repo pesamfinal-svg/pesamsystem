@@ -1075,6 +1075,7 @@ export async function POST(req: Request) {
                 strategy: 'economical',
                 uploadedBy: uploader.operatorProfile,
                 allowContextSpecialistHandoff: false,
+                fastPathOnly: previewOnly,
               })
             : await runFinancialDocumentAgent({
                 imageBase64: base64,
@@ -1151,6 +1152,7 @@ export async function POST(req: Request) {
                       strategy: 'economical',
                       uploadedBy: uploader.operatorProfile,
                       allowContextSpecialistHandoff: false,
+                      fastPathOnly: false,
                     })
                   : await runFinancialDocumentAgent({
                       imageBase64: fb.base64,

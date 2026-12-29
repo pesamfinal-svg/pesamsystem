@@ -184,8 +184,12 @@ export async function POST(req: Request) {
 
         const useDocAi = body.ocrEngine === 'docling' || body.ocrEngine === 'document_ai';
         try {
-          const result = useDocAi
-            ? await runDoclingFinancialDocumentAgent({
+          let result;
+          let fellBackFromDocAiError = false;
+
+          if (useDocAi) {
+            try {
+              result = await runDoclingFinancialDocumentAgent({
                 imageBase64: body.imageBase64,
                 mimeType: body.mimeType,
                 fileName: body.fileName,
@@ -201,8 +205,24 @@ export async function POST(req: Request) {
                 onProgress: (progressEvent) => {
                   writeEvent(progressEvent);
                 },
-              })
-            : await runFinancialDocumentAgent({
+              });
+            } catch (docAiErr) {
+              if (docAiErr instanceof ContextSpecialistHandoffSignal || !body.imageBase64) {
+                throw docAiErr;
+              }
+              fellBackFromDocAiError = true;
+              const errMsg = docAiErr instanceof Error ? docAiErr.message : String(docAiErr);
+              writeEvent({
+                type: 'progress',
+                nodeId: 'module1_heavy',
+                status: 'active',
+                detail: `Document AI zgłosił błąd (${errMsg.slice(0, 90)}) — automatyczne przełączenie na silnik Standard...`,
+                engine: 'standard-cross-engine-cb',
+                branchTaken: 'module1_heavy',
+                circuitBreakerEscalated: true,
+                timestampMs: Date.now() - tStart,
+              });
+              result = await runFinancialDocumentAgent({
                 imageBase64: body.imageBase64,
                 mimeType: body.mimeType,
                 localAssetPath: body.localAssetPath,
@@ -218,6 +238,178 @@ export async function POST(req: Request) {
                   writeEvent(progressEvent);
                 },
               });
+              const fallbackTraceStep: AgentTraceStep = {
+                stepNo: 1,
+                skillName: 'Cross-Engine Circuit Breaker (błąd Document AI → Standard)',
+                toolName: 'cross_engine_standard_fallback',
+                modelUsed: result.modelStrategy,
+                durationMs: Date.now() - tStart,
+                inputSummary: `Błąd Document AI: ${errMsg.slice(0, 120)}`,
+                outputSummary: `Standard przejął przetwarzanie: ${result.mathReport.documentStatus} (${result.document.lineItems.length} poz.)`,
+                status: result.mathReport.isVerified ? 'success' : 'warning',
+              };
+              const mergedTrace: AgentTraceStep[] = [
+                fallbackTraceStep,
+                ...result.trace.map((s, idx) => ({ ...s, stepNo: idx + 2 })),
+              ];
+              const combinedStrategy = `Document AI (błąd) → Standard · ${result.modelStrategy}`;
+              if (result.incomingDocumentRecord) {
+                result.incomingDocumentRecord.agentTrace = mergedTrace;
+                result.incomingDocumentRecord.meta.modelStrategy = combinedStrategy;
+                result.incomingDocumentRecord.meta.routingPath = 'ESCALATED_AFTER_CIRCUIT_BREAKER';
+              }
+              result = {
+                ...result,
+                trace: mergedTrace,
+                modelStrategy: combinedStrategy,
+                routingPath: 'ESCALATED_AFTER_CIRCUIT_BREAKER',
+                totalDurationMs: Date.now() - tStart,
+              };
+            }
+          } else {
+            result = await runFinancialDocumentAgent({
+              imageBase64: body.imageBase64,
+              mimeType: body.mimeType,
+              localAssetPath: body.localAssetPath,
+              knownTemplates: freshTemplates,
+              constructionSites: sitesList,
+              strategy: body.strategy,
+              uploadedBy: body.uploadedBy,
+              productCategoryMemory: Array.isArray(body.productCategoryMemory)
+                ? body.productCategoryMemory
+                : [],
+              allowContextSpecialistHandoff: Boolean(body.imageBase64),
+              onProgress: (progressEvent) => {
+                writeEvent(progressEvent);
+              },
+            });
+          }
+
+          // Cross-Engine Circuit Breaker (Document AI -> Standard):
+          // Jeśli Document AI nie zweryfikował matematyki lub zwrócił 0 pozycji, wzywamy Standard
+          // i pozwalamy deterministycznemu sędziemu big.js wybrać lepszy wynik.
+          if (
+            useDocAi &&
+            !fellBackFromDocAiError &&
+            body.imageBase64 &&
+            (!result.mathReport.isVerified || result.document.lineItems.length === 0)
+          ) {
+            const crossStart = Date.now();
+            writeEvent({
+              type: 'progress',
+              nodeId: 'module1_heavy',
+              status: 'active',
+              detail:
+                'Cross-Engine Circuit Breaker: Document AI nie uzyskał 100% PASS — wzywam silnik Standard do weryfikacji wizualnej...',
+              engine: 'standard-cross-engine-cb',
+              branchTaken: 'module1_heavy',
+              circuitBreakerEscalated: true,
+              timestampMs: Date.now() - tStart,
+            });
+            try {
+              const standardRes = await runFinancialDocumentAgent({
+                imageBase64: body.imageBase64,
+                mimeType: body.mimeType,
+                localAssetPath: body.localAssetPath,
+                knownTemplates: freshTemplates,
+                constructionSites: sitesList,
+                strategy: body.strategy,
+                uploadedBy: body.uploadedBy,
+                productCategoryMemory: Array.isArray(body.productCategoryMemory)
+                  ? body.productCategoryMemory
+                  : [],
+                allowContextSpecialistHandoff: false,
+                onProgress: (progressEvent) => {
+                  writeEvent(progressEvent);
+                },
+              });
+
+              const standardWins =
+                standardRes.mathReport.isVerified ||
+                standardRes.document.lineItems.length > result.document.lineItems.length ||
+                (standardRes.document.lineItems.length > 0 &&
+                  standardRes.mathReport.confidenceScore > result.mathReport.confidenceScore);
+
+              const crossMs = Math.max(1, Date.now() - crossStart);
+              if (standardWins) {
+                const preservedDoclingMd = result.document.doclingMarkdown;
+                const crossTraceStep: AgentTraceStep = {
+                  stepNo: 1,
+                  skillName: 'Cross-Engine Circuit Breaker (Document AI → Standard)',
+                  toolName: 'cross_engine_standard_fallback',
+                  modelUsed: standardRes.modelStrategy,
+                  durationMs: crossMs,
+                  inputSummary: `Document AI: ${result.mathReport.documentStatus} (${result.document.lineItems.length} poz.)`,
+                  outputSummary: `Standard wygrał w audycie big.js: ${standardRes.mathReport.documentStatus} (${standardRes.document.lineItems.length} poz.)`,
+                  status: standardRes.mathReport.isVerified ? 'success' : 'warning',
+                };
+                const mergedTrace: AgentTraceStep[] = [
+                  crossTraceStep,
+                  ...standardRes.trace.map((s, idx) => ({ ...s, stepNo: idx + 2 })),
+                ];
+                if (preservedDoclingMd) {
+                  standardRes.document = {
+                    ...standardRes.document,
+                    doclingMarkdown: preservedDoclingMd,
+                  };
+                  if (standardRes.incomingDocumentRecord) {
+                    standardRes.incomingDocumentRecord = {
+                      ...standardRes.incomingDocumentRecord,
+                      doclingMarkdown: preservedDoclingMd,
+                    };
+                  }
+                }
+                const combinedStrategy = `Document AI → Standard (Cross-Engine CB) · ${standardRes.modelStrategy}`;
+                if (standardRes.incomingDocumentRecord) {
+                  standardRes.incomingDocumentRecord.agentTrace = mergedTrace;
+                  standardRes.incomingDocumentRecord.meta.modelStrategy = combinedStrategy;
+                  standardRes.incomingDocumentRecord.meta.routingPath =
+                    'ESCALATED_AFTER_CIRCUIT_BREAKER';
+                }
+                result = {
+                  ...standardRes,
+                  trace: mergedTrace,
+                  modelStrategy: combinedStrategy,
+                  routingPath: 'ESCALATED_AFTER_CIRCUIT_BREAKER',
+                  totalDurationMs: Date.now() - tStart,
+                };
+              } else {
+                result.trace.push({
+                  stepNo: result.trace.length + 1,
+                  skillName: 'Cross-Engine Circuit Breaker (Document AI → Standard)',
+                  toolName: 'cross_engine_standard_fallback',
+                  modelUsed: standardRes.modelStrategy,
+                  durationMs: crossMs,
+                  inputSummary: `Druga opinia Standard dla ${result.mathReport.documentStatus}`,
+                  outputSummary: `Standard potwierdził rozbieżność (${standardRes.mathReport.documentStatus}) — zachowano wynik Document AI`,
+                  status: 'warning',
+                });
+                writeEvent({
+                  type: 'progress',
+                  nodeId: 'module1_heavy',
+                  status: 'warning',
+                  detail: 'Cross-Engine CB: Standard potwierdził rozbieżność na wydruku',
+                  engine: standardRes.modelStrategy,
+                  branchTaken: 'module1_heavy',
+                  circuitBreakerEscalated: true,
+                  durationMs: crossMs,
+                  timestampMs: Date.now() - tStart,
+                });
+              }
+            } catch (crossErr) {
+              writeEvent({
+                type: 'progress',
+                nodeId: 'module1_heavy',
+                status: 'warning',
+                detail: `Cross-Engine CB (Standard) nie powiódł się: ${crossErr instanceof Error ? crossErr.message.slice(0, 80) : 'błąd'}`,
+                engine: 'standard-cross-engine-cb',
+                branchTaken: 'module1_heavy',
+                circuitBreakerEscalated: true,
+                durationMs: Math.max(1, Date.now() - crossStart),
+                timestampMs: Date.now() - tStart,
+              });
+            }
+          }
 
           writeEvent({ type: 'result', data: result });
         } catch (innerErr) {

@@ -1,4 +1,5 @@
 import { checkHeaderFingerprint, normalizeHeaderText } from './incomingRouter';
+import { sanitizeAuditSkillIds } from './mathAuditSkills';
 import { normalizeNip, parsePolishNumber, parseVatRate } from './mathEngine';
 import type {
   CanonicalColumnField,
@@ -72,6 +73,10 @@ export interface MappedDoclingPayload {
   rawHeaders?: string[];
   siteHintText?: string;
   siteHintLabel?: string;
+  siteCandidates?: Array<{
+    rawText?: string;
+    sourceLabel?: string;
+  }>;
   ksefNumber?: string;
   relatedWzNumbers?: string[];
   paymentMethod?: string;
@@ -123,6 +128,7 @@ export interface MappedDoclingPayload {
     pricingBasis?: string;
     vatAggregationMode?: string;
     roundingPolicy?: string;
+    auditSkillIds?: string[];
     aiRationale?: string;
   };
   documentClassification?: {
@@ -183,10 +189,27 @@ export interface DoclingCompletenessReport {
   missingIssues: string[];
 }
 
+const SUMMARY_ROW_PREFIX_RE = /^(razem|suma|w\s+tym|og[oó][łl]em|do\s+zap[łl]aty)\b/i;
+
+/**
+ * Counts non-empty, non-summary rows in the primary items table extracted by Document AI.
+ */
+export function countExpectedItemRows(rows?: string[][]): number {
+  if (!Array.isArray(rows) || rows.length === 0) return 0;
+  let count = 0;
+  for (const row of rows) {
+    const nonEmpty = (row ?? []).map((c) => String(c ?? '').trim()).filter(Boolean);
+    if (nonEmpty.length === 0) continue;
+    if (SUMMARY_ROW_PREFIX_RE.test(nonEmpty[0])) continue;
+    count++;
+  }
+  return count;
+}
+
 /**
  * Checks whether printed financial & custom columns present in the document headers
  * (e.g. Wartość netto, Cena brutto, Wartość brutto, Brak, GTIN, summary.totalGross)
- * were actually extracted instead of left undefined/zero.
+ * and expected row counts from Layout Parser were actually extracted.
  */
 export function validateDoclingTableCompleteness(
   doc: ExtractedFinancialDocument,
@@ -197,8 +220,25 @@ export function validateDoclingTableCompleteness(
   }
 ): DoclingCompletenessReport {
   const missingIssues: string[] = [];
+
+  const expectedRowCount = countExpectedItemRows(options?.primaryTableRows);
+  if (expectedRowCount > 0 && doc.lineItems.length < expectedRowCount) {
+    missingIssues.push(
+      `Wykryto ${expectedRowCount} wierszy pozycji w tabeli Document AI, a zmapowano tylko ${doc.lineItems.length} — sprawdź brakujące wiersze i przepisz wszystkie pozycje!`
+    );
+  }
+  if (
+    expectedRowCount > 0 &&
+    doc.lineItems.length > expectedRowCount &&
+    doc.lineItems.some((l) => SUMMARY_ROW_PREFIX_RE.test((l.productName ?? '').trim()))
+  ) {
+    missingIssues.push(
+      'Wiersz podsumowania (Razem / Suma) został błędnie włączony jako pozycja w `lineItems` — usuń go i pozostaw wyłącznie faktyczne pozycje towarowe.'
+    );
+  }
+
   if (doc.mathMode === 'QUANTITY_ONLY' || doc.lineItems.length === 0) {
-    return { isComplete: true, missingIssues };
+    return { isComplete: missingIssues.length === 0, missingIssues };
   }
 
   const allHeaders = Array.from(
@@ -303,6 +343,63 @@ export function validateDoclingTableCompleteness(
   return {
     isComplete: missingIssues.length === 0,
     missingIssues,
+  };
+}
+
+/**
+ * Derives dynamic `required` field lists for Vertex AI Structured Outputs based on
+ * the physical column headers detected by Document AI Layout Parser (or template).
+ * Keeps `QUANTITY_ONLY` WZ/Rezerwacja and contracts strictly free of mandatory prices.
+ */
+export function deriveRequiredFieldsFromDoclingHeaders(
+  headers: string[],
+  opts?: { hasMonetaryTotals?: boolean; isContractCandidate?: boolean }
+): { lineRequired: string[]; summaryRequired: string[] } {
+  const lineRequired = ['lineNo', 'productName', 'quantity', 'unit'];
+  const summaryRequired = ['vatBuckets'];
+
+  if (opts?.isContractCandidate) {
+    return { lineRequired, summaryRequired };
+  }
+
+  const normHeaders = (headers ?? []).map((h) => String(h ?? '').toLowerCase().trim()).filter(Boolean);
+
+  const hasUnitNetCol = normHeaders.some(
+    (h) => h.includes('cena') && h.includes('netto') && !h.includes('przed rab')
+  );
+  const hasNetValueCol = normHeaders.some(
+    (h) => /(warto[śs][ćc]|wart\.|kwota)/.test(h) && h.includes('netto')
+  );
+  const hasUnitGrossCol = normHeaders.some(
+    (h) => h.includes('cena') && h.includes('brutto')
+  );
+  const hasGrossValueCol = normHeaders.some(
+    (h) => /(warto[śs][ćc]|wart\.|kwota)/.test(h) && h.includes('brutto')
+  );
+  const hasVatValueCol = normHeaders.some(
+    (h) => /(warto[śs][ćc]|wart\.|kwota|podatek|odchyl)/.test(h) && h.includes('vat')
+  );
+  const hasNotableCustomCol = normHeaders.some((h) =>
+    /\b(brak|niedob[oó]r|gtin|ean(?:-?\d+)?|kod\s+kreskow)\b/.test(h)
+  );
+
+  if (hasUnitNetCol) lineRequired.push('unitNetPrice');
+  if (hasNetValueCol) lineRequired.push('netValue');
+  if (hasUnitGrossCol) lineRequired.push('unitGrossPrice');
+  if (hasGrossValueCol) lineRequired.push('grossValue');
+  if (hasVatValueCol) lineRequired.push('vatValue');
+  if (hasNotableCustomCol) lineRequired.push('extraFields');
+
+  if (hasUnitNetCol || hasNetValueCol) {
+    summaryRequired.push('totalNet');
+  }
+  if (hasUnitGrossCol || hasGrossValueCol || opts?.hasMonetaryTotals) {
+    summaryRequired.push('totalGross');
+  }
+
+  return {
+    lineRequired: Array.from(new Set(lineRequired)),
+    summaryRequired: Array.from(new Set(summaryRequired)),
   };
 }
 
@@ -604,6 +701,10 @@ export function normalizeDoclingDocument(
               : 'HALF_UP_2DP',
           scaledVatTolerancePerUnit:
             raw.proposedMathProfile.roundingPolicy === 'GROSS_UNIT_ROUNDING_ALLOWED' ? 0.005 : 0,
+          ...(Array.isArray(raw.proposedMathProfile.auditSkillIds) &&
+          sanitizeAuditSkillIds(raw.proposedMathProfile.auditSkillIds).length > 0
+            ? { auditSkillIds: sanitizeAuditSkillIds(raw.proposedMathProfile.auditSkillIds) }
+            : {}),
           hardInvariants: [
             'lineItems[].netValue + lineItems[].vatValue == lineItems[].grossValue',
             'SUM(lineItems[].netValue) == summary.totalNet',

@@ -2,6 +2,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
   buildTemplateGuidancePrompt,
+  countExpectedItemRows,
+  deriveRequiredFieldsFromDoclingHeaders,
   normalizeDoclingDocument,
   validateDoclingTableCompleteness,
   validateMappedDoclingPayload,
@@ -578,4 +580,145 @@ test('Document AI parity 9: checkHeaderFingerprint symmetrically matches 8 split
   const genuineDriftHeaders = [...mergedTemplateHeaders, 'Rabat %', 'GTIN'];
   const driftRes = checkHeaderFingerprint(genuineDriftHeaders, mergedTemplateHeaders);
   assert.equal(driftRes.matches, false);
+});
+
+test('Document AI parity 10: deriveRequiredFieldsFromDoclingHeaders forces printed net/gross/extraFields on Ogrodnik WZ while keeping QUANTITY_ONLY free of prices', () => {
+  const ogrodnikHeaders = [
+    'Lp',
+    'Kod',
+    'Nazwa towaru',
+    'Ilość',
+    'jm.',
+    'Cena sprzed. netto',
+    'Wartość w cenach sprzed. netto',
+    'Cena sprzed. brutto',
+    'Wartość w cenach sprzed. brutto',
+    'Odchyl. na VAT',
+    'Brak',
+  ];
+  const reqOgrodnik = deriveRequiredFieldsFromDoclingHeaders(ogrodnikHeaders, {
+    hasMonetaryTotals: true,
+  });
+  for (const field of [
+    'lineNo',
+    'productName',
+    'quantity',
+    'unit',
+    'unitNetPrice',
+    'netValue',
+    'unitGrossPrice',
+    'grossValue',
+    'vatValue',
+    'extraFields',
+  ]) {
+    assert.ok(reqOgrodnik.lineRequired.includes(field), `Expected ${field} in lineRequired`);
+  }
+  assert.ok(reqOgrodnik.summaryRequired.includes('totalNet'));
+  assert.ok(reqOgrodnik.summaryRequired.includes('totalGross'));
+
+  const qtyOnly = deriveRequiredFieldsFromDoclingHeaders(['Lp.', 'Nazwa', 'Ilość', 'j.m.'], {
+    hasMonetaryTotals: false,
+  });
+  assert.deepEqual(qtyOnly.lineRequired, ['lineNo', 'productName', 'quantity', 'unit']);
+  assert.deepEqual(qtyOnly.summaryRequired, ['vatBuckets']);
+});
+
+test('Document AI parity 11: countExpectedItemRows skips Razem/Suma and validateDoclingTableCompleteness catches missing rows and summary row leaks', () => {
+  const rowsWithFooter = [
+    ['1', 'Cement', '10', 'work.', '30', '300'],
+    ['2', 'Piasek', '2', 't', '80', '160'],
+    ['3', 'Wapno', '5', 'work.', '20', '100'],
+    ['Razem:', '', '17', '', '', '560'],
+  ];
+  assert.equal(countExpectedItemRows(rowsWithFooter), 3);
+
+  const qtyOnlyShort = normalizeDoclingDocument(
+    {
+      documentType: 'WZ',
+      documentNumber: 'WZ/10/2026',
+      issueDate: '2026-12-29',
+      currency: 'PLN',
+      mathMode: 'QUANTITY_ONLY',
+      seller: { name: 'Dostawca', nip: '8721112233' },
+      buyer: { name: 'PESAM', nip: '8720004013' },
+      rawHeaders: ['Lp.', 'Nazwa', 'Ilość', 'j.m.'],
+      lineItems: [
+        { lineNo: 1, productName: 'Cement', quantity: 10, unit: 'work.' },
+        { lineNo: 2, productName: 'Piasek', quantity: 2, unit: 't' },
+      ],
+      summary: { vatBuckets: [] },
+    },
+    'wz_10.pdf',
+    null
+  );
+  const missingRowReport = validateDoclingTableCompleteness(qtyOnlyShort, {
+    primaryTableRows: rowsWithFooter,
+  });
+  assert.equal(missingRowReport.isComplete, false);
+  assert.ok(missingRowReport.missingIssues.some((i) => i.includes('3') && i.includes('2')));
+
+  const leakedSummaryDoc = normalizeDoclingDocument(
+    {
+      documentType: 'WZ',
+      documentNumber: 'WZP/1614/2026/D',
+      issueDate: '2026-11-16',
+      currency: 'PLN',
+      mathMode: 'NETTO_DRIVEN',
+      seller: { name: 'Ogrodnik', nip: '8722386467' },
+      buyer: { name: 'PESAM', nip: '8720004013' },
+      rawHeaders: ['Lp', 'Nazwa', 'Ilość', 'jm.', 'Cena netto', 'Wartość netto'],
+      lineItems: [
+        { lineNo: 1, productName: 'Czyścik', quantity: 1, unit: 'szt.', unitNetPrice: 19.24, netValue: 19.24 },
+        { lineNo: 2, productName: 'Razem:', quantity: 1, unit: 'szt.', netValue: 19.24 },
+      ],
+      summary: { totalNet: 19.24, vatBuckets: [] },
+    },
+    'wzp.png',
+    null
+  );
+  const leakedReport = validateDoclingTableCompleteness(leakedSummaryDoc, {
+    primaryTableRows: [
+      ['1', 'Czyścik', '1', 'szt.', '19,24', '19,24'],
+      ['Razem:', '', '1', '', '', '19,24'],
+    ],
+  });
+  assert.equal(leakedReport.isComplete, false);
+  assert.ok(leakedReport.missingIssues.some((i) => i.includes('Razem / Suma')));
+});
+
+test('Document AI parity 12: normalizeDoclingDocument preserves sanitized auditSkillIds on proposedMathProfile', () => {
+  const doc = normalizeDoclingDocument(
+    {
+      documentType: 'WZ',
+      documentNumber: 'WZP/1614/2026/D',
+      issueDate: '2026-11-16',
+      currency: 'PLN',
+      mathMode: 'NETTO_DRIVEN',
+      seller: { name: 'Ogrodnik', nip: '8722386467' },
+      buyer: { name: 'PESAM', nip: '8720004013' },
+      rawHeaders: ['Lp', 'Nazwa', 'Ilość', 'jm.', 'Cena netto', 'Wartość netto'],
+      lineItems: [
+        { lineNo: 1, productName: 'Czyścik', quantity: 1, unit: 'szt.', unitNetPrice: 19.24, netValue: 19.24 },
+      ],
+      summary: { totalNet: 19.24, totalGross: 23.66, vatBuckets: [] },
+      proposedMathProfile: {
+        pricingBasis: 'GROSS_UNIT_TO_GROSS_AND_NET',
+        vatAggregationMode: 'PER_LINE',
+        roundingPolicy: 'GROSS_UNIT_ROUNDING_ALLOWED',
+        auditSkillIds: [
+          'LINE_VAT_ROUNDED_UNIT_GROSS_PAIR',
+          'NON_EXISTENT_FAKE_SKILL',
+          'DOC_SUM_NET_EQ_TOTAL_NET',
+        ],
+        aiRationale: 'Ogrodnik zaokrągla jednostkową cenę brutto.',
+      },
+    },
+    'wzp.png',
+    null
+  );
+
+  assert.deepEqual(doc.proposedMathProfile?.auditSkillIds, [
+    'LINE_VAT_ROUNDED_UNIT_GROSS_PAIR',
+    'DOC_SUM_NET_EQ_TOTAL_NET',
+  ]);
 });

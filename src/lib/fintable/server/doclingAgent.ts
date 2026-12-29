@@ -8,6 +8,7 @@ import {
 import { shouldHandoffToContextDocumentSpecialist } from '@/lib/fintable/contextDocumentTypes';
 import {
   buildTemplateGuidancePrompt,
+  deriveRequiredFieldsFromDoclingHeaders,
   normalizeDoclingDocument,
   VALID_DOC_TYPES,
   validateDoclingTableCompleteness,
@@ -66,6 +67,8 @@ export interface DoclingAgentInput {
   uploadedBy?: OperatorProfile | null;
   productCategoryMemory?: ProductCategoryMemoryEntry[];
   allowContextSpecialistHandoff?: boolean;
+  /** When true (mobile /plac/ingest), stop after Layout Parser + Router if no ACTIVE template matched so phone doesn't wait 60s. */
+  fastPathOnly?: boolean;
   onProgress?: (event: PipelineProgressEvent) => void;
 }
 
@@ -779,7 +782,19 @@ const DOCLING_FIRST_SCAN_SCHEMA = {
         pricingBasis: { type: Type.STRING },
         vatAggregationMode: { type: Type.STRING },
         roundingPolicy: { type: Type.STRING },
+        auditSkillIds: { type: Type.ARRAY, items: { type: Type.STRING } },
         aiRationale: { type: Type.STRING },
+      },
+    },
+    siteCandidates: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          rawText: { type: Type.STRING },
+          sourceLabel: { type: Type.STRING },
+        },
+        required: ['rawText', 'sourceLabel'],
       },
     },
     documentClassification: {
@@ -807,6 +822,42 @@ const DOCLING_FIRST_SCAN_SCHEMA = {
   ],
 };
 
+function buildDoclingResponseSchema(params: {
+  includeSchemaSynthesis: boolean;
+  lineRequired: string[];
+  summaryRequired: string[];
+}) {
+  const baseProps = {
+    ...DOCLING_MAPPER_BASE_PROPERTIES,
+    lineItems: {
+      ...DOCLING_MAPPER_BASE_PROPERTIES.lineItems,
+      items: {
+        ...DOCLING_MAPPER_BASE_PROPERTIES.lineItems.items,
+        required: params.lineRequired,
+      },
+    },
+    summary: {
+      ...DOCLING_MAPPER_BASE_PROPERTIES.summary,
+      required: params.summaryRequired,
+    },
+  };
+
+  if (params.includeSchemaSynthesis) {
+    return {
+      ...DOCLING_FIRST_SCAN_SCHEMA,
+      properties: {
+        ...DOCLING_FIRST_SCAN_SCHEMA.properties,
+        ...baseProps,
+      },
+    };
+  }
+
+  return {
+    ...DOCLING_MAPPER_SCHEMA,
+    properties: baseProps,
+  };
+}
+
 async function mapDoclingMarkdownToPesamJson(params: {
   structuredContext: string;
   fileName: string;
@@ -820,6 +871,7 @@ async function mapDoclingMarkdownToPesamJson(params: {
   thinkingLevel?: ThinkingLevel;
   hasItemsTable?: boolean;
   hasMonetaryTotals?: boolean;
+  detectedHeaders?: string[];
 }): Promise<{ payload: MappedDoclingPayload; modelUsed: string }> {
   const ai = getVertexAiClient();
   const truncatedCtx =
@@ -830,7 +882,8 @@ async function mapDoclingMarkdownToPesamJson(params: {
   const schemaSynthesisInstructions = params.includeSchemaSynthesis
     ? [
         '- proposedColumns: dla KAŻDEJ fizycznej kolumny w głównej tabeli pozycji zwróć mapowanie: sourceHeader (dokładnie jak na wydruku), canonicalField (jedna z: lineNo, productName, codePkwiu, quantity, unit, vatRate, unitNetPrice, unitGrossPrice, discountPercent, netValue, vatValue, grossValue, custom), dataType (integer|string|decimal|percent|currency), required (bool), verbalRule (krótki opis), columnSource ("PRINTED").',
-        '- proposedMathProfile: pricingBasis (NET_UNIT_TO_NET_AND_VAT | GROSS_UNIT_TO_GROSS_AND_NET | GROSS_TOTAL_REVERSE_VAT | QUANTITY_ONLY), vatAggregationMode (PER_BUCKET | PER_LINE | EXEMPT), roundingPolicy (HALF_UP_2DP | GROSS_UNIT_ROUNDING_ALLOWED), aiRationale (1 krótkie zdanie).',
+        '- proposedMathProfile: pricingBasis (NET_UNIT_TO_NET_AND_VAT | GROSS_UNIT_TO_GROSS_AND_NET | GROSS_TOTAL_REVERSE_VAT | QUANTITY_ONLY), vatAggregationMode (PER_BUCKET | PER_LINE | EXEMPT), roundingPolicy (HALF_UP_2DP | GROSS_UNIT_ROUNDING_ALLOWED), auditSkillIds (wybierz pasujące ID skilli z: LINE_NET_QTY_X_PRICE, LINE_NET_DISCOUNT_ON_UNIT_PRICE, LINE_NET_HIDDEN_4DP_UNIT_PRICE, LINE_GROSS_QTY_X_PRICE, LINE_VAT_STRICT_NET_X_RATE, LINE_VAT_ROUNDED_UNIT_GROSS_PAIR, LINE_REVERSE_NET_FROM_GROSS, BUCKET_VAT_STRICT_PER_RATE, DOC_SUM_NET_EQ_TOTAL_NET, DOC_SUM_VAT_EQ_TOTAL_VAT, DOC_SUM_GROSS_EQ_TOTAL_GROSS, DOC_IDENTITY_TOTAL_NET_PLUS_VAT_EQ_GROSS), aiRationale (1 krótkie zdanie).',
+        '- siteCandidates: wypisz wszystkie dopiski wskazujące budowę, obiekt, adres dostawy, komentarz lub miejsce rozładunku jako pary { rawText, sourceLabel } (np. { rawText: "RYGLICE", sourceLabel: "Komentarz" }).',
         '- documentClassification: documentType, documentSubtype (np. "Wydanie zewnętrzne WZT"), evidencePhrases (ogólne frazy rozpoznawcze, np. ["Wydanie zewnętrzne", "Prefiks numeru: WZT/"] — bez konkretnych dat i danych nabywcy), detectedErpSoftware (opcjonalnie), accountingMeaning (krótkie zdanie).',
       ]
     : [];
@@ -857,7 +910,7 @@ async function mapDoclingMarkdownToPesamJson(params: {
     '- siteHintText: jeśli w dokumencie podano nazwę budowy / obiektu / adres dostawy / komentarz / pole „Opis:” wskazujące budowę (np. „Ryglice”), wpisz ten krótki fragment.',
     '- siteHintLabel: etykieta pola, z którego pochodzi siteHintText (np. „Opis”, „Miejsce dostawy”, „Uwagi”).',
     '- extraMetadata: jeśli schemat podaje dodatkowe pola metadanych (customMetadataRules), wpisz je jako pary { fieldKey, value }.',
-    '- lineItems: przenieś WSZYSTKIE wiersze z głównej tabeli pozycji, ściśle respektując indeksy kolumn (puste komórki jak brakujące PKWiU nie mogą przesuwać kolumn w lewo!). NIE włączaj wierszy „W tym:”, „Suma:” ani podpisów jako pozycji.',
+    '- lineItems: przenieś WSZYSTKIE wiersze z głównej tabeli pozycji, ściśle respektując indeksy kolumn (puste komórki jak brakujące PKWiU nie mogą przesuwać kolumn w lewo!). NIGDY nie włączaj wierszy „Razem:”, „W tym:”, „Suma:” ani podpisów jako pozycji w lineItems! Mapuj kolumny po ZNACZENIU biznesowym, nawet jeśli nagłówek na wydruku ma niestandardową nazwę (np. „Cena sprzed. netto” → unitNetPrice, „Wartość w cenach sprzed. netto” → netValue, „Cena sprzed. brutto” → unitGrossPrice, „Wartość w cenach sprzed. brutto” → grossValue, „Odchyl. na VAT” / „Kwota VAT” → vatValue, „Brak” / „GTIN” → extraFields).',
     '- lineItems[].extraFields: dla KAŻDEJ dodatkowej/niestandardowej kolumny obecnej w tabeli pozycji (np. „Brak”, „Niedobór”, „GTIN”, „EAN”, „Kaucja”, „Cena przed rabatem”, dodatkowe kody lub uwagi wiersza) zapisz dokładną parę { header, value } (kody kreskowe GTIN/EAN zawsze z zachowaniem wiodącego zera).',
     ...schemaSynthesisInstructions,
     `Nazwa pliku: ${params.fileName}`,
@@ -893,9 +946,15 @@ async function mapDoclingMarkdownToPesamJson(params: {
       ]
     : prompt;
 
-  const responseSchema = params.includeSchemaSynthesis
-    ? DOCLING_FIRST_SCAN_SCHEMA
-    : DOCLING_MAPPER_SCHEMA;
+  const { lineRequired, summaryRequired } = deriveRequiredFieldsFromDoclingHeaders(
+    params.detectedHeaders ?? [],
+    { hasMonetaryTotals: Boolean(params.hasMonetaryTotals) }
+  );
+  const responseSchema = buildDoclingResponseSchema({
+    includeSchemaSynthesis: Boolean(params.includeSchemaSynthesis),
+    lineRequired,
+    summaryRequired,
+  });
 
   let lastError: unknown = null;
   let lastIncomplete: { payload: MappedDoclingPayload; modelUsed: string } | null = null;
@@ -970,6 +1029,7 @@ async function enrichDocumentWithCategoriesAndSite(params: {
   doc: ExtractedFinancialDocument;
   siteHintText?: string;
   siteHintLabel?: string;
+  siteCandidates?: Array<{ rawText?: string; sourceLabel?: string }>;
   markdown?: string;
   matchedTemplate: ContractorTemplate | null;
   constructionSites: ConstructionSite[];
@@ -1090,7 +1150,7 @@ async function enrichDocumentWithCategoriesAndSite(params: {
     }
   }
 
-  // (b) Explicit AI site hint
+  // (b) Explicit AI site hint + multi-clue siteCandidates
   if (params.siteHintText?.trim()) {
     const hintLabel = params.siteHintLabel?.trim() || 'Document AI: wskazówka budowy';
     pushUnique({
@@ -1101,6 +1161,21 @@ async function enrichDocumentWithCategoriesAndSite(params: {
         label: hintLabel,
         dataType: 'string',
         verbalInstruction: `Odczytaj tekst wskazujący budowę z pola "${hintLabel}" (np. "${params.siteHintText.trim()}").`,
+      },
+    });
+  }
+  for (const sc of params.siteCandidates ?? []) {
+    const rawText = String(sc?.rawText ?? '').trim();
+    if (rawText.length < 2) continue;
+    const label = String(sc?.sourceLabel ?? '').trim() || 'Document AI: wskazówka budowy';
+    pushUnique({
+      rawText,
+      fieldLabel: label,
+      suggestedRule: {
+        fieldKey: 'constructionSiteLocation',
+        label,
+        dataType: 'string',
+        verbalInstruction: `Odczytaj tekst wskazujący budowę z pola "${label}" (np. "${rawText}").`,
       },
     });
   }
@@ -1448,6 +1523,69 @@ export async function runDoclingFinancialDocumentAgent(
     }
   }
 
+  if (input.fastPathOnly && !useFastTemplatePath) {
+    const deferredDoc: ExtractedFinancialDocument = {
+      documentNumber: parsedLayout?.documentNumberCandidate || safeFileName,
+      documentType: routingDecision.resolvedDocType,
+      issueDate: '',
+      currency: 'PLN',
+      mathMode: 'NETTO_DRIVEN',
+      vatAggregationMode: 'PER_BUCKET',
+      rawHeaders: parsedLayout?.primaryRawHeaders || [],
+      seller: {
+        name:
+          parsedLayout?.sellerSectionText?.split('\n')[0]?.trim().slice(0, 120) ||
+          'Nieznany sprzedawca',
+        nip: parsedLayout?.sellerNip || '',
+        address: '',
+      },
+      buyer: {
+        name: 'PESAM',
+        nip: parsedLayout?.buyerNip || '8720004013',
+        address: '',
+      },
+      lineItems: [],
+      summary: {
+        totalNet: 0,
+        totalVat: 0,
+        totalGross: 0,
+        vatBuckets: [],
+      },
+      doclingMarkdown: extractionRes.markdown.slice(0, 120_000),
+    };
+    const deferredMath: MathVerificationReport = {
+      isVerified: false,
+      documentStatus: 'BŁĄD_DO_WERYFIKACJI',
+      hasRoundingAnnotation: false,
+      roundingInfoCount: 0,
+      confidenceScore: 0,
+      mathModeDetected: 'NETTO_DRIVEN',
+      vatAggregationDetected: 'PER_BUCKET',
+      checks: [],
+      computedTotalNet: 0,
+      computedTotalVat: 0,
+      computedTotalGross: 0,
+      deltaNet: 0,
+      deltaVat: 0,
+      deltaGross: 0,
+      summaryMessage:
+        'Nowy wzór dokumentu (Document AI) — przekazano do Biura (budowanie schematu i potwierdzenie kwot).',
+    };
+    const stubTemplate = synthesizeContractorTemplate(deferredDoc, null);
+    return {
+      document: deferredDoc,
+      mathReport: deferredMath,
+      generatedTemplate: stubTemplate,
+      matchedExistingTemplateId: null,
+      trace,
+      modelStrategy: 'document-ai-fast-path-deferred-to-biuro',
+      totalDurationMs: Math.max(1, Date.now() - startAll),
+      routingPath: 'FIRST_SCAN_HEAVY',
+      routerDiagnostics: routingDecision.diagnostics,
+      deferredToBiuroSchema: true,
+    };
+  }
+
   // Oznacz nieużywaną gałąź jako skipped (1:1 ze Standard)
   if (useFastTemplatePath) {
     emitProgress({
@@ -1481,6 +1619,13 @@ export async function runDoclingFinancialDocumentAgent(
     branchTaken: useFastTemplatePath ? 'fast_path' : 'module1_heavy',
   });
 
+  const initialDetectedHeaders =
+    parsedLayout?.primaryRawHeaders && parsedLayout.primaryRawHeaders.length > 0
+      ? parsedLayout.primaryRawHeaders
+      : routedTemplate?.columns
+          ?.filter((c) => c.columnSource !== 'VIRTUAL')
+          .map((c) => c.sourceHeader) ?? [];
+
   const firstMap = await mapDoclingMarkdownToPesamJson({
     structuredContext: extractionRes.structuredPromptContext,
     fileName: safeFileName,
@@ -1493,6 +1638,7 @@ export async function runDoclingFinancialDocumentAgent(
     thinkingLevel: useFastTemplatePath ? ThinkingLevel.LOW : ThinkingLevel.MEDIUM,
     hasItemsTable,
     hasMonetaryTotals,
+    detectedHeaders: initialDetectedHeaders,
   });
 
   // Kontekstowe przekazanie umowy/aneksu/protokołu do Specjalisty ds. Umów (identycznie jak w starym systemie)
@@ -1631,6 +1777,12 @@ export async function runDoclingFinancialDocumentAgent(
     });
 
     try {
+      const cbDetectedHeaders = Array.from(
+        new Set([
+          ...(parsedLayout?.primaryRawHeaders ?? []),
+          ...(normalizedDoc.rawHeaders ?? []),
+        ])
+      );
       const retryMap = await mapDoclingMarkdownToPesamJson({
         structuredContext: extractionRes.structuredPromptContext,
         fileName: safeFileName,
@@ -1644,6 +1796,7 @@ export async function runDoclingFinancialDocumentAgent(
         thinkingLevel: ThinkingLevel.MEDIUM,
         hasItemsTable,
         hasMonetaryTotals,
+        detectedHeaders: cbDetectedHeaders,
       });
       const candidateDoc = normalizeDoclingDocument(
         retryMap.payload,
@@ -1744,6 +1897,7 @@ export async function runDoclingFinancialDocumentAgent(
     doc: normalizedDoc,
     siteHintText: payload.siteHintText,
     siteHintLabel: payload.siteHintLabel,
+    siteCandidates: payload.siteCandidates,
     markdown: extractionRes.markdown,
     matchedTemplate,
     constructionSites: sites,
