@@ -26,9 +26,10 @@ export async function GET(req: Request) {
   if (!actor.ok) return actor.response;
 
   try {
-    const [desktopSnap, policySnap] = await Promise.all([
+    const [desktopSnap, policySnap, ocrSettingsSnap] = await Promise.all([
       adminDb.collection('qdlaty_os_desktops').doc(actor.uid).get(),
       adminDb.collection('qdlaty_os_config').doc('signaturePolicy').get(),
+      adminDb.collection('qdlaty_os_config').doc('ocrSettings').get(),
     ]);
 
     const desktop = desktopSnap.exists
@@ -37,12 +38,28 @@ export async function GET(req: Request) {
     const signaturePolicy = policySnap.exists
       ? (policySnap.data() as SignaturePolicyConfig)
       : null;
+    const rawOcr = ocrSettingsSnap.exists
+      ? (ocrSettingsSnap.data() as {
+          defaultEngine?: string;
+          updatedAtIso?: string;
+          updatedByName?: string;
+        })
+      : null;
+    const ocrSettings =
+      rawOcr && (rawOcr.defaultEngine === 'standard' || rawOcr.defaultEngine === 'docling')
+        ? {
+            defaultEngine: rawOcr.defaultEngine as 'standard' | 'docling',
+            ...(rawOcr.updatedAtIso ? { updatedAtIso: rawOcr.updatedAtIso } : {}),
+            ...(rawOcr.updatedByName ? { updatedByName: rawOcr.updatedByName } : {}),
+          }
+        : null;
 
     return NextResponse.json(
       {
         success: true,
         desktop,
         signaturePolicy,
+        ocrSettings,
         isAdmin: actor.isAdmin,
         operator: actor.operator,
       },
@@ -66,8 +83,40 @@ export async function PUT(req: Request) {
       personalWidgets?: OsDesktopWidgetConfig[] | null;
       personalPages?: OsDesktopPage[] | null;
       directorSheetPrefs?: DirectorSheetUserPreferences | null;
+      defaultOcrEngine?: 'standard' | 'docling';
       resetPersonal?: boolean;
     };
+
+    if (body.defaultOcrEngine === 'standard' || body.defaultOcrEngine === 'docling') {
+      const canManageOcrSettings =
+        actor.isAdmin ||
+        actor.operator.role === 'SZEF' ||
+        actor.operator.role === 'BIURO';
+      if (!canManageOcrSettings) {
+        return NextResponse.json(
+          {
+            success: false,
+            error: 'Brak uprawnień do zmiany domyślnego silnika odczytu.',
+          },
+          { status: 403, headers: NO_STORE_HEADERS }
+        );
+      }
+      const nowOcr = new Date().toISOString();
+      const ocrSettings = {
+        defaultEngine: body.defaultOcrEngine,
+        updatedAtIso: nowOcr,
+        updatedByUid: actor.uid,
+        updatedByName: actor.operator.name,
+      };
+      await adminDb
+        .collection('qdlaty_os_config')
+        .doc('ocrSettings')
+        .set(ocrSettings, { merge: true });
+      return NextResponse.json(
+        { success: true, ocrSettings },
+        { headers: NO_STORE_HEADERS }
+      );
+    }
 
     const docRef = adminDb.collection('qdlaty_os_desktops').doc(actor.uid);
     const existingSnap = await docRef.get();

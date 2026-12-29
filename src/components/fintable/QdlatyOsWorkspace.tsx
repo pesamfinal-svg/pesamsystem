@@ -147,6 +147,14 @@ interface QdlatyOsWorkspaceProps {
   onChangePreselectedUploadSiteId?: (siteId: string) => void;
   ocrEngine?: 'standard' | 'docling';
   onChangeOcrEngine?: (engine: 'standard' | 'docling') => void;
+  defaultOcrEngine?: 'standard' | 'docling';
+  ocrSettingsMeta?: {
+    defaultEngine: 'standard' | 'docling';
+    updatedAtIso?: string;
+    updatedByName?: string;
+  } | null;
+  isSavingOcrSettings?: boolean;
+  onSaveDefaultOcrEngine?: (engine: 'standard' | 'docling') => Promise<void> | void;
   onPasteFromClipboard?: (siteId?: string) => Promise<void> | void;
   editingTargetUid?: string;
   onSelectEditingTarget?: (uid: string) => void;
@@ -349,6 +357,10 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   onChangePreselectedUploadSiteId,
   ocrEngine = 'standard',
   onChangeOcrEngine,
+  defaultOcrEngine = 'standard',
+  ocrSettingsMeta = null,
+  isSavingOcrSettings = false,
+  onSaveDefaultOcrEngine,
   onPasteFromClipboard,
   editingTargetUid,
   onSelectEditingTarget,
@@ -746,6 +758,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   // Left OS canvas views & Fullscreen mode
   const [stageView, setStageView] = useState<OsStageView>('desktop');
   const [openAppKind, setOpenAppKind] = useState<OsDesktopWidgetKind | null>(null);
+  const [openOcrSettings, setOpenOcrSettings] = useState(false);
   const [liveParamValuesByFnId, setLiveParamValuesByFnId] = useState<
     Record<string, Partial<Record<WorkspaceParamKey, unknown>>>
   >({});
@@ -1145,6 +1158,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   };
 
   const handleOpenAppTile = (kind: OsDesktopWidgetKind) => {
+    setOpenOcrSettings(false);
     if (kind === 'APP_ANDROID_APK') {
       onOpenAndroidApk?.();
       return;
@@ -2866,35 +2880,175 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                   }
                   return true;
                 });
-                if (visibleSecondary.length === 0) return null;
+                const isRegistryPage =
+                  activePage?.id === 'page_registry' ||
+                  visibleSecondary.some(
+                    (w) => w.kind === 'APP_TEMPLATES' || w.kind === 'APP_MATH_SKILLS'
+                  );
+                if (visibleSecondary.length === 0 && !isRegistryPage) return null;
                 return (
-                  <section className="space-y-2">
-                    <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 px-0.5">
-                      Kartoteki i narzędzia
-                    </h3>
-                    <div className="flex flex-wrap gap-2.5">
-                      {visibleSecondary.map((w) => {
-                        const meta = getAppTileMeta(w.kind);
-                        return (
+                  <section className="space-y-3">
+                    <div className="space-y-2">
+                      <h3 className="text-[11px] font-bold uppercase tracking-wider text-slate-500 px-0.5">
+                        Kartoteki i narzędzia
+                      </h3>
+                      <div className="flex flex-wrap gap-2.5">
+                        {visibleSecondary.map((w) => {
+                          const meta = getAppTileMeta(w.kind);
+                          return (
+                            <div
+                              key={w.id}
+                              className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white hover:border-blue-300 hover:shadow-xs px-3 py-2 transition"
+                            >
+                              <button
+                                type="button"
+                                onClick={() => handleOpenAppTile(w.kind)}
+                                className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 hover:text-blue-700 cursor-pointer"
+                              >
+                                <span className="text-slate-600">{w.title}</span>
+                                <span className="px-1.5 py-0.5 rounded bg-slate-100 font-mono text-[10px] text-slate-600">
+                                  {meta.badgeText}
+                                </span>
+                              </button>
+                              {renderEditToolbar(w, false)}
+                            </div>
+                          );
+                        })}
+                        {isRegistryPage && onSaveDefaultOcrEngine && (
                           <div
-                            key={w.id}
-                            className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white hover:border-blue-300 hover:shadow-xs px-3 py-2 transition"
+                            className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 transition ${
+                              openOcrSettings
+                                ? 'border-indigo-500 bg-indigo-50/70 shadow-xs'
+                                : 'border-slate-200 bg-white hover:border-indigo-300 hover:shadow-xs'
+                            }`}
                           >
                             <button
                               type="button"
-                              onClick={() => handleOpenAppTile(w.kind)}
-                              className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 hover:text-blue-700 cursor-pointer"
+                              onClick={() => setOpenOcrSettings((prev) => !prev)}
+                              className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 hover:text-indigo-700 cursor-pointer"
                             >
-                              <span className="text-slate-600">{w.title}</span>
-                              <span className="px-1.5 py-0.5 rounded bg-slate-100 font-mono text-[10px] text-slate-600">
-                                {meta.badgeText}
+                              <span className={openOcrSettings ? 'text-indigo-800' : 'text-slate-700'}>
+                                Ustawienia odczytu
+                              </span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded font-mono text-[10px] font-bold ${
+                                  defaultOcrEngine === 'docling'
+                                    ? 'bg-indigo-600 text-white'
+                                    : 'bg-slate-100 text-slate-700'
+                                }`}
+                              >
+                                {defaultOcrEngine === 'docling' ? 'Document AI' : 'Standard'}
                               </span>
                             </button>
-                            {renderEditToolbar(w, false)}
                           </div>
-                        );
-                      })}
+                        )}
+                      </div>
                     </div>
+
+                    {isRegistryPage && openOcrSettings && onSaveDefaultOcrEngine && (
+                      <div className="rounded-2xl border border-slate-200 bg-white p-4 sm:p-5 shadow-xs space-y-4 max-w-3xl">
+                        <div className="flex flex-wrap items-start justify-between gap-2">
+                          <div>
+                            <h4 className="text-sm font-bold text-slate-900">
+                              Domyślny silnik odczytu dokumentów
+                            </h4>
+                            <p className="text-xs text-slate-500 mt-0.5">
+                              Wybrana opcja zostanie zapisana w systemie jako domyślna przy każdym otwarciu Biura.
+                              Na ekranie wgrywania dokumentów nadal możesz ją jednorazowo przełączyć.
+                            </p>
+                          </div>
+                          {ocrSettingsMeta?.updatedAtIso && (
+                            <span className="text-[11px] text-slate-500 bg-slate-50 border border-slate-200 rounded-lg px-2.5 py-1">
+                              Zapisano:{' '}
+                              {new Date(ocrSettingsMeta.updatedAtIso).toLocaleString('pl-PL')}
+                              {ocrSettingsMeta.updatedByName
+                                ? ` · ${ocrSettingsMeta.updatedByName}`
+                                : ''}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                          <button
+                            type="button"
+                            disabled={isSavingOcrSettings}
+                            onClick={() => void onSaveDefaultOcrEngine('standard')}
+                            className={`text-left rounded-xl border p-3.5 transition cursor-pointer disabled:opacity-60 ${
+                              defaultOcrEngine === 'standard'
+                                ? 'border-slate-900 bg-slate-50 ring-1 ring-slate-900/15'
+                                : 'border-slate-200 bg-white hover:border-slate-300'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-slate-900">
+                                Standard (Gemini Vision)
+                              </span>
+                              <span
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                  defaultOcrEngine === 'standard'
+                                    ? 'bg-slate-900 text-white'
+                                    : 'bg-slate-100 text-slate-500'
+                                }`}
+                              >
+                                {defaultOcrEngine === 'standard' ? 'Aktywny domyślnie' : 'Wybierz'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-600 mt-1.5 leading-relaxed">
+                              Obecny silnik multimodalny PESAM — bezpośredni odczyt obrazu przez Gemini Vision,
+                              z podświetlaniem współrzędnych wierszy (bbox) i weryfikacją big.js.
+                            </p>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={isSavingOcrSettings}
+                            onClick={() => void onSaveDefaultOcrEngine('docling')}
+                            className={`text-left rounded-xl border p-3.5 transition cursor-pointer disabled:opacity-60 ${
+                              defaultOcrEngine === 'docling'
+                                ? 'border-indigo-600 bg-indigo-50/60 ring-1 ring-indigo-600/20'
+                                : 'border-slate-200 bg-white hover:border-indigo-300'
+                            }`}
+                          >
+                            <div className="flex items-center justify-between gap-2">
+                              <span className="text-xs font-bold text-indigo-950">
+                                Document AI (Layout Parser)
+                              </span>
+                              <span
+                                className={`text-[10px] font-bold px-2 py-0.5 rounded-full ${
+                                  defaultOcrEngine === 'docling'
+                                    ? 'bg-indigo-600 text-white'
+                                    : 'bg-indigo-50 text-indigo-700'
+                                }`}
+                              >
+                                {defaultOcrEngine === 'docling' ? 'Aktywny domyślnie' : 'Wybierz'}
+                              </span>
+                            </div>
+                            <p className="text-[11px] text-slate-600 mt-1.5 leading-relaxed">
+                              Google Cloud Document AI Layout Parser — precyzyjna struktura tabel (zachowanie pustych kolumn jak PKWiU),
+                              automatyczne owijanie JPG/PNG w PDF, kontekstowy triage AI i pełne schematy PESAM.
+                            </p>
+                          </button>
+                        </div>
+
+                        {ocrEngine !== defaultOcrEngine && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] text-amber-900">
+                            <span>
+                              W bieżącej sesji masz ręcznie przełączony silnik na{' '}
+                              <strong>{ocrEngine === 'docling' ? 'Document AI' : 'Standard'}</strong>.
+                            </span>
+                            {onChangeOcrEngine && (
+                              <button
+                                type="button"
+                                onClick={() => onChangeOcrEngine(defaultOcrEngine)}
+                                className="font-bold underline hover:text-amber-950 cursor-pointer"
+                              >
+                                Przywróć domyślny ({defaultOcrEngine === 'docling' ? 'Document AI' : 'Standard'})
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    )}
                   </section>
                 );
               })()}

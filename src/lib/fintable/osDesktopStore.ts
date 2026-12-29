@@ -23,9 +23,16 @@ export interface OsUsersAndSitesResponse {
   availableSites: PesamSiteOption[];
 }
 
+export interface OcrSettingsConfig {
+  defaultEngine: 'standard' | 'docling';
+  updatedAtIso?: string;
+  updatedByName?: string;
+}
+
 export interface MyDesktopResponse {
   desktop: StoredOsDesktop | null;
   signaturePolicy: SignaturePolicyConfig | null;
+  ocrSettings: OcrSettingsConfig | null;
   isAdmin: boolean;
   operator: OperatorProfile;
 }
@@ -50,6 +57,7 @@ export async function fetchMyOsDesktop(
     success?: boolean;
     desktop?: StoredOsDesktop | null;
     signaturePolicy?: SignaturePolicyConfig | null;
+    ocrSettings?: OcrSettingsConfig | null;
     isAdmin?: boolean;
     operator?: OperatorProfile;
   };
@@ -57,9 +65,27 @@ export async function fetchMyOsDesktop(
   return {
     desktop: json.desktop ?? null,
     signaturePolicy: json.signaturePolicy ?? null,
+    ocrSettings: json.ocrSettings ?? null,
     isAdmin: Boolean(json.isAdmin),
     operator: json.operator,
   };
+}
+
+export async function saveDefaultOcrEngine(
+  token: string,
+  defaultOcrEngine: 'standard' | 'docling'
+): Promise<OcrSettingsConfig | null> {
+  const res = await fetch('/api/fintable/os/desktop', {
+    method: 'PUT',
+    headers: authHeaders(token),
+    body: JSON.stringify({ defaultOcrEngine }),
+  });
+  if (!res.ok) {
+    const err = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(err.error || `Błąd zapisu ustawień odczytu (${res.status})`);
+  }
+  const json = (await res.json()) as { ocrSettings?: OcrSettingsConfig | null };
+  return json.ocrSettings ?? null;
 }
 
 export async function saveMyPersonalWidgets(

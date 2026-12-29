@@ -111,7 +111,9 @@ import {
   fetchOsEmployees,
   fetchOsUsersAndSites,
   fetchSharedOsFunctions,
+  saveDefaultOcrEngine,
   saveMyPersonalWidgets,
+  type OcrSettingsConfig,
   saveStarterDesktopForUser,
   updateUserManagedSites,
   upsertOsEmployee,
@@ -178,6 +180,7 @@ const LOCAL_EMPLOYEES_KEY = 'fintable_employees_v1';
 const LOCAL_WORKSPACE_FUNCTIONS_KEY = 'fintable_workspace_functions_v1';
 const LOCAL_QDLATY_OS_SETTINGS_KEY = 'fintable_qdlaty_os_settings_v1';
 const LOCAL_QDLATY_SIGNATURE_POLICY_KEY = 'fintable_qdlaty_signature_policy_v1';
+const LOCAL_DEFAULT_OCR_ENGINE_KEY = 'fintable_default_ocr_engine_v1';
 const LOCAL_SETTLEMENT_SCHEMAS_KEY = 'fintable_settlement_schemas_v1';
 const DELETED_PRESETS_KEY = 'fintable_deleted_preset_templates_v1';
 
@@ -413,6 +416,15 @@ function loadLocalSignaturePolicy(): SignaturePolicyConfig {
   }
 }
 
+function loadLocalDefaultOcrEngine(): 'standard' | 'docling' {
+  try {
+    const raw = localStorage.getItem(LOCAL_DEFAULT_OCR_ENGINE_KEY);
+    return raw === 'docling' ? 'docling' : 'standard';
+  } catch {
+    return 'standard';
+  }
+}
+
 function loadLocalSettlementSchemas(): SettlementSchema[] {
   try {
     const raw = localStorage.getItem(LOCAL_SETTLEMENT_SCHEMAS_KEY);
@@ -551,7 +563,12 @@ function FinTableWorkspace() {
 
   const [documentState, setDocumentState] = useState<ExtractedFinancialDocument | null>(null);
   const [strategy, setStrategy] = useState<'economical' | 'precise'>('economical');
-  const [ocrEngine, setOcrEngine] = useState<'standard' | 'docling'>('standard');
+  const [defaultOcrEngine, setDefaultOcrEngine] = useState<'standard' | 'docling'>(
+    loadLocalDefaultOcrEngine
+  );
+  const [ocrSettingsMeta, setOcrSettingsMeta] = useState<OcrSettingsConfig | null>(null);
+  const [isSavingOcrSettings, setIsSavingOcrSettings] = useState(false);
+  const [ocrEngine, setOcrEngine] = useState<'standard' | 'docling'>(loadLocalDefaultOcrEngine);
 
   // Agent execution state
   const [isAnalyzing, setIsAnalyzing] = useState(false);
@@ -767,6 +784,17 @@ function FinTableWorkspace() {
         }
         if (myRes?.signaturePolicy) {
           setSignaturePolicy(myRes.signaturePolicy);
+        }
+        if (myRes?.ocrSettings?.defaultEngine) {
+          const savedEngine = myRes.ocrSettings.defaultEngine;
+          setDefaultOcrEngine(savedEngine);
+          setOcrSettingsMeta(myRes.ocrSettings);
+          setOcrEngine(savedEngine);
+          try {
+            localStorage.setItem(LOCAL_DEFAULT_OCR_ENGINE_KEY, savedEngine);
+          } catch {
+            // ignore storage errors
+          }
         }
         if (isAdmin) {
           const { users: usersList, availableSites } = await fetchOsUsersAndSites(token);
@@ -5635,6 +5663,39 @@ function FinTableWorkspace() {
             onChangePreselectedUploadSiteId={setPreselectedUploadSiteId}
             ocrEngine={ocrEngine}
             onChangeOcrEngine={setOcrEngine}
+            defaultOcrEngine={defaultOcrEngine}
+            ocrSettingsMeta={ocrSettingsMeta}
+            isSavingOcrSettings={isSavingOcrSettings}
+            onSaveDefaultOcrEngine={async (nextDefault) => {
+              setDefaultOcrEngine(nextDefault);
+              setOcrEngine(nextDefault);
+              try {
+                localStorage.setItem(LOCAL_DEFAULT_OCR_ENGINE_KEY, nextDefault);
+              } catch {
+                // ignore storage errors
+              }
+              setIsSavingOcrSettings(true);
+              try {
+                const token = await getFintableAuthToken();
+                if (token) {
+                  const saved = await saveDefaultOcrEngine(token, nextDefault);
+                  if (saved) setOcrSettingsMeta(saved);
+                }
+                showBanner(
+                  `Zapisano domyślny silnik odczytu w systemie: ${
+                    nextDefault === 'docling' ? 'Document AI' : 'Standard'
+                  }.`
+                );
+              } catch (err) {
+                showBanner(
+                  err instanceof Error
+                    ? err.message
+                    : 'Nie udało się zapisać domyślnego silnika odczytu.'
+                );
+              } finally {
+                setIsSavingOcrSettings(false);
+              }
+            }}
             onPasteFromClipboard={(siteId) => handlePasteFromClipboard(siteId)}
             editingTargetUid={editingTargetUid || loggedInOperator.id}
             onSelectEditingTarget={(uid) => setEditingTargetUid(uid)}
