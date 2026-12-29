@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {
   checkHeaderFingerprint,
   computeHeaderFingerprint,
+  extractDocumentNumberPrefix,
   extractSellerNipCandidates,
   matchDocTypeCalibrated,
   normalizeNip10,
@@ -588,4 +589,82 @@ test('Corpus 19: optional column in columnInterpretations (e.g. Brak) matches bo
   assert.equal(decisionWithBrak.allowFastPath, true);
   assert.equal(decisionWithBrak.matchedTemplate?.id, tplWithOptionalBrak.id);
   assert.equal(decisionWithBrak.driftedFromTemplate, null);
+});
+
+test('Corpus 20: WZT/330/11/2026/DE with title Wydanie zewnętrzne matches WZ', () => {
+  const res = matchDocTypeCalibrated('Wydanie zewnętrzne', 'WZT/330/11/2026/DE', []);
+  assert.equal(res.status, 'MATCHED');
+  assert.equal(res.documentType, 'WZ');
+});
+
+test('Corpus 21: WZT_822_11_2026_DE with OCR-garbled title never misroutes to FAKTURA_VAT template', () => {
+  const fvTemplate: ContractorTemplate = {
+    ...OGRODNIK_TEMPLATE,
+    id: 'tpl_cmb_fv_only',
+    contractorNip: '8722410651',
+    contractorName: 'PHU CMB DĘBICA SP. Z O.O.',
+    documentType: 'FAKTURA_VAT',
+    templateName: 'CMB Dębica FV',
+    extractionRules: {
+      ...OGRODNIK_TEMPLATE.extractionRules,
+      versioning: {
+        schemaVersion: 1,
+        lifecycleStatus: 'ACTIVE',
+        approvedByHuman: true,
+        verifiedDocumentCount: 4,
+        headerFingerprint: computeHeaderFingerprint([
+          'Lp.',
+          'Nazwa towaru/usługi',
+          'PKWiU',
+          'Ilość',
+          'j.m.',
+          'Cena netto',
+          'VAT',
+          'Wartość netto',
+        ]),
+        documentSignature: {
+          documentType: 'FAKTURA_VAT',
+          titlePatterns: ['FAKTURA VAT'],
+          numberPrefixes: ['FV', 'FS'],
+          booleanFeatures: {
+            hasVatRateColumn: true,
+            hasGrossColumns: false,
+            hasVatSummaryTable: true,
+          },
+        },
+      },
+    },
+  };
+
+  assert.equal(extractDocumentNumberPrefix('WZT_822_11_2026_DE'), 'WZT');
+
+  const decision = routeIncomingDocument({
+    sellerNip: '8722410651',
+    buyerNip: '8720004013',
+    rawHeaderLine: 'Wydanie zewznze',
+    documentNumber: 'WZT_822_11_2026_DE',
+    rawHeaders: [
+      'Lp.',
+      'Nazwa towaru/usługi',
+      'PKWiU',
+      'Ilość',
+      'j.m.',
+      'Cena netto',
+      'VAT',
+      'Wartość netto',
+    ],
+    knownTemplates: [fvTemplate],
+  });
+
+  assert.equal(decision.resolvedDocType, 'WZ');
+  assert.equal(decision.matchedTemplate, null);
+  assert.equal(decision.allowFastPath, false);
+  assert.equal(decision.diagnostics.docTypeStatus, 'MATCHED');
+  assert.equal(decision.diagnostics.docTypeMatchedVia, 'PREFIX_OCR');
+});
+
+test('Corpus 22: extractDocumentNumberPrefix rejects prose words without separator (WZORZEC)', () => {
+  assert.equal(extractDocumentNumberPrefix('WZORZEC'), '');
+  assert.equal(extractDocumentNumberPrefix('WZT_822_11_2026_DE'), 'WZT');
+  assert.equal(extractDocumentNumberPrefix('WZT/330/11/2026/DE'), 'WZT');
 });

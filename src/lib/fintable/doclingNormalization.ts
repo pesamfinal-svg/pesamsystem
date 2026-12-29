@@ -1,0 +1,491 @@
+import { normalizeNip, parsePolishNumber, parseVatRate } from './mathEngine';
+import type {
+  CanonicalColumnField,
+  ContractorMathProfile,
+  ContractorTemplate,
+  DocumentClassificationProfile,
+  DocumentType,
+  ExtractedFinancialDocument,
+  FinancialLineItem,
+  LinePricingBasis,
+  MathMode,
+  VatAggregationMode,
+  VatBucketSummary,
+  VirtualColumnMapping,
+} from './types';
+
+export const VALID_DOC_TYPES: DocumentType[] = [
+  'FAKTURA_VAT',
+  'FAKTURA_ZALICZKOWA',
+  'WZ',
+  'KOREKTA',
+  'PARAGON',
+  'RACHUNEK',
+  'PROFORMA',
+  'INNY',
+];
+
+export const VALID_CANONICAL_FIELDS: CanonicalColumnField[] = [
+  'lineNo',
+  'productName',
+  'codePkwiu',
+  'quantity',
+  'unit',
+  'vatRate',
+  'unitNetPrice',
+  'unitGrossPrice',
+  'discountPercent',
+  'netValue',
+  'vatValue',
+  'grossValue',
+  'custom',
+];
+
+export const VALID_COL_DATA_TYPES: VirtualColumnMapping['dataType'][] = [
+  'integer',
+  'string',
+  'decimal',
+  'percent',
+  'currency',
+];
+
+export const VALID_PRICING_BASIS: LinePricingBasis[] = [
+  'NET_UNIT_TO_NET_AND_VAT',
+  'GROSS_UNIT_TO_GROSS_AND_NET',
+  'GROSS_TOTAL_REVERSE_VAT',
+  'QUANTITY_ONLY',
+];
+
+export interface MappedDoclingPayload {
+  isContractOrProtocol?: boolean;
+  contractOrProtocolReason?: string;
+  documentType?: string;
+  documentNumber?: string;
+  issueDate?: string;
+  deliveryDate?: string;
+  currency?: string;
+  seller?: { name?: string; nip?: string; address?: string };
+  buyer?: { name?: string; nip?: string; address?: string };
+  mathMode?: string;
+  vatAggregationMode?: string;
+  rawHeaders?: string[];
+  siteHintText?: string;
+  siteHintLabel?: string;
+  ksefNumber?: string;
+  relatedWzNumbers?: string[];
+  paymentMethod?: string;
+  paymentDueDate?: string;
+  bankAccount?: string;
+  extraMetadata?: Array<{
+    fieldKey?: string;
+    value?: string | number | boolean | null;
+  }>;
+  lineItems?: Array<{
+    lineNo?: number;
+    productName?: string;
+    codePkwiu?: string;
+    quantity?: number | string;
+    unit?: string;
+    vatRateLabel?: string;
+    unitNetPrice?: number | string;
+    unitGrossPrice?: number | string;
+    discountPercent?: number | string;
+    netValue?: number | string;
+    vatValue?: number | string;
+    grossValue?: number | string;
+    extraFields?: Array<{
+      header?: string;
+      value?: string | number | null;
+    }>;
+  }>;
+  summary?: {
+    totalNet?: number | string;
+    totalVat?: number | string;
+    totalGross?: number | string;
+    vatBuckets?: Array<{
+      vatRateLabel?: string;
+      netTotal?: number | string;
+      vatTotal?: number | string;
+      grossTotal?: number | string;
+    }>;
+  };
+  proposedColumns?: Array<{
+    sourceHeader?: string;
+    canonicalField?: string;
+    dataType?: string;
+    required?: boolean;
+    verbalRule?: string;
+    columnSource?: string;
+    formulaExpression?: string;
+  }>;
+  proposedMathProfile?: {
+    pricingBasis?: string;
+    vatAggregationMode?: string;
+    roundingPolicy?: string;
+    aiRationale?: string;
+  };
+  documentClassification?: {
+    documentType?: string;
+    documentSubtype?: string;
+    evidencePhrases?: string[];
+    detectedErpSoftware?: string;
+    accountingMeaning?: string;
+  };
+}
+
+export function toOptionalNum(val: unknown): number | undefined {
+  if (val === null || val === undefined || val === '') return undefined;
+  const parsed = typeof val === 'number' ? val : parsePolishNumber(String(val));
+  return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : undefined;
+}
+
+const BARCODE_HEADER_RE = /\b(gtin|ean(?:-?\d+)?|barcode)\b|kod\s+kreskow/i;
+const PURE_NUMERIC_STR_RE = /^-?\d+(?:[.,]\d+)?$/;
+const FIELD_KEY_RE = /^[a-zA-Z][a-zA-Z0-9_]{0,63}$/;
+
+function parseExtraFieldValue(header: string, rawVal: string | number): string | number {
+  if (typeof rawVal === 'number') {
+    return BARCODE_HEADER_RE.test(header) ? String(rawVal) : rawVal;
+  }
+  const trimmed = rawVal.trim();
+  if (BARCODE_HEADER_RE.test(header)) {
+    return trimmed;
+  }
+  // Preserve identifiers/codes with leading zeros (e.g. "05901234567890", "0012") as strings
+  if (/^0\d+/.test(trimmed)) {
+    return trimmed;
+  }
+  if (PURE_NUMERIC_STR_RE.test(trimmed)) {
+    const parsed = parsePolishNumber(trimmed);
+    if (typeof parsed === 'number' && Number.isFinite(parsed)) {
+      return parsed;
+    }
+  }
+  return trimmed;
+}
+
+export function buildTemplateGuidancePrompt(template: ContractorTemplate | null): string {
+  if (!template) return '';
+  const printedCols = (template.columns ?? []).filter((c) => c.columnSource !== 'VIRTUAL');
+  const cols = printedCols
+    .map(
+      (c, idx) =>
+        `  - [${idx}] "${c.sourceHeader}" -> ${c.canonicalField}${c.verbalRule ? ` (${c.verbalRule})` : ''}`
+    )
+    .join('\n');
+  const virtualCols = (template.columns ?? [])
+    .filter((c) => c.columnSource === 'VIRTUAL')
+    .map(
+      (c) =>
+        `  - VIRTUAL "${c.sourceHeader}" -> ${c.canonicalField} (${c.formulaExpression || 'wylicza JS'})`
+    )
+    .join('\n');
+  const multipliers =
+    template.extractionRules?.unitMultipliers &&
+    Object.keys(template.extractionRules.unitMultipliers).length > 0
+      ? JSON.stringify(template.extractionRules.unitMultipliers)
+      : 'brak';
+  const customRules =
+    template.extractionRules?.customMetadataRules &&
+    template.extractionRules.customMetadataRules.length > 0
+      ? template.extractionRules.customMetadataRules
+          .map((r) => `  - ${r.fieldKey} (${r.label}): ${r.verbalInstruction}`)
+          .join('\n')
+      : '';
+
+  return [
+    '',
+    '=== ZNANY SCHEMAT KONTRAHENTA Z BAZY PESAM (STOSUJ TE REGUŁY) ===',
+    `Kontrahent: ${template.contractorName} (NIP: ${template.contractorNip})`,
+    `Oczekiwany typ dokumentu wg schematu: ${template.documentType} (ZWERYFIKUJ Z KONTEKSTU CAŁEGO DOKUMENTU — jeśli z treści, nagłówków, kolumn lub podpisów jednoznacznie wynika inny typ, np. KOREKTA, PROFORMA, FAKTURA_ZALICZKOWA, WZ lub dokument umowny, zwróć faktyczny typ wynikający z kontekstu!).`,
+    `Tryb liczenia (mathMode): ${template.mathMode}`,
+    `Agregacja VAT (vatAggregationMode): ${template.vatAggregationMode}`,
+    `Obsługa rabatów: ${template.extractionRules?.discountHandling ?? 'NONE'}`,
+    `Baza ceny jednostkowej: ${template.extractionRules?.priceBasisPerUnit ?? 'PER_STATED_UNIT'}`,
+    `Mnożniki jednostek: ${multipliers}`,
+    template.verbalDescription ? `Opis słowny schematu: ${template.verbalDescription}` : '',
+    cols
+      ? `Mapowanie kolumn PRINTED (zachowuj indeksy komórek, puste komórki = brak wartości):\n${cols}`
+      : '',
+    virtualCols ? `Kolumny wirtualne (wylicza JS):\n${virtualCols}` : '',
+    customRules ? `Dodatkowe pola metadanych (zwróć w extraMetadata):\n${customRules}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n');
+}
+
+export function normalizeDoclingDocument(
+  raw: MappedDoclingPayload,
+  fallbackFileName: string,
+  matchedTemplate: ContractorTemplate | null,
+  options?: {
+    ocrEngineUsed?: string;
+    modelUsedForProfile?: string;
+    forcedDocumentType?: DocumentType | null;
+    parsedHeaders?: string[];
+  }
+): ExtractedFinancialDocument {
+  // Contextual documentType returned by AI (when valid and not generic 'INNY') wins over template/router hint
+  const aiRawType = String(raw.documentType || '').trim().toUpperCase() as DocumentType;
+  const hasSpecificAiType = VALID_DOC_TYPES.includes(aiRawType) && aiRawType !== 'INNY';
+  const documentType: DocumentType = hasSpecificAiType
+    ? aiRawType
+    : options?.forcedDocumentType && VALID_DOC_TYPES.includes(options.forcedDocumentType)
+      ? options.forcedDocumentType
+      : matchedTemplate?.documentType && VALID_DOC_TYPES.includes(matchedTemplate.documentType)
+        ? matchedTemplate.documentType
+        : VALID_DOC_TYPES.includes(aiRawType)
+          ? aiRawType
+          : 'FAKTURA_VAT';
+
+  // If AI overrode the document type from context, do not inherit headers/rules from a mismatched template
+  const effectiveTemplate =
+    matchedTemplate && matchedTemplate.documentType === documentType ? matchedTemplate : null;
+
+  const mathMode: MathMode =
+    raw.mathMode === 'BRUTTO_DRIVEN'
+      ? 'BRUTTO_DRIVEN'
+      : raw.mathMode === 'QUANTITY_ONLY'
+        ? 'QUANTITY_ONLY'
+        : raw.mathMode === 'NETTO_DRIVEN'
+          ? 'NETTO_DRIVEN'
+          : effectiveTemplate?.mathMode || 'NETTO_DRIVEN';
+  const vatAggregationMode: VatAggregationMode =
+    raw.vatAggregationMode === 'PER_LINE'
+      ? 'PER_LINE'
+      : raw.vatAggregationMode === 'EXEMPT'
+        ? 'EXEMPT'
+        : raw.vatAggregationMode === 'PER_BUCKET'
+          ? 'PER_BUCKET'
+          : effectiveTemplate?.vatAggregationMode || 'PER_BUCKET';
+
+  const lineItems: FinancialLineItem[] = (Array.isArray(raw.lineItems) ? raw.lineItems : []).map(
+    (item, idx) => {
+      const vatParsed = parseVatRate(item.vatRateLabel || '23%');
+      const quantity = toOptionalNum(item.quantity) ?? 0;
+      const unitNetPrice = toOptionalNum(item.unitNetPrice);
+      const unitGrossPrice = toOptionalNum(item.unitGrossPrice);
+      const discountPercent = toOptionalNum(item.discountPercent);
+      const netValue = toOptionalNum(item.netValue);
+      const vatValue = toOptionalNum(item.vatValue);
+      const grossValue = toOptionalNum(item.grossValue);
+
+      const customFields: Record<string, string | number> = {};
+      if (Array.isArray(item.extraFields)) {
+        for (const ef of item.extraFields) {
+          const header = String(ef?.header ?? '').trim();
+          const val = ef?.value;
+          if (!header || val === null || val === undefined) continue;
+          if (typeof val === 'string' && !val.trim()) continue;
+          customFields[header] = parseExtraFieldValue(header, val);
+        }
+      }
+
+      return {
+        lineNo:
+          Number.isFinite(Number(item.lineNo)) && Number(item.lineNo) > 0
+            ? Number(item.lineNo)
+            : idx + 1,
+        productName: String(item.productName || '').trim() || `Pozycja ${idx + 1}`,
+        ...(item.codePkwiu ? { codePkwiu: String(item.codePkwiu).trim() } : {}),
+        quantity,
+        unit: String(item.unit || 'szt.').trim() || 'szt.',
+        vatRateLabel: vatParsed.label,
+        vatRateDecimal: vatParsed.decimal,
+        ...(unitNetPrice !== undefined ? { unitNetPrice } : {}),
+        ...(unitGrossPrice !== undefined ? { unitGrossPrice } : {}),
+        ...(discountPercent !== undefined ? { discountPercent } : {}),
+        ...(netValue !== undefined ? { netValue } : {}),
+        ...(vatValue !== undefined ? { vatValue } : {}),
+        ...(grossValue !== undefined ? { grossValue } : {}),
+        ...(Object.keys(customFields).length > 0 ? { customFields } : {}),
+      };
+    }
+  );
+
+  const vatBuckets: VatBucketSummary[] = (
+    Array.isArray(raw.summary?.vatBuckets) ? raw.summary.vatBuckets : []
+  ).map((b) => {
+    const vatParsed = parseVatRate(b.vatRateLabel || '23%');
+    return {
+      vatRateLabel: vatParsed.label,
+      vatRateDecimal: vatParsed.decimal,
+      netTotal: toOptionalNum(b.netTotal) ?? 0,
+      vatTotal: toOptionalNum(b.vatTotal) ?? 0,
+      grossTotal: toOptionalNum(b.grossTotal) ?? 0,
+    };
+  });
+
+  const matchedPrintedHeaders =
+    effectiveTemplate?.columns
+      ?.filter((c) => c.columnSource !== 'VIRTUAL')
+      .map((c) => c.sourceHeader)
+      .filter(Boolean) ?? [];
+
+  const rawHeaders =
+    matchedPrintedHeaders.length > 0
+      ? matchedPrintedHeaders
+      : options?.parsedHeaders && options.parsedHeaders.length > 0
+        ? options.parsedHeaders
+        : Array.isArray(raw.rawHeaders) && raw.rawHeaders.length > 0
+          ? raw.rawHeaders.flatMap((h) => {
+              const clean = String(h).trim();
+              if (/^vat\s+warto[śs][ćc]\s+netto$/i.test(clean)) {
+                return ['VAT', 'Wartość netto'];
+              }
+              return clean ? [clean] : [];
+            })
+          : ['Lp.', 'Nazwa towaru/usługi', 'Ilość', 'J.m.', 'VAT', 'Cena netto', 'Wartość netto'];
+
+  const proposedColumns: VirtualColumnMapping[] | undefined = Array.isArray(raw.proposedColumns)
+    ? raw.proposedColumns
+        .map((c): VirtualColumnMapping | null => {
+          const sourceHeader = String(c?.sourceHeader ?? '').trim().slice(0, 120);
+          const canonical = String(c?.canonicalField ?? '').trim() as CanonicalColumnField;
+          if (!sourceHeader || !VALID_CANONICAL_FIELDS.includes(canonical)) return null;
+          const rawDt = String(c?.dataType ?? 'string') as VirtualColumnMapping['dataType'];
+          const dataType = VALID_COL_DATA_TYPES.includes(rawDt) ? rawDt : 'string';
+          const columnSource =
+            String(c?.columnSource ?? '').toUpperCase() === 'VIRTUAL' ? 'VIRTUAL' : 'PRINTED';
+          return {
+            sourceHeader,
+            canonicalField: canonical,
+            dataType,
+            required: columnSource === 'PRINTED' ? Boolean(c?.required) : false,
+            verbalRule: String(c?.verbalRule ?? `Kolumna ${sourceHeader}`).trim().slice(0, 400),
+            columnSource,
+            ...(c?.formulaExpression?.trim()
+              ? { formulaExpression: c.formulaExpression.trim().slice(0, 300) }
+              : {}),
+          };
+        })
+        .filter((c): c is VirtualColumnMapping => c !== null)
+    : undefined;
+
+  const proposedMathProfile: ContractorMathProfile | undefined =
+    raw.proposedMathProfile &&
+    VALID_PRICING_BASIS.includes(raw.proposedMathProfile.pricingBasis as LinePricingBasis)
+      ? {
+          proposedByModel: options?.modelUsedForProfile || 'document-ai-mapper',
+          pricingBasis: raw.proposedMathProfile.pricingBasis as LinePricingBasis,
+          vatAggregationMode:
+            raw.proposedMathProfile.vatAggregationMode === 'PER_LINE' ||
+            raw.proposedMathProfile.vatAggregationMode === 'EXEMPT' ||
+            raw.proposedMathProfile.vatAggregationMode === 'PER_BUCKET'
+              ? raw.proposedMathProfile.vatAggregationMode
+              : vatAggregationMode,
+          roundingPolicy:
+            raw.proposedMathProfile.roundingPolicy === 'GROSS_UNIT_ROUNDING_ALLOWED'
+              ? 'GROSS_UNIT_ROUNDING_ALLOWED'
+              : 'HALF_UP_2DP',
+          scaledVatTolerancePerUnit:
+            raw.proposedMathProfile.roundingPolicy === 'GROSS_UNIT_ROUNDING_ALLOWED' ? 0.005 : 0,
+          hardInvariants: [
+            'lineItems[].netValue + lineItems[].vatValue == lineItems[].grossValue',
+            'SUM(lineItems[].netValue) == summary.totalNet',
+            'SUM(lineItems[].vatValue) == summary.totalVat',
+            'SUM(lineItems[].grossValue) == summary.totalGross',
+            'summary.totalNet + summary.totalVat == summary.totalGross',
+          ],
+          lineFormulas: [],
+          summaryFormulas: [],
+          aiRationale: String(raw.proposedMathProfile.aiRationale ?? '').trim().slice(0, 1200),
+        }
+      : undefined;
+
+  const classification: DocumentClassificationProfile | undefined =
+    raw.documentClassification?.documentSubtype?.trim() &&
+    raw.documentClassification?.accountingMeaning?.trim()
+      ? {
+          documentType: VALID_DOC_TYPES.includes(
+            String(
+              raw.documentClassification.documentType || documentType
+            ).toUpperCase() as DocumentType
+          )
+            ? (String(
+                raw.documentClassification.documentType || documentType
+              ).toUpperCase() as DocumentType)
+            : documentType,
+          documentSubtype: raw.documentClassification.documentSubtype.trim().slice(0, 200),
+          confidence: 92,
+          evidencePhrases: Array.isArray(raw.documentClassification.evidencePhrases)
+            ? raw.documentClassification.evidencePhrases.map((p) => String(p).trim()).filter(Boolean)
+            : [],
+          ...(raw.documentClassification.detectedErpSoftware?.trim()
+            ? {
+                detectedErpSoftware: raw.documentClassification.detectedErpSoftware
+                  .trim()
+                  .slice(0, 200),
+              }
+            : {}),
+          accountingMeaning: raw.documentClassification.accountingMeaning.trim().slice(0, 1000),
+        }
+      : undefined;
+
+  const wzList = Array.isArray(raw.relatedWzNumbers)
+    ? raw.relatedWzNumbers.map((w) => String(w).trim()).filter(Boolean)
+    : [];
+  const customMetadata: Record<string, string | number | boolean | null> = {};
+
+  if (Array.isArray(raw.extraMetadata)) {
+    for (const entry of raw.extraMetadata) {
+      const key = String(entry?.fieldKey ?? '').trim();
+      if (!FIELD_KEY_RE.test(key) || key === 'ocrEngine') continue;
+      if (entry.value === undefined) continue;
+      if (typeof entry.value === 'string') {
+        const cleanVal = entry.value.trim();
+        if (cleanVal) customMetadata[key] = cleanVal;
+      } else {
+        customMetadata[key] = entry.value;
+      }
+    }
+  }
+
+  customMetadata.ocrEngine = options?.ocrEngineUsed || 'google-document-ai-layout';
+  if (raw.ksefNumber?.trim()) customMetadata.numerKsef = raw.ksefNumber.trim();
+  if (wzList.length > 0) customMetadata.powiazaneWz = wzList.join(', ');
+  if (raw.paymentMethod?.trim()) customMetadata.formaPlatnosci = raw.paymentMethod.trim();
+  if (raw.paymentDueDate?.trim()) customMetadata.terminPlatnosci = raw.paymentDueDate.trim();
+  if (raw.bankAccount?.trim()) customMetadata.numerKonta = raw.bankAccount.trim();
+
+  return {
+    documentType,
+    documentNumber: String(raw.documentNumber || '').trim() || fallbackFileName,
+    issueDate: String(raw.issueDate || '').trim() || new Date().toISOString().slice(0, 10),
+    ...(raw.deliveryDate ? { deliveryDate: String(raw.deliveryDate).trim() } : {}),
+    currency: String(raw.currency || 'PLN').trim().toUpperCase() || 'PLN',
+    seller: {
+      name:
+        String(raw.seller?.name || '').trim() ||
+        effectiveTemplate?.contractorName ||
+        'Nieznany sprzedawca',
+      nip: normalizeNip(String(raw.seller?.nip || effectiveTemplate?.contractorNip || '')),
+      address: String(raw.seller?.address || '').trim(),
+    },
+    buyer: {
+      name: String(raw.buyer?.name || '').trim(),
+      nip: normalizeNip(String(raw.buyer?.nip || '')),
+      address: String(raw.buyer?.address || '').trim(),
+    },
+    mathMode,
+    vatAggregationMode,
+    rawHeaders,
+    lineItems,
+    summary: {
+      ...(toOptionalNum(raw.summary?.totalNet) !== undefined
+        ? { totalNet: toOptionalNum(raw.summary?.totalNet) }
+        : {}),
+      ...(toOptionalNum(raw.summary?.totalVat) !== undefined
+        ? { totalVat: toOptionalNum(raw.summary?.totalVat) }
+        : {}),
+      ...(toOptionalNum(raw.summary?.totalGross) !== undefined
+        ? { totalGross: toOptionalNum(raw.summary?.totalGross) }
+        : {}),
+      vatBuckets,
+    },
+    ...(proposedColumns && proposedColumns.length > 0 ? { proposedColumns } : {}),
+    ...(proposedMathProfile ? { proposedMathProfile } : {}),
+    ...(classification ? { classification } : {}),
+    customMetadata,
+  };
+}

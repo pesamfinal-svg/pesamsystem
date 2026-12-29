@@ -3,39 +3,53 @@ import { Type } from '@google/genai';
 import { AI_MODELS, getVertexAiClient } from '@/lib/ai/ai-models.config';
 import {
   createFallbackReviewAssignment,
-  findInProductCategoryMemory,
   tryDeterministicConstructionCategory,
 } from '@/lib/fintable/categoryCatalog';
+import {
+  buildTemplateGuidancePrompt,
+  normalizeDoclingDocument,
+  VALID_DOC_TYPES,
+  type MappedDoclingPayload,
+} from '@/lib/fintable/doclingNormalization';
 import { materializeVirtualLineFields } from '@/lib/fintable/formulaEvaluator';
-import { buildIncomingDocumentRecord } from '@/lib/fintable/incomingDocumentBuilder';
-import { ContextSpecialistHandoffSignal } from '@/lib/fintable/server/agentEngine';
+import {
+  buildIncomingDocumentRecord,
+} from '@/lib/fintable/incomingDocumentBuilder';
+import { routeIncomingDocument } from '@/lib/fintable/incomingRouter';
+import {
+  canWrapImageInPdfForLayoutParser,
+  parseDocumentLayoutBlocks,
+  wrapImageInSinglePagePdf,
+  type LayoutBlockLike,
+  type ParsedLayoutDocument,
+} from '@/lib/fintable/layoutBlocksExtractor';
+import {
+  classifyLineItemsThreeLayer,
+  ContextSpecialistHandoffSignal,
+  matchTextToSitesWithEmbeddings,
+  resolveEffectiveDriftFromVerifiedHeaders,
+} from '@/lib/fintable/server/agentEngine';
 import {
   normalizeNip,
-  parsePolishNumber,
-  parseVatRate,
   verifyDocumentMath,
 } from '@/lib/fintable/mathEngine';
-import {
-  computeTokenContainmentFloor,
-  findExactSiteMatch,
-} from '@/lib/fintable/siteMatcher';
+import { isSiteRuleKey } from '@/lib/fintable/siteMatcher';
 import { synthesizeContractorTemplate } from '@/lib/fintable/templateSynthesizer';
 import type {
   AgentAnalysisResult,
   AgentTraceStep,
   ConstructionSite,
   ContractorTemplate,
+  CustomMetadataRule,
   DocumentType,
   ExtractedFinancialDocument,
-  FinancialLineItem,
-  MathMode,
   MathVerificationReport,
   OperatorProfile,
   PipelineProgressEvent,
   ProductCategoryMemoryEntry,
+  RouterDiagnostics,
   RoutingPath,
-  VatAggregationMode,
-  VatBucketSummary,
+  SiteMatchResult,
 } from '@/lib/fintable/types';
 
 export interface DoclingAgentInput {
@@ -48,6 +62,7 @@ export interface DoclingAgentInput {
   strategy?: 'economical' | 'precise';
   uploadedBy?: OperatorProfile | null;
   productCategoryMemory?: ProductCategoryMemoryEntry[];
+  allowContextSpecialistHandoff?: boolean;
   onProgress?: (event: PipelineProgressEvent) => void;
 }
 
@@ -66,17 +81,6 @@ interface DoclingConvertResponse {
   errors?: Array<{ message?: string }>;
 }
 
-const VALID_DOC_TYPES: DocumentType[] = [
-  'FAKTURA_VAT',
-  'FAKTURA_ZALICZKOWA',
-  'WZ',
-  'KOREKTA',
-  'PARAGON',
-  'RACHUNEK',
-  'PROFORMA',
-  'INNY',
-];
-
 function guessFileExtension(mimeType?: string): string {
   const m = (mimeType || '').toLowerCase();
   if (m.includes('pdf')) return 'pdf';
@@ -84,19 +88,6 @@ function guessFileExtension(mimeType?: string): string {
   if (m.includes('webp')) return 'webp';
   if (m.includes('jpeg') || m.includes('jpg')) return 'jpg';
   return 'pdf';
-}
-
-function isImageForDocumentAi(fileName: string, mimeType?: string): boolean {
-  const extMatch = /\.(png|jpe?g|bmp|tiff?|gif)$/i.test(fileName.trim());
-  const m = (mimeType || '').toLowerCase();
-  const mimeMatch =
-    m === 'image/png' ||
-    m === 'image/jpeg' ||
-    m === 'image/jpg' ||
-    m === 'image/bmp' ||
-    m === 'image/tiff' ||
-    m === 'image/gif';
-  return extMatch || mimeMatch;
 }
 
 function isDocumentForLayoutParser(fileName: string, mimeType?: string): boolean {
@@ -118,6 +109,7 @@ function resolveDocumentAiMimeType(fileName: string, mimeType?: string): string 
   if (m === 'image/jpeg' || m === 'image/jpg' || f.endsWith('.jpg') || f.endsWith('.jpeg')) {
     return 'image/jpeg';
   }
+  if (m === 'image/webp' || f.endsWith('.webp')) return 'image/webp';
   if (m === 'image/tiff' || f.endsWith('.tif') || f.endsWith('.tiff')) return 'image/tiff';
   if (m === 'image/bmp' || f.endsWith('.bmp')) return 'image/bmp';
   if (m === 'image/gif' || f.endsWith('.gif')) return 'image/gif';
@@ -133,77 +125,6 @@ function resolveDocumentAiMimeType(fileName: string, mimeType?: string): string 
   }
   if (f.endsWith('.html') || f.endsWith('.htm')) return 'text/html';
   return mimeType || 'application/pdf';
-}
-
-interface LayoutBlockLike {
-  textBlock?: {
-    text?: string | null;
-    type?: string | null;
-    blocks?: LayoutBlockLike[] | null;
-  } | null;
-  tableBlock?: {
-    headerRows?: Array<{ cells?: Array<{ blocks?: LayoutBlockLike[] | null }> | null }> | null;
-    bodyRows?: Array<{ cells?: Array<{ blocks?: LayoutBlockLike[] | null }> | null }> | null;
-  } | null;
-  listBlock?: {
-    listEntries?: Array<{ blocks?: LayoutBlockLike[] | null }> | null;
-  } | null;
-}
-
-function renderLayoutBlocksToMarkdown(
-  blocks: LayoutBlockLike[] | null | undefined,
-  stats: { tableCount: number }
-): string {
-  if (!Array.isArray(blocks) || blocks.length === 0) return '';
-  const parts: string[] = [];
-
-  const flattenInline = (nested: LayoutBlockLike[] | null | undefined): string =>
-    renderLayoutBlocksToMarkdown(nested, { tableCount: 0 })
-      .replace(/\s+/g, ' ')
-      .trim();
-
-  for (const block of blocks) {
-    if (block.textBlock) {
-      const txt = (block.textBlock.text ?? '').trim();
-      const t = (block.textBlock.type ?? '').toLowerCase();
-      if (txt) {
-        if (t.startsWith('heading-1')) parts.push(`# ${txt}`);
-        else if (t.startsWith('heading-2')) parts.push(`## ${txt}`);
-        else if (t.startsWith('heading')) parts.push(`### ${txt}`);
-        else parts.push(txt);
-      }
-      if (block.textBlock.blocks?.length) {
-        const sub = renderLayoutBlocksToMarkdown(block.textBlock.blocks, stats);
-        if (sub) parts.push(sub);
-      }
-    } else if (block.tableBlock) {
-      const formatRow = (row: { cells?: Array<{ blocks?: LayoutBlockLike[] | null }> | null }) =>
-        (row.cells ?? []).map((cell) => flattenInline(cell.blocks).replace(/\|/g, '\\|'));
-      const headerRows = (block.tableBlock.headerRows ?? [])
-        .map(formatRow)
-        .filter((r) => r.length > 0);
-      const bodyRows = (block.tableBlock.bodyRows ?? [])
-        .map(formatRow)
-        .filter((r) => r.length > 0);
-      const allRows = [...headerRows, ...bodyRows];
-      if (allRows.length > 0) {
-        stats.tableCount += 1;
-        const colCount = Math.max(...allRows.map((r) => r.length));
-        const padRow = (r: string[]) =>
-          `| ${Array.from({ length: colCount }, (_, i) => r[i] ?? '').join(' | ')} |`;
-        const separator = `| ${Array.from({ length: colCount }, () => '---').join(' | ')} |`;
-        parts.push([padRow(allRows[0]), separator, ...allRows.slice(1).map(padRow)].join('\n'));
-      }
-    } else if (block.listBlock?.listEntries?.length) {
-      const items = block.listBlock.listEntries
-        .map((e) => flattenInline(e.blocks))
-        .filter(Boolean)
-        .map((line) => `- ${line}`);
-      if (items.length > 0) parts.push(items.join('\n'));
-    }
-  }
-
-  return parts.join('\n\n').trim();
 }
 
 function extractTextFromAnchor(
@@ -227,12 +148,24 @@ function extractTextFromAnchor(
     .trim();
 }
 
+interface ExtractionEngineResult {
+  markdown: string;
+  structuredPromptContext: string;
+  parsedLayout: ParsedLayoutDocument | null;
+  tableCount: number;
+  pageCount: number;
+  endpointUrl: string;
+  engineUsed: 'google-document-ai-layout' | 'google-document-ai-ocr' | 'docling-serve';
+  wrappedImageToPdf?: boolean;
+  fallbackNote?: string;
+}
+
 async function callGoogleDocumentAi(params: {
   base64: string;
   mimeType: string;
   fileName: string;
   mode: 'ocr' | 'layout';
-}): Promise<{ markdown: string; tableCount: number; pageCount: number; endpointUrl: string }> {
+}): Promise<ExtractionEngineResult> {
   const projectId =
     process.env.GCP_PROJECT_ID?.trim() || process.env.FIREBASE_ADMIN_PROJECT_ID?.trim() || '';
   const location = process.env.GCP_LOCATION?.trim() || 'eu';
@@ -265,13 +198,34 @@ async function callGoogleDocumentAi(params: {
   });
 
   const name = `projects/${projectId}/locations/${location}/processors/${processorId}`;
-  const [result] = await client.processDocument({
+  const fieldMaskPaths =
+    params.mode === 'layout'
+      ? ['document_layout', 'pages.page_number']
+      : ['text', 'pages.page_number', 'pages.tables'];
+
+  const requestBase = {
     name,
     rawDocument: {
       content: params.base64,
       mimeType: params.mimeType,
     },
-  });
+  };
+
+  let result;
+  try {
+    [result] = await client.processDocument({
+      ...requestBase,
+      fieldMask: { paths: fieldMaskPaths },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isFieldMaskRejection =
+      /INVALID_ARGUMENT/i.test(msg) && /field_?mask/i.test(msg);
+    if (!isFieldMaskRejection) {
+      throw err;
+    }
+    [result] = await client.processDocument(requestBase);
+  }
 
   const doc = result.document;
   const pages = Array.isArray(doc?.pages) ? doc.pages : [];
@@ -280,14 +234,18 @@ async function callGoogleDocumentAi(params: {
   const layoutBlocks = (doc as { documentLayout?: { blocks?: LayoutBlockLike[] | null } | null })
     ?.documentLayout?.blocks;
   if (Array.isArray(layoutBlocks) && layoutBlocks.length > 0) {
-    const stats = { tableCount: 0 };
-    const layoutMd = renderLayoutBlocksToMarkdown(layoutBlocks, stats);
-    if (layoutMd) {
+    const parsedLayout = parseDocumentLayoutBlocks(layoutBlocks, {
+      fallbackFileName: params.fileName,
+    });
+    if (parsedLayout.markdown) {
       return {
-        markdown: layoutMd,
-        tableCount: stats.tableCount,
-        pageCount: Math.max(1, pages.length),
+        markdown: parsedLayout.markdown,
+        structuredPromptContext: parsedLayout.structuredPromptContext,
+        parsedLayout,
+        tableCount: parsedLayout.tableCount,
+        pageCount: Math.max(parsedLayout.pageCount, pages.length, 1),
         endpointUrl: `documentai://${location}/${processorId}`,
+        engineUsed: 'google-document-ai-layout',
       };
     }
   }
@@ -323,7 +281,7 @@ async function callGoogleDocumentAi(params: {
 
   const markdown =
     markdownTables.length > 0
-      ? `${fullText}\n\n## Tabele (Document AI)\n\n${markdownTables.join('\n\n')}`.trim()
+      ? `${fullText}\n\n## Tabele (Document AI OCR)\n\n${markdownTables.join('\n\n')}`.trim()
       : fullText;
 
   if (!markdown) {
@@ -334,9 +292,12 @@ async function callGoogleDocumentAi(params: {
 
   return {
     markdown,
+    structuredPromptContext: markdown,
+    parsedLayout: null,
     tableCount: markdownTables.length,
     pageCount: Math.max(1, pages.length),
     endpointUrl: `documentai://${location}/${processorId}`,
+    engineUsed: 'google-document-ai-ocr',
   };
 }
 
@@ -351,79 +312,81 @@ function resolveDoclingBaseUrl(): string {
   );
 }
 
-/**
- * Deterministycznie wyciąga kandydatów NIP z Markdownu Doclinga i szuka pasującego
- * wzorca kontrahenta w istniejącej bazie szablonów PESAM.
- */
-function findMatchingTemplateFromMarkdown(
-  markdown: string,
-  knownTemplates: ContractorTemplate[]
-): ContractorTemplate | null {
-  if (!knownTemplates.length || !markdown.trim()) return null;
+async function extractDocumentStructure(params: {
+  cleanBase64: string;
+  originalMimeType: string;
+  fileName: string;
+}): Promise<ExtractionEngineResult> {
+  const hasLayoutProcessor = Boolean(process.env.GCP_LAYOUT_PROCESSOR_ID?.trim());
+  const hasOcrProcessor = Boolean(process.env.GCP_PROCESSOR_ID?.trim());
 
-  const nipCandidates = new Set<string>();
-  const nipMatches = markdown.match(/(?:PL\s*)?(?:\d[\s-]?){10}/gi) ?? [];
-  for (const raw of nipMatches) {
-    const clean = normalizeNip(raw);
-    if (clean.length === 10) nipCandidates.add(clean);
+  if (hasLayoutProcessor) {
+    const isDirectDoc = isDocumentForLayoutParser(params.fileName, params.originalMimeType);
+    let wrapKind: 'jpeg' | 'png' | null = null;
+
+    if (!isDirectDoc) {
+      const rawBytes = Buffer.from(params.cleanBase64, 'base64');
+      wrapKind = canWrapImageInPdfForLayoutParser(
+        params.fileName,
+        params.originalMimeType,
+        rawBytes
+      );
+    }
+
+    if (isDirectDoc || wrapKind) {
+      try {
+        const payloadBase64 = wrapKind
+          ? await wrapImageInSinglePagePdf(params.cleanBase64, wrapKind)
+          : params.cleanBase64;
+        const payloadMime = wrapKind ? 'application/pdf' : params.originalMimeType;
+        const layoutRes = await callGoogleDocumentAi({
+          base64: payloadBase64,
+          mimeType: payloadMime,
+          fileName: params.fileName,
+          mode: 'layout',
+        });
+        return {
+          ...layoutRes,
+          wrappedImageToPdf: Boolean(wrapKind),
+        };
+      } catch (layoutErr) {
+        if (!hasOcrProcessor) {
+          throw layoutErr;
+        }
+        const reason = layoutErr instanceof Error ? layoutErr.message : String(layoutErr);
+        const ocrRes = await callGoogleDocumentAi({
+          base64: params.cleanBase64,
+          mimeType: params.originalMimeType,
+          fileName: params.fileName,
+          mode: 'ocr',
+        });
+        return {
+          ...ocrRes,
+          fallbackNote: `Fallback z Layout Parser na OCR: ${reason.slice(0, 140)}`,
+        };
+      }
+    }
   }
-  if (nipCandidates.size === 0) return null;
 
-  const upperMd = markdown.slice(0, 4000).toUpperCase();
-  // KRYTYCZNE: sprawdzaj FAKTURA / KOREKTA / PROFORMA PRZED WZ,
-  // bo faktury VAT bardzo często zawierają sekcję „Lista dokumentów WZ:”.
-  const inferredDocType: DocumentType | null =
-    /\bKOREKT|KORYGUJ/.test(upperMd)
-      ? 'KOREKTA'
-      : /\bZALICZK/.test(upperMd)
-        ? 'FAKTURA_ZALICZKOWA'
-        : /\bPRO\s*FORMA|PROFORMA\b/.test(upperMd)
-          ? 'PROFORMA'
-          : /\bFAKTURA\s*VAT\b|\bFAKTURA\b|\bFV\b|\bFS\b/.test(upperMd)
-            ? 'FAKTURA_VAT'
-            : /\bWYDANIE\s+ZEWN|\bWYDANIE\s*-\s*PRZELEW|\bWZ\b/.test(upperMd)
-              ? 'WZ'
-              : null;
-
-  const byNip = knownTemplates.filter((t) => nipCandidates.has(normalizeNip(t.contractorNip)));
-  if (byNip.length === 0) return null;
-
-  if (inferredDocType) {
-    const exactType = byNip.find((t) => t.documentType === inferredDocType);
-    if (exactType) return exactType;
+  if (hasOcrProcessor) {
+    return await callGoogleDocumentAi({
+      base64: params.cleanBase64,
+      mimeType: params.originalMimeType,
+      fileName: params.fileName,
+      mode: 'ocr',
+    });
   }
-  return null;
-}
 
-function buildTemplateGuidancePrompt(template: ContractorTemplate | null): string {
-  if (!template) return '';
-  const cols = (template.columns ?? [])
-    .map(
-      (c) =>
-        `  - "${c.sourceHeader}" -> ${c.canonicalField}${c.formulaExpression ? ` (wzór: ${c.formulaExpression})` : ''}`
-    )
-    .join('\n');
-  const multipliers =
-    template.extractionRules?.unitMultipliers &&
-    Object.keys(template.extractionRules.unitMultipliers).length > 0
-      ? JSON.stringify(template.extractionRules.unitMultipliers)
-      : 'brak';
-
-  return [
-    '',
-    '=== ZNANY SCHEMAT KONTRAHENTA Z BAZY PESAM (STOSUJ TE REGUŁY) ===',
-    `Kontrahent: ${template.contractorName} (NIP: ${template.contractorNip})`,
-    `Typ dokumentu: ${template.documentType}`,
-    `Tryb liczenia (mathMode): ${template.mathMode}`,
-    `Agregacja VAT (vatAggregationMode): ${template.vatAggregationMode}`,
-    `Obsługa rabatów: ${template.extractionRules?.discountHandling ?? 'NONE'}`,
-    `Baza ceny jednostkowej: ${template.extractionRules?.priceBasisPerUnit ?? 'PER_STATED_UNIT'}`,
-    `Mnożniki jednostek: ${multipliers}`,
-    template.verbalDescription ? `Opis słowny schematu: ${template.verbalDescription}` : '',
-    cols ? `Mapowanie kolumn:\n${cols}` : '',
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const doclingRes = await callDoclingServe({
+    base64: params.cleanBase64,
+    fileName: params.fileName,
+  });
+  return {
+    ...doclingRes,
+    structuredPromptContext: doclingRes.markdown,
+    parsedLayout: null,
+    engineUsed: 'docling-serve',
+  };
 }
 
 function buildMathFeedbackPrompt(mathReport: MathVerificationReport): string {
@@ -519,123 +482,225 @@ async function callDoclingServe(params: {
   }
 }
 
-interface MappedDoclingPayload {
-  isContractOrProtocol?: boolean;
-  contractOrProtocolReason?: string;
-  documentType?: string;
-  documentNumber?: string;
-  issueDate?: string;
-  deliveryDate?: string;
-  currency?: string;
-  seller?: { name?: string; nip?: string; address?: string };
-  buyer?: { name?: string; nip?: string; address?: string };
-  mathMode?: string;
-  vatAggregationMode?: string;
-  rawHeaders?: string[];
-  siteHintText?: string;
-  ksefNumber?: string;
-  relatedWzNumbers?: string[];
-  paymentMethod?: string;
-  paymentDueDate?: string;
-  bankAccount?: string;
-  lineItems?: Array<{
-    lineNo?: number;
-    productName?: string;
-    codePkwiu?: string;
-    quantity?: number | string;
-    unit?: string;
-    vatRateLabel?: string;
-    unitNetPrice?: number | string;
-    unitGrossPrice?: number | string;
-    discountPercent?: number | string;
-    netValue?: number | string;
-    vatValue?: number | string;
-    grossValue?: number | string;
-  }>;
-  summary?: {
-    totalNet?: number | string;
-    totalVat?: number | string;
-    totalGross?: number | string;
-    vatBuckets?: Array<{
-      vatRateLabel?: string;
-      netTotal?: number | string;
-      vatTotal?: number | string;
-      grossTotal?: number | string;
-    }>;
-  };
-}
-
-const DOCLING_MAPPER_SCHEMA = {
+const CONTEXT_TRIAGE_SCHEMA = {
   type: Type.OBJECT,
   properties: {
     isContractOrProtocol: { type: Type.BOOLEAN },
     contractOrProtocolReason: { type: Type.STRING },
     documentType: { type: Type.STRING },
     documentNumber: { type: Type.STRING },
-    issueDate: { type: Type.STRING },
-    deliveryDate: { type: Type.STRING },
-    currency: { type: Type.STRING },
-    seller: {
-      type: Type.OBJECT,
-      properties: {
-        name: { type: Type.STRING },
-        nip: { type: Type.STRING },
-        address: { type: Type.STRING },
-      },
-    },
-    buyer: {
-      type: Type.OBJECT,
-      properties: {
-        name: { type: Type.STRING },
-        nip: { type: Type.STRING },
-        address: { type: Type.STRING },
-      },
-    },
-    mathMode: { type: Type.STRING },
-    vatAggregationMode: { type: Type.STRING },
-    rawHeaders: { type: Type.ARRAY, items: { type: Type.STRING } },
-    siteHintText: { type: Type.STRING },
-    ksefNumber: { type: Type.STRING },
-    relatedWzNumbers: { type: Type.ARRAY, items: { type: Type.STRING } },
-    paymentMethod: { type: Type.STRING },
-    paymentDueDate: { type: Type.STRING },
-    bankAccount: { type: Type.STRING },
-    lineItems: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          lineNo: { type: Type.NUMBER },
-          productName: { type: Type.STRING },
-          codePkwiu: { type: Type.STRING },
-          quantity: { type: Type.NUMBER },
-          unit: { type: Type.STRING },
-          vatRateLabel: { type: Type.STRING },
-          unitNetPrice: { type: Type.NUMBER },
-          unitGrossPrice: { type: Type.NUMBER },
-          discountPercent: { type: Type.NUMBER },
-          netValue: { type: Type.NUMBER },
-          vatValue: { type: Type.NUMBER },
-          grossValue: { type: Type.NUMBER },
+    sellerNip: { type: Type.STRING },
+    sellerName: { type: Type.STRING },
+  },
+};
+
+interface ContextualTriageResult {
+  isContractOrProtocol: boolean;
+  contractOrProtocolReason: string;
+  documentType: DocumentType | null;
+  documentNumber: string;
+  sellerNip: string;
+  sellerName: string;
+  modelUsed: string;
+}
+
+function buildCompactTriageContext(
+  parsedLayout: ParsedLayoutDocument | null,
+  markdown: string,
+  fileName: string
+): string {
+  if (!parsedLayout) {
+    return [`Nazwa pliku: ${fileName}`, markdown.slice(0, 5800)].join('\n\n');
+  }
+  const parts: string[] = [`Nazwa pliku: ${fileName}`];
+  parts.push(
+    [
+      'NAGŁÓWEK:',
+      parsedLayout.rawTitleHeader ? `Tytuł: ${parsedLayout.rawTitleHeader}` : '',
+      parsedLayout.documentNumberCandidate ? `Nr: ${parsedLayout.documentNumberCandidate}` : '',
+      parsedLayout.sellerSectionText ? `Sprzedawca:\n${parsedLayout.sellerSectionText.slice(0, 800)}` : '',
+      parsedLayout.buyerSectionText ? `Nabywca:\n${parsedLayout.buyerSectionText.slice(0, 600)}` : '',
+      parsedLayout.preTableNotes.length > 0
+        ? `Uwagi nagłówka:\n${parsedLayout.preTableNotes.join('\n').slice(0, 800)}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join('\n')
+  );
+  if (parsedLayout.primaryItemsTable) {
+    const sampleRows = parsedLayout.primaryItemsTable.rows
+      .slice(0, 3)
+      .map((r) => `| ${r.join(' | ')} |`)
+      .join('\n');
+    parts.push(
+      `TABELA POZYCJI (nagłówki + max 3 wiersze):\n| ${parsedLayout.primaryItemsTable.headers.join(' | ')} |\n${sampleRows}`
+    );
+  }
+  if (parsedLayout.vatSummaryTables.length > 0) {
+    parts.push(`TABELA VAT:\n${parsedLayout.vatSummaryTables[0].markdown.slice(0, 800)}`);
+  }
+  if (parsedLayout.postTableNotes.length > 0) {
+    parts.push(`STOPKA I PODPISY:\n${parsedLayout.postTableNotes.join('\n').slice(0, 1200)}`);
+  }
+  return parts.join('\n\n').slice(0, 6000);
+}
+
+async function runContextualLayoutTriage(params: {
+  parsedLayout: ParsedLayoutDocument | null;
+  markdown: string;
+  fileName: string;
+}): Promise<ContextualTriageResult> {
+  const ai = getVertexAiClient();
+  const contextText = buildCompactTriageContext(
+    params.parsedLayout,
+    params.markdown,
+    params.fileName
+  );
+  const prompt = [
+    'Jesteś szybkim klasyfikatorem kontekstowym dokumentów budowlanych i księgowych PESAM.',
+    'Oceń z CAŁEGO kontekstu dokumentu (nagłówek, numer nawet jeśli OCR przekręcił literkę np. WT zamiast WZT, kolumny tabeli, obecność magazynu/daty wydania vs terminu płatności/konta bankowego/KSeF, paragrafy umowy §, podpisy wydania/odbioru):',
+    '- isContractOrProtocol: true WYŁĄCZNIE dla UMOWY, ANEKSU, ZLECENIA ROBÓT/USŁUG, PROTOKÓŁU ODBIORU lub OFERTY bez tabeli faktury/WZ. Dla każdej Faktury, Zaliczkowej, WZ, Korekty, Proformy, Rachunku i Paragonu ustaw false.',
+    '- contractOrProtocolReason: krótki opis jeśli isContractOrProtocol=true.',
+    '- documentType: jedno z FAKTURA_VAT, FAKTURA_ZALICZKOWA, WZ, KOREKTA, PARAGON, RACHUNEK, PROFORMA, INNY.',
+    '- documentNumber: dokładny numer dokumentu (jeśli obecny).',
+    '- sellerNip: 10-cyfrowy NIP sprzedawcy/wystawcy (NIGDY nabywcy PESAM 8720004013!).',
+    '- sellerName: nazwa sprzedawcy/wystawcy.',
+    '',
+    '=== KONTEKST DOKUMENTU ===',
+    contextText,
+  ].join('\n');
+
+  const models = [AI_MODELS.LITE_CLASSIFIER, AI_MODELS.VISION_PRIMARY];
+  let lastError: unknown = null;
+  for (const model of models) {
+    try {
+      const response = await ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          responseMimeType: 'application/json',
+          responseSchema: CONTEXT_TRIAGE_SCHEMA,
+          temperature: 0,
         },
-      },
+      });
+      const text = response.text?.trim() || '';
+      if (!text) throw new Error('Pusta odpowiedź kontekstowego triage.');
+      const parsed = JSON.parse(text) as {
+        isContractOrProtocol?: boolean;
+        contractOrProtocolReason?: string;
+        documentType?: string;
+        documentNumber?: string;
+        sellerNip?: string;
+        sellerName?: string;
+      };
+      const rawType = String(parsed.documentType || '').trim().toUpperCase() as DocumentType;
+      return {
+        isContractOrProtocol: parsed.isContractOrProtocol === true,
+        contractOrProtocolReason: String(parsed.contractOrProtocolReason || '').trim(),
+        documentType: VALID_DOC_TYPES.includes(rawType) ? rawType : null,
+        documentNumber: String(parsed.documentNumber || '').trim(),
+        sellerNip: normalizeNip(String(parsed.sellerNip || '')),
+        sellerName: String(parsed.sellerName || '').trim(),
+        modelUsed: model,
+      };
+    } catch (err) {
+      lastError = err;
+    }
+  }
+  throw lastError instanceof Error
+    ? lastError
+    : new Error('Nie udało się wykonać kontekstowego triage dokumentu.');
+}
+
+const DOCLING_MAPPER_BASE_PROPERTIES = {
+  isContractOrProtocol: { type: Type.BOOLEAN },
+  contractOrProtocolReason: { type: Type.STRING },
+  documentType: { type: Type.STRING },
+  documentNumber: { type: Type.STRING },
+  issueDate: { type: Type.STRING },
+  deliveryDate: { type: Type.STRING },
+  currency: { type: Type.STRING },
+  seller: {
+    type: Type.OBJECT,
+    properties: {
+      name: { type: Type.STRING },
+      nip: { type: Type.STRING },
+      address: { type: Type.STRING },
     },
-    summary: {
+  },
+  buyer: {
+    type: Type.OBJECT,
+    properties: {
+      name: { type: Type.STRING },
+      nip: { type: Type.STRING },
+      address: { type: Type.STRING },
+    },
+  },
+  mathMode: { type: Type.STRING },
+  vatAggregationMode: { type: Type.STRING },
+  rawHeaders: { type: Type.ARRAY, items: { type: Type.STRING } },
+  siteHintText: { type: Type.STRING },
+  siteHintLabel: { type: Type.STRING },
+  ksefNumber: { type: Type.STRING },
+  relatedWzNumbers: { type: Type.ARRAY, items: { type: Type.STRING } },
+  paymentMethod: { type: Type.STRING },
+  paymentDueDate: { type: Type.STRING },
+  bankAccount: { type: Type.STRING },
+  extraMetadata: {
+    type: Type.ARRAY,
+    items: {
       type: Type.OBJECT,
       properties: {
-        totalNet: { type: Type.NUMBER },
-        totalVat: { type: Type.NUMBER },
-        totalGross: { type: Type.NUMBER },
-        vatBuckets: {
+        fieldKey: { type: Type.STRING },
+        value: { type: Type.STRING },
+      },
+    },
+  },
+  lineItems: {
+    type: Type.ARRAY,
+    items: {
+      type: Type.OBJECT,
+      properties: {
+        lineNo: { type: Type.NUMBER },
+        productName: { type: Type.STRING },
+        codePkwiu: { type: Type.STRING },
+        quantity: { type: Type.NUMBER },
+        unit: { type: Type.STRING },
+        vatRateLabel: { type: Type.STRING },
+        unitNetPrice: { type: Type.NUMBER },
+        unitGrossPrice: { type: Type.NUMBER },
+        discountPercent: { type: Type.NUMBER },
+        netValue: { type: Type.NUMBER },
+        vatValue: { type: Type.NUMBER },
+        grossValue: { type: Type.NUMBER },
+        extraFields: {
           type: Type.ARRAY,
           items: {
             type: Type.OBJECT,
             properties: {
-              vatRateLabel: { type: Type.STRING },
-              netTotal: { type: Type.NUMBER },
-              vatTotal: { type: Type.NUMBER },
-              grossTotal: { type: Type.NUMBER },
+              header: { type: Type.STRING },
+              value: { type: Type.STRING },
             },
+          },
+        },
+      },
+    },
+  },
+  summary: {
+    type: Type.OBJECT,
+    properties: {
+      totalNet: { type: Type.NUMBER },
+      totalVat: { type: Type.NUMBER },
+      totalGross: { type: Type.NUMBER },
+      vatBuckets: {
+        type: Type.ARRAY,
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            vatRateLabel: { type: Type.STRING },
+            netTotal: { type: Type.NUMBER },
+            vatTotal: { type: Type.NUMBER },
+            grossTotal: { type: Type.NUMBER },
           },
         },
       },
@@ -643,49 +708,130 @@ const DOCLING_MAPPER_SCHEMA = {
   },
 };
 
-function toOptionalNum(val: unknown): number | undefined {
-  if (val === null || val === undefined || val === '') return undefined;
-  const parsed = typeof val === 'number' ? val : parsePolishNumber(String(val));
-  return typeof parsed === 'number' && Number.isFinite(parsed) ? parsed : undefined;
-}
+const DOCLING_MAPPER_SCHEMA = {
+  type: Type.OBJECT,
+  properties: DOCLING_MAPPER_BASE_PROPERTIES,
+};
+
+const DOCLING_FIRST_SCAN_SCHEMA = {
+  type: Type.OBJECT,
+  properties: {
+    ...DOCLING_MAPPER_BASE_PROPERTIES,
+    proposedColumns: {
+      type: Type.ARRAY,
+      items: {
+        type: Type.OBJECT,
+        properties: {
+          sourceHeader: { type: Type.STRING },
+          canonicalField: { type: Type.STRING },
+          dataType: { type: Type.STRING },
+          required: { type: Type.BOOLEAN },
+          verbalRule: { type: Type.STRING },
+          columnSource: { type: Type.STRING },
+          formulaExpression: { type: Type.STRING },
+        },
+      },
+    },
+    proposedMathProfile: {
+      type: Type.OBJECT,
+      properties: {
+        pricingBasis: { type: Type.STRING },
+        vatAggregationMode: { type: Type.STRING },
+        roundingPolicy: { type: Type.STRING },
+        aiRationale: { type: Type.STRING },
+      },
+    },
+    documentClassification: {
+      type: Type.OBJECT,
+      properties: {
+        documentType: { type: Type.STRING },
+        documentSubtype: { type: Type.STRING },
+        evidencePhrases: { type: Type.ARRAY, items: { type: Type.STRING } },
+        detectedErpSoftware: { type: Type.STRING },
+        accountingMeaning: { type: Type.STRING },
+      },
+    },
+  },
+};
 
 async function mapDoclingMarkdownToPesamJson(params: {
-  markdown: string;
+  structuredContext: string;
   fileName: string;
   modelsToTry: string[];
   matchedTemplate: ContractorTemplate | null;
+  includeSchemaSynthesis?: boolean;
+  attachMedia?: { base64: string; mimeType: string } | null;
   mathFeedbackReport?: MathVerificationReport | null;
 }): Promise<{ payload: MappedDoclingPayload; modelUsed: string }> {
   const ai = getVertexAiClient();
-  const truncatedMd =
-    params.markdown.length > 60_000 ? params.markdown.slice(0, 60_000) : params.markdown;
+  const truncatedCtx =
+    params.structuredContext.length > 60_000
+      ? params.structuredContext.slice(0, 60_000)
+      : params.structuredContext;
+
+  const schemaSynthesisInstructions = params.includeSchemaSynthesis
+    ? [
+        '- proposedColumns: dla KAŻDEJ fizycznej kolumny w głównej tabeli pozycji zwróć mapowanie: sourceHeader (dokładnie jak na wydruku), canonicalField (jedna z: lineNo, productName, codePkwiu, quantity, unit, vatRate, unitNetPrice, unitGrossPrice, discountPercent, netValue, vatValue, grossValue, custom), dataType (integer|string|decimal|percent|currency), required (bool), verbalRule (krótki opis), columnSource ("PRINTED").',
+        '- proposedMathProfile: pricingBasis (NET_UNIT_TO_NET_AND_VAT | GROSS_UNIT_TO_GROSS_AND_NET | GROSS_TOTAL_REVERSE_VAT | QUANTITY_ONLY), vatAggregationMode (PER_BUCKET | PER_LINE | EXEMPT), roundingPolicy (HALF_UP_2DP | GROSS_UNIT_ROUNDING_ALLOWED), aiRationale (1 krótkie zdanie).',
+        '- documentClassification: documentType, documentSubtype (np. "Wydanie zewnętrzne WZT"), evidencePhrases (ogólne frazy rozpoznawcze, np. ["Wydanie zewnętrzne", "Prefiks numeru: WZT/"] — bez konkretnych dat i danych nabywcy), detectedErpSoftware (opcjonalnie), accountingMeaning (krótkie zdanie).',
+      ]
+    : [];
+
   const prompt = [
     'Jesteś precyzyjnym mapperem JSON dla systemu PESAM.',
-    'Otrzymujesz dokument finansowy (Faktura VAT / WZ / Korekta / Paragon / Proforma) przekonwertowany do Markdown przez silnik Docling.',
-    'Twoim zadaniem jest WYŁĄCZNIE zmapowanie danych z poniższego Markdownu na strukturę JSON bez wymyślania wartości.',
+    params.attachMedia
+      ? 'Otrzymujesz ustrukturyzowany wynik z Google Cloud Document AI (bloki nagłówka, tabela pozycji z indeksami kolumn i tabela VAT) ORAZ oryginalny obraz/PDF dokumentu do weryfikacji wizualnej.'
+      : 'Otrzymujesz ustrukturyzowany wynik z Google Cloud Document AI (bloki nagłówka, tabela pozycji z indeksami kolumn i tabela VAT).',
+    'Twoim zadaniem jest precyzyjne zmapowanie danych na strukturę JSON bez wymyślania wartości.',
     'Zasady:',
     '- isContractOrProtocol: OCEŃ KONTEKSTOWO CAŁY DOKUMENT. Ustaw true WYŁĄCZNIE gdy głównym dokumentem jest dokument prawno-umowny lub odbiorowy bez tabeli faktury/WZ: UMOWA (np. „Umowa o wykonanie robót…”, paragrafy § 1, § 2…), ANEKS DO UMOWY, ZLECENIE ROBÓT/USŁUG, PROTOKÓŁ ODBIORU lub OFERTA/WARUNKI HANDLOWE — nawet jeśli w treści paragrafów wspomniano o „rozliczaniu fakturami” i nawet jeśli dla tego NIP-u podano poniżej znany schemat faktury! Dla każdej faktycznej Faktury VAT, Zaliczkowej, WZ, Korekty, Proformy, Rachunku i Paragonu ustaw false.',
     '- contractOrProtocolReason: jeśli isContractOrProtocol=true, wpisz krótko jaki to dokument (np. „Umowa o wykonanie robót murarskich”).',
     '- documentType: jedno z FAKTURA_VAT, FAKTURA_ZALICZKOWA, WZ, KOREKTA, PARAGON, RACHUNEK, PROFORMA, INNY.',
+    '- rawHeaders: dokładna lista nagłówków głównej tabeli pozycji (1 fizyczna kolumna = 1 element).',
     '- issueDate / deliveryDate: format YYYY-MM-DD (jeśli obecne).',
     '- currency: np. PLN, EUR.',
-    '- mathMode: NETTO_DRIVEN lub BRUTTO_DRIVEN.',
+    '- mathMode: NETTO_DRIVEN lub BRUTTO_DRIVEN (lub QUANTITY_ONLY jeśli brak cen).',
     '- vatAggregationMode: PER_BUCKET lub PER_LINE.',
-    '- seller: zawsze faktyczny sprzedawca/wystawca dokumentu (NIGDY nabywca ani nazwa budowy).',
+    '- seller: zawsze faktyczny sprzedawca/wystawca dokumentu (NIGDY nabywca PESAM ani nazwa budowy).',
     '- ksefNumber: numer KSeF, jeśli jest na dokumencie.',
     '- relatedWzNumbers: lista WSZYSTKICH numerów powiązanych dokumentów WZ/WZT z sekcji „Lista dokumentów WZ” lub uwag.',
     '- paymentMethod, paymentDueDate (YYYY-MM-DD), bankAccount: jeśli obecne na dokumencie.',
-    '- siteHintText: jeśli w dokumencie podano nazwę budowy / obiektu / adres dostawy / komentarz wskazujący budowę, wpisz ten krótki fragment.',
-    '- lineItems: przenieś WSZYSTKIE wiersze z tabeli pozycji (zachowaj dokładne liczby, ilości, jednostki, rabaty, ceny i wartości).',
+    '- siteHintText: jeśli w dokumencie podano nazwę budowy / obiektu / adres dostawy / komentarz / pole „Opis:” wskazujące budowę (np. „Ryglice”), wpisz ten krótki fragment.',
+    '- siteHintLabel: etykieta pola, z którego pochodzi siteHintText (np. „Opis”, „Miejsce dostawy”, „Uwagi”).',
+    '- extraMetadata: jeśli schemat podaje dodatkowe pola metadanych (customMetadataRules), wpisz je jako pary { fieldKey, value }.',
+    '- lineItems: przenieś WSZYSTKIE wiersze z głównej tabeli pozycji, ściśle respektując indeksy kolumn (puste komórki jak brakujące PKWiU nie mogą przesuwać kolumn w lewo!). NIE włączaj wierszy „W tym:”, „Suma:” ani podpisów jako pozycji.',
+    '- lineItems[].extraFields: dla KAŻDEJ dodatkowej/niestandardowej kolumny obecnej w tabeli pozycji (np. „Brak”, „Niedobór”, „GTIN”, „EAN”, „Kaucja”, „Cena przed rabatem”, dodatkowe kody lub uwagi wiersza) zapisz dokładną parę { header, value } (kody kreskowe GTIN/EAN zawsze z zachowaniem wiodącego zera).',
+    ...schemaSynthesisInstructions,
     `Nazwa pliku: ${params.fileName}`,
     buildTemplateGuidancePrompt(params.matchedTemplate),
     params.mathFeedbackReport ? buildMathFeedbackPrompt(params.mathFeedbackReport) : '',
     '',
-    '=== TREŚĆ Z DOCLING (MARKDOWN) ===',
-    truncatedMd,
+    '=== USTRUKTURYZOWANA TREŚĆ Z DOCUMENT AI ===',
+    truncatedCtx,
   ]
     .filter(Boolean)
     .join('\n');
+
+  const contents = params.attachMedia
+    ? [
+        {
+          role: 'user' as const,
+          parts: [
+            {
+              inlineData: {
+                mimeType: params.attachMedia.mimeType,
+                data: params.attachMedia.base64,
+              },
+            },
+            { text: prompt },
+          ],
+        },
+      ]
+    : prompt;
+
+  const responseSchema = params.includeSchemaSynthesis
+    ? DOCLING_FIRST_SCAN_SCHEMA
+    : DOCLING_MAPPER_SCHEMA;
 
   let lastError: unknown = null;
 
@@ -693,10 +839,10 @@ async function mapDoclingMarkdownToPesamJson(params: {
     try {
       const response = await ai.models.generateContent({
         model,
-        contents: prompt,
+        contents,
         config: {
           responseMimeType: 'application/json',
-          responseSchema: DOCLING_MAPPER_SCHEMA,
+          responseSchema,
           temperature: 0,
         },
       });
@@ -711,145 +857,7 @@ async function mapDoclingMarkdownToPesamJson(params: {
 
   throw lastError instanceof Error
     ? lastError
-    : new Error('Nie udało się zmapować wyniku Docling do struktury PESAM.');
-}
-
-function normalizeDoclingDocument(
-  raw: MappedDoclingPayload,
-  fallbackFileName: string,
-  matchedTemplate: ContractorTemplate | null
-): ExtractedFinancialDocument {
-  const rawType = String(
-    raw.documentType || matchedTemplate?.documentType || 'FAKTURA_VAT'
-  ).toUpperCase() as DocumentType;
-  const documentType: DocumentType = VALID_DOC_TYPES.includes(rawType) ? rawType : 'FAKTURA_VAT';
-  const mathMode: MathMode =
-    raw.mathMode === 'BRUTTO_DRIVEN'
-      ? 'BRUTTO_DRIVEN'
-      : raw.mathMode === 'NETTO_DRIVEN'
-        ? 'NETTO_DRIVEN'
-        : matchedTemplate?.mathMode || 'NETTO_DRIVEN';
-  const vatAggregationMode: VatAggregationMode =
-    raw.vatAggregationMode === 'PER_LINE'
-      ? 'PER_LINE'
-      : raw.vatAggregationMode === 'PER_BUCKET'
-        ? 'PER_BUCKET'
-        : matchedTemplate?.vatAggregationMode || 'PER_BUCKET';
-
-  const lineItems: FinancialLineItem[] = (Array.isArray(raw.lineItems) ? raw.lineItems : []).map(
-    (item, idx) => {
-      const vatParsed = parseVatRate(item.vatRateLabel || '23%');
-      const quantity = toOptionalNum(item.quantity) ?? 0;
-      const unitNetPrice = toOptionalNum(item.unitNetPrice);
-      const unitGrossPrice = toOptionalNum(item.unitGrossPrice);
-      const discountPercent = toOptionalNum(item.discountPercent);
-      const netValue = toOptionalNum(item.netValue);
-      const vatValue = toOptionalNum(item.vatValue);
-      const grossValue = toOptionalNum(item.grossValue);
-
-      return {
-        lineNo:
-          Number.isFinite(Number(item.lineNo)) && Number(item.lineNo) > 0
-            ? Number(item.lineNo)
-            : idx + 1,
-        productName: String(item.productName || '').trim() || `Pozycja ${idx + 1}`,
-        ...(item.codePkwiu ? { codePkwiu: String(item.codePkwiu).trim() } : {}),
-        quantity,
-        unit: String(item.unit || 'szt.').trim() || 'szt.',
-        vatRateLabel: vatParsed.label,
-        vatRateDecimal: vatParsed.decimal,
-        ...(unitNetPrice !== undefined ? { unitNetPrice } : {}),
-        ...(unitGrossPrice !== undefined ? { unitGrossPrice } : {}),
-        ...(discountPercent !== undefined ? { discountPercent } : {}),
-        ...(netValue !== undefined ? { netValue } : {}),
-        ...(vatValue !== undefined ? { vatValue } : {}),
-        ...(grossValue !== undefined ? { grossValue } : {}),
-      };
-    }
-  );
-
-  const vatBuckets: VatBucketSummary[] = (
-    Array.isArray(raw.summary?.vatBuckets) ? raw.summary.vatBuckets : []
-  ).map((b) => {
-    const vatParsed = parseVatRate(b.vatRateLabel || '23%');
-    return {
-      vatRateLabel: vatParsed.label,
-      vatRateDecimal: vatParsed.decimal,
-      netTotal: toOptionalNum(b.netTotal) ?? 0,
-      vatTotal: toOptionalNum(b.vatTotal) ?? 0,
-      grossTotal: toOptionalNum(b.grossTotal) ?? 0,
-    };
-  });
-
-  const matchedPrintedHeaders =
-    matchedTemplate?.columns
-      ?.filter((c) => c.columnSource !== 'VIRTUAL')
-      .map((c) => c.sourceHeader)
-      .filter(Boolean) ?? [];
-
-  const rawHeaders =
-    matchedPrintedHeaders.length > 0
-      ? matchedPrintedHeaders
-      : Array.isArray(raw.rawHeaders) && raw.rawHeaders.length > 0
-        ? raw.rawHeaders
-            .flatMap((h) => {
-              const clean = String(h).trim();
-              if (/^vat\s+warto[śs][ćc]\s+netto$/i.test(clean)) {
-                return ['VAT', 'Wartość netto'];
-              }
-              return clean ? [clean] : [];
-            })
-        : ['Lp.', 'Nazwa towaru/usługi', 'Ilość', 'J.m.', 'VAT', 'Cena netto', 'Wartość netto'];
-
-  const wzList = Array.isArray(raw.relatedWzNumbers)
-    ? raw.relatedWzNumbers.map((w) => String(w).trim()).filter(Boolean)
-    : [];
-  const customMetadata: Record<string, string | number | boolean | null> = {
-    ocrEngine: 'docling',
-    ...(raw.ksefNumber?.trim() ? { numerKsef: raw.ksefNumber.trim() } : {}),
-    ...(wzList.length > 0 ? { powiazaneWz: wzList.join(', ') } : {}),
-    ...(raw.paymentMethod?.trim() ? { formaPlatnosci: raw.paymentMethod.trim() } : {}),
-    ...(raw.paymentDueDate?.trim() ? { terminPlatnosci: raw.paymentDueDate.trim() } : {}),
-    ...(raw.bankAccount?.trim() ? { numerKonta: raw.bankAccount.trim() } : {}),
-  };
-
-  return {
-    documentType,
-    documentNumber: String(raw.documentNumber || '').trim() || fallbackFileName,
-    issueDate: String(raw.issueDate || '').trim() || new Date().toISOString().slice(0, 10),
-    ...(raw.deliveryDate ? { deliveryDate: String(raw.deliveryDate).trim() } : {}),
-    currency: String(raw.currency || 'PLN').trim().toUpperCase() || 'PLN',
-    seller: {
-      name:
-        String(raw.seller?.name || '').trim() ||
-        matchedTemplate?.contractorName ||
-        'Nieznany sprzedawca',
-      nip: normalizeNip(String(raw.seller?.nip || matchedTemplate?.contractorNip || '')),
-      address: String(raw.seller?.address || '').trim(),
-    },
-    buyer: {
-      name: String(raw.buyer?.name || '').trim(),
-      nip: normalizeNip(String(raw.buyer?.nip || '')),
-      address: String(raw.buyer?.address || '').trim(),
-    },
-    mathMode,
-    vatAggregationMode,
-    rawHeaders,
-    lineItems,
-    summary: {
-      ...(toOptionalNum(raw.summary?.totalNet) !== undefined
-        ? { totalNet: toOptionalNum(raw.summary?.totalNet) }
-        : {}),
-      ...(toOptionalNum(raw.summary?.totalVat) !== undefined
-        ? { totalVat: toOptionalNum(raw.summary?.totalVat) }
-        : {}),
-      ...(toOptionalNum(raw.summary?.totalGross) !== undefined
-        ? { totalGross: toOptionalNum(raw.summary?.totalGross) }
-        : {}),
-      vatBuckets,
-    },
-    customMetadata,
-  };
+    : new Error('Nie udało się zmapować wyniku Document AI do struktury PESAM.');
 }
 
 function extractSiteCluesFromMarkdown(markdown: string): Array<{ text: string; label: string }> {
@@ -861,38 +869,100 @@ function extractSiteCluesFromMarkdown(markdown: string): Array<{ text: string; l
     const label = match[1].trim();
     const text = match[2].replace(/\*+/g, '').trim();
     if (text && text.length >= 2) {
-      clues.push({ text, label: `Docling: ${label}` });
+      clues.push({ text, label: `Document AI: ${label}` });
     }
   }
   return clues;
 }
 
-function attachCategoriesAndSite(params: {
+interface SiteMatchCandidateInput {
+  rawText: string;
+  fieldLabel: string;
+  suggestedRule?: CustomMetadataRule;
+}
+
+async function enrichDocumentWithCategoriesAndSite(params: {
   doc: ExtractedFinancialDocument;
   siteHintText?: string;
+  siteHintLabel?: string;
   markdown?: string;
+  matchedTemplate: ContractorTemplate | null;
   constructionSites: ConstructionSite[];
   preselectedSiteId?: string;
   productCategoryMemory: ProductCategoryMemoryEntry[];
-}): ExtractedFinancialDocument {
-  const nextDoc: ExtractedFinancialDocument = {
-    ...params.doc,
-    lineItems: params.doc.lineItems.map((item) => {
-      const fromMemory = findInProductCategoryMemory(
-        {
-          supplierNip: params.doc.seller.nip,
-          code: item.codePkwiu,
-          productName: item.productName,
-        },
-        params.productCategoryMemory
-      );
-      if (fromMemory) return { ...item, categoryAssignment: fromMemory };
-      const deterministic = tryDeterministicConstructionCategory(item.productName);
-      if (deterministic) return { ...item, categoryAssignment: deterministic };
-      return { ...item, categoryAssignment: createFallbackReviewAssignment() };
-    }),
-  };
+  trace: AgentTraceStep[];
+}): Promise<ExtractedFinancialDocument> {
+  let nextDoc: ExtractedFinancialDocument = { ...params.doc };
 
+  // 1. Pełna 3-warstwowa klasyfikacja 16+2 działów budowlanych (1:1 ze Standard)
+  const catStart = Date.now();
+  try {
+    const classItems = nextDoc.lineItems.map((item, idx) => ({
+      id: String(idx),
+      productName: item.productName,
+      code: item.codePkwiu,
+      unit: item.unit,
+    }));
+    const classifiedMap = await classifyLineItemsThreeLayer({
+      items: classItems,
+      supplierNip: nextDoc.seller.nip,
+      memory: params.productCategoryMemory,
+    });
+    nextDoc = {
+      ...nextDoc,
+      lineItems: nextDoc.lineItems.map((item, idx) => ({
+        ...item,
+        categoryAssignment:
+          classifiedMap[String(idx)] ??
+          tryDeterministicConstructionCategory(item.productName) ??
+          createFallbackReviewAssignment('TOWAR'),
+      })),
+    };
+    const countsBySource = nextDoc.lineItems.reduce<Record<string, number>>((acc, li) => {
+      const src = li.categoryAssignment?.source ?? 'FALLBACK_REVIEW';
+      acc[src] = (acc[src] ?? 0) + 1;
+      return acc;
+    }, {});
+    const srcSummary = Object.entries(countsBySource)
+      .map(([k, v]) => `${k}: ${v}`)
+      .join(', ');
+    params.trace.push({
+      stepNo: params.trace.length + 1,
+      skillName: 'Klasyfikacja 16+2 działów budowlanych (3-warstwowa)',
+      toolName: 'classify_line_items_three_layer',
+      modelUsed: countsBySource.AI_FLASH_LITE
+        ? `catalog + gemini-embedding-2 + ${AI_MODELS.LITE_CLASSIFIER}`
+        : countsBySource.EMBEDDING
+          ? 'catalog + gemini-embedding-2'
+          : 'deterministic-catalog (0 zł AI)',
+      durationMs: Math.max(1, Date.now() - catStart),
+      inputSummary: `${nextDoc.lineItems.length} pozycji do kategoryzacji`,
+      outputSummary: `Przypisano kategorie 16+2 (${srcSummary})`,
+      status: 'success',
+    });
+  } catch (catErr) {
+    nextDoc = {
+      ...nextDoc,
+      lineItems: nextDoc.lineItems.map((item) => ({
+        ...item,
+        categoryAssignment:
+          tryDeterministicConstructionCategory(item.productName) ??
+          createFallbackReviewAssignment('TOWAR'),
+      })),
+    };
+    params.trace.push({
+      stepNo: params.trace.length + 1,
+      skillName: 'Klasyfikacja 16+2 działów budowlanych (fallback)',
+      toolName: 'classify_line_items_three_layer',
+      modelUsed: 'deterministic-fallback',
+      durationMs: Math.max(1, Date.now() - catStart),
+      inputSummary: `${nextDoc.lineItems.length} pozycji`,
+      outputSummary: `Użyto reguł lokalnych (${catErr instanceof Error ? catErr.message : 'fallback'})`,
+      status: 'warning',
+    });
+  }
+
+  // 2. Semantyczne dopasowanie budowy (1:1 ze Standard + strażnik NEEDS_CONFIRMATION)
   if (params.preselectedSiteId) {
     const preSite =
       params.constructionSites.find((s) => s.id === params.preselectedSiteId) ?? null;
@@ -906,66 +976,148 @@ function attachCategoriesAndSite(params: {
         status: 'CONFIRMED',
       };
     }
-  } else if (params.constructionSites.length > 0) {
-    const candidates: Array<{ text: string; label: string }> = [];
-    if (params.siteHintText?.trim()) {
-      candidates.push({
-        text: params.siteHintText.trim(),
-        label: 'Docling: wskazówka w dokumencie',
+    return nextDoc;
+  }
+
+  if (params.constructionSites.length === 0) {
+    return nextDoc;
+  }
+
+  const candidates: SiteMatchCandidateInput[] = [];
+  const pushUnique = (cand: SiteMatchCandidateInput) => {
+    const clean = cand.rawText.trim();
+    if (clean.length < 2) return;
+    if (candidates.some((c) => c.rawText.toLowerCase() === clean.toLowerCase())) return;
+    candidates.push({ ...cand, rawText: clean });
+  };
+
+  // (a) Saved template customMetadataRules pointing to construction site
+  const meta = nextDoc.customMetadata ?? {};
+  for (const rule of params.matchedTemplate?.extractionRules?.customMetadataRules ?? []) {
+    if (rule.dataType !== 'string' || !isSiteRuleKey(rule.fieldKey, rule.label)) continue;
+    const val = meta[rule.fieldKey];
+    if (typeof val === 'string' && val.trim().length >= 2) {
+      pushUnique({
+        rawText: val,
+        fieldLabel: rule.label,
+        suggestedRule: rule,
       });
     }
-    if (params.markdown) {
-      for (const clue of extractSiteCluesFromMarkdown(params.markdown)) {
-        if (!candidates.some((c) => c.text.toLowerCase() === clue.text.toLowerCase())) {
-          candidates.push(clue);
-        }
-      }
-    }
+  }
 
-    // 1. Najpierw szukaj dokładnego dopasowania nazwy lub aliasu
-    for (const c of candidates) {
-      const exact = findExactSiteMatch(c.text, params.constructionSites);
-      if (exact) {
-        nextDoc.siteMatch = {
-          rawText: c.text.slice(0, 120),
-          sourceLabel: c.label,
-          matchedSiteId: exact.site.id,
-          matchedSiteName: exact.site.name,
-          matchedVia: exact.matchedVia,
-          similarityScore: 1,
-          status: 'AUTO_MATCHED',
-        };
-        break;
-      }
-    }
+  // (b) Explicit AI site hint
+  if (params.siteHintText?.trim()) {
+    const hintLabel = params.siteHintLabel?.trim() || 'Document AI: wskazówka budowy';
+    pushUnique({
+      rawText: params.siteHintText,
+      fieldLabel: hintLabel,
+      suggestedRule: {
+        fieldKey: 'constructionSiteLocation',
+        label: hintLabel,
+        dataType: 'string',
+        verbalInstruction: `Odczytaj tekst wskazujący budowę z pola "${hintLabel}" (np. "${params.siteHintText.trim()}").`,
+      },
+    });
+  }
 
-    // 2. Jeśli brak dokładnego — szukaj częściowego dopasowania słów (np. "ryglice" -> "SIM RYGLICE")
-    if (!nextDoc.siteMatch) {
-      let best: {
-        site: ConstructionSite;
-        score: number;
-        text: string;
-        label: string;
-      } | null = null;
-      for (const c of candidates) {
-        for (const site of params.constructionSites) {
-          const score = computeTokenContainmentFloor(c.text, site);
-          if (score >= 0.6 && (!best || score > best.score)) {
-            best = { site, score, text: c.text, label: c.label };
-          }
-        }
+  // (c) Clues extracted from Document AI Markdown
+  if (params.markdown) {
+    for (const clue of extractSiteCluesFromMarkdown(params.markdown)) {
+      pushUnique({
+        rawText: clue.text,
+        fieldLabel: clue.label,
+        suggestedRule: {
+          fieldKey: 'constructionSiteLocation',
+          label: clue.label,
+          dataType: 'string',
+          verbalInstruction: `Odczytaj tekst wskazujący budowę z pola "${clue.label}" (np. "${clue.text.trim()}").`,
+        },
+      });
+    }
+  }
+
+  if (candidates.length > 0) {
+    const siteStart = Date.now();
+    try {
+      const scoredList = await Promise.all(
+        candidates.slice(0, 5).map((cand) =>
+          matchTextToSitesWithEmbeddings({
+            rawText: cand.rawText,
+            sourceLabel: cand.fieldLabel,
+            ruleKey: cand.suggestedRule?.fieldKey,
+            suggestedRule: cand.suggestedRule,
+            sites: params.constructionSites,
+            aiLooksLikeSiteClue: true,
+          })
+        )
+      );
+
+      const statusWeight = (s: SiteMatchResult['status']) =>
+        s === 'AUTO_MATCHED' || s === 'CONFIRMED' ? 2 : s === 'NEEDS_CONFIRMATION' ? 1 : 0;
+      const sorted = [...scoredList].sort(
+        (a, b) =>
+          statusWeight(b.status) - statusWeight(a.status) ||
+          (b.similarityScore ?? 0) - (a.similarityScore ?? 0)
+      );
+      const bestMatch = sorted[0];
+      const alternativeLocations = candidates
+        .filter((c) => c.rawText !== bestMatch.rawText || c.fieldLabel !== bestMatch.sourceLabel)
+        .map((c) => ({
+          rawText: c.rawText,
+          sourceLabel: c.fieldLabel,
+        }));
+      if (alternativeLocations.length > 0) {
+        bestMatch.alternativeLocations = alternativeLocations;
       }
-      if (best) {
-        nextDoc.siteMatch = {
-          rawText: best.text.slice(0, 120),
-          sourceLabel: best.label,
-          matchedSiteId: best.site.id,
-          matchedSiteName: best.site.name,
-          matchedVia: 'EMBEDDING',
-          similarityScore: best.score,
-          status: 'NEEDS_CONFIRMATION',
+
+      nextDoc.siteMatch = bestMatch;
+
+      if (bestMatch.status === 'AUTO_MATCHED' && bestMatch.suggestedRule) {
+        nextDoc.proposedCustomMetadataRules = [
+          ...(nextDoc.proposedCustomMetadataRules ?? []),
+          bestMatch.suggestedRule,
+        ];
+        nextDoc.customMetadata = {
+          ...(nextDoc.customMetadata ?? {}),
+          [bestMatch.suggestedRule.fieldKey]: bestMatch.rawText,
         };
       }
+
+      const scorePct =
+        bestMatch.similarityScore !== undefined
+          ? `${Math.round(bestMatch.similarityScore * 100)}%`
+          : '—';
+      params.trace.push({
+        stepNo: params.trace.length + 1,
+        skillName: 'Dopasowanie Budowy (gemini-embedding-2)',
+        toolName: 'match_construction_site',
+        modelUsed:
+          bestMatch.matchedVia === 'EXACT_NAME' || bestMatch.matchedVia === 'ALIAS'
+            ? 'deterministic-alias-match'
+            : 'gemini-embedding-2',
+        durationMs: Math.max(1, Date.now() - siteStart),
+        inputSummary: `${candidates.length} miejsc(e) ze skanu vs ${params.constructionSites.length} budów z bazy`,
+        outputSummary:
+          bestMatch.status === 'AUTO_MATCHED'
+            ? `Dopasowano automatycznie: ${bestMatch.matchedSiteName} (${bestMatch.matchedVia}, ${scorePct})`
+            : bestMatch.status === 'NEEDS_CONFIRMATION'
+              ? bestMatch.matchedSiteName
+                ? `Do potwierdzenia: "${bestMatch.rawText}" (${bestMatch.sourceLabel}) → ${bestMatch.matchedSiteName} (${scorePct})`
+                : `Wykryto potencjalną lokalizację budowy "${bestMatch.rawText}" (${bestMatch.sourceLabel}) — wymaga potwierdzenia`
+              : `Brak dopasowania do słownika budów (${scorePct})`,
+        status: bestMatch.status === 'AUTO_MATCHED' ? 'success' : 'warning',
+      });
+    } catch (siteErr) {
+      params.trace.push({
+        stepNo: params.trace.length + 1,
+        skillName: 'Dopasowanie Budowy (gemini-embedding-2)',
+        toolName: 'match_construction_site',
+        modelUsed: 'gemini-embedding-2',
+        durationMs: Math.max(1, Date.now() - siteStart),
+        inputSummary: `${candidates.length} kandydatów`,
+        outputSummary: `Błąd dopasowania embeddingowego: ${siteErr instanceof Error ? siteErr.message : String(siteErr)}`,
+        status: 'warning',
+      });
     }
   }
 
@@ -988,86 +1140,175 @@ export async function runDoclingFinancialDocumentAgent(
 
   const rawBase64 = input.imageBase64 ?? '';
   if (!rawBase64) {
-    throw new Error('Brak pliku dokumentu do analizy w trybie Docling.');
+    throw new Error('Brak pliku dokumentu do analizy w trybie Document AI.');
   }
   const cleanBase64 = rawBase64.includes('base64,') ? rawBase64.split('base64,')[1] : rawBase64;
   const ext = guessFileExtension(input.mimeType);
   const safeFileName = input.fileName?.trim() || `dokument.${ext}`;
+  const originalResolvedMime = resolveDocumentAiMimeType(safeFileName, input.mimeType);
 
   emitProgress({
     nodeId: 'incoming_doc',
     status: 'done',
-    detail: `Załadowano dokument (${input.mimeType || ext}) · tryb Docling`,
+    detail: `Załadowano dokument (${originalResolvedMime}) · tryb Document AI`,
     durationMs: Math.max(1, Date.now() - startAll),
   });
 
-  // 1. Routing silnika ekstrakcji:
-  //    - obrazy (.png/.jpg/.jpeg/...) -> Google Document AI OCR (pesam-ocr)
-  //    - dokumenty (.pdf/.docx/.xlsx/...) -> Google Document AI Layout Parser (pesam-layout), jeśli skonfigurowany
-  //    - fallback -> Docling Serve
-  const useDocumentAiOcr = isImageForDocumentAi(safeFileName, input.mimeType);
-  const useDocumentAiLayout =
-    !useDocumentAiOcr &&
-    Boolean(process.env.GCP_LAYOUT_PROCESSOR_ID?.trim()) &&
-    isDocumentForLayoutParser(safeFileName, input.mimeType);
-  const useDocumentAi = useDocumentAiOcr || useDocumentAiLayout;
-  const ocrEngineLabel = useDocumentAiLayout
-    ? 'google-document-ai-layout'
-    : useDocumentAiOcr
-      ? 'google-document-ai-ocr'
-      : 'docling-serve';
-  const doclingStart = Date.now();
+  // 1. Ekstrakcja struktury: priorytet Google Cloud Document AI (Layout Parser dla dokumentów i JPG/PNG owiniętych w PDF)
+  //    z automatycznym fallbackiem na Document OCR (pesam-ocr) i ostatecznie Docling Serve.
+  const extractStart = Date.now();
   emitProgress({
     nodeId: 'module0_router',
     status: 'active',
-    detail: useDocumentAiLayout
-      ? 'Google Document AI (Layout Parser): parsowanie PDF/dokumentu i struktur tabel...'
-      : useDocumentAiOcr
-        ? 'Google Document AI (OCR): szybki odczyt obrazu i tabel...'
-        : 'Docling: parsowanie PDF/skanu, OCR i odczyt struktur tabel...',
-    engine: ocrEngineLabel,
+    detail: process.env.GCP_LAYOUT_PROCESSOR_ID?.trim()
+      ? 'Google Document AI (Layout Parser): analiza struktury bloków i tabel...'
+      : process.env.GCP_PROCESSOR_ID?.trim()
+        ? 'Google Document AI (OCR): odczyt tekstu i tabel...'
+        : 'Docling: parsowanie dokumentu i odczyt struktur tabel...',
+    engine: process.env.GCP_LAYOUT_PROCESSOR_ID?.trim()
+      ? 'google-document-ai-layout'
+      : process.env.GCP_PROCESSOR_ID?.trim()
+        ? 'google-document-ai-ocr'
+        : 'docling-serve',
   });
 
-  const doclingRes = useDocumentAi
-    ? await callGoogleDocumentAi({
-        base64: cleanBase64,
-        mimeType: resolveDocumentAiMimeType(safeFileName, input.mimeType),
-        fileName: safeFileName,
-        mode: useDocumentAiLayout ? 'layout' : 'ocr',
+  const extractionRes = await extractDocumentStructure({
+    cleanBase64,
+    originalMimeType: originalResolvedMime,
+    fileName: safeFileName,
+  });
+  const extractMs = Math.max(1, Date.now() - extractStart);
+  const engineUsed = extractionRes.engineUsed;
+  const engineDisplayName =
+    engineUsed === 'google-document-ai-layout'
+      ? 'Document AI (Layout Parser)'
+      : engineUsed === 'google-document-ai-ocr'
+        ? 'Document AI (OCR)'
+        : 'Docling Serve';
+
+  // 2. Oficjalny deterministyczny router PESAM + Kontekstowy Mini-Triage AI (gdy nagłówek/prefiks niepewny lub podejrzenie umowy)
+  const parsedLayout = extractionRes.parsedLayout;
+  let routingDecision = parsedLayout
+    ? routeIncomingDocument({
+        sellerNip: parsedLayout.sellerNip,
+        buyerNip: parsedLayout.buyerNip || '8720004013',
+        rawHeaderLine: parsedLayout.rawTitleHeader,
+        documentNumber: parsedLayout.documentNumberCandidate,
+        rawHeaders: parsedLayout.primaryRawHeaders,
+        knownTemplates: input.knownTemplates,
       })
-    : await callDoclingServe({
-        base64: cleanBase64,
+    : routeIncomingDocument({
+        sellerNip: '',
+        buyerNip: '8720004013',
+        rawHeaderLine: extractionRes.markdown.slice(0, 600),
+        documentNumber: safeFileName,
+        rawHeaders: [],
+        knownTemplates: input.knownTemplates,
+      });
+
+  const hasContractKeywordsInBlocks =
+    /\b(umowa|aneks|protok[oó][lł]\s+odbioru|zlecenie\s+rob[oó]t|§\s*\d+)/i.test(
+      extractionRes.markdown.slice(0, 3500)
+    );
+  const shouldRunContextTriage =
+    routingDecision.diagnostics.docTypeStatus !== 'MATCHED' ||
+    !parsedLayout?.sellerNip ||
+    hasContractKeywordsInBlocks;
+
+  if (shouldRunContextTriage) {
+    const triageStart = Date.now();
+    try {
+      const triage = await runContextualLayoutTriage({
+        parsedLayout,
+        markdown: extractionRes.markdown,
         fileName: safeFileName,
       });
-  const doclingMs = Math.max(1, Date.now() - doclingStart);
+      const triageMs = Math.max(1, Date.now() - triageStart);
 
-  // 2. Wstępne dopasowanie istniejącego szablonu kontrahenta z Markdownu (kontekstowa ocena czy to umowa odbywa się w modelu AI w kroku 3)
-  const preMatchedTemplate = findMatchingTemplateFromMarkdown(
-    doclingRes.markdown,
-    input.knownTemplates
-  );
-  const useFastTemplatePath = Boolean(preMatchedTemplate) && strategy === 'economical';
-  const HEAVY_MODEL = 'gemini-4-hydrogen';
-  const FAST_MODEL = 'gemini-3.5-flash';
-  const initialModels = useFastTemplatePath
-    ? [FAST_MODEL, AI_MODELS.VISION_FALLBACK]
-    : [HEAVY_MODEL, FAST_MODEL, AI_MODELS.VISION_FALLBACK];
+      if (triage.isContractOrProtocol && input.allowContextSpecialistHandoff !== false) {
+        const reason = triage.contractOrProtocolReason || triage.documentNumber || safeFileName;
+        trace.push({
+          stepNo: trace.length + 1,
+          skillName: 'Kontekstowy Mini-Triage AI → dokument umowny/protokół',
+          toolName: 'contextual_layout_triage',
+          modelUsed: triage.modelUsed,
+          durationMs: triageMs,
+          inputSummary: `Analiza kontekstu bloków ${engineDisplayName}`,
+          outputSummary: `Rozpoznano umowę/aneks/protokół („${reason.slice(0, 90)}”) — przekazuję do Specjalisty ds. Umów`,
+          status: 'success',
+        });
+        throw new ContextSpecialistHandoffSignal({
+          reason: `Kontekstowy Mini-Triage AI rozpoznał umowę/protokół: ${reason.slice(0, 90)}`,
+          stage1Trace: trace,
+          rawTitleHeader: reason.slice(0, 120),
+        });
+      }
+
+      routingDecision = routeIncomingDocument({
+        sellerNip: triage.sellerNip || parsedLayout?.sellerNip || '',
+        buyerNip: parsedLayout?.buyerNip || '8720004013',
+        sellerName: triage.sellerName || undefined,
+        rawHeaderLine: parsedLayout?.rawTitleHeader || '',
+        documentNumber: triage.documentNumber || parsedLayout?.documentNumberCandidate || safeFileName,
+        detectedDocType: triage.documentType ?? undefined,
+        rawHeaders: parsedLayout?.primaryRawHeaders || [],
+        knownTemplates: input.knownTemplates,
+      });
+
+      trace.push({
+        stepNo: trace.length + 1,
+        skillName: 'Kontekstowy Mini-Triage AI (przed doborem schematu)',
+        toolName: 'contextual_layout_triage',
+        modelUsed: triage.modelUsed,
+        durationMs: triageMs,
+        inputSummary: `Niepewny nagłówek / prefiks / brak NIP / fraza umowna`,
+        outputSummary: `Kontekst rozpoznał: ${routingDecision.resolvedDocType} · NIP: ${
+          triage.sellerNip || parsedLayout?.sellerNip || 'brak'
+        }${routingDecision.allowFastPath ? ' → odblokowano FAST_PATH' : ''}`,
+        status: 'success',
+      });
+    } catch (triageErr) {
+      if (triageErr instanceof ContextSpecialistHandoffSignal) {
+        throw triageErr;
+      }
+      trace.push({
+        stepNo: trace.length + 1,
+        skillName: 'Kontekstowy Mini-Triage AI (fallback)',
+        toolName: 'contextual_layout_triage',
+        modelUsed: AI_MODELS.LITE_CLASSIFIER,
+        durationMs: Math.max(1, Date.now() - triageStart),
+        inputSummary: 'Próba kontekstowego rozpoznania typu',
+        outputSummary: `Kontynuacja standardową ścieżką (${triageErr instanceof Error ? triageErr.message : String(triageErr)})`,
+        status: 'warning',
+      });
+    }
+  }
+
+  const routedTemplate = routingDecision.matchedTemplate;
+  const driftedFromTemplate = routingDecision.driftedFromTemplate;
+  const useFastTemplatePath =
+    Boolean(routingDecision.allowFastPath && routedTemplate) && strategy === 'economical';
+
+  const HEAVY_MODELS = [AI_MODELS.PRO_ARBITER, 'gemini-4-hydrogen', AI_MODELS.VISION_PRIMARY];
+  const FAST_MODELS = [AI_MODELS.VISION_PRIMARY, AI_MODELS.VISION_FALLBACK];
+  const initialModels = useFastTemplatePath ? FAST_MODELS : HEAVY_MODELS;
 
   trace.push({
     stepNo: trace.length + 1,
-    skillName: useDocumentAiLayout
-      ? 'Google Document AI (Layout Parser) + Router szablonów'
-      : useDocumentAiOcr
-        ? 'Google Document AI (OCR obrazu) + Router szablonów'
-        : 'Docling Serve (OCR + ekstrakcja tabel) + Router szablonów',
-    toolName: useDocumentAi ? 'documentai_process_document' : 'docling_convert_source',
-    modelUsed: ocrEngineLabel,
-    durationMs: doclingMs,
-    inputSummary: `${safeFileName} (${Math.round((cleanBase64.length * 3) / 4 / 1024)} KB)`,
-    outputSummary: `Markdown: ${doclingRes.markdown.length} znaków · ${doclingRes.tableCount} tabel(e) · ${
-      preMatchedTemplate
-        ? `Znaleziono schemat: ${preMatchedTemplate.contractorName} (${preMatchedTemplate.documentType}) → FAST_PATH (3.5-flash)`
-        : 'Nowy kontrahent / tryb precyzyjny → budowa schematu (gemini-4-hydrogen)'
+    skillName: `${engineDisplayName} + Router szablonów PESAM`,
+    toolName:
+      engineUsed === 'docling-serve' ? 'docling_convert_source' : 'documentai_process_document',
+    modelUsed: engineUsed,
+    durationMs: extractMs,
+    inputSummary: `${safeFileName} (${Math.round((cleanBase64.length * 3) / 4 / 1024)} KB)${
+      extractionRes.wrappedImageToPdf ? ' · JPG/PNG->PDF (pdf-lib)' : ''
+    }${extractionRes.fallbackNote ? ` · ${extractionRes.fallbackNote}` : ''}`,
+    outputSummary: `Strony: ${extractionRes.pageCount} · Tabele: ${extractionRes.tableCount} · Typ: ${routingDecision.resolvedDocType} · ${
+      useFastTemplatePath && routedTemplate
+        ? `Znaleziono aktywny schemat: ${routedTemplate.contractorName} (${routedTemplate.documentType}) → FAST_PATH (${AI_MODELS.VISION_PRIMARY})`
+        : driftedFromTemplate
+          ? `Wykryto zmianę układu kolumn (layout drift) dla ${driftedFromTemplate.contractorName} → nowa wersja (${AI_MODELS.PRO_ARBITER})`
+          : `Nowy kontrahent / DRAFT / tryb precyzyjny → budowa schematu (${AI_MODELS.PRO_ARBITER})`
     }`,
     status: 'success',
   });
@@ -1075,35 +1316,46 @@ export async function runDoclingFinancialDocumentAgent(
   emitProgress({
     nodeId: 'module0_router',
     status: 'done',
-    detail: preMatchedTemplate
-      ? `${useDocumentAiLayout ? 'Document AI Layout' : useDocumentAiOcr ? 'Document AI OCR' : 'Docling'} + znany schemat (${preMatchedTemplate.contractorName}) → szybki odczyt 3.5-flash`
-      : `${useDocumentAiLayout ? 'Document AI Layout' : useDocumentAiOcr ? 'Document AI OCR' : 'Docling'} odczytał ${doclingRes.tableCount} tabel(e) → budowa schematu (gemini-4-hydrogen)`,
-    engine: ocrEngineLabel,
+    detail:
+      useFastTemplatePath && routedTemplate
+        ? `${engineDisplayName} + znany schemat (${routedTemplate.contractorName}) → szybki odczyt ${AI_MODELS.VISION_PRIMARY}`
+        : `${engineDisplayName}: ${extractionRes.tableCount} tabel(e), typ ${routingDecision.resolvedDocType} → budowa schematu (${AI_MODELS.PRO_ARBITER})`,
+    engine: engineUsed,
     branchTaken: useFastTemplatePath ? 'fast_path' : 'module1_heavy',
-    durationMs: doclingMs,
+    durationMs: extractMs,
   });
 
-  // 3. Mapowanie Markdown -> ExtractedFinancialDocument (z regułami szablonu jeśli znany)
+  // 3. Dwubiegowe mapowanie:
+  //    - FAST_PATH: bloki JSON + aktywny schemat kontrahenta -> gemini-3.5-flash (bez wysyłania obrazu)
+  //    - FIRST_SCAN_HEAVY: bloki JSON + oryginalny obraz/PDF -> model Pro (buduje pełny schemat PESAM)
   const mapStart = Date.now();
   const mapperNodeId = useFastTemplatePath ? 'fast_path_flash' : 'module1_heavy';
   emitProgress({
     nodeId: mapperNodeId,
     status: 'active',
-    detail: useFastTemplatePath
-      ? `Szybkie mapowanie Markdownu Doclinga wg schematu ${preMatchedTemplate?.contractorName}...`
-      : 'Pełne mapowanie Markdownu Doclinga i budowa schematu kontrahenta...',
+    detail:
+      useFastTemplatePath && routedTemplate
+        ? `FAST_PATH: szybkie mapowanie bloków Document AI wg schematu ${routedTemplate.contractorName}...`
+        : 'FIRST_SCAN: multimodalne mapowanie bloków i budowa schematu kontrahenta...',
     engine: initialModels[0],
   });
 
   const firstMap = await mapDoclingMarkdownToPesamJson({
-    markdown: doclingRes.markdown,
+    structuredContext: extractionRes.structuredPromptContext,
     fileName: safeFileName,
     modelsToTry: initialModels,
-    matchedTemplate: preMatchedTemplate,
+    matchedTemplate: routedTemplate,
+    includeSchemaSynthesis: !useFastTemplatePath,
+    attachMedia: useFastTemplatePath
+      ? null
+      : { base64: cleanBase64, mimeType: originalResolvedMime },
   });
 
   // Kontekstowe przekazanie umowy/aneksu/protokołu do Specjalisty ds. Umów (identycznie jak w starym systemie)
-  if (firstMap.payload.isContractOrProtocol === true) {
+  if (
+    firstMap.payload.isContractOrProtocol === true &&
+    input.allowContextSpecialistHandoff !== false
+  ) {
     const reason =
       firstMap.payload.contractOrProtocolReason?.trim() ||
       firstMap.payload.documentNumber?.trim() ||
@@ -1112,10 +1364,10 @@ export async function runDoclingFinancialDocumentAgent(
     trace.push({
       stepNo: trace.length + 1,
       skillName: 'Klasyfikacja kontekstowa AI → dokument umowny/protokół',
-      toolName: 'map_docling_markdown_to_pesam',
+      toolName: 'map_document_ai_to_pesam',
       modelUsed: firstMap.modelUsed,
       durationMs: mapDuration,
-      inputSummary: `Kontekstowa analiza całego dokumentu (${doclingRes.markdown.length} znaków)`,
+      inputSummary: `Kontekstowa analiza całego dokumentu (${extractionRes.markdown.length} znaków)`,
       outputSummary: `Rozpoznano umowę/aneks/protokół („${reason.slice(0, 90)}”) — przekazuję do Specjalisty ds. Umów`,
       status: 'success',
     });
@@ -1125,21 +1377,48 @@ export async function runDoclingFinancialDocumentAgent(
       rawTitleHeader: reason.slice(0, 120),
     });
   }
+
   let payload = firstMap.payload;
   let modelUsed = firstMap.modelUsed;
-  let normalizedDoc = normalizeDoclingDocument(payload, safeFileName, preMatchedTemplate);
+  let normalizedDoc = normalizeDoclingDocument(payload, safeFileName, routedTemplate, {
+    ocrEngineUsed: engineUsed,
+    modelUsedForProfile: modelUsed,
+    forcedDocumentType: routingDecision.resolvedDocType !== 'INNY' ? routingDecision.resolvedDocType : null,
+    parsedHeaders: parsedLayout?.primaryRawHeaders,
+  });
   const mapMs = Math.max(1, Date.now() - mapStart);
 
-  // Dokładne dopasowanie szablonu już po zmapowaniu NIP + typu dokumentu
+  // Jeśli AI z kontekstu dokumentu zwróciło inny typ niż wstępny szablon, nie przywiązuj się do błędnego szablonu
+  const effectiveRoutedTemplate =
+    routedTemplate && routedTemplate.documentType === normalizedDoc.documentType
+      ? routedTemplate
+      : null;
+
+  // Dokładne dopasowanie szablonu po zmapowaniu NIP + typu dokumentu (zachowanie drift detection)
   const sellerNip = normalizeNip(normalizedDoc.seller.nip);
-  const matchedTemplate =
-    preMatchedTemplate ??
-    input.knownTemplates.find(
-      (t) =>
-        normalizeNip(t.contractorNip) === sellerNip &&
-        t.documentType === normalizedDoc.documentType
-    ) ??
-    null;
+  const postMapRouting =
+    effectiveRoutedTemplate
+      ? null
+      : routeIncomingDocument({
+          sellerNip,
+          buyerNip: normalizeNip(normalizedDoc.buyer.nip) || '8720004013',
+          sellerName: normalizedDoc.seller.name,
+          rawHeaderLine: parsedLayout?.rawTitleHeader || '',
+          documentNumber: normalizedDoc.documentNumber,
+          detectedDocType: normalizedDoc.documentType,
+          rawHeaders: normalizedDoc.rawHeaders,
+          knownTemplates: input.knownTemplates,
+        });
+
+  const matchedTemplate = effectiveRoutedTemplate ?? postMapRouting?.matchedTemplate ?? null;
+  const effectiveDriftedTemplate =
+    postMapRouting?.driftedFromTemplate ??
+    (driftedFromTemplate && driftedFromTemplate.documentType === normalizedDoc.documentType
+      ? driftedFromTemplate
+      : null);
+  const finalRouterDiagnostics: RouterDiagnostics = postMapRouting?.diagnostics
+    ? postMapRouting.diagnostics
+    : routingDecision.diagnostics;
 
   let routingPath: RoutingPath = useFastTemplatePath ? 'FAST_PATH' : 'FIRST_SCAN_HEAVY';
   let circuitBreakerEscalated = false;
@@ -1147,12 +1426,14 @@ export async function runDoclingFinancialDocumentAgent(
   trace.push({
     stepNo: trace.length + 1,
     skillName: useFastTemplatePath
-      ? 'FAST_PATH: Mapper JSON (3.5-flash + schemat kontrahenta)'
-      : 'FIRST_SCAN: Mapper JSON + budowa schematu (gemini-4-hydrogen)',
-    toolName: 'map_docling_markdown_to_pesam',
+      ? `FAST_PATH: Mapper JSON (${modelUsed} + schemat kontrahenta)`
+      : `FIRST_SCAN: Mapper JSON + budowa schematu (${modelUsed})`,
+    toolName: 'map_document_ai_to_pesam',
     modelUsed,
     durationMs: mapMs,
-    inputSummary: `Markdown z Docling (${doclingRes.markdown.length} znaków)${matchedTemplate ? ` + szablon ${matchedTemplate.id}` : ''}`,
+    inputSummary: `Bloki ${engineDisplayName} (${extractionRes.structuredPromptContext.length} znaków)${
+      matchedTemplate ? ` + szablon ${matchedTemplate.id}` : ''
+    }${useFastTemplatePath ? '' : ' + oryginalny obraz/PDF'}`,
     outputSummary: `${normalizedDoc.documentType} ${normalizedDoc.documentNumber} · ${normalizedDoc.lineItems.length} poz. · Sprzedawca: ${normalizedDoc.seller.name}`,
     status: 'success',
   });
@@ -1160,40 +1441,52 @@ export async function runDoclingFinancialDocumentAgent(
   emitProgress({
     nodeId: mapperNodeId,
     status: 'done',
-    detail: `Zmapowano ${normalizedDoc.lineItems.length} pozycji z wyniku Docling`,
+    detail: `Zmapowano ${normalizedDoc.lineItems.length} pozycji z wyniku ${engineDisplayName}`,
     engine: modelUsed,
     durationMs: mapMs,
   });
 
-  // 4. Weryfikacja matematyczna (ten sam big.js co w starym systemie) + auto-eskalacja przy błędzie
+  // 4. Weryfikacja matematyczna (big.js) + Multimodalny Circuit Breaker (max 1 próba naprawy z oryginalnym obrazem!)
   const mathStart = Date.now();
   let finalMathReport = verifyDocumentMath(normalizedDoc, matchedTemplate);
 
-  if (!finalMathReport.isVerified && modelUsed !== HEAVY_MODEL) {
+  if (!finalMathReport.isVerified) {
     const repairStart = Date.now();
     emitProgress({
       nodeId: 'module1_heavy',
       status: 'active',
-      detail: 'Circuit Breaker: rozbieżność matematyczna po 3.5-flash — poprawa modelem gemini-4-hydrogen...',
-      engine: HEAVY_MODEL,
+      detail: `Circuit Breaker: rozbieżność matematyczna (${finalMathReport.documentStatus}) — weryfikacja wizualna z oryginalnym skanem (${AI_MODELS.PRO_ARBITER})...`,
+      engine: AI_MODELS.PRO_ARBITER,
       circuitBreakerEscalated: true,
     });
 
     try {
       const retryMap = await mapDoclingMarkdownToPesamJson({
-        markdown: doclingRes.markdown,
+        structuredContext: extractionRes.structuredPromptContext,
         fileName: safeFileName,
-        modelsToTry: [HEAVY_MODEL, FAST_MODEL],
-        matchedTemplate,
+        modelsToTry: HEAVY_MODELS,
+        matchedTemplate: matchedTemplate ?? effectiveDriftedTemplate,
+        includeSchemaSynthesis: true,
+        attachMedia: { base64: cleanBase64, mimeType: originalResolvedMime },
         mathFeedbackReport: finalMathReport,
       });
       const candidateDoc = normalizeDoclingDocument(
         retryMap.payload,
         safeFileName,
-        matchedTemplate
+        matchedTemplate,
+        {
+          ocrEngineUsed: engineUsed,
+          modelUsedForProfile: retryMap.modelUsed,
+          forcedDocumentType:
+            routingDecision.resolvedDocType !== 'INNY' ? routingDecision.resolvedDocType : null,
+          parsedHeaders: parsedLayout?.primaryRawHeaders,
+        }
       );
       const candidateMath = verifyDocumentMath(candidateDoc, matchedTemplate);
-      if (candidateMath.isVerified || candidateMath.confidenceScore >= finalMathReport.confidenceScore) {
+      if (
+        candidateMath.isVerified ||
+        candidateMath.confidenceScore >= finalMathReport.confidenceScore
+      ) {
         payload = retryMap.payload;
         normalizedDoc = candidateDoc;
         finalMathReport = candidateMath;
@@ -1204,8 +1497,8 @@ export async function runDoclingFinancialDocumentAgent(
 
       trace.push({
         stepNo: trace.length + 1,
-        skillName: 'Circuit Breaker: Korekta matematyczna na wyniku Docling (gemini-4-hydrogen)',
-        toolName: 'docling_circuit_breaker_repair',
+        skillName: `Circuit Breaker: Korekta multimodalna (${retryMap.modelUsed} + oryginalny skan)`,
+        toolName: 'document_ai_circuit_breaker_repair',
         modelUsed: retryMap.modelUsed,
         durationMs: Math.max(1, Date.now() - repairStart),
         inputSummary: `Poprawa po błędzie matematycznym (${finalMathReport.documentStatus})`,
@@ -1215,9 +1508,9 @@ export async function runDoclingFinancialDocumentAgent(
     } catch (repairErr) {
       trace.push({
         stepNo: trace.length + 1,
-        skillName: 'Circuit Breaker: Korekta matematyczna (gemini-4-hydrogen)',
-        toolName: 'docling_circuit_breaker_repair',
-        modelUsed: HEAVY_MODEL,
+        skillName: `Circuit Breaker: Korekta multimodalna (${AI_MODELS.PRO_ARBITER})`,
+        toolName: 'document_ai_circuit_breaker_repair',
+        modelUsed: AI_MODELS.PRO_ARBITER,
         durationMs: Math.max(1, Date.now() - repairStart),
         inputSummary: 'Próba auto-poprawy rozbieżności',
         outputSummary: `Nie udało się poprawić: ${repairErr instanceof Error ? repairErr.message : String(repairErr)}`,
@@ -1226,28 +1519,39 @@ export async function runDoclingFinancialDocumentAgent(
     }
   }
 
-  // Kategoryzacja i dopasowanie budowy na finalnym dokumencie
+  // Kategoryzacja 16+2 (3-warstwowa) i semantyczne dopasowanie budowy (embeddingi + strażnik NEEDS_CONFIRMATION)
   const sites = Array.isArray(input.constructionSites) ? input.constructionSites : [];
   const memory = Array.isArray(input.productCategoryMemory) ? input.productCategoryMemory : [];
-  normalizedDoc = attachCategoriesAndSite({
+  normalizedDoc = await enrichDocumentWithCategoriesAndSite({
     doc: normalizedDoc,
     siteHintText: payload.siteHintText,
-    markdown: doclingRes.markdown,
+    siteHintLabel: payload.siteHintLabel,
+    markdown: extractionRes.markdown,
+    matchedTemplate,
     constructionSites: sites,
     preselectedSiteId: input.preselectedSiteId,
     productCategoryMemory: memory,
+    trace,
   });
 
+  const isNewVersionFromDrift = resolveEffectiveDriftFromVerifiedHeaders(
+    effectiveDriftedTemplate,
+    normalizedDoc.rawHeaders
+  );
   const generatedTemplate = synthesizeContractorTemplate(
     normalizedDoc,
-    matchedTemplate,
-    finalMathReport
+    effectiveDriftedTemplate ?? matchedTemplate,
+    finalMathReport,
+    {
+      isNewVersionFromDrift,
+      rawTitleHeader: parsedLayout?.rawTitleHeader,
+    }
   );
 
   // Deterministyczna materializacja kolumn wirtualnych (Cena brutto fx, Kwota VAT fx, Wart. brutto fx)
   normalizedDoc = {
     ...materializeVirtualLineFields(normalizedDoc, generatedTemplate),
-    doclingMarkdown: doclingRes.markdown.slice(0, 120_000),
+    doclingMarkdown: extractionRes.markdown.slice(0, 120_000),
   };
 
   trace.push({
@@ -1263,20 +1567,20 @@ export async function runDoclingFinancialDocumentAgent(
 
   // 5. Moduł 2: ten sam składacz JSON co w starym systemie (identyczny zapis do Firestore)
   const mod2Start = Date.now();
-  const modelStrategyLabel = `Docling (${routingPath === 'FAST_PATH' ? 'FAST' : '4-hydrogen'}) + ${modelUsed}`;
+  const modelStrategyLabel = `${engineDisplayName} (${routingPath === 'FAST_PATH' ? 'FAST' : routingPath === 'ESCALATED_AFTER_CIRCUIT_BREAKER' ? 'CB' : 'SCHEMA'}) + ${modelUsed}`;
   const matchedSiteObj: ConstructionSite | null =
-    normalizedDoc.siteMatch?.matchedSiteId
-      ? sites.find((s) => s.id === normalizedDoc.siteMatch?.matchedSiteId) ?? null
+    normalizedDoc.siteMatch &&
+    (normalizedDoc.siteMatch.status === 'AUTO_MATCHED' ||
+      normalizedDoc.siteMatch.status === 'CONFIRMED')
+      ? sites.find(
+          (s) =>
+            (normalizedDoc.siteMatch?.matchedSiteId &&
+              s.id === normalizedDoc.siteMatch.matchedSiteId) ||
+            (normalizedDoc.siteMatch?.matchedSiteName &&
+              s.name.trim().toLowerCase() ===
+                normalizedDoc.siteMatch.matchedSiteName.trim().toLowerCase())
+        ) ?? null
       : null;
-
-  const routerDiagnostics = {
-    nipMatched: Boolean(matchedTemplate),
-    matchedNip: sellerNip || null,
-    supplierSource: sellerNip ? ('NIP_EXACT' as const) : ('UNMATCHED' as const),
-    docTypeStatus: matchedTemplate ? ('MATCHED' as const) : ('UNMATCHED' as const),
-    headerFingerprintMatched: Boolean(matchedTemplate),
-    ...(matchedTemplate ? {} : { driftReason: 'Nowy kontrahent w trybie Docling' }),
-  };
 
   const incomingDocumentRecord = buildIncomingDocumentRecord({
     document: normalizedDoc,
@@ -1284,7 +1588,7 @@ export async function runDoclingFinancialDocumentAgent(
     template: generatedTemplate,
     routingPath,
     modelStrategy: modelStrategyLabel,
-    routerDiagnostics,
+    routerDiagnostics: finalRouterDiagnostics,
     uploadedBy: input.uploadedBy ?? null,
     assignedSite: matchedSiteObj,
   });
@@ -1303,8 +1607,8 @@ export async function runDoclingFinancialDocumentAgent(
   emitProgress({
     nodeId: 'module2_json',
     status: finalMathReport.isVerified ? 'done' : 'warning',
-    detail: `Docling: zapisano ${incomingDocumentRecord.tabelaPozycji.length} poz. (${routingPath}) w standardowym formacie PESAM`,
-    engine: 'docling-serve',
+    detail: `${engineDisplayName}: zapisano ${incomingDocumentRecord.tabelaPozycji.length} poz. (${routingPath}) w standardowym formacie PESAM`,
+    engine: engineUsed,
     branchTaken: routingPath === 'FAST_PATH' ? 'fast_path' : 'module1_heavy',
     circuitBreakerEscalated,
     durationMs: Math.max(1, Date.now() - mod2Start),
@@ -1319,7 +1623,8 @@ export async function runDoclingFinancialDocumentAgent(
     modelStrategy: modelStrategyLabel,
     totalDurationMs: Date.now() - startAll,
     routingPath,
-    routerDiagnostics,
+    routerDiagnostics: finalRouterDiagnostics,
     incomingDocumentRecord,
+    isNewVersionFromDrift,
   };
 }

@@ -4447,9 +4447,9 @@ function FinTableWorkspace() {
                     ? 'bg-indigo-600 text-white shadow-xs'
                     : 'text-slate-600 hover:text-indigo-700'
                 }`}
-                title="Testowy silnik Docling (zapisuje w identycznym formacie PESAM)"
+                title="Google Cloud Document AI (Layout Parser + schematy PESAM)"
               >
-                Docling (test)
+                Document AI
               </button>
             </div>
           </div>
@@ -5430,8 +5430,9 @@ function FinTableWorkspace() {
                       ? 'bg-indigo-600 text-white shadow-xs'
                       : 'text-slate-600 hover:text-indigo-700'
                   }`}
+                  title="Google Cloud Document AI (Layout Parser + schematy PESAM)"
                 >
-                  Docling (test)
+                  Document AI
                 </button>
               </div>
             </div>

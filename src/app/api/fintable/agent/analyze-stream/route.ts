@@ -12,6 +12,7 @@ import {
 import { runDoclingFinancialDocumentAgent } from '@/lib/fintable/server/doclingAgent';
 import { formatGeminiErrorMessage } from '@/lib/fintable/server/apiHelpers';
 import { runContextDocumentAgent } from '@/lib/fintable/server/contextDocumentAgent';
+import { refreshSiteDossierInFirestore } from '@/lib/fintable/server/siteDossierServer';
 import type {
   AgentTraceStep,
   ConstructionSite,
@@ -150,7 +151,7 @@ export async function POST(req: Request) {
     knownTemplates?: ContractorTemplate[];
     constructionSites?: ConstructionSite[];
     strategy?: 'economical' | 'precise';
-    ocrEngine?: 'standard' | 'docling';
+    ocrEngine?: 'standard' | 'docling' | 'document_ai';
     uploadedBy?: OperatorProfile;
     productCategoryMemory?: ProductCategoryMemoryEntry[];
   };
@@ -181,41 +182,42 @@ export async function POST(req: Request) {
           ? sitesList.find((s) => s.id === body.preselectedSiteId) ?? null
           : null;
 
+        const useDocAi = body.ocrEngine === 'docling' || body.ocrEngine === 'document_ai';
         try {
-          const result =
-            body.ocrEngine === 'docling'
-              ? await runDoclingFinancialDocumentAgent({
-                  imageBase64: body.imageBase64,
-                  mimeType: body.mimeType,
-                  fileName: body.fileName,
-                  knownTemplates: freshTemplates,
-                  constructionSites: sitesList,
-                  preselectedSiteId: preselectedSite?.id,
-                  strategy: body.strategy,
-                  uploadedBy: body.uploadedBy,
-                  productCategoryMemory: Array.isArray(body.productCategoryMemory)
-                    ? body.productCategoryMemory
-                    : [],
-                  onProgress: (progressEvent) => {
-                    writeEvent(progressEvent);
-                  },
-                })
-              : await runFinancialDocumentAgent({
-                  imageBase64: body.imageBase64,
-                  mimeType: body.mimeType,
-                  localAssetPath: body.localAssetPath,
-                  knownTemplates: freshTemplates,
-                  constructionSites: sitesList,
-                  strategy: body.strategy,
-                  uploadedBy: body.uploadedBy,
-                  productCategoryMemory: Array.isArray(body.productCategoryMemory)
-                    ? body.productCategoryMemory
-                    : [],
-                  allowContextSpecialistHandoff: Boolean(body.imageBase64),
-                  onProgress: (progressEvent) => {
-                    writeEvent(progressEvent);
-                  },
-                });
+          const result = useDocAi
+            ? await runDoclingFinancialDocumentAgent({
+                imageBase64: body.imageBase64,
+                mimeType: body.mimeType,
+                fileName: body.fileName,
+                knownTemplates: freshTemplates,
+                constructionSites: sitesList,
+                preselectedSiteId: preselectedSite?.id,
+                strategy: body.strategy,
+                uploadedBy: body.uploadedBy,
+                productCategoryMemory: Array.isArray(body.productCategoryMemory)
+                  ? body.productCategoryMemory
+                  : [],
+                allowContextSpecialistHandoff: Boolean(body.imageBase64),
+                onProgress: (progressEvent) => {
+                  writeEvent(progressEvent);
+                },
+              })
+            : await runFinancialDocumentAgent({
+                imageBase64: body.imageBase64,
+                mimeType: body.mimeType,
+                localAssetPath: body.localAssetPath,
+                knownTemplates: freshTemplates,
+                constructionSites: sitesList,
+                strategy: body.strategy,
+                uploadedBy: body.uploadedBy,
+                productCategoryMemory: Array.isArray(body.productCategoryMemory)
+                  ? body.productCategoryMemory
+                  : [],
+                allowContextSpecialistHandoff: Boolean(body.imageBase64),
+                onProgress: (progressEvent) => {
+                  writeEvent(progressEvent);
+                },
+              });
 
           writeEvent({ type: 'result', data: result });
         } catch (innerErr) {
@@ -249,22 +251,40 @@ export async function POST(req: Request) {
                 engine: '0 zł AI',
                 timestampMs: Date.now() - tStart,
               });
-              const finFallback = await runFinancialDocumentAgent({
-                imageBase64: body.imageBase64,
-                mimeType: body.mimeType,
-                localAssetPath: body.localAssetPath,
-                knownTemplates: freshTemplates,
-                constructionSites: sitesList,
-                strategy: body.strategy,
-                uploadedBy: body.uploadedBy,
-                productCategoryMemory: Array.isArray(body.productCategoryMemory)
-                  ? body.productCategoryMemory
-                  : [],
-                allowContextSpecialistHandoff: false,
-                onProgress: (progressEvent) => {
-                  writeEvent(progressEvent);
-                },
-              });
+              const finFallback = useDocAi
+                ? await runDoclingFinancialDocumentAgent({
+                    imageBase64: body.imageBase64,
+                    mimeType: body.mimeType,
+                    fileName: body.fileName,
+                    knownTemplates: freshTemplates,
+                    constructionSites: sitesList,
+                    preselectedSiteId: preselectedSite?.id,
+                    strategy: body.strategy,
+                    uploadedBy: body.uploadedBy,
+                    productCategoryMemory: Array.isArray(body.productCategoryMemory)
+                      ? body.productCategoryMemory
+                      : [],
+                    allowContextSpecialistHandoff: false,
+                    onProgress: (progressEvent) => {
+                      writeEvent(progressEvent);
+                    },
+                  })
+                : await runFinancialDocumentAgent({
+                    imageBase64: body.imageBase64,
+                    mimeType: body.mimeType,
+                    localAssetPath: body.localAssetPath,
+                    knownTemplates: freshTemplates,
+                    constructionSites: sitesList,
+                    strategy: body.strategy,
+                    uploadedBy: body.uploadedBy,
+                    productCategoryMemory: Array.isArray(body.productCategoryMemory)
+                      ? body.productCategoryMemory
+                      : [],
+                    allowContextSpecialistHandoff: false,
+                    onProgress: (progressEvent) => {
+                      writeEvent(progressEvent);
+                    },
+                  });
               writeEvent({ type: 'result', data: finFallback });
             } else {
               let safeId = sanitizeId(ctxRes.record.meta.documentId);
@@ -336,6 +356,11 @@ export async function POST(req: Request) {
                 .catch((dbErr) =>
                   console.warn('[/api/fintable/agent/analyze-stream] context save warning:', dbErr)
                 );
+
+              const contractSite = String(cleanRecord.budowa?.przypisanaBudowa || '').trim();
+              if (contractSite && contractSite !== 'Nieprzypisana') {
+                await refreshSiteDossierInFirestore(contractSite).catch(() => {});
+              }
 
               const specDurationMs = Math.max(1, Date.now() - tSpec);
               writeEvent({

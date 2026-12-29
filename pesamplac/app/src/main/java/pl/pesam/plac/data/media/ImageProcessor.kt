@@ -19,7 +19,7 @@ import kotlin.math.min
 import kotlin.math.roundToInt
 
 enum class CompressionPreset(val defaultMaxEdgePx: Int, val defaultJpegQuality: Int) {
-    DOCUMENT(2000, 86),
+    DOCUMENT(2400, 88),
     RECEIPT(1600, 80)
 }
 
@@ -121,8 +121,15 @@ object ImageProcessor {
         )
     }
 
-    private const val AI_TARGET_MAX_BYTES = 750 * 1024 // ~750 KB crisp quality while staying safe under 4.5 MB Vercel/Next.js payload for 5 pages
-    private const val AI_HARD_CAP_BYTES = 850 * 1024
+    private const val DOC_TARGET_MAX_BYTES = 1050 * 1024 // ~1.05 MB crisp A4 quality for tables/fine print
+    private const val DOC_HARD_CAP_BYTES = 1250 * 1024
+    private const val DOC_FALLBACK_EDGE_PX = 1900
+    private const val DOC_MIN_QUALITY = 72
+
+    private const val RECEIPT_TARGET_MAX_BYTES = 750 * 1024 // ~750 KB crisp quality while staying safe under 4.5 MB payload for 5 pages
+    private const val RECEIPT_HARD_CAP_BYTES = 850 * 1024
+    private const val RECEIPT_FALLBACK_EDGE_PX = 1600
+    private const val RECEIPT_MIN_QUALITY = 65
 
     fun userHdArchiveDir(context: Context, userId: String?): File {
         val safeUid = (userId ?: "anonymous")
@@ -234,12 +241,12 @@ object ImageProcessor {
         userId: String?
     ): PhotoPage {
         val ocrMaxEdge = if (preset == CompressionPreset.DOCUMENT) {
-            min(cameraConfig.documentMaxEdgePx, 2000)
+            min(cameraConfig.documentMaxEdgePx, 2400)
         } else {
             min(cameraConfig.receiptMaxEdgePx, 1600)
         }
         val jpegQuality = if (preset == CompressionPreset.DOCUMENT) {
-            min(cameraConfig.documentJpegQuality, 85)
+            min(cameraConfig.documentJpegQuality, 88)
         } else {
             min(cameraConfig.receiptJpegQuality, 80)
         }
@@ -269,7 +276,7 @@ object ImageProcessor {
 
         val ocrDir = File(context.filesDir, "ocr_compressed").apply { mkdirs() }
         val compressedFile = File(ocrDir, "OCR_${pageIndex}_${UUID.randomUUID()}.jpg")
-        val compressedBytes = compressBitmapToTargetBytes(finalBitmap, jpegQuality)
+        val compressedBytes = compressBitmapToTargetBytes(finalBitmap, jpegQuality, preset)
         FileOutputStream(compressedFile).use { fos ->
             fos.write(compressedBytes)
         }
@@ -287,30 +294,39 @@ object ImageProcessor {
         )
     }
 
-    private fun compressBitmapToTargetBytes(bitmap: Bitmap, startQuality: Int): ByteArray {
+    private fun compressBitmapToTargetBytes(
+        bitmap: Bitmap,
+        startQuality: Int,
+        preset: CompressionPreset
+    ): ByteArray {
+        val targetMaxBytes = if (preset == CompressionPreset.DOCUMENT) DOC_TARGET_MAX_BYTES else RECEIPT_TARGET_MAX_BYTES
+        val hardCapBytes = if (preset == CompressionPreset.DOCUMENT) DOC_HARD_CAP_BYTES else RECEIPT_HARD_CAP_BYTES
+        val fallbackEdgePx = if (preset == CompressionPreset.DOCUMENT) DOC_FALLBACK_EDGE_PX else RECEIPT_FALLBACK_EDGE_PX
+        val minQuality = if (preset == CompressionPreset.DOCUMENT) DOC_MIN_QUALITY else RECEIPT_MIN_QUALITY
+
         val baos = ByteArrayOutputStream()
-        var q = startQuality.coerceIn(75, 85)
+        var q = startQuality.coerceIn(75, 88)
         while (q >= 75) {
             baos.reset()
             bitmap.compress(Bitmap.CompressFormat.JPEG, q, baos)
-            if (baos.size() <= AI_TARGET_MAX_BYTES) {
+            if (baos.size() <= targetMaxBytes) {
                 return baos.toByteArray()
             }
             q -= 4
         }
-        if (baos.size() <= AI_HARD_CAP_BYTES) {
+        if (baos.size() <= hardCapBytes) {
             return baos.toByteArray()
         }
-        val smaller = scaleDownToMaxEdge(bitmap, 1600)
+        val smaller = scaleDownToMaxEdge(bitmap, fallbackEdgePx)
         try {
-            var q2 = 75
-            while (q2 >= 65) {
+            var q2 = 78
+            while (q2 >= minQuality) {
                 baos.reset()
                 smaller.compress(Bitmap.CompressFormat.JPEG, q2, baos)
-                if (baos.size() <= AI_TARGET_MAX_BYTES) {
+                if (baos.size() <= targetMaxBytes) {
                     return baos.toByteArray()
                 }
-                q2 -= 5
+                q2 -= 3
             }
             return baos.toByteArray()
         } finally {

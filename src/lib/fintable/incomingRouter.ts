@@ -16,6 +16,8 @@ const GLOBAL_DOC_TYPE_PATTERNS: Record<Exclude<DocumentType, 'INNY'>, string[]> 
     'WYDANIE MAGAZYNOWE',
     'DOWOD WYDANIA',
     'DOKUMENT WZ',
+    'DOKUMENT WZT',
+    'WYDANIE ZEWNETRZNE WZT',
     'DOKUMENT DOSTAWY',
     'DOWOD DOSTAWY',
     'LIST PRZEWOZOWY CMR',
@@ -380,7 +382,7 @@ export interface DocTypeMatchDecision {
  */
 export function extractDocumentNumberPrefix(rawDocumentNumber: string): string {
   const trimmed = rawDocumentNumber.trim();
-  const m = trimmed.match(/^([A-Z0-9]{2,5})\s*[\/\-]/i);
+  const m = trimmed.match(/^([A-Z0-9]{2,5})\s*[\/\-_]/i);
   return m ? m[1].toUpperCase() : '';
 }
 
@@ -419,10 +421,32 @@ export function matchDocTypeCalibrated(
     }
   }
 
+  const resolveGlobalPrefixDocType = (): DocTypeMatchDecision | null => {
+    if (ocrPrefix.length < 2 || ocrPrefix.length > 5) return null;
+    let docType: DocumentType | null = null;
+    if (['WZ', 'WZT', 'WZP', 'WZM', 'WZW', 'WZD'].includes(ocrPrefix)) {
+      docType = 'WZ';
+    } else if (['FK', 'FVK', 'KOR'].includes(ocrPrefix)) {
+      docType = 'KOREKTA';
+    } else if (['FPF', 'PROFO'].includes(ocrPrefix)) {
+      docType = 'PROFORMA';
+    } else if (['FV', 'FS', 'FA', 'FVS'].includes(ocrPrefix)) {
+      docType = 'FAKTURA_VAT';
+    }
+    if (!docType) return null;
+    return {
+      status: 'MATCHED',
+      documentType: docType,
+      matchedPattern: rawPrefix,
+      editDistance: 0,
+      matchedVia: 'PREFIX_OCR',
+    };
+  };
+
   // Step 2: Calibrated Levenshtein on normalized header phrases (cap max 2 edits)
   const normHeader = normalizeHeaderText(rawHeaderLine);
   if (!normHeader) {
-    return { status: 'UNMATCHED', documentType: null };
+    return resolveGlobalPrefixDocType() ?? { status: 'UNMATCHED', documentType: null };
   }
 
   const candidates: Array<{
@@ -477,7 +501,7 @@ export function matchDocTypeCalibrated(
   }
 
   if (candidates.length === 0) {
-    return { status: 'UNMATCHED', documentType: null };
+    return resolveGlobalPrefixDocType() ?? { status: 'UNMATCHED', documentType: null };
   }
 
   // Prefer MORE SPECIFIC (longer) pattern that matches cleanly, then smallest edit distance

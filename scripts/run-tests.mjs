@@ -14,6 +14,8 @@ const testEntries = [
   'src/lib/shared/date-utils.test.ts',
   'src/lib/plac/ksef-no-paper.test.ts',
   'src/lib/fintable/incomingRouter.test.ts',
+  'src/lib/fintable/layoutBlocksExtractor.test.ts',
+  'src/lib/fintable/doclingParity.test.ts',
   'src/lib/fintable/categoryCatalog.test.ts',
   'src/lib/fintable/siteMatcher.test.ts',
   'src/lib/fintable/incomingDocumentBuilder.test.ts',
