@@ -534,6 +534,7 @@ export interface ExtractedFinancialDocument {
   summaryBbox?: BoundingBox;
   doclingMarkdown?: string;
   doclingLayoutJson?: string;
+  gatekeeperClassification?: DocumentGatekeeperClassification;
 }
 
 export interface MagnifierResult {
@@ -688,12 +689,148 @@ export interface PipelineProgressEvent {
   timestampMs: number;
 }
 
+export type GatekeeperId = 'INGEST_DOCUMENT_GATEKEEPER';
+
+export type GatekeeperDrawer =
+  | 'DRAWER_1_SETTLEMENT_COST'
+  | 'DRAWER_2_CONTRACTS_PROTOCOLS'
+  | 'DRAWER_3_SITE_KNOWLEDGE';
+
+export type GatekeeperContextDocKind =
+  | 'UMOWA'
+  | 'ANEKS'
+  | 'ZLECENIE'
+  | 'PROTOKOL_ODBIORU'
+  | 'OFERTA_WARUNKI'
+  | 'INNY_KONTEKSTOWY';
+
+export interface GatekeeperDrawer1Framework {
+  accountingAndOperationalPurposePl: string;
+  settlementRelationshipPl: string;
+  identifyingSignals: string[];
+  boundaryDisambiguators: string[];
+  recommendedSystemDocType: DocumentType;
+}
+
+export interface GatekeeperDrawer2Framework {
+  contractualConsequencesPl: string;
+  verificationAndReportingGoalPl: string;
+  identifyingSignals: string[];
+  boundaryDisambiguators: string[];
+  recommendedContextDocType: GatekeeperContextDocKind;
+}
+
+export interface GatekeeperDrawer3TargetField {
+  key: string;
+  labelPl: string;
+  extractionGoalPl: string;
+}
+
+export interface GatekeeperDrawer3Framework {
+  analyticalGoalForSiteDossierPl: string;
+  targetJsonFieldsSpec: GatekeeperDrawer3TargetField[];
+  identifyingSignals: string[];
+  boundaryDisambiguators: string[];
+  recommendedTaxonomyKey: string;
+}
+
+export type GatekeeperFrameworkSpec =
+  | GatekeeperDrawer1Framework
+  | GatekeeperDrawer2Framework
+  | GatekeeperDrawer3Framework;
+
+export interface GatekeeperCategoryRecord {
+  id: string;
+  gatekeeperId: GatekeeperId;
+  origin: 'SYSTEM' | 'USER';
+  locked: boolean;
+  label: string;
+  shortUserPrompt: string;
+  drawer: GatekeeperDrawer;
+  mappedSystemDocType?: DocumentType;
+  mappedContextDocType?: GatekeeperContextDocKind;
+  mappedDossierTaxonomyKey?: string;
+  compiledByModel?: string;
+  usedGoogleSearch?: boolean;
+  webSources?: { title: string; uri: string }[];
+  frameworkSpec: GatekeeperFrameworkSpec;
+  createdAtIso: string;
+  createdBy?: { uid: string; name: string };
+}
+
+export interface GatekeeperSecondaryAssignment {
+  categoryId: string;
+  categoryLabel: string;
+  drawer: GatekeeperDrawer;
+  mappedSystemDocType?: DocumentType;
+  mappedContextDocType?: GatekeeperContextDocKind;
+  mappedDossierTaxonomyKey?: string;
+  confidence: number;
+  rationalePl: string;
+}
+
+export interface DocumentGatekeeperClassification {
+  gatekeeperId: GatekeeperId;
+  rawTitleFromDoc: string;
+  categoryId: string;
+  categoryLabel: string;
+  drawer: GatekeeperDrawer;
+  mappedSystemDocType?: DocumentType;
+  mappedContextDocType?: GatekeeperContextDocKind;
+  mappedDossierTaxonomyKey?: string;
+  confidence: number;
+  rationalePl: string;
+  decidedBy: 'AI_AUTO' | 'HUMAN_CONFIRMED' | 'HUMAN_NEW_CATEGORY';
+  secondaryAssignment?: GatekeeperSecondaryAssignment | null;
+}
+
+export interface GatekeeperLowConfidenceProposal {
+  proposedLabel: string;
+  proposedDrawer: GatekeeperDrawer;
+  proposedShortPrompt: string;
+  proposedSystemDocType?: DocumentType;
+}
+
+export interface GatekeeperDecisionRequiredPayload {
+  rawTitleFromDoc: string;
+  primaryMatch: GatekeeperSecondaryAssignment;
+  secondaryMatch?: GatekeeperSecondaryAssignment | null;
+  lowConfidenceProposal?: GatekeeperLowConfidenceProposal | null;
+  reason: 'LOW_CONFIDENCE' | 'DUAL_DRAWER_PROPOSAL';
+  categoriesSnapshot: GatekeeperCategoryRecord[];
+}
+
+export interface GatekeeperResolutionOverride {
+  primaryCategoryId: string;
+  secondaryCategoryId?: string | null;
+  decidedBy?: 'HUMAN_CONFIRMED' | 'HUMAN_NEW_CATEGORY';
+  rawTitleFromDoc?: string;
+  rationalePl?: string;
+  confidence?: number;
+}
+
 export type AgentStreamEvent =
   | PipelineProgressEvent
   | { type: 'result'; data: AgentAnalysisResult }
   | {
       type: 'context_document_result';
       record: ContextDocumentRecord;
+      trace: AgentTraceStep[];
+      totalDurationMs: number;
+    }
+  | {
+      type: 'gatekeeper_decision_required';
+      decisionPayload: GatekeeperDecisionRequiredPayload;
+      trace: AgentTraceStep[];
+      totalDurationMs: number;
+    }
+  | {
+      type: 'site_knowledge_result';
+      siteName: string;
+      taxonomyKey: string;
+      categoryLabel: string;
+      entry: SiteDossierCustomEntry;
+      classification: DocumentGatekeeperClassification;
       trace: AgentTraceStep[];
       totalDurationMs: number;
     }
@@ -742,6 +879,7 @@ export interface IncomingDocumentRecord {
     originalMimeType?: string;
     originalSavedAtIso?: string;
     zrodloUrzadzenia?: DeviceOriginInfo;
+    klasyfikacjaBramkarza?: DocumentGatekeeperClassification;
   };
   dostawca: {
     nazwa: string;
@@ -1225,6 +1363,7 @@ export type OsDesktopWidgetKind =
   | 'APP_SITES'
   | 'APP_EMPLOYEES'
   | 'APP_MATH_SKILLS'
+  | 'APP_GATEKEEPERS'
   | 'APP_ANDROID_APK'
   | 'SITES_OVERVIEW_GRID'
   | 'SITE_SETTINGS_AND_RULES'
@@ -2317,6 +2456,8 @@ export interface SiteDossierCustomEntry {
   evidenceDocs?: string[];
   valueNumber?: number | null;
   createdBy?: string;
+  klasyfikacjaBramkarza?: DocumentGatekeeperClassification;
+  extractedFields?: Record<string, string | number | null>;
 }
 
 export interface SiteDossierCustomSection {

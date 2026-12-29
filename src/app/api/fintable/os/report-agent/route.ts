@@ -747,6 +747,14 @@ Zwróć wyłącznie poprawny JSON:
           klucz: s.taxonomyKey,
           nazwa: s.label,
           liczbaWpisow: s.entries.length,
+          ostatnieWpisy: (s.entries || []).slice(0, 8).map((e) => ({
+            tytul: e.title,
+            podsumowanie: e.summary,
+            ...(e.klasyfikacjaBramkarza
+              ? { kategoriaBramkarza: e.klasyfikacjaBramkarza.categoryLabel }
+              : {}),
+            ...(e.extractedFields ? { dane: e.extractedFields } : {}),
+          })),
         })),
       })),
     };

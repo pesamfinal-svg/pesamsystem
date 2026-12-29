@@ -5,6 +5,12 @@ import { adminDb, adminStorage } from '@/lib/firebase/admin';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { runFinancialDocumentAgent } from '@/lib/fintable/server/agentEngine';
 import { runDoclingFinancialDocumentAgent } from '@/lib/fintable/server/doclingAgent';
+import { GATEKEEPER_CONFIDENCE_THRESHOLD } from '@/lib/fintable/gatekeeperEngine';
+import {
+  loadFreshGatekeeperCategoriesFromFirestore,
+  notifyBiuroLowConfidenceViaMessenger,
+  runIngestGatekeeper,
+} from '@/lib/fintable/server/gatekeeperServer';
 import { verifyDocumentMath, normalizeNip } from '@/lib/fintable/mathEngine';
 import { synthesizeContractorTemplate } from '@/lib/fintable/templateSynthesizer';
 import { buildDocumentBusinessKey } from '@/lib/fintable/documentDeduplication';
@@ -1047,10 +1053,11 @@ export async function POST(req: Request) {
       if (files.length === 0) {
         return NextResponse.json({ error: 'Brak plików do analizy.' }, { status: 400 });
       }
-      const [sites, knownTemplates, defaultOcrEngine] = await Promise.all([
+      const [sites, knownTemplates, defaultOcrEngine, gatekeeperCategories] = await Promise.all([
         loadActiveSites(),
         loadKnownTemplates(),
         loadDefaultOcrEngine(),
+        loadFreshGatekeeperCategoriesFromFirestore(),
       ]);
       cachedSites = sites;
       cachedTemplates = knownTemplates;
@@ -1062,6 +1069,34 @@ export async function POST(req: Request) {
         const mimeType = file.type || 'image/jpeg';
         const fileName = file.name || 'dokument.jpg';
         fileBuffersForBackground.push({ base64, mimeType, fileName });
+
+        let mobileGkClassification = null;
+        try {
+          const gkRes = await runIngestGatekeeper({
+            imageBase64: base64,
+            mimeType,
+            fileName,
+            categories: gatekeeperCategories,
+          });
+          mobileGkClassification = gkRes.classification;
+          if (gkRes.classification.confidence < GATEKEEPER_CONFIDENCE_THRESHOLD) {
+            await notifyBiuroLowConfidenceViaMessenger({
+              senderUid: uploader.operatorProfile.id,
+              senderName: uploader.operatorProfile.name,
+              senderRole: uploader.operatorProfile.role,
+              fileName,
+              rawTitleFromDoc: gkRes.classification.rawTitleFromDoc,
+              primaryLabel: gkRes.classification.categoryLabel,
+              confidence: gkRes.classification.confidence,
+              proposedDrawer:
+                gkRes.decisionPayload?.lowConfidenceProposal?.proposedDrawer ||
+                gkRes.classification.drawer,
+              siteName: explicitSiteName || undefined,
+            }).catch(() => {});
+          }
+        } catch (gkErr) {
+          console.warn('[/api/plac/ingest] Gatekeeper fallback:', gkErr);
+        }
 
         const agentRes =
           defaultOcrEngine === 'docling'
@@ -1086,6 +1121,13 @@ export async function POST(req: Request) {
                 uploadedBy: uploader.operatorProfile,
                 fastPathOnly: previewOnly,
               });
+
+        if (mobileGkClassification) {
+          agentRes.document.gatekeeperClassification = mobileGkClassification;
+          if (agentRes.incomingDocumentRecord) {
+            agentRes.incomingDocumentRecord.meta.klasyfikacjaBramkarza = mobileGkClassification;
+          }
+        }
 
         agentResults.push(agentRes);
         extractedDocs.push(agentRes.document);

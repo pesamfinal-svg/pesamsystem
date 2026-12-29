@@ -13,10 +13,25 @@ import { runDoclingFinancialDocumentAgent } from '@/lib/fintable/server/doclingA
 import { formatGeminiErrorMessage } from '@/lib/fintable/server/apiHelpers';
 import { runContextDocumentAgent } from '@/lib/fintable/server/contextDocumentAgent';
 import { refreshSiteDossierInFirestore } from '@/lib/fintable/server/siteDossierServer';
+import { AI_MODELS } from '@/lib/ai/ai-models.config';
+import {
+  GATEKEEPER_CONFIDENCE_THRESHOLD,
+  drawerLabelPl,
+  sanitizeDualDrawerAssignment,
+} from '@/lib/fintable/gatekeeperEngine';
+import {
+  loadFreshGatekeeperCategoriesFromFirestore,
+  runIngestGatekeeper,
+  runSiteKnowledgeExtractor,
+} from '@/lib/fintable/server/gatekeeperServer';
 import type {
   AgentTraceStep,
   ConstructionSite,
   ContractorTemplate,
+  DocumentGatekeeperClassification,
+  GatekeeperCategoryRecord,
+  GatekeeperResolutionOverride,
+  GatekeeperSecondaryAssignment,
   OperatorProfile,
   ProductCategoryMemoryEntry,
 } from '@/lib/fintable/types';
@@ -154,6 +169,7 @@ export async function POST(req: Request) {
     ocrEngine?: 'standard' | 'docling' | 'document_ai';
     uploadedBy?: OperatorProfile;
     productCategoryMemory?: ProductCategoryMemoryEntry[];
+    gatekeeperOverride?: GatekeeperResolutionOverride;
   };
 
   const encoder = new TextEncoder();
@@ -183,6 +199,459 @@ export async function POST(req: Request) {
           : null;
 
         const useDocAi = body.ocrEngine === 'docling' || body.ocrEngine === 'document_ai';
+        const gatekeeperCategories = await loadFreshGatekeeperCategoriesFromFirestore();
+        const catById = new Map<string, GatekeeperCategoryRecord>(
+          gatekeeperCategories.map((c) => [c.id, c])
+        );
+
+        let resolvedClassification: DocumentGatekeeperClassification | null = null;
+        let gatekeeperTraceStep: AgentTraceStep | null = null;
+
+        const saveContextDocumentHelper = async (
+          ctxRec: ContextDocumentRecord,
+          classification: DocumentGatekeeperClassification | null
+        ): Promise<ContextDocumentRecord> => {
+          let safeId = sanitizeId(ctxRec.meta.documentId);
+          let mergedDuplicate: ContextDocumentRecord | null = null;
+          try {
+            const existingSnap = await adminDb
+              .collection(CONTEXT_DOCUMENTS_COLLECTION)
+              .limit(100)
+              .get();
+            const existingDocs = existingSnap.docs.map((d) => d.data() as ContextDocumentRecord);
+            mergedDuplicate = findDuplicateContextDocument(ctxRec, existingDocs);
+            if (mergedDuplicate) {
+              safeId = sanitizeId(mergedDuplicate.meta.documentId);
+            }
+          } catch {
+            // fail-soft deduplication
+          }
+
+          const baseBlanks = normalizeContractBlankFields(ctxRec);
+          const mergedBlanks = mergedDuplicate
+            ? (() => {
+                const prevBlanks = normalizeContractBlankFields(mergedDuplicate);
+                const prevById = new Map(prevBlanks.map((b) => [b.id, b]));
+                return baseBlanks.map((b) => {
+                  const prev = prevById.get(b.id);
+                  if (prev?.value && (!b.value || !b.value.trim())) {
+                    return { ...b, value: prev.value };
+                  }
+                  return b;
+                });
+              })()
+            : baseBlanks;
+
+          const cleanRecord: ContextDocumentRecord = stripUndefinedDeep({
+            ...ctxRec,
+            meta: {
+              ...ctxRec.meta,
+              documentId: safeId,
+              ...(classification ? { klasyfikacjaBramkarza: classification } : {}),
+              ...(mergedDuplicate
+                ? {
+                    updatedExistingDuplicate: true,
+                    duplicateOfDocumentId: mergedDuplicate.meta.documentId,
+                  }
+                : {}),
+            },
+            ...(mergedDuplicate &&
+            mergedDuplicate.dokument.numer &&
+            !/do\s+uzup|brak-nr|\.\.\./i.test(mergedDuplicate.dokument.numer) &&
+            /do\s+uzup|brak-nr|\.\.\./i.test(ctxRec.dokument.numer)
+              ? {
+                  dokument: {
+                    ...ctxRec.dokument,
+                    numer: mergedDuplicate.dokument.numer,
+                  },
+                }
+              : {}),
+            ...(mergedDuplicate &&
+            mergedDuplicate.budowa.przypisanaBudowa &&
+            !ctxRec.budowa.przypisanaBudowa
+              ? { budowa: mergedDuplicate.budowa }
+              : {}),
+            ...(mergedDuplicate?.protocolPolicy
+              ? { protocolPolicy: mergedDuplicate.protocolPolicy }
+              : {}),
+            ...(mergedBlanks.length > 0 ? { polaWykropkowane: mergedBlanks } : {}),
+          });
+
+          await adminDb
+            .collection(CONTEXT_DOCUMENTS_COLLECTION)
+            .doc(safeId)
+            .set(cleanRecord, { merge: true })
+            .catch((dbErr) =>
+              console.warn('[/api/fintable/agent/analyze-stream] context save warning:', dbErr)
+            );
+
+          const contractSite = String(cleanRecord.budowa?.przypisanaBudowa || '').trim();
+          if (contractSite && contractSite !== 'Nieprzypisana') {
+            await refreshSiteDossierInFirestore(contractSite).catch(() => {});
+          }
+          return cleanRecord;
+        };
+
+        const runSecondaryDrawerIfPresent = async (
+          classification: DocumentGatekeeperClassification
+        ): Promise<void> => {
+          const sec = classification.secondaryAssignment;
+          if (!sec || !body.imageBase64) return;
+          const secCat = catById.get(sec.categoryId);
+          if (!secCat) return;
+          try {
+            if (sec.drawer === 'DRAWER_2_CONTRACTS_PROTOCOLS') {
+              const secCtx = await runContextDocumentAgent({
+                imageBase64: body.imageBase64,
+                mimeType: body.mimeType || 'image/png',
+                fileName: body.fileName,
+                actorName: body.uploadedBy?.name || 'Biuro',
+                constructionSites: sitesList,
+                preselectedSite,
+              });
+              if (!secCtx.rerouteToFinancialAgent) {
+                await saveContextDocumentHelper(secCtx.record, {
+                  ...classification,
+                  categoryId: sec.categoryId,
+                  categoryLabel: sec.categoryLabel,
+                  drawer: sec.drawer,
+                  mappedContextDocType: sec.mappedContextDocType,
+                  confidence: sec.confidence,
+                  rationalePl: sec.rationalePl,
+                  secondaryAssignment: null,
+                });
+              }
+            } else if (sec.drawer === 'DRAWER_3_SITE_KNOWLEDGE') {
+              await runSiteKnowledgeExtractor({
+                imageBase64: body.imageBase64,
+                mimeType: body.mimeType || 'image/png',
+                fileName: body.fileName,
+                category: secCat,
+                classification: {
+                  ...classification,
+                  categoryId: sec.categoryId,
+                  categoryLabel: sec.categoryLabel,
+                  drawer: sec.drawer,
+                  mappedDossierTaxonomyKey: sec.mappedDossierTaxonomyKey,
+                  confidence: sec.confidence,
+                  rationalePl: sec.rationalePl,
+                  secondaryAssignment: null,
+                },
+                constructionSites: sitesList,
+                preselectedSite,
+                actorName: body.uploadedBy?.name || 'Biuro',
+              });
+            }
+          } catch (secErr) {
+            console.warn('[/api/fintable/agent/analyze-stream] secondary drawer warning:', secErr);
+          }
+        };
+
+        // =================================================================
+        // WSPÓLNY KROK 0: Bramkarz Wejściowy (`gemini-3.5-flash`)
+        // Działa identycznie dla Document AI i Standard, zanim ruszy OCR!
+        // =================================================================
+        if (body.imageBase64) {
+          if (body.gatekeeperOverride) {
+            const ov = body.gatekeeperOverride;
+            const pCat =
+              catById.get(ov.primaryCategoryId) ??
+              catById.get('sys_rezerwacja_towaru') ??
+              gatekeeperCategories[0];
+            const sCat = ov.secondaryCategoryId ? catById.get(ov.secondaryCategoryId) ?? null : null;
+            const primaryAssign: GatekeeperSecondaryAssignment = {
+              categoryId: pCat.id,
+              categoryLabel: pCat.label,
+              drawer: pCat.drawer,
+              ...(pCat.mappedSystemDocType ? { mappedSystemDocType: pCat.mappedSystemDocType } : {}),
+              ...(pCat.mappedContextDocType
+                ? { mappedContextDocType: pCat.mappedContextDocType }
+                : {}),
+              ...(pCat.mappedDossierTaxonomyKey
+                ? { mappedDossierTaxonomyKey: pCat.mappedDossierTaxonomyKey }
+                : {}),
+              confidence: Math.max(0, Math.min(100, Math.round(ov.confidence ?? 100))),
+              rationalePl:
+                ov.rationalePl?.trim() ||
+                `Potwierdzono ręcznie przez operatora jako ${pCat.label}.`,
+            };
+            const secCandidate: GatekeeperSecondaryAssignment | null = sCat
+              ? {
+                  categoryId: sCat.id,
+                  categoryLabel: sCat.label,
+                  drawer: sCat.drawer,
+                  ...(sCat.mappedSystemDocType
+                    ? { mappedSystemDocType: sCat.mappedSystemDocType }
+                    : {}),
+                  ...(sCat.mappedContextDocType
+                    ? { mappedContextDocType: sCat.mappedContextDocType }
+                    : {}),
+                  ...(sCat.mappedDossierTaxonomyKey
+                    ? { mappedDossierTaxonomyKey: sCat.mappedDossierTaxonomyKey }
+                    : {}),
+                  confidence: 100,
+                  rationalePl: `Drugie przypisanie potwierdzone przez operatora (${sCat.label}).`,
+                }
+              : null;
+            const sanitizedOv = sanitizeDualDrawerAssignment({
+              primary: primaryAssign,
+              secondary: secCandidate,
+              threshold: 0,
+            });
+            resolvedClassification = {
+              gatekeeperId: 'INGEST_DOCUMENT_GATEKEEPER',
+              rawTitleFromDoc: ov.rawTitleFromDoc || body.fileName || pCat.label,
+              categoryId: sanitizedOv.primary.categoryId,
+              categoryLabel: sanitizedOv.primary.categoryLabel,
+              drawer: sanitizedOv.primary.drawer,
+              ...(sanitizedOv.primary.mappedSystemDocType
+                ? { mappedSystemDocType: sanitizedOv.primary.mappedSystemDocType }
+                : {}),
+              ...(sanitizedOv.primary.mappedContextDocType
+                ? { mappedContextDocType: sanitizedOv.primary.mappedContextDocType }
+                : {}),
+              ...(sanitizedOv.primary.mappedDossierTaxonomyKey
+                ? { mappedDossierTaxonomyKey: sanitizedOv.primary.mappedDossierTaxonomyKey }
+                : {}),
+              confidence: sanitizedOv.primary.confidence,
+              rationalePl: sanitizedOv.primary.rationalePl,
+              decidedBy: ov.decidedBy || 'HUMAN_CONFIRMED',
+              secondaryAssignment: sanitizedOv.secondary,
+            };
+            gatekeeperTraceStep = {
+              stepNo: 1,
+              skillName: 'Bramkarz Wejściowy (Krok 0 · decyzja Biura)',
+              toolName: 'run_ingest_gatekeeper',
+              modelUsed: 'human-confirmed',
+              durationMs: 1,
+              inputSummary: body.fileName || 'dokument',
+              outputSummary: `${resolvedClassification.categoryLabel} (${drawerLabelPl(resolvedClassification.drawer)})${resolvedClassification.secondaryAssignment ? ` + ${resolvedClassification.secondaryAssignment.categoryLabel}` : ''}`,
+              status: 'success',
+            };
+          } else {
+            writeEvent({
+              type: 'progress',
+              nodeId: 'module0_router',
+              status: 'active',
+              detail: 'Bramkarz Wejściowy (Krok 0): całościowa ocena kontekstu dokumentu...',
+              engine: AI_MODELS.VISION_PRIMARY,
+              timestampMs: Date.now() - tStart,
+            });
+            try {
+              const gkRes = await runIngestGatekeeper({
+                imageBase64: body.imageBase64,
+                mimeType: body.mimeType || 'image/jpeg',
+                fileName: body.fileName,
+                categories: gatekeeperCategories,
+              });
+              resolvedClassification = gkRes.classification;
+              gatekeeperTraceStep = {
+                stepNo: 1,
+                skillName: 'Bramkarz Wejściowy (Krok 0 · 3 szuflady)',
+                toolName: 'run_ingest_gatekeeper',
+                modelUsed: gkRes.modelUsed,
+                durationMs: gkRes.durationMs,
+                inputSummary: `„${gkRes.classification.rawTitleFromDoc}” · ${gatekeeperCategories.length} kategorii`,
+                outputSummary: `${gkRes.classification.categoryLabel} (${gkRes.classification.confidence}%)${gkRes.classification.secondaryAssignment ? ` + ${gkRes.classification.secondaryAssignment.categoryLabel}` : ''}`,
+                status:
+                  gkRes.classification.confidence >= GATEKEEPER_CONFIDENCE_THRESHOLD
+                    ? 'success'
+                    : 'warning',
+              };
+
+              if (gkRes.needsHumanDecision && gkRes.decisionPayload) {
+                writeEvent({
+                  type: 'progress',
+                  nodeId: 'module0_router',
+                  status: 'warning',
+                  detail:
+                    gkRes.decisionPayload.reason === 'DUAL_DRAWER_PROPOSAL'
+                      ? `Wykryto dokument podwójny: ${gkRes.classification.categoryLabel} + ${gkRes.decisionPayload.secondaryMatch?.categoryLabel}`
+                      : `Niska pewność (${gkRes.classification.confidence}%) — czekam na decyzję Biura`,
+                  engine: gkRes.modelUsed,
+                  durationMs: gkRes.durationMs,
+                  timestampMs: Date.now() - tStart,
+                });
+                writeEvent({
+                  type: 'gatekeeper_decision_required',
+                  decisionPayload: gkRes.decisionPayload,
+                  trace: [gatekeeperTraceStep],
+                  totalDurationMs: Math.max(1, Date.now() - tStart),
+                });
+                return;
+              }
+            } catch (gkErr) {
+              console.warn('[/api/fintable/agent/analyze-stream] Gatekeeper fallback:', gkErr);
+            }
+          }
+
+          if (resolvedClassification) {
+            writeEvent({
+              type: 'progress',
+              nodeId: 'module0_router',
+              status: 'done',
+              detail: `Bramkarz: ${resolvedClassification.categoryLabel} (${resolvedClassification.confidence}%)`,
+              engine: gatekeeperTraceStep?.modelUsed || AI_MODELS.VISION_PRIMARY,
+              durationMs: gatekeeperTraceStep?.durationMs ?? 1,
+              timestampMs: Date.now() - tStart,
+            });
+          }
+
+          // GAŁĄŹ SZUFLADA 3: Teczka Wiedzy Budowy / Negocjacje (omija Google Layout Parsera!)
+          if (resolvedClassification?.drawer === 'DRAWER_3_SITE_KNOWLEDGE') {
+            const tSiteKnow = Date.now();
+            const cat =
+              catById.get(resolvedClassification.categoryId) ??
+              gatekeeperCategories.find((c) => c.drawer === 'DRAWER_3_SITE_KNOWLEDGE')!;
+            writeEvent({
+              type: 'progress',
+              nodeId: 'fast_path_flash',
+              status: 'skipped',
+              detail: 'Szuflada 3 (Teczka Wiedzy Budowy) — pominięto OCR kosztowy',
+              branchTaken: 'module1_heavy',
+              timestampMs: Date.now() - tStart,
+            });
+            writeEvent({
+              type: 'progress',
+              nodeId: 'module1_heavy',
+              status: 'active',
+              detail: `Ekstraktor Szuflady 3: zapisuję „${cat.label}” do Teczki Budowy...`,
+              engine: AI_MODELS.VISION_PRIMARY,
+              branchTaken: 'module1_heavy',
+              timestampMs: Date.now() - tStart,
+            });
+            const extracted = await runSiteKnowledgeExtractor({
+              imageBase64: body.imageBase64,
+              mimeType: body.mimeType || 'image/jpeg',
+              fileName: body.fileName,
+              category: cat,
+              classification: resolvedClassification,
+              constructionSites: sitesList,
+              preselectedSite,
+              actorName: body.uploadedBy?.name || 'Biuro',
+            });
+            await runSecondaryDrawerIfPresent(resolvedClassification);
+            const extractMs = Math.max(1, Date.now() - tSiteKnow);
+            writeEvent({
+              type: 'progress',
+              nodeId: 'module1_heavy',
+              status: 'done',
+              detail: `Zapisano fiszkę wiedzy (${extracted.siteName} → ${cat.label})`,
+              engine: extracted.modelUsed,
+              branchTaken: 'module1_heavy',
+              durationMs: extractMs,
+              timestampMs: Date.now() - tStart,
+            });
+            writeEvent({
+              type: 'progress',
+              nodeId: 'module2_json',
+              status: 'done',
+              detail: `Teczka Budowy ${extracted.siteName} · ksiegujJakoKoszt: false`,
+              engine: '0 zł AI',
+              durationMs: 1,
+              timestampMs: Date.now() - tStart,
+            });
+            const knowTrace: AgentTraceStep = {
+              stepNo: gatekeeperTraceStep ? 2 : 1,
+              skillName: `Ekstraktor Szuflady 3 (${cat.label})`,
+              toolName: 'run_site_knowledge_extractor',
+              modelUsed: extracted.modelUsed,
+              durationMs: extractMs,
+              inputSummary: `${body.fileName || resolvedClassification.rawTitleFromDoc}`,
+              outputSummary: `Zapisano do Teczki Budowy „${extracted.siteName}” (sekcja: ${extracted.taxonomyKey}, ksiegujJakoKoszt: false)`,
+              status: 'success',
+            };
+            writeEvent({
+              type: 'site_knowledge_result',
+              siteName: extracted.siteName,
+              taxonomyKey: extracted.taxonomyKey,
+              categoryLabel: cat.label,
+              entry: extracted.entry,
+              classification: resolvedClassification,
+              trace: [...(gatekeeperTraceStep ? [gatekeeperTraceStep] : []), knowTrace],
+              totalDurationMs: Math.max(1, Date.now() - tStart),
+            });
+            return;
+          }
+
+          // GAŁĄŹ SZUFLADA 2: Umowy / Aneksy / Protokoły (omija Google Layout Parsera!)
+          if (resolvedClassification?.drawer === 'DRAWER_2_CONTRACTS_PROTOCOLS') {
+            const tSpec = Date.now();
+            writeEvent({
+              type: 'progress',
+              nodeId: 'fast_path_flash',
+              status: 'skipped',
+              detail: 'Szuflada 2 (Umowy i Protokoły) — pominięto Layout Parser',
+              branchTaken: 'module1_heavy',
+              timestampMs: Date.now() - tStart,
+            });
+            writeEvent({
+              type: 'progress',
+              nodeId: 'module1_heavy',
+              status: 'active',
+              detail:
+                'Przełączono na Specjalistę ds. Umów i Protokołów — analizuję paragrafy, etapy, obmiary i warunki rozliczenia...',
+              engine: 'context-document-specialist',
+              branchTaken: 'module1_heavy',
+              timestampMs: Date.now() - tStart,
+            });
+            const ctxRes = await runContextDocumentAgent({
+              imageBase64: body.imageBase64,
+              mimeType: body.mimeType || 'image/png',
+              fileName: body.fileName,
+              actorName: body.uploadedBy?.name || 'Biuro',
+              constructionSites: sitesList,
+              preselectedSite,
+            });
+            if (!ctxRes.rerouteToFinancialAgent) {
+              const cleanRecord = await saveContextDocumentHelper(
+                ctxRes.record,
+                resolvedClassification
+              );
+              await runSecondaryDrawerIfPresent(resolvedClassification);
+              const specDurationMs = Math.max(1, Date.now() - tSpec);
+              writeEvent({
+                type: 'progress',
+                nodeId: 'module1_heavy',
+                status: 'done',
+                detail: `Specjalista ds. Umów ułożył dokument: ${cleanRecord.dokument.typ} (${cleanRecord.warunkiFinansowe.modelRozliczenia})`,
+                engine: cleanRecord.meta.modelUsed,
+                durationMs: specDurationMs,
+                timestampMs: Date.now() - tStart,
+              });
+              writeEvent({
+                type: 'progress',
+                nodeId: 'module2_json',
+                status: 'done',
+                detail: `Zapisano kontrakt (${cleanRecord.tabelaPozycjiUmownych.length} etapów/poz. · ksiegujJakoKoszt: false)`,
+                engine: '0 zł AI',
+                durationMs: 1,
+                timestampMs: Date.now() - tStart,
+              });
+              const specialistTrace: AgentTraceStep = {
+                stepNo: gatekeeperTraceStep ? 2 : 1,
+                skillName: 'Specjalista ds. Umów, Aneksów i Protokołów Odbioru',
+                toolName: 'run_context_document_agent',
+                modelUsed: cleanRecord.meta.modelUsed,
+                durationMs: specDurationMs,
+                inputSummary: `Bramkarz: ${resolvedClassification.categoryLabel} (${resolvedClassification.confidence}%)`,
+                outputSummary: `${cleanRecord.dokument.typ} ${cleanRecord.dokument.numer} · Wykonawca: ${cleanRecord.dostawca.nazwa} · Model: ${cleanRecord.warunkiFinansowe.modelRozliczenia}`,
+                status: 'success',
+              };
+              writeEvent({
+                type: 'context_document_result',
+                record: cleanRecord,
+                trace: [...(gatekeeperTraceStep ? [gatekeeperTraceStep] : []), specialistTrace],
+                totalDurationMs: Math.max(1, Date.now() - tStart),
+              });
+              return;
+            }
+          }
+        }
+
+        // GAŁĄŹ SZUFLADA 1: Rozliczenia i Koszty (Document AI lub Standard)
+        const allowHandoffToContract =
+          Boolean(body.imageBase64) && !body.gatekeeperOverride;
         try {
           let result;
           let fellBackFromDocAiError = false;
@@ -201,7 +670,7 @@ export async function POST(req: Request) {
                 productCategoryMemory: Array.isArray(body.productCategoryMemory)
                   ? body.productCategoryMemory
                   : [],
-                allowContextSpecialistHandoff: Boolean(body.imageBase64),
+                allowContextSpecialistHandoff: allowHandoffToContract,
                 onProgress: (progressEvent) => {
                   writeEvent(progressEvent);
                 },
@@ -414,10 +883,54 @@ export async function POST(req: Request) {
             }
           }
 
+          if (resolvedClassification) {
+            result.document = {
+              ...result.document,
+              gatekeeperClassification: resolvedClassification,
+              ...(resolvedClassification.mappedSystemDocType &&
+              result.document.documentType === 'INNY' &&
+              resolvedClassification.mappedSystemDocType !== 'INNY'
+                ? { documentType: resolvedClassification.mappedSystemDocType }
+                : {}),
+            };
+            if (result.incomingDocumentRecord) {
+              result.incomingDocumentRecord.meta.klasyfikacjaBramkarza = resolvedClassification;
+              if (
+                resolvedClassification.mappedSystemDocType &&
+                result.incomingDocumentRecord.dokument.typ === 'INNY' &&
+                resolvedClassification.mappedSystemDocType !== 'INNY'
+              ) {
+                result.incomingDocumentRecord.dokument.typ =
+                  resolvedClassification.mappedSystemDocType;
+              }
+            }
+            if (gatekeeperTraceStep) {
+              const mergedWithGk = [
+                gatekeeperTraceStep,
+                ...result.trace.map((s, idx) => ({ ...s, stepNo: idx + 2 })),
+              ];
+              result = { ...result, trace: mergedWithGk };
+              if (result.incomingDocumentRecord) {
+                result.incomingDocumentRecord.agentTrace = mergedWithGk;
+              }
+            }
+            await runSecondaryDrawerIfPresent(resolvedClassification);
+          }
+
           writeEvent({ type: 'result', data: result });
         } catch (innerErr) {
           if (innerErr instanceof ContextSpecialistHandoffSignal && body.imageBase64) {
             const tSpec = Date.now();
+            writeEvent({
+              type: 'progress',
+              nodeId: 'module0_router',
+              status: 'done',
+              detail: 'Przekierowano do Specjalisty ds. Umów i Protokołów',
+              engine: 'context-handoff',
+              branchTaken: 'module1_heavy',
+              durationMs: Math.max(1, Date.now() - tStart),
+              timestampMs: Date.now() - tStart,
+            });
             writeEvent({
               type: 'progress',
               nodeId: 'module1_heavy',
@@ -482,80 +995,10 @@ export async function POST(req: Request) {
                   });
               writeEvent({ type: 'result', data: finFallback });
             } else {
-              let safeId = sanitizeId(ctxRes.record.meta.documentId);
-              let mergedDuplicate: ContextDocumentRecord | null = null;
-              try {
-                const existingSnap = await adminDb
-                  .collection(CONTEXT_DOCUMENTS_COLLECTION)
-                  .limit(100)
-                  .get();
-                const existingDocs = existingSnap.docs.map(
-                  (d) => d.data() as ContextDocumentRecord
-                );
-                mergedDuplicate = findDuplicateContextDocument(ctxRes.record, existingDocs);
-                if (mergedDuplicate) {
-                  safeId = sanitizeId(mergedDuplicate.meta.documentId);
-                }
-              } catch {
-                // fail-soft deduplication
-              }
-
-              const baseBlanks = normalizeContractBlankFields(ctxRes.record);
-              const mergedBlanks = mergedDuplicate
-                ? (() => {
-                    const prevBlanks = normalizeContractBlankFields(mergedDuplicate);
-                    const prevById = new Map(prevBlanks.map((b) => [b.id, b]));
-                    return baseBlanks.map((b) => {
-                      const prev = prevById.get(b.id);
-                      if (prev?.value && (!b.value || !b.value.trim())) {
-                        return { ...b, value: prev.value };
-                      }
-                      return b;
-                    });
-                  })()
-                : baseBlanks;
-
-              const cleanRecord: ContextDocumentRecord = stripUndefinedDeep({
-                ...ctxRes.record,
-                meta: {
-                  ...ctxRes.record.meta,
-                  documentId: safeId,
-                  ...(mergedDuplicate
-                    ? {
-                        updatedExistingDuplicate: true,
-                        duplicateOfDocumentId: mergedDuplicate.meta.documentId,
-                      }
-                    : {}),
-                },
-                ...(mergedDuplicate &&
-                mergedDuplicate.dokument.numer &&
-                !/do\s+uzup|brak-nr|\.\.\./i.test(mergedDuplicate.dokument.numer) &&
-                /do\s+uzup|brak-nr|\.\.\./i.test(ctxRes.record.dokument.numer)
-                  ? {
-                      dokument: {
-                        ...ctxRes.record.dokument,
-                        numer: mergedDuplicate.dokument.numer,
-                      },
-                    }
-                  : {}),
-                ...(mergedDuplicate && mergedDuplicate.budowa.przypisanaBudowa && !ctxRes.record.budowa.przypisanaBudowa
-                  ? { budowa: mergedDuplicate.budowa }
-                  : {}),
-                ...(mergedDuplicate?.protocolPolicy ? { protocolPolicy: mergedDuplicate.protocolPolicy } : {}),
-                ...(mergedBlanks.length > 0 ? { polaWykropkowane: mergedBlanks } : {}),
-              });
-              await adminDb
-                .collection(CONTEXT_DOCUMENTS_COLLECTION)
-                .doc(safeId)
-                .set(cleanRecord, { merge: true })
-                .catch((dbErr) =>
-                  console.warn('[/api/fintable/agent/analyze-stream] context save warning:', dbErr)
-                );
-
-              const contractSite = String(cleanRecord.budowa?.przypisanaBudowa || '').trim();
-              if (contractSite && contractSite !== 'Nieprzypisana') {
-                await refreshSiteDossierInFirestore(contractSite).catch(() => {});
-              }
+              const cleanRecord = await saveContextDocumentHelper(
+                ctxRes.record,
+                resolvedClassification
+              );
 
               const specDurationMs = Math.max(1, Date.now() - tSpec);
               writeEvent({

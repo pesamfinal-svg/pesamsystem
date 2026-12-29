@@ -539,6 +539,20 @@ export const BUILTIN_WIDGET_CATALOG: BuiltinWidgetCatalogEntry[] = [
     defaultSortBy: 'name',
   },
   {
+    kind: 'APP_GATEKEEPERS',
+    category: 'APP',
+    domain: 'SYSTEM_CONFIG',
+    tier: 'SECONDARY_APP',
+    requiredPermission: 'canManageTemplates',
+    defaultTileMode: 'ICON',
+    defaultTitle: 'Bramkarze',
+    description: 'Zarządzanie Bramkarzem Wejściowym (Krok 0), 3 szufladami dokumentów i kompilacją nowych kategorii modelem serii 4.',
+    purposeLabel: 'Klasyfikacja kontekstowa dokumentów przed OCR i izolacja kosztów od wiedzy budowy.',
+    dataControlledLabel: 'Kategorie systemowe i własne Bramkarzy (gatekeeper_categories)',
+    defaultColSpan: 1,
+    defaultSortBy: 'name',
+  },
+  {
     kind: 'APP_ANDROID_APK',
     category: 'APP',
     domain: 'SYSTEM_CONFIG',
@@ -741,6 +755,7 @@ export function getDefaultOsWidgetsForRole(role: OperatorRole): OsDesktopWidgetC
         makeAppShortcutWidget('app_szef_sites', 'APP_SITES'),
         makeAppShortcutWidget('app_szef_templates', 'APP_TEMPLATES'),
         makeAppShortcutWidget('app_szef_math', 'APP_MATH_SKILLS'),
+        makeAppShortcutWidget('app_szef_gatekeepers', 'APP_GATEKEEPERS'),
         makeAppShortcutWidget('app_szef_apk', 'APP_ANDROID_APK'),
         {
           id: 'w_szef_sites',
@@ -926,7 +941,10 @@ export const DESKTOP_PAGE_TEMPLATES: {
         : []),
       makeAppShortcutWidget('app_upload', 'APP_UPLOAD'),
       ...(role === 'SZEF' || role === 'BIURO'
-        ? [makeAppShortcutWidget('app_math_skills', 'APP_MATH_SKILLS')]
+        ? [
+            makeAppShortcutWidget('app_math_skills', 'APP_MATH_SKILLS'),
+            makeAppShortcutWidget('app_gatekeepers', 'APP_GATEKEEPERS'),
+          ]
         : []),
       ...(role === 'SZEF' ? [makeAppShortcutWidget('app_android_apk', 'APP_ANDROID_APK')] : []),
     ],
@@ -1030,6 +1048,7 @@ export function buildDefaultPagesForOsRoles(roles: OsFunctionalRole[]): OsDeskto
         makeAppShortcutWidget('app_templates', 'APP_TEMPLATES'),
         makeAppShortcutWidget('app_upload', 'APP_UPLOAD'),
         makeAppShortcutWidget('app_math_skills', 'APP_MATH_SKILLS'),
+        makeAppShortcutWidget('app_gatekeepers', 'APP_GATEKEEPERS'),
         ...(isAdminRole ? [makeAppShortcutWidget('app_android_apk', 'APP_ANDROID_APK')] : []),
       ],
     },

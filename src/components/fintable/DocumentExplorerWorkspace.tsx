@@ -52,6 +52,7 @@ import {
   isSettlementCommercialDoc,
 } from '@/lib/fintable/settlementEngine';
 import { ContractComparatorModal } from './ContractComparatorModal';
+import { GatekeeperConfidenceModal } from './GatekeeperModals';
 import { fmtMoney } from '@/lib/fintable/mathEngine';
 import type { SemanticSearchHit } from '@/lib/fintable/semanticSearchEngine';
 import {
@@ -243,6 +244,9 @@ export function DocumentExplorerWorkspace({
   const toastTimerRef = useRef<number | null>(null);
 
   const [disputeDocNumbers, setDisputeDocNumbers] = useState<Set<string>>(new Set());
+  const [gatekeeperInfoRecord, setGatekeeperInfoRecord] = useState<IncomingDocumentRecord | null>(
+    null
+  );
   const [contractorRoleOverrides, setContractorRoleOverrides] = useState<
     Record<string, ContractorBusinessRole>
   >(loadContractorRoles);
@@ -2531,6 +2535,24 @@ export function DocumentExplorerWorkspace({
                                     {item.series}
                                   </span>
                                 )}
+                                {item.rec.meta.klasyfikacjaBramkarza && (
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      setGatekeeperInfoRecord(item.rec);
+                                    }}
+                                    title={`Bramkarz: ${item.rec.meta.klasyfikacjaBramkarza.categoryLabel} (${item.rec.meta.klasyfikacjaBramkarza.confidence}%) — kliknij, aby zobaczyć szczegóły`}
+                                    className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded font-mono text-[9px] font-bold border transition cursor-pointer ${
+                                      item.rec.meta.klasyfikacjaBramkarza.confidence >= 80
+                                        ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
+                                        : 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
+                                    }`}
+                                  >
+                                    {item.rec.meta.klasyfikacjaBramkarza.confidence < 80 ? '⚠ ' : ''}
+                                    {item.rec.meta.klasyfikacjaBramkarza.confidence}%
+                                  </button>
+                                )}
                                 {!opts?.isTreeChild && totalChildren > 0 && (
                                   <span className="px-1.5 py-0.2 rounded bg-indigo-50 border border-indigo-200 text-[9px] font-bold text-indigo-700">
                                     {childDocs.length > 0 ? `${childDocs.length} WZ` : ''}
@@ -2990,6 +3012,13 @@ export function DocumentExplorerWorkspace({
             setActiveComparatorDossier(null);
             window.dispatchEvent(new Event('pesam-acceptances-updated'));
           }}
+        />
+      )}
+      {gatekeeperInfoRecord?.meta.klasyfikacjaBramkarza && (
+        <GatekeeperConfidenceModal
+          documentNumber={gatekeeperInfoRecord.dokument.numer}
+          classification={gatekeeperInfoRecord.meta.klasyfikacjaBramkarza}
+          onClose={() => setGatekeeperInfoRecord(null)}
         />
       )}
     </div>

@@ -555,7 +555,7 @@ test('describeWorkspaceFunctionExecution & resolveUiBlocksForFunction report fil
 test('Puzzle/Icon desktop engine packs 3x3 icons, toggles tileMode, and toggles module presence per user', () => {
   const packed = ensureWidgetGridRects(getDefaultOsWidgetsForRole('SZEF'));
   const appTiles = packed.filter((w) => w.kind.startsWith('APP_'));
-  assert.equal(appTiles.length, 8);
+  assert.equal(appTiles.length, 9);
   assert.equal(appTiles[0].gridRect.w, 3);
   assert.equal(appTiles[0].gridRect.h, 3);
   assert.equal(appTiles[1].gridRect.x, 3);

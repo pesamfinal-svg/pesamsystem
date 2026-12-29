@@ -219,6 +219,9 @@ export function buildIncomingDocumentRecord(input: {
       routingPath,
       modelStrategy,
       matcherDiagnostics: routerDiagnostics,
+      ...(document.gatekeeperClassification
+        ? { klasyfikacjaBramkarza: document.gatekeeperClassification }
+        : {}),
     },
     dostawca: {
       nazwa: document.seller.name,

@@ -99,6 +99,16 @@ function summarizeDocsForPrompt(docs: IncomingDocumentRecord[], maxDocs = 8) {
     dostawca: d.dostawca.nazwa,
     nip: d.dostawca.nip,
     razemNetto: d.podsumowanie.razemNetto,
+    ...(d.meta?.klasyfikacjaBramkarza
+      ? {
+          klasyfikacjaBramkarza: {
+            kategoria: d.meta.klasyfikacjaBramkarza.categoryLabel,
+            tytulZDokumentu: d.meta.klasyfikacjaBramkarza.rawTitleFromDoc,
+            pewnosc: d.meta.klasyfikacjaBramkarza.confidence,
+            uzasadnienie: d.meta.klasyfikacjaBramkarza.rationalePl,
+          },
+        }
+      : {}),
     polaDodatkowe: d.polaDodatkowe,
     sampleItems: extractLineDescriptors(d, false)
       .slice(0, 8)
@@ -1183,6 +1193,14 @@ export async function POST(req: Request) {
             sekcjeDodatkowe: Object.values(siteDossierRaw.sekcjeDodatkowe ?? {}).map((s) => ({
               label: s.label,
               count: s.entries.length,
+              ostatnieWpisy: (s.entries ?? []).slice(0, 6).map((e) => ({
+                tytul: e.title,
+                podsumowanie: e.summary,
+                ...(e.klasyfikacjaBramkarza
+                  ? { kategoriaBramkarza: e.klasyfikacjaBramkarza.categoryLabel }
+                  : {}),
+                ...(e.extractedFields ? { dane: e.extractedFields } : {}),
+              })),
             })),
             wiedzaZRaportowAi: (siteDossierRaw.wiedzaZRaportowAi ?? [])
               .slice(0, 3)
@@ -1322,6 +1340,14 @@ ${JSON.stringify(wzSummary)}
 
 PRÓBKA DOKUMENTÓW HANDLOWYCH (Rezerwacje towaru / Proformy / Inne / Paragony):
 ${JSON.stringify(commercialSummary)}
+${
+  siteDossierSummary
+    ? `
+TECZKA WIEDZY BUDOWY I NEGOCJACJE (Szuflada 3 — ksiegujJakoKoszt: false; wykorzystaj wynegocjowane stawki, ustalenia i alerty do wykrywania odchyleń cen):
+${JSON.stringify(siteDossierSummary)}
+`
+    : ''
+}
 ${
   contextSummary.length > 0
     ? `

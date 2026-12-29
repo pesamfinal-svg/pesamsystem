@@ -40,6 +40,8 @@ import {
   type LivePipelineState,
 } from '@/components/fintable/LivePipelineFlowchart';
 import { MathAndSkillsView } from '@/components/fintable/MathAndSkillsView';
+import { GatekeepersView } from '@/components/fintable/GatekeepersView';
+import { GatekeeperDecisionModal } from '@/components/fintable/GatekeeperModals';
 import {
   OriginalDocumentModal,
   type OriginalPreviewRequest,
@@ -145,6 +147,8 @@ import type {
   EmployeeSignatureReference,
   ExtractedFinancialDocument,
   FunctionSignatureHit,
+  GatekeeperDecisionRequiredPayload,
+  GatekeeperResolutionOverride,
   IncomingDocumentRecord,
   OperatorPermissions,
   OperatorProfile,
@@ -575,6 +579,13 @@ function FinTableWorkspace() {
   const [agentError, setAgentError] = useState<string | null>(null);
   const [agentTrace, setAgentTrace] = useState<AgentTraceStep[]>([]);
   const [pipelineState, setPipelineState] = useState<LivePipelineState | null>(null);
+  const [pendingGatekeeperDecision, setPendingGatekeeperDecision] = useState<{
+    payload: GatekeeperDecisionRequiredPayload;
+    filePayload: { base64: string; mimeType: string };
+    fileName?: string | null;
+    explicitSiteId?: string;
+    ingestTaskId?: string;
+  } | null>(null);
   const [activeIncomingDocId, setActiveIncomingDocId] = useState<string | null>(null);
   const [modelStrategyUsed, setModelStrategyUsed] = useState<string>(
     'gemini-3.5-flash + gemini-4-hydrogen'
@@ -2765,7 +2776,8 @@ function FinTableWorkspace() {
       filePayload: { base64: string; mimeType: string },
       fileNameOverride?: string | null,
       explicitSiteId?: string,
-      ingestTaskId?: string
+      ingestTaskId?: string,
+      gatekeeperOverride?: GatekeeperResolutionOverride
     ) => {
       const displayFileName = fileNameOverride ?? uploadedFileName;
       const chosenSiteId =
@@ -2794,6 +2806,7 @@ function FinTableWorkspace() {
             productCategoryMemory,
             fileName: displayFileName ?? undefined,
             preselectedSiteId: chosenSite?.id ?? undefined,
+            ...(gatekeeperOverride ? { gatekeeperOverride } : {}),
           }),
         });
 
@@ -2815,6 +2828,18 @@ function FinTableWorkspace() {
           trace: AgentTraceStep[];
           totalDurationMs: number;
         } | null = null;
+        let streamedGatekeeperDecision: {
+          decisionPayload: GatekeeperDecisionRequiredPayload;
+          trace: AgentTraceStep[];
+          totalDurationMs: number;
+        } | null = null;
+        let streamedSiteKnowledge: {
+          siteName: string;
+          taxonomyKey: string;
+          categoryLabel: string;
+          trace: AgentTraceStep[];
+          totalDurationMs: number;
+        } | null = null;
         const handleStreamLine = (line: string) => {
           const trimmed = line.trim();
           if (!trimmed) return;
@@ -2828,6 +2853,20 @@ function FinTableWorkspace() {
           } else if (evt.type === 'context_document_result') {
             streamedContextResult = {
               record: evt.record,
+              trace: evt.trace,
+              totalDurationMs: evt.totalDurationMs,
+            };
+          } else if (evt.type === 'gatekeeper_decision_required') {
+            streamedGatekeeperDecision = {
+              decisionPayload: evt.decisionPayload,
+              trace: evt.trace,
+              totalDurationMs: evt.totalDurationMs,
+            };
+          } else if (evt.type === 'site_knowledge_result') {
+            streamedSiteKnowledge = {
+              siteName: evt.siteName,
+              taxonomyKey: evt.taxonomyKey,
+              categoryLabel: evt.categoryLabel,
               trace: evt.trace,
               totalDurationMs: evt.totalDurationMs,
             };
@@ -2862,6 +2901,41 @@ function FinTableWorkspace() {
           for (const line of fullText.split('\n')) {
             handleStreamLine(line);
           }
+        }
+
+        const gkDecision = streamedGatekeeperDecision as {
+          decisionPayload: GatekeeperDecisionRequiredPayload;
+          trace: AgentTraceStep[];
+          totalDurationMs: number;
+        } | null;
+        if (gkDecision) {
+          setAgentTrace(gkDecision.trace);
+          setTotalDurationMs(gkDecision.totalDurationMs);
+          setPendingGatekeeperDecision({
+            payload: gkDecision.decisionPayload,
+            filePayload,
+            fileName: displayFileName,
+            explicitSiteId: chosenSite?.id,
+            ingestTaskId,
+          });
+          return;
+        }
+
+        const siteKnowResult = streamedSiteKnowledge as {
+          siteName: string;
+          taxonomyKey: string;
+          categoryLabel: string;
+          trace: AgentTraceStep[];
+          totalDurationMs: number;
+        } | null;
+        if (siteKnowResult) {
+          setPipelineState((prev) => (prev ? { ...prev, finishedAtMs: Date.now() } : prev));
+          setAgentTrace(siteKnowResult.trace);
+          setTotalDurationMs(siteKnowResult.totalDurationMs);
+          showBanner(
+            `Zapisano w Teczce Budowy „${siteKnowResult.siteName}” → ${siteKnowResult.categoryLabel} (sekcja: ${siteKnowResult.taxonomyKey}, dokument niekosztowy).`
+          );
+          return;
         }
 
         const ctxResult = streamedContextResult as {
@@ -5047,6 +5121,7 @@ function FinTableWorkspace() {
   );
 
   const renderMathSkillsModule = () => <MathAndSkillsView />;
+  const renderGatekeepersModule = () => <GatekeepersView getAuthToken={getFintableAuthToken} />;
 
   const renderDatabaseModule = () => (
     <DocumentsDatabaseWorkspace
@@ -5862,6 +5937,7 @@ function FinTableWorkspace() {
             onRemoveSiteAlias={handleRemoveAliasFromSite}
             renderEmployeesApp={renderEmployeesModule}
             renderMathSkillsApp={renderMathSkillsModule}
+            renderGatekeepersApp={renderGatekeepersModule}
             onOpenAndroidApk={() => setShowAndroidApkModal(true)}
             templatesCount={templates.length}
             sitesCount={constructionSites.length}
@@ -6635,6 +6711,27 @@ function FinTableWorkspace() {
           }
         }}
       />
+      {pendingGatekeeperDecision && (
+        <GatekeeperDecisionModal
+          payload={pendingGatekeeperDecision.payload}
+          getAuthToken={getFintableAuthToken}
+          onCancel={() => {
+            setPendingGatekeeperDecision(null);
+            setPipelineState((prev) => (prev ? { ...prev, finishedAtMs: Date.now() } : prev));
+          }}
+          onConfirm={(override) => {
+            const pending = pendingGatekeeperDecision;
+            setPendingGatekeeperDecision(null);
+            void runAgentOnFile(
+              pending.filePayload,
+              pending.fileName,
+              pending.explicitSiteId,
+              pending.ingestTaskId,
+              override
+            );
+          }}
+        />
+      )}
     </div>
   );
 }

@@ -1,5 +1,5 @@
 import Big from 'big.js';
-import type { BoundingBox } from './types';
+import type { BoundingBox, DocumentGatekeeperClassification } from './types';
 
 export const CONTEXT_DOCUMENTS_COLLECTION = 'fintable_context_documents';
 
@@ -93,6 +93,7 @@ export interface ContextDocumentRecord {
     actorName?: string;
     duplicateOfDocumentId?: string;
     updatedExistingDuplicate?: boolean;
+    klasyfikacjaBramkarza?: DocumentGatekeeperClassification;
   };
   dostawca: {
     nazwa: string;

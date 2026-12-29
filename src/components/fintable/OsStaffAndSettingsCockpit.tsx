@@ -156,6 +156,7 @@ const DESKTOP_WIDGET_DOMAINS: Record<string, OsDesktopWidgetKind[]> = {
     'APP_TEMPLATES',
     'APP_UPLOAD',
     'APP_MATH_SKILLS',
+    'APP_GATEKEEPERS',
     'APP_ANDROID_APK',
   ],
   page_messenger: ['OS_MESSENGER'],

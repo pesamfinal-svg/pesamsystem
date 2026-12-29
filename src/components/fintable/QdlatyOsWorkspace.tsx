@@ -18,6 +18,7 @@ import {
   MoveHorizontal,
   Pin,
   Share2,
+  ShieldCheck,
   Smartphone,
   Sparkles,
   Upload,
@@ -238,6 +239,7 @@ interface QdlatyOsWorkspaceProps {
   onRemoveSiteAlias?: (siteId: string, alias: string) => void;
   renderEmployeesApp?: () => React.ReactNode;
   renderMathSkillsApp?: () => React.ReactNode;
+  renderGatekeepersApp?: () => React.ReactNode;
   onOpenAndroidApk?: () => void;
   templates?: ContractorTemplate[];
   onSaveColumnInterpretation?: (params: {
@@ -419,6 +421,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
   onRemoveSiteAlias,
   renderEmployeesApp,
   renderMathSkillsApp,
+  renderGatekeepersApp,
   onOpenAndroidApk,
   templates = [],
   onSaveColumnInterpretation,
@@ -1559,6 +1562,13 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
           accentBg: 'bg-violet-50 border-violet-200',
           badgeText: 'big.js',
           subtitle: 'Zamrożone reguły matematyki i VAT',
+        };
+      case 'APP_GATEKEEPERS':
+        return {
+          icon: <ShieldCheck className="w-6 h-6 text-indigo-700" />,
+          accentBg: 'bg-indigo-50 border-indigo-200',
+          badgeText: 'Krok 0',
+          subtitle: 'Klasyfikacja wejściowa i 3 szuflady',
         };
       case 'APP_ANDROID_APK':
         return {
@@ -2788,6 +2798,7 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
               {openAppKind === 'APP_SITES' && renderSitesApp?.()}
               {openAppKind === 'APP_EMPLOYEES' && renderEmployeesApp?.()}
               {openAppKind === 'APP_MATH_SKILLS' && renderMathSkillsApp?.()}
+              {openAppKind === 'APP_GATEKEEPERS' && renderGatekeepersApp?.()}
             </div>
           )}
 
@@ -2914,6 +2925,22 @@ export const QdlatyOsWorkspace: React.FC<QdlatyOsWorkspaceProps> = ({
                             </div>
                           );
                         })}
+                        {isRegistryPage &&
+                          renderGatekeepersApp &&
+                          !visibleSecondary.some((w) => w.kind === 'APP_GATEKEEPERS') && (
+                            <div className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white hover:border-indigo-300 hover:shadow-xs px-3 py-2 transition">
+                              <button
+                                type="button"
+                                onClick={() => handleOpenAppTile('APP_GATEKEEPERS')}
+                                className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 hover:text-indigo-700 cursor-pointer"
+                              >
+                                <span className="text-slate-600">Bramkarze</span>
+                                <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 font-mono text-[10px] font-bold text-indigo-700">
+                                  Krok 0
+                                </span>
+                              </button>
+                            </div>
+                          )}
                         {isRegistryPage && onSaveDefaultOcrEngine && (
                           <div
                             className={`inline-flex items-center gap-2 rounded-xl border px-3 py-2 transition ${
