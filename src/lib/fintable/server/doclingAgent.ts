@@ -154,8 +154,36 @@ function extractTextFromAnchor(
     .trim();
 }
 
+function stripBinaryAndImageFields(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(stripBinaryAndImageFields);
+  }
+  if (value && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      const lk = k.toLowerCase();
+      if (
+        lk === 'image' ||
+        lk === 'content' ||
+        lk === 'rawdocument' ||
+        lk === 'boundingpoly' ||
+        lk === 'normalizedvertices' ||
+        lk === 'vertices'
+      ) {
+        continue;
+      }
+      if (v !== null && v !== undefined) {
+        out[k] = stripBinaryAndImageFields(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
 interface ExtractionEngineResult {
   markdown: string;
+  filteredLayoutJson?: string;
   structuredPromptContext: string;
   parsedLayout: ParsedLayoutDocument | null;
   tableCount: number;
@@ -244,12 +272,35 @@ async function callGoogleDocumentAi(params: {
       fallbackFileName: params.fileName,
     });
     if (parsedLayout.markdown) {
+      const pageCount = Math.max(parsedLayout.pageCount, pages.length, 1);
+      const filteredLayoutJson = JSON.stringify(
+        {
+          engineUsed: 'google-document-ai-layout',
+          pageCount,
+          tableCount: parsedLayout.tableCount,
+          parsedSummary: {
+            rawTitleHeader: parsedLayout.rawTitleHeader,
+            documentNumberCandidate: parsedLayout.documentNumberCandidate,
+            sellerNip: parsedLayout.sellerNip,
+            buyerNip: parsedLayout.buyerNip,
+            primaryRawHeaders: parsedLayout.primaryRawHeaders,
+            itemsTablesCount: parsedLayout.itemsTables.length,
+            vatSummaryTablesCount: parsedLayout.vatSummaryTables.length,
+            auxiliaryTablesCount: parsedLayout.auxiliaryTables.length,
+          },
+          documentLayoutBlocks: stripBinaryAndImageFields(layoutBlocks),
+        },
+        null,
+        2
+      ).slice(0, 120_000);
+
       return {
         markdown: parsedLayout.markdown,
+        filteredLayoutJson,
         structuredPromptContext: parsedLayout.structuredPromptContext,
         parsedLayout,
         tableCount: parsedLayout.tableCount,
-        pageCount: Math.max(parsedLayout.pageCount, pages.length, 1),
+        pageCount,
         endpointUrl: `documentai://${location}/${processorId}`,
         engineUsed: 'google-document-ai-layout',
       };
@@ -298,6 +349,16 @@ async function callGoogleDocumentAi(params: {
 
   return {
     markdown,
+    filteredLayoutJson: JSON.stringify(
+      {
+        engineUsed: 'google-document-ai-ocr',
+        pageCount: Math.max(1, pages.length),
+        tableCount: markdownTables.length,
+        textPreview: fullText.slice(0, 15_000),
+      },
+      null,
+      2
+    ).slice(0, 120_000),
     structuredPromptContext: markdown,
     parsedLayout: null,
     tableCount: markdownTables.length,
@@ -1552,6 +1613,9 @@ export async function runDoclingFinancialDocumentAgent(
         vatBuckets: [],
       },
       doclingMarkdown: extractionRes.markdown.slice(0, 120_000),
+      ...(extractionRes.filteredLayoutJson
+        ? { doclingLayoutJson: extractionRes.filteredLayoutJson }
+        : {}),
     };
     const deferredMath: MathVerificationReport = {
       isVerified: false,
@@ -1924,6 +1988,9 @@ export async function runDoclingFinancialDocumentAgent(
   normalizedDoc = {
     ...materializeVirtualLineFields(normalizedDoc, generatedTemplate),
     doclingMarkdown: extractionRes.markdown.slice(0, 120_000),
+    ...(extractionRes.filteredLayoutJson
+      ? { doclingLayoutJson: extractionRes.filteredLayoutJson }
+      : {}),
   };
 
   trace.push({

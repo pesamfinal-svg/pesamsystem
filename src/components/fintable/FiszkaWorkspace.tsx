@@ -268,7 +268,9 @@ export function FiszkaWorkspace({
   const activeCustomRules = template.extractionRules.customMetadataRules ?? [];
   const extractedCustom = doc.customMetadata ?? {};
   const doclingMarkdown = doc.doclingMarkdown ?? activeRecord?.doclingMarkdown ?? '';
+  const doclingLayoutJson = doc.doclingLayoutJson ?? activeRecord?.doclingLayoutJson ?? '';
   const [copiedMd, setCopiedMd] = React.useState(false);
+  const [rawViewFormat, setRawViewFormat] = React.useState<'md' | 'json'>('md');
 
   const fiszki: FiszkaMeta[] = [
     {
@@ -601,18 +603,48 @@ export function FiszkaWorkspace({
           />
         );
 
-      case 'markdown':
+      case 'markdown': {
+        const showJson = rawViewFormat === 'json' && Boolean(doclingLayoutJson);
+        const activeRawContent = showJson ? doclingLayoutJson : doclingMarkdown;
         return (
           <div className="p-4 space-y-3">
             <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-200">
-              <div className="text-xs text-slate-600">
-                Surowy odczyt dokumentu z <strong>Docling</strong> zapisany obok struktury JSON ({doclingMarkdown.length.toLocaleString('pl-PL')} znaków).
+              <div className="flex items-center gap-2 text-xs text-slate-600">
+                <span>
+                  Odczyt z <strong>Document AI</strong> ({activeRawContent.length.toLocaleString('pl-PL')} znaków, bez pól image/base64)
+                </span>
+                {doclingLayoutJson && (
+                  <div className="inline-flex rounded-md border border-slate-200 bg-slate-100 p-0.5">
+                    <button
+                      type="button"
+                      onClick={() => setRawViewFormat('md')}
+                      className={`px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer ${
+                        !showJson
+                          ? 'bg-white text-indigo-700 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      Markdown (.md)
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRawViewFormat('json')}
+                      className={`px-2 py-0.5 rounded text-[11px] font-medium cursor-pointer ${
+                        showJson
+                          ? 'bg-white text-indigo-700 shadow-xs'
+                          : 'text-slate-600 hover:text-slate-900'
+                      }`}
+                    >
+                      JSON bloków
+                    </button>
+                  </div>
+                )}
               </div>
               <div className="flex items-center gap-2">
                 <button
                   type="button"
                   onClick={() => {
-                    void navigator.clipboard?.writeText(doclingMarkdown).then(() => {
+                    void navigator.clipboard?.writeText(activeRawContent).then(() => {
                       setCopiedMd(true);
                       setTimeout(() => setCopiedMd(false), 2000);
                     });
@@ -627,7 +659,7 @@ export function FiszkaWorkspace({
                   ) : (
                     <>
                       <Copy className="w-3.5 h-3.5" />
-                      Kopiuj Markdown
+                      {showJson ? 'Kopiuj JSON' : 'Kopiuj Markdown'}
                     </>
                   )}
                 </button>
@@ -652,13 +684,37 @@ export function FiszkaWorkspace({
                   <Download className="w-3.5 h-3.5" />
                   Pobierz .md
                 </button>
+                {doclingLayoutJson && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const safeName = (doc.documentNumber || 'dokument')
+                        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+                        .slice(0, 80);
+                      const blob = new Blob([doclingLayoutJson], {
+                        type: 'application/json;charset=utf-8',
+                      });
+                      const url = URL.createObjectURL(blob);
+                      const a = window.document.createElement('a');
+                      a.href = url;
+                      a.download = `${safeName}_documentai.json`;
+                      a.click();
+                      URL.revokeObjectURL(url);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-2.5 py-1.5 rounded-md bg-slate-800 hover:bg-slate-900 text-xs font-medium text-white cursor-pointer"
+                  >
+                    <Download className="w-3.5 h-3.5" />
+                    Pobierz .json
+                  </button>
+                )}
               </div>
             </div>
             <pre className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 text-xs text-slate-800 font-mono whitespace-pre-wrap break-words max-h-[65vh] overflow-y-auto leading-relaxed">
-              {doclingMarkdown}
+              {activeRawContent}
             </pre>
           </div>
         );
+      }
     }
   };
 

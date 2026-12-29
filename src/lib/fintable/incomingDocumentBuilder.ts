@@ -260,6 +260,7 @@ export function buildIncomingDocumentRecord(input: {
     kontrolaZasadBudowy,
     polaDodatkowe,
     ...(document.doclingMarkdown ? { doclingMarkdown: document.doclingMarkdown } : {}),
+    ...(document.doclingLayoutJson ? { doclingLayoutJson: document.doclingLayoutJson } : {}),
     ...(input.agentTrace && input.agentTrace.length > 0 ? { agentTrace: input.agentTrace } : {}),
     ...(typeof input.totalDurationMs === 'number' && input.totalDurationMs > 0
       ? { totalDurationMs: input.totalDurationMs }

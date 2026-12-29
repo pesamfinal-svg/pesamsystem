@@ -261,9 +261,15 @@ function classifyTableKind(
       /\bDATA\b/.test(joinedHeaders) &&
       /\bNUMER DOKUMENTU\b/.test(joinedHeaders);
     const isSignatureTable =
-      /\b(PODPIS|DATA ODBIORU|DATA WYDANIA|OSOBY UPRAWNIONEJ)\b/.test(joinedAll);
+      /\b(PODPIS|DATA ODBIORU|DATA WYDANIA|OSOBY UPRAWNIONEJ|WYSTAWIL|TOWAR WYDAL|TOWAR ODEBRAL)\b/.test(
+        joinedAll
+      );
+    const isPartyMetadataTable =
+      colCount <= 2 &&
+      /\b(ODBIORCA|NABYWCA|SPRZEDAWCA|WYSTAWCA)\b/.test(joinedAll) &&
+      /\b(ADRES|NIP|REGON|KOMENTARZ|UWAGI)\b/.test(joinedAll);
 
-    if (isPaymentTable || isWzRefList || isSignatureTable) {
+    if (isPaymentTable || isWzRefList || isSignatureTable || isPartyMetadataTable) {
       return 'AUXILIARY';
     }
   }
@@ -289,16 +295,41 @@ function extractFilenameDocumentNumber(fallbackFileName?: string): string {
   return '';
 }
 
+function scoreItemsTableCandidate(table: ExtractedLayoutTable): number {
+  const joinedHeaders = table.headers.map((h) => normalizeHeaderText(h)).filter(Boolean).join(' ');
+  let score = 0;
+  if (/\b(NAZWA|TOWAR|TOWARU|USLUG|USLUGI|ASORTYMENT)\b/.test(joinedHeaders)) score += 30;
+  if (/\b(ILOSC|QTY)\b/.test(joinedHeaders)) score += 20;
+  if (/\b(CENA|NETTO|BRUTTO|WARTOSC|VAT)\b/.test(joinedHeaders)) score += 20;
+  if (/\b(LP|PKWIU|KOD|JM|J M|JEDN)\b/.test(joinedHeaders)) score += 10;
+  if (table.colCount >= 4) score += 15;
+  else if (table.colCount >= 3) score += 5;
+  score += Math.min(table.rows.length, 20);
+  return score;
+}
+
 function mergeItemTables(itemsTables: ExtractedLayoutTable[]): ExtractedLayoutTable | null {
   if (itemsTables.length === 0) return null;
   if (itemsTables.length === 1) return itemsTables[0];
 
-  const first = itemsTables[0];
+  // Pick the strongest items-table candidate instead of blindly trusting itemsTables[0]
+  let bestIdx = 0;
+  let bestScore = scoreItemsTableCandidate(itemsTables[0]);
+  for (let i = 1; i < itemsTables.length; i++) {
+    const s = scoreItemsTableCandidate(itemsTables[i]);
+    if (s > bestScore) {
+      bestScore = s;
+      bestIdx = i;
+    }
+  }
+
+  const first = itemsTables[bestIdx];
   const mergedRows: string[][] = [...first.rows];
   let colCount = first.colCount;
   let pageEnd = first.pageEnd;
 
-  for (let i = 1; i < itemsTables.length; i++) {
+  for (let i = 0; i < itemsTables.length; i++) {
+    if (i === bestIdx) continue;
     const candidate = itemsTables[i];
     const fp = checkHeaderFingerprint(candidate.headers, first.headers);
     if (!fp.matches) continue;

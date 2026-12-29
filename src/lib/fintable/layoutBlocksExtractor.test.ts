@@ -418,3 +418,101 @@ test('parseDocumentLayoutBlocks extracts Rezerwacja towaru as rawTitleHeader', (
   const parsed = parseDocumentLayoutBlocks(blocks, { fallbackFileName: 'scan_123.pdf' });
   assert.equal(parsed.rawTitleHeader, 'Rezerwacja towaru nr REZ/12/2026');
 });
+
+test('parseDocumentLayoutBlocks classifies Ogrodnik WZP/1614/2026/D Odbiorca table and signature table as AUXILIARY so 11-col items table is primary', () => {
+  const blocks: LayoutBlockLike[] = [
+    {
+      blockId: '1',
+      textBlock: {
+        text: 'Ogrodnik Ruciak i Wspólnicy Sp.J. NIP: 8722386467 REGON: 180643439',
+        type: 'paragraph',
+      },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+    {
+      blockId: '2',
+      textBlock: { text: 'WYDANIE - PRZELEW nr: WZP/1614/2026/D', type: 'heading-1' },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+    // Table 1: Odbiorca / Adres / NIP / Komentarz key-value table (MUST be AUXILIARY, NOT primaryItemsTable!)
+    {
+      blockId: '3',
+      tableBlock: {
+        headerRows: [],
+        bodyRows: [
+          { cells: [{ blocks: [{ textBlock: { text: 'Odbiorca' } }] }, { blocks: [{ textBlock: { text: ': "PESAM" SP. Z O. O. SP. KOMANDYTOWA' } }] }] },
+          { cells: [{ blocks: [{ textBlock: { text: 'Adres' } }] }, { blocks: [{ textBlock: { text: ': 39-200 DĘBICA UL.TUWIMA 2' } }] }] },
+          { cells: [{ blocks: [{ textBlock: { text: 'NIP' } }] }, { blocks: [{ textBlock: { text: ': 8720004013' } }] }] },
+          { cells: [{ blocks: [{ textBlock: { text: 'Komentarz' } }] }, { blocks: [{ textBlock: { text: ': RYGLICE' } }] }] },
+        ],
+      },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+    // Table 2: Real 11-column items table
+    {
+      blockId: '4',
+      tableBlock: {
+        headerRows: [
+          {
+            cells: [
+              'Lp',
+              'Kod',
+              'Nazwa towaru',
+              'Ilość',
+              'jm.',
+              'Cena sprzed. netto',
+              'Wartość w cenach sprzed. netto',
+              'Cena sprzed. brutto',
+              'Wartość w cenach sprzed. brutto',
+              'Odchyl. na VAT',
+              'Brak',
+            ].map((text) => ({ blocks: [{ textBlock: { text } }] })),
+          },
+        ],
+        bodyRows: [
+          {
+            cells: [
+              '1',
+              '86888',
+              'CZYŚCIK DO PIANY PU SILPAC 5',
+              '1,000',
+              'szt.',
+              '19,24',
+              '19,24',
+              '23,66',
+              '23,66',
+              '4,42',
+              '1,00',
+            ].map((text) => ({ blocks: [{ textBlock: { text } }] })),
+          },
+        ],
+      },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+    // Table 3: Signatures table (Wystawił / Towar wydał / Towar odebrał)
+    {
+      blockId: '5',
+      tableBlock: {
+        headerRows: [],
+        bodyRows: [
+          {
+            cells: [
+              { blocks: [{ textBlock: { text: 'Wystawił: MAŁGORZATA MALINA' } }] },
+              { blocks: [{ textBlock: { text: 'Towar wydał:' } }] },
+              { blocks: [{ textBlock: { text: 'Towar odebrał:' } }] },
+            ],
+          },
+        ],
+      },
+      pageSpan: { pageStart: 1, pageEnd: 1 },
+    },
+  ];
+
+  const parsed = parseDocumentLayoutBlocks(blocks, { fallbackFileName: 'zrzut.png' });
+  assert.equal(parsed.itemsTables.length, 1);
+  assert.equal(parsed.auxiliaryTables.length, 2);
+  assert.equal(parsed.primaryRawHeaders.length, 11);
+  assert.equal(parsed.primaryRawHeaders[0], 'Lp');
+  assert.equal(parsed.primaryRawHeaders[10], 'Brak');
+  assert.equal(parsed.sellerNip, '8722386467');
+});

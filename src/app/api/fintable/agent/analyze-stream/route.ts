@@ -333,6 +333,7 @@ export async function POST(req: Request) {
               const crossMs = Math.max(1, Date.now() - crossStart);
               if (standardWins) {
                 const preservedDoclingMd = result.document.doclingMarkdown;
+                const preservedLayoutJson = result.document.doclingLayoutJson;
                 const crossTraceStep: AgentTraceStep = {
                   stepNo: 1,
                   skillName: 'Cross-Engine Circuit Breaker (Document AI → Standard)',
@@ -347,15 +348,17 @@ export async function POST(req: Request) {
                   crossTraceStep,
                   ...standardRes.trace.map((s, idx) => ({ ...s, stepNo: idx + 2 })),
                 ];
-                if (preservedDoclingMd) {
+                if (preservedDoclingMd || preservedLayoutJson) {
                   standardRes.document = {
                     ...standardRes.document,
-                    doclingMarkdown: preservedDoclingMd,
+                    ...(preservedDoclingMd ? { doclingMarkdown: preservedDoclingMd } : {}),
+                    ...(preservedLayoutJson ? { doclingLayoutJson: preservedLayoutJson } : {}),
                   };
                   if (standardRes.incomingDocumentRecord) {
                     standardRes.incomingDocumentRecord = {
                       ...standardRes.incomingDocumentRecord,
-                      doclingMarkdown: preservedDoclingMd,
+                      ...(preservedDoclingMd ? { doclingMarkdown: preservedDoclingMd } : {}),
+                      ...(preservedLayoutJson ? { doclingLayoutJson: preservedLayoutJson } : {}),
                     };
                   }
                 }

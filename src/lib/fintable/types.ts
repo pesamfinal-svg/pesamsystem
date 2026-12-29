@@ -533,6 +533,7 @@ export interface ExtractedFinancialDocument {
   tableBbox?: BoundingBox;
   summaryBbox?: BoundingBox;
   doclingMarkdown?: string;
+  doclingLayoutJson?: string;
 }
 
 export interface MagnifierResult {
@@ -794,6 +795,7 @@ export interface IncomingDocumentRecord {
   notatkiKomunikatora?: DocumentMessengerNote[];
   polaDodatkowe: Record<string, string | number | boolean | null>;
   doclingMarkdown?: string;
+  doclingLayoutJson?: string;
   agentTrace?: AgentTraceStep[];
   totalDurationMs?: number;
 }
