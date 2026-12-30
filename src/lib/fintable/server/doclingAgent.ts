@@ -722,6 +722,17 @@ const DOCLING_MAPPER_BASE_PROPERTIES = {
   rawHeaders: { type: Type.ARRAY, items: { type: Type.STRING } },
   siteHintText: { type: Type.STRING },
   siteHintLabel: { type: Type.STRING },
+  siteCandidates: {
+    type: Type.ARRAY,
+    items: {
+      type: Type.OBJECT,
+      properties: {
+        rawText: { type: Type.STRING },
+        sourceLabel: { type: Type.STRING },
+      },
+      required: ['rawText', 'sourceLabel'],
+    },
+  },
   ksefNumber: { type: Type.STRING },
   relatedWzNumbers: { type: Type.ARRAY, items: { type: Type.STRING } },
   paymentMethod: { type: Type.STRING },
@@ -837,17 +848,6 @@ const DOCLING_FIRST_SCAN_SCHEMA = {
         aiRationale: { type: Type.STRING },
       },
     },
-    siteCandidates: {
-      type: Type.ARRAY,
-      items: {
-        type: Type.OBJECT,
-        properties: {
-          rawText: { type: Type.STRING },
-          sourceLabel: { type: Type.STRING },
-        },
-        required: ['rawText', 'sourceLabel'],
-      },
-    },
     documentClassification: {
       type: Type.OBJECT,
       properties: {
@@ -914,6 +914,7 @@ async function mapDoclingMarkdownToPesamJson(params: {
   fileName: string;
   modelsToTry: string[];
   matchedTemplate: ContractorTemplate | null;
+  constructionSites?: ConstructionSite[];
   includeSchemaSynthesis?: boolean;
   attachMedia?: { base64: string; mimeType: string } | null;
   mathFeedbackReport?: MathVerificationReport | null;
@@ -930,11 +931,23 @@ async function mapDoclingMarkdownToPesamJson(params: {
       ? params.structuredContext.slice(0, 60_000)
       : params.structuredContext;
 
+  const knownSitesList = Array.isArray(params.constructionSites) ? params.constructionSites : [];
+  const sitesGuidancePrompt =
+    knownSitesList.length > 0
+      ? [
+          '=== ZNANE BUDOWY I ALIASY W BAZIE PESAM (do wykrycia lokalizacji dostawy) ===',
+          ...knownSitesList.slice(0, 60).map(
+            (s) =>
+              `- "${s.name}"${s.aliases?.length ? ` [aliasy: ${s.aliases.join(', ')}]` : ''}${s.addressHint ? ` (${s.addressHint})` : ''}`
+          ),
+          'Przeszukaj CAŁY dokument (nie tylko etykiety „Opis/Uwagi” — także adres dostawy, dopiski przy nabywcy, magazyn docelowy, stopkę, komentarze) i wypisz w siteCandidates oraz siteHintText WSZYSTKIE fragmenty mogące wskazywać budowę lub miejsce dostawy. Ignoruj siedzibę Sprzedawcy i standardowe podpisy.',
+        ].join('\n')
+      : '';
+
   const schemaSynthesisInstructions = params.includeSchemaSynthesis
     ? [
         '- proposedColumns: dla KAŻDEJ fizycznej kolumny w głównej tabeli pozycji zwróć mapowanie: sourceHeader (dokładnie jak na wydruku), canonicalField (jedna z: lineNo, productName, codePkwiu, quantity, unit, vatRate, unitNetPrice, unitGrossPrice, discountPercent, netValue, vatValue, grossValue, custom), dataType (integer|string|decimal|percent|currency), required (bool), verbalRule (krótki opis), columnSource ("PRINTED").',
         '- proposedMathProfile: pricingBasis (NET_UNIT_TO_NET_AND_VAT | GROSS_UNIT_TO_GROSS_AND_NET | GROSS_TOTAL_REVERSE_VAT | QUANTITY_ONLY), vatAggregationMode (PER_BUCKET | PER_LINE | EXEMPT), roundingPolicy (HALF_UP_2DP | GROSS_UNIT_ROUNDING_ALLOWED), auditSkillIds (wybierz pasujące ID skilli z: LINE_NET_QTY_X_PRICE, LINE_NET_DISCOUNT_ON_UNIT_PRICE, LINE_NET_HIDDEN_4DP_UNIT_PRICE, LINE_GROSS_QTY_X_PRICE, LINE_VAT_STRICT_NET_X_RATE, LINE_VAT_ROUNDED_UNIT_GROSS_PAIR, LINE_REVERSE_NET_FROM_GROSS, BUCKET_VAT_STRICT_PER_RATE, DOC_SUM_NET_EQ_TOTAL_NET, DOC_SUM_VAT_EQ_TOTAL_VAT, DOC_SUM_GROSS_EQ_TOTAL_GROSS, DOC_IDENTITY_TOTAL_NET_PLUS_VAT_EQ_GROSS), aiRationale (1 krótkie zdanie).',
-        '- siteCandidates: wypisz wszystkie dopiski wskazujące budowę, obiekt, adres dostawy, komentarz lub miejsce rozładunku jako pary { rawText, sourceLabel } (np. { rawText: "RYGLICE", sourceLabel: "Komentarz" }).',
         '- documentClassification: documentType, documentSubtype (np. "Wydanie zewnętrzne WZT"), evidencePhrases (ogólne frazy rozpoznawcze, np. ["Wydanie zewnętrzne", "Prefiks numeru: WZT/"] — bez konkretnych dat i danych nabywcy), detectedErpSoftware (opcjonalnie), accountingMeaning (krótkie zdanie).',
       ]
     : [];
@@ -958,14 +971,16 @@ async function mapDoclingMarkdownToPesamJson(params: {
     '- ksefNumber: numer KSeF, jeśli jest na dokumencie.',
     '- relatedWzNumbers: lista WSZYSTKICH numerów powiązanych dokumentów WZ/WZT z sekcji „Lista dokumentów WZ” lub uwag.',
     '- paymentMethod, paymentDueDate (YYYY-MM-DD), bankAccount: jeśli obecne na dokumencie.',
-    '- siteHintText: jeśli w dokumencie podano nazwę budowy / obiektu / adres dostawy / komentarz / pole „Opis:” wskazujące budowę (np. „Ryglice”), wpisz ten krótki fragment.',
-    '- siteHintLabel: etykieta pola, z którego pochodzi siteHintText (np. „Opis”, „Miejsce dostawy”, „Uwagi”).',
+    '- siteHintText: jeśli w dokumencie podano nazwę budowy / obiektu / adres dostawy / komentarz / dopisek wskazujący budowę (np. „Ryglice”), wpisz ten krótki fragment.',
+    '- siteHintLabel: etykieta pola lub miejsca, z którego pochodzi siteHintText (np. „Opis”, „Miejsce dostawy”, „Uwagi”, „Pod adresem nabywcy”).',
+    '- siteCandidates: wypisz WSZYSTKIE dopiski z całego dokumentu wskazujące budowę, obiekt, adres dostawy, komentarz lub miejsce rozładunku jako pary { rawText, sourceLabel } (np. { rawText: "RYGLICE", sourceLabel: "Komentarz" }). Nie ograniczaj się tylko do etykiet typu „Uwagi”.',
     '- extraMetadata: jeśli schemat podaje dodatkowe pola metadanych (customMetadataRules), wpisz je jako pary { fieldKey, value }.',
     '- lineItems: przenieś WSZYSTKIE wiersze z głównej tabeli pozycji, ściśle respektując indeksy kolumn (puste komórki jak brakujące PKWiU nie mogą przesuwać kolumn w lewo!). NIGDY nie włączaj wierszy „Razem:”, „W tym:”, „Suma:” ani podpisów jako pozycji w lineItems! Mapuj kolumny po ZNACZENIU biznesowym, nawet jeśli nagłówek na wydruku ma niestandardową nazwę (np. „Cena sprzed. netto” → unitNetPrice, „Wartość w cenach sprzed. netto” → netValue, „Cena sprzed. brutto” → unitGrossPrice, „Wartość w cenach sprzed. brutto” → grossValue, „Odchyl. na VAT” / „Kwota VAT” → vatValue, „Brak” / „GTIN” → extraFields).',
     '- lineItems[].extraFields: dla KAŻDEJ dodatkowej/niestandardowej kolumny obecnej w tabeli pozycji (np. „Brak”, „Niedobór”, „GTIN”, „EAN”, „Kaucja”, „Cena przed rabatem”, dodatkowe kody lub uwagi wiersza) zapisz dokładną parę { header, value } (kody kreskowe GTIN/EAN zawsze z zachowaniem wiodącego zera).',
     ...schemaSynthesisInstructions,
     `Nazwa pliku: ${params.fileName}`,
     buildTemplateGuidancePrompt(params.matchedTemplate),
+    sitesGuidancePrompt,
     params.mathFeedbackReport
       ? buildMathFeedbackPrompt(
           params.mathFeedbackReport,
@@ -1159,25 +1174,11 @@ async function enrichDocumentWithCategoriesAndSite(params: {
   }
 
   // 2. Semantyczne dopasowanie budowy (1:1 ze Standard + strażnik NEEDS_CONFIRMATION)
-  if (params.preselectedSiteId) {
-    const preSite =
-      params.constructionSites.find((s) => s.id === params.preselectedSiteId) ?? null;
-    if (preSite) {
-      nextDoc.siteMatch = {
-        rawText: preSite.name,
-        sourceLabel: 'Wybrano przed wgraniem',
-        matchedSiteId: preSite.id,
-        matchedSiteName: preSite.name,
-        matchedVia: 'EXACT_NAME',
-        status: 'CONFIRMED',
-      };
-    }
-    return nextDoc;
-  }
-
-  if (params.constructionSites.length === 0) {
-    return nextDoc;
-  }
+  // WAŻNE: Nawet gdy podano preselectedSiteId, najpierw wyciągamy frazy z treści dokumentu,
+  // aby UI (DocumentIngestWizardModal) mógł wykryć i zaproponować nowy alias dla wybranej budowy.
+  const preSite = params.preselectedSiteId
+    ? params.constructionSites.find((s) => s.id === params.preselectedSiteId) ?? null
+    : null;
 
   const candidates: SiteMatchCandidateInput[] = [];
   const pushUnique = (cand: SiteMatchCandidateInput) => {
@@ -1250,18 +1251,30 @@ async function enrichDocumentWithCategoriesAndSite(params: {
   if (candidates.length > 0) {
     const siteStart = Date.now();
     try {
-      const scoredList = await Promise.all(
-        candidates.slice(0, 5).map((cand) =>
-          matchTextToSitesWithEmbeddings({
-            rawText: cand.rawText,
-            sourceLabel: cand.fieldLabel,
-            ruleKey: cand.suggestedRule?.fieldKey,
-            suggestedRule: cand.suggestedRule,
-            sites: params.constructionSites,
-            aiLooksLikeSiteClue: true,
-          })
-        )
-      );
+      const scoredList =
+        params.constructionSites.length > 0
+          ? await Promise.all(
+              candidates.slice(0, 5).map((cand) =>
+                matchTextToSitesWithEmbeddings({
+                  rawText: cand.rawText,
+                  sourceLabel: cand.fieldLabel,
+                  ruleKey: cand.suggestedRule?.fieldKey,
+                  suggestedRule: cand.suggestedRule,
+                  sites: params.constructionSites,
+                  aiLooksLikeSiteClue: true,
+                })
+              )
+            )
+          : candidates.slice(0, 5).map(
+              (cand): SiteMatchResult => ({
+                rawText: cand.rawText,
+                sourceLabel: cand.fieldLabel,
+                ...(cand.suggestedRule?.fieldKey ? { ruleKey: cand.suggestedRule.fieldKey } : {}),
+                ...(cand.suggestedRule ? { suggestedRule: cand.suggestedRule } : {}),
+                matchedVia: 'UNMATCHED',
+                status: 'NEEDS_CONFIRMATION',
+              })
+            );
 
       const statusWeight = (s: SiteMatchResult['status']) =>
         s === 'AUTO_MATCHED' || s === 'CONFIRMED' ? 2 : s === 'NEEDS_CONFIRMATION' ? 1 : 0;
@@ -1330,6 +1343,15 @@ async function enrichDocumentWithCategoriesAndSite(params: {
         status: 'warning',
       });
     }
+  } else if (preSite) {
+    nextDoc.siteMatch = {
+      rawText: preSite.name,
+      sourceLabel: 'Wybrano przed wgraniem',
+      matchedSiteId: preSite.id,
+      matchedSiteName: preSite.name,
+      matchedVia: 'EXACT_NAME',
+      status: 'CONFIRMED',
+    };
   }
 
   return nextDoc;
@@ -1685,11 +1707,14 @@ export async function runDoclingFinancialDocumentAgent(
             ?.filter((c) => c.columnSource !== 'VIRTUAL')
             .map((c) => c.sourceHeader) ?? [];
 
+  const sites = Array.isArray(input.constructionSites) ? input.constructionSites : [];
+
   const firstMap = await mapDoclingMarkdownToPesamJson({
     structuredContext: extractionRes.structuredPromptContext,
     fileName: safeFileName,
     modelsToTry: initialModels,
     matchedTemplate: routedTemplate,
+    constructionSites: sites,
     includeSchemaSynthesis: !useFastTemplatePath,
     attachMedia: useFastTemplatePath
       ? null
@@ -1847,6 +1872,7 @@ export async function runDoclingFinancialDocumentAgent(
         fileName: safeFileName,
         modelsToTry: HEAVY_MODELS,
         matchedTemplate: matchedTemplate ?? effectiveDriftedTemplate,
+        constructionSites: sites,
         includeSchemaSynthesis: true,
         attachMedia: { base64: cleanBase64, mimeType: originalResolvedMime },
         mathFeedbackReport: finalMathReport,
@@ -1950,7 +1976,6 @@ export async function runDoclingFinancialDocumentAgent(
   });
 
   // Kategoryzacja 16+2 (3-warstwowa) i semantyczne dopasowanie budowy (embeddingi + strażnik NEEDS_CONFIRMATION)
-  const sites = Array.isArray(input.constructionSites) ? input.constructionSites : [];
   const memory = Array.isArray(input.productCategoryMemory) ? input.productCategoryMemory : [];
   normalizedDoc = await enrichDocumentWithCategoriesAndSite({
     doc: normalizedDoc,
@@ -2002,8 +2027,12 @@ export async function runDoclingFinancialDocumentAgent(
   // 5. Moduł 2: ten sam składacz JSON co w starym systemie (identyczny zapis do Firestore)
   const mod2Start = Date.now();
   const modelStrategyLabel = `${engineDisplayName} (${routingPath === 'FAST_PATH' ? 'FAST' : routingPath === 'ESCALATED_AFTER_CIRCUIT_BREAKER' ? 'CB' : 'SCHEMA'}) + ${modelUsed}`;
+  const preselectedSiteObj = input.preselectedSiteId
+    ? sites.find((s) => s.id === input.preselectedSiteId) ?? null
+    : null;
   const matchedSiteObj: ConstructionSite | null =
-    normalizedDoc.siteMatch &&
+    preselectedSiteObj ??
+    (normalizedDoc.siteMatch &&
     (normalizedDoc.siteMatch.status === 'AUTO_MATCHED' ||
       normalizedDoc.siteMatch.status === 'CONFIRMED')
       ? sites.find(
@@ -2014,7 +2043,7 @@ export async function runDoclingFinancialDocumentAgent(
               s.name.trim().toLowerCase() ===
                 normalizedDoc.siteMatch.matchedSiteName.trim().toLowerCase())
         ) ?? null
-      : null;
+      : null);
 
   const incomingDocumentRecord = buildIncomingDocumentRecord({
     document: normalizedDoc,

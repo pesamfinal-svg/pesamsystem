@@ -3441,25 +3441,37 @@ function FinTableWorkspace() {
         );
 
         let computedSiteAliasHint: DocumentIngestWizardSession['siteAliasHint'] = null;
-        if (resolvedSiteForWizard && rawAiSiteMatch?.rawText?.trim()) {
+        if (rawAiSiteMatch?.rawText?.trim()) {
           const normClue = normalizeSiteText(rawAiSiteMatch.rawText);
-          const knownForChosen = [
-            resolvedSiteForWizard.name,
-            ...(resolvedSiteForWizard.aliases ?? []),
-          ].map(normalizeSiteText);
-          const alreadyKnown = Boolean(normClue && knownForChosen.includes(normClue));
-          if (!alreadyKnown && normClue) {
-            const isConflict = Boolean(
-              rawAiSiteMatch.matchedSiteId &&
-                rawAiSiteMatch.matchedSiteId !== resolvedSiteForWizard.id
-            );
-            computedSiteAliasHint = {
-              rawText: rawAiSiteMatch.rawText.trim(),
-              sourceLabel: rawAiSiteMatch.sourceLabel || 'Skan',
-              aiSuggestedSiteId: rawAiSiteMatch.matchedSiteId,
-              aiSuggestedSiteName: rawAiSiteMatch.matchedSiteName,
-              isConflict,
-            };
+          if (normClue) {
+            if (resolvedSiteForWizard) {
+              const knownForChosen = [
+                resolvedSiteForWizard.name,
+                ...(resolvedSiteForWizard.aliases ?? []),
+              ].map(normalizeSiteText);
+              const alreadyKnown = knownForChosen.includes(normClue);
+              if (!alreadyKnown) {
+                const isConflict = Boolean(
+                  rawAiSiteMatch.matchedSiteId &&
+                    rawAiSiteMatch.matchedSiteId !== resolvedSiteForWizard.id
+                );
+                computedSiteAliasHint = {
+                  rawText: rawAiSiteMatch.rawText.trim(),
+                  sourceLabel: rawAiSiteMatch.sourceLabel || 'Skan',
+                  aiSuggestedSiteId: rawAiSiteMatch.matchedSiteId,
+                  aiSuggestedSiteName: rawAiSiteMatch.matchedSiteName,
+                  isConflict,
+                };
+              }
+            } else if (rawAiSiteMatch.status === 'NEEDS_CONFIRMATION') {
+              computedSiteAliasHint = {
+                rawText: rawAiSiteMatch.rawText.trim(),
+                sourceLabel: rawAiSiteMatch.sourceLabel || 'Skan',
+                aiSuggestedSiteId: rawAiSiteMatch.matchedSiteId,
+                aiSuggestedSiteName: rawAiSiteMatch.matchedSiteName,
+                isConflict: false,
+              };
+            }
           }
         }
 

@@ -16,6 +16,7 @@ import {
   X,
 } from 'lucide-react';
 import { getTemplateSchemaVersion } from '@/lib/fintable/incomingRouter';
+import { normalizeSiteText } from '@/lib/fintable/siteMatcher';
 import type {
   ConstructionSite,
   ContractorTemplate,
@@ -161,6 +162,15 @@ export function DocumentIngestWizardModal({
   const tpl = session.template;
   const isDriverDoc = rec.polaDodatkowe?.zrodloTerenowe === 'DRIVER_APP';
   const selectedSite = constructionSites.find((s) => s.id === selectedSiteId) ?? null;
+  const isAliasAlreadyKnownForSelectedSite = (() => {
+    const raw = session.siteAliasHint?.rawText?.trim();
+    if (!raw || !selectedSite) return false;
+    const norm = normalizeSiteText(raw);
+    if (!norm) return false;
+    return [selectedSite.name, ...(selectedSite.aliases ?? [])]
+      .map(normalizeSiteText)
+      .includes(norm);
+  })();
   const docNum = rec.dokument?.numer || rec.meta.documentId;
   const supplierName = rec.dostawca?.nazwa || 'Nieznany dostawca';
   const tplVersion = tpl ? getTemplateSchemaVersion(tpl) : 1;
@@ -205,7 +215,9 @@ export function DocumentIngestWizardModal({
     const result: DocumentIngestWizardResult = {
       siteId: finalSiteId,
       siteName: finalSiteName,
-      ...(session.siteAliasHint?.rawText && !session.isFieldOnly
+      ...(session.siteAliasHint?.rawText &&
+      !session.isFieldOnly &&
+      !isAliasAlreadyKnownForSelectedSite
         ? {
             ...(canManageTemplates && addAliasChecked
               ? { addSiteAliasText: session.siteAliasHint.rawText }
@@ -379,7 +391,9 @@ export function DocumentIngestWizardModal({
                 </select>
               </div>
 
-              {session.siteAliasHint && !session.isFieldOnly && (
+              {session.siteAliasHint &&
+                !session.isFieldOnly &&
+                !isAliasAlreadyKnownForSelectedSite && (
                 <div
                   className={`rounded-xl border p-3.5 space-y-2.5 ${
                     session.siteAliasHint.isConflict
