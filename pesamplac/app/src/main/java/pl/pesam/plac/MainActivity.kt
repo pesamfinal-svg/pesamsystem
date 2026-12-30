@@ -57,25 +57,48 @@ import pl.pesam.plac.ui.viewmodel.MainViewModel
 import pl.pesam.plac.ui.viewmodel.MeldunekViewModel
 import pl.pesam.plac.ui.viewmodel.ModulesViewModel
 
+data class MessengerPushTarget(
+    val openMessenger: Boolean = false,
+    val documentId: String? = null,
+    val threadId: String? = null,
+    val nonce: Long = 0L
+)
+
 class MainActivity : ComponentActivity() {
+    private var openSyncQueueState by mutableStateOf(false)
+    private var pushTargetState by mutableStateOf(MessengerPushTarget())
+
+    private fun handleIntentExtras(intent: Intent?) {
+        if (intent == null) return
+        if (intent.getBooleanExtra(PesamFirebaseMessagingService.EXTRA_OPEN_SYNC_QUEUE, false)) {
+            openSyncQueueState = true
+        }
+        if (intent.getBooleanExtra(PesamFirebaseMessagingService.EXTRA_OPEN_MESSENGER, false)) {
+            pushTargetState = MessengerPushTarget(
+                openMessenger = true,
+                documentId = intent.getStringExtra(PesamFirebaseMessagingService.EXTRA_DOCUMENT_ID)
+                    ?.takeIf { it.isNotBlank() },
+                threadId = intent.getStringExtra(PesamFirebaseMessagingService.EXTRA_THREAD_ID)
+                    ?.takeIf { it.isNotBlank() },
+                nonce = System.currentTimeMillis()
+            )
+        }
+    }
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         val container = (application as PesamApplication).container
-        val openSyncFromPush = intent?.getBooleanExtra(
-            PesamFirebaseMessagingService.EXTRA_OPEN_SYNC_QUEUE,
-            false
-        ) == true
-        val openMessengerFromPush = intent?.getBooleanExtra(
-            PesamFirebaseMessagingService.EXTRA_OPEN_MESSENGER,
-            false
-        ) == true
+        handleIntentExtras(intent)
         setContent {
             PesamPlacTheme {
                 PesamPlacRoot(
                     container = container,
-                    initialOpenSyncQueue = openSyncFromPush,
-                    initialOpenMessenger = openMessengerFromPush
+                    initialOpenSyncQueue = openSyncQueueState,
+                    pushTarget = pushTargetState,
+                    onConsumePushTarget = {
+                        pushTargetState = MessengerPushTarget()
+                    }
                 )
             }
         }
@@ -84,6 +107,7 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        handleIntentExtras(intent)
     }
 }
 
@@ -91,7 +115,8 @@ class MainActivity : ComponentActivity() {
 private fun PesamPlacRoot(
     container: AppContainer,
     initialOpenSyncQueue: Boolean = false,
-    initialOpenMessenger: Boolean = false
+    pushTarget: MessengerPushTarget = MessengerPushTarget(),
+    onConsumePushTarget: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
@@ -175,8 +200,8 @@ private fun PesamPlacRoot(
 
     val navController = rememberNavController()
 
-    LaunchedEffect(initialOpenMessenger) {
-        if (initialOpenMessenger) {
+    LaunchedEffect(pushTarget.nonce) {
+        if (pushTarget.openMessenger) {
             navController.navigate(PlacRoute.MESSENGER.route) {
                 launchSingleTop = true
             }
@@ -266,6 +291,9 @@ private fun PesamPlacRoot(
                 apiService = container.apiService,
                 serverUrl = serverUrl,
                 isOnline = isOnline,
+                initialDocumentId = pushTarget.documentId,
+                initialThreadId = pushTarget.threadId,
+                onConsumeInitialTarget = onConsumePushTarget,
                 onUnreadChanged = { count -> messengerUnreadCount = count },
                 onBack = { navController.popBackStack() }
             )

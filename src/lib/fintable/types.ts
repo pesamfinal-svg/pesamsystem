@@ -2756,11 +2756,14 @@ export interface OsMessengerContact {
 export interface OsMessengerMessage {
   id: string;
   threadId: string;
+  broadcastGroupId?: string;
+  participantUids?: string[];
   senderUid: string;
   senderName: string;
   senderRole: string;
   recipientUid: string;
   recipientName: string;
+  recipientNames?: string[];
   recipientRole: string;
   kind: OsMessengerMessageKind;
   category?: OsMessengerCategory;

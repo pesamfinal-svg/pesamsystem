@@ -129,32 +129,47 @@ export async function notifySiteManagersViaMessenger(
           ? `Dokument ${docType} ${docNum}${supplierSuffix} dla budowy ${effectiveSiteName} (${params.senderName}) — proszę o sprawdzenie, podpis oraz wyjaśnienie: ${customNote}`
           : `Nowy dokument ${docType} ${docNum}${supplierSuffix} dla budowy ${effectiveSiteName} wgrany przez ${params.senderName} — proszę o sprawdzenie i podpis.`;
     const nowIso = new Date().toISOString();
+    const broadcastGroupId = `bcast_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+    const filteredDocs = recipientDocs.filter((mDoc) => includeSelf || !senderUid || mDoc.id !== senderUid);
+    if (filteredDocs.length === 0) return result;
 
-    const sentRecipients: string[] = [];
-    let firstMsgForAudit: OsMessengerMessage | null = null;
-
-    for (const mDoc of recipientDocs) {
-      const recipientUid = mDoc.id;
-      if (!includeSelf && senderUid && recipientUid === senderUid) continue;
-
+    const resolvedTargets = filteredDocs.map((mDoc) => {
       const m = (mDoc.data() || {}) as Record<string, unknown>;
       const mFn = typeof m.firstName === 'string' ? m.firstName.trim() : '';
       const mLn = typeof m.lastName === 'string' ? m.lastName.trim() : '';
       const recipientName =
         [mFn, mLn].filter(Boolean).join(' ').trim() ||
         (typeof m.email === 'string' ? m.email.trim() : 'Kierownik Budowy');
-      const recipientTokens = extractFcmTokens(m.fcmTokens);
+      return {
+        uid: mDoc.id,
+        recipientName,
+        tokens: extractFcmTokens(m.fcmTokens),
+      };
+    });
+    const allRecipientNames = Array.from(new Set(resolvedTargets.map((t) => t.recipientName)));
+    const participantUids = Array.from(new Set([senderUid, ...resolvedTargets.map((t) => t.uid)]));
+
+    const sentRecipients: string[] = [];
+    let firstMsgForAudit: OsMessengerMessage | null = null;
+
+    for (const target of resolvedTargets) {
+      const recipientUid = target.uid;
+      const recipientName = target.recipientName;
+      const recipientTokens = target.tokens;
       const threadId = buildMessengerThreadId(senderUid, recipientUid);
       const msgId = `msg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 
       const message: OsMessengerMessage = {
         id: msgId,
         threadId,
+        broadcastGroupId,
+        participantUids,
         senderUid,
         senderName: params.senderName,
         senderRole: params.senderRole,
         recipientUid,
         recipientName,
+        recipientNames: allRecipientNames,
         recipientRole: 'Kierownik',
         kind: effectiveKind,
         category: effectiveCategory,
@@ -785,4 +800,64 @@ export async function resolveSiteAliasAlertsViaMessenger(
     console.warn('[messengerNotify] resolveSiteAliasAlerts fail-soft warning:', err);
     return { deletedCount: 0 };
   }
+}
+
+export interface CancelMessengerPushParams {
+  recipientUids: string[];
+  documentId: string;
+  messageIds?: string[];
+  reason?: 'SIGNED' | 'DISPUTED' | 'REPLIED' | 'RESOLVED';
+  resolvedByName?: string;
+}
+
+/**
+ * Wysyła cichy sygnał FCM (wyłącznie payload `data`, BEZ `notification`),
+ * dzięki któremu aplikacja Android zdejmuje nieaktualne powiadomienie z paska
+ * drugiego kierownika, gdy pierwszy podpisał / załatwił sprawę.
+ */
+export async function cancelMessengerPushForRecipients(
+  params: CancelMessengerPushParams
+): Promise<{ attemptedUsers: number; sentCount: number }> {
+  const uniqueUids = Array.from(
+    new Set(
+      (params.recipientUids || [])
+        .map((u) => String(u || '').trim())
+        .filter((u) => u && u !== 'system')
+    )
+  ).slice(0, 15);
+
+  const result = { attemptedUsers: uniqueUids.length, sentCount: 0 };
+  if (uniqueUids.length === 0 || !params.documentId) return result;
+
+  try {
+    const userSnaps = await Promise.all(
+      uniqueUids.map((uid) => adminDb.collection('users').doc(uid).get().catch(() => null))
+    );
+    const allTokens = new Set<string>();
+    for (const snap of userSnaps) {
+      if (!snap?.exists) continue;
+      const data = (snap.data() || {}) as Record<string, unknown>;
+      for (const tok of extractFcmTokens(data.fcmTokens)) {
+        if (tok.token.trim().length >= 20) allTokens.add(tok.token.trim());
+      }
+    }
+    const tokens = Array.from(allTokens);
+    if (tokens.length === 0) return result;
+
+    const pushRes = await adminMessaging.sendEachForMulticast({
+      tokens,
+      data: {
+        type: 'OS_MESSENGER_CANCEL',
+        documentId: String(params.documentId),
+        messageIds: (params.messageIds ?? []).slice(0, 20).join(','),
+        reason: String(params.reason || 'RESOLVED'),
+        ...(params.resolvedByName ? { resolvedByName: String(params.resolvedByName) } : {}),
+      },
+    });
+    result.sentCount = pushRes.successCount;
+  } catch (err) {
+    console.warn('[messengerNotify] cancelMessengerPushForRecipients fail-soft warning:', err);
+  }
+
+  return result;
 }

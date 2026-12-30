@@ -59,6 +59,7 @@ class PesamFirebaseMessagingService : FirebaseMessagingService() {
                     .ifBlank { "Otwórz aplikację, aby przeczytać wiadomość." }
                 val siteName = data["siteName"].orEmpty()
                 val docNumber = data["documentNumber"].orEmpty()
+                val documentId = data["documentId"].orEmpty()
                 val threadId = data["threadId"].orEmpty()
                 showMessengerNotification(
                     context = applicationContext,
@@ -67,8 +68,26 @@ class PesamFirebaseMessagingService : FirebaseMessagingService() {
                     title = title,
                     body = body,
                     siteName = siteName,
-                    docNumber = docNumber
+                    docNumber = docNumber,
+                    documentId = documentId
                 )
+                return
+            }
+            TYPE_OS_MESSENGER_CANCEL -> {
+                val nm = applicationContext.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+                if (nm != null) {
+                    val documentId = data["documentId"].orEmpty()
+                    if (documentId.isNotBlank()) {
+                        nm.cancel(documentId.hashCode())
+                    }
+                    val messageIds = data["messageIds"].orEmpty()
+                        .split(",")
+                        .map { it.trim() }
+                        .filter { it.isNotBlank() }
+                    for (mid in messageIds) {
+                        nm.cancel(mid.hashCode())
+                    }
+                }
                 return
             }
             TYPE_RETRY_INGEST_TASK -> {
@@ -114,11 +133,13 @@ class PesamFirebaseMessagingService : FirebaseMessagingService() {
         private const val TAG = "PesamFcmService"
         const val TYPE_RETRY_INGEST_TASK = "PESAM_RETRY_INGEST_TASK"
         const val TYPE_OS_MESSENGER = "OS_MESSENGER"
+        const val TYPE_OS_MESSENGER_CANCEL = "OS_MESSENGER_CANCEL"
         const val CHANNEL_ID = "pesam_retry_requests"
         const val CHANNEL_ID_MESSENGER = "pesam_messenger"
         const val EXTRA_OPEN_SYNC_QUEUE = "extra_open_sync_queue"
         const val EXTRA_OPEN_MESSENGER = "extra_open_messenger"
         const val EXTRA_THREAD_ID = "extra_thread_id"
+        const val EXTRA_DOCUMENT_ID = "extra_document_id"
         const val EXTRA_TASK_ID = "extra_task_id"
 
         fun showMessengerNotification(
@@ -128,7 +149,8 @@ class PesamFirebaseMessagingService : FirebaseMessagingService() {
             title: String,
             body: String,
             siteName: String = "",
-            docNumber: String = ""
+            docNumber: String = "",
+            documentId: String = ""
         ) {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
                 ?: return
@@ -144,14 +166,18 @@ class PesamFirebaseMessagingService : FirebaseMessagingService() {
                 nm.createNotificationChannel(channel)
             }
 
+            val notificationId = documentId.ifBlank { messageId }.hashCode()
             val intent = Intent(context, MainActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
                 putExtra(EXTRA_OPEN_MESSENGER, true)
                 putExtra(EXTRA_THREAD_ID, threadId)
+                if (documentId.isNotBlank()) {
+                    putExtra(EXTRA_DOCUMENT_ID, documentId)
+                }
             }
             val pi = PendingIntent.getActivity(
                 context,
-                messageId.hashCode(),
+                notificationId,
                 intent,
                 PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
             )
@@ -174,7 +200,7 @@ class PesamFirebaseMessagingService : FirebaseMessagingService() {
                 .build()
 
             try {
-                nm.notify(messageId.hashCode(), notification)
+                nm.notify(notificationId, notification)
             } catch (sec: SecurityException) {
                 Log.w(TAG, "Brak uprawnienia POST_NOTIFICATIONS", sec)
             }

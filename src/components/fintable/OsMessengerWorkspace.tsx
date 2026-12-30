@@ -2,11 +2,14 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BellRing,
   Building2,
   CheckCheck,
   CheckCircle2,
+  Clock,
   Crown,
+  Eye,
   FileText,
   HardHat,
   Loader2,
@@ -24,8 +27,13 @@ import {
   X,
 } from 'lucide-react';
 import {
+  type CaseWorkflowBucket,
+  type CaseWorkflowStatus,
+  deduplicateBroadcastMessages,
+  deriveCaseWorkflowState,
   formatMessengerCategoryLabel,
   formatMessengerKindLabel,
+  isCaseHiddenForCoManager,
   MESSENGER_CASE_CATEGORIES,
 } from '@/lib/fintable/messengerHelpers';
 import type {
@@ -97,7 +105,7 @@ type ContactRoleFilter =
   | 'DRIVERS'
   | 'OTHER';
 type ThreadDocStatus = 'PENDING_SIGNATURE' | 'APPROVED' | 'GENERAL';
-type CaseFilter = 'ALL' | 'NEEDS_SIGNATURE' | 'APPROVED' | 'GENERAL';
+type CaseFilter = 'TODO' | 'WAITING' | 'DONE' | 'ALL';
 
 const DEPARTMENT_META: Record<
   ContactDepartment,
@@ -258,6 +266,13 @@ interface CaseThread {
   title: string;
   subtitle: string;
   status: ThreadDocStatus;
+  workflowStatus: CaseWorkflowStatus;
+  bucket: CaseWorkflowBucket;
+  isSigned: boolean;
+  isDisputed: boolean;
+  signedByUid?: string;
+  resolvedByName?: string;
+  resolvedAction?: 'SIGNED' | 'DISPUTED' | 'REPLIED';
   hasOpenQuestion: boolean;
   latestQuestionCategory?: OsMessengerCategory;
   categoryLabel: string;
@@ -270,6 +285,8 @@ interface CaseThread {
   peerRole: string;
   documentId?: string;
   documentNumber?: string;
+  docType?: string;
+  supplierName?: string;
   siteName?: string;
   messages: OsMessengerMessage[];
 }
@@ -341,7 +358,7 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   const [noticeMsg, setNoticeMsg] = useState<string | null>(null);
 
   const [mainTab, setMainTab] = useState<'DOCS' | 'PEOPLE'>('DOCS');
-  const [caseFilter, setCaseFilter] = useState<CaseFilter>('ALL');
+  const [caseFilter, setCaseFilter] = useState<CaseFilter>('TODO');
   const [contactSearch, setContactSearch] = useState('');
   const [contactFilter, setContactFilter] = useState<ContactRoleFilter>('ALL');
   const [recipientDeptFilter, setRecipientDeptFilter] = useState<'ALL' | 'ASSIGNED' | ContactDepartment>('ALL');
@@ -353,6 +370,10 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   const [docSignedOverrides, setDocSignedOverrides] = useState<Record<string, boolean>>({});
   const [newChatOpen, setNewChatOpen] = useState(false);
   const [newChatSearch, setNewChatSearch] = useState('');
+  const [showTopicPicker, setShowTopicPicker] = useState(false);
+  const [quickSigningDocId, setQuickSigningDocId] = useState<string | null>(null);
+  const [focusReplyOnOpen, setFocusReplyOnOpen] = useState(false);
+  const initialFilterPickedRef = useRef(false);
 
   // Composer state
   const [draftText, setDraftText] = useState('');
@@ -458,18 +479,21 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
       totalNet: number;
     }>;
     isSigned: boolean;
+    isDisputed?: boolean;
     signatureStatus: string;
     signedBy: string;
+    signedByUid?: string;
     storagePath?: string;
     driveFileId?: string;
   } | null>(null);
 
-  const openDocumentPreview = async (documentId: string) => {
+  const openDocumentPreview = async (documentId: string, opts?: { focusDispute?: boolean }) => {
     setDocPreviewOpen(true);
     setDocPreviewLoading(true);
     setDocPreviewError(null);
     setDocPreview(null);
     setPreviewReplyText('');
+    setFocusReplyOnOpen(Boolean(opts?.focusDispute));
     setPreviewScanZoom(1);
     setPreviewScanUrl((prev) => {
       if (prev && prev.startsWith('blob:')) URL.revokeObjectURL(prev);
@@ -593,10 +617,6 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
       setDocPreviewError('Wpisz krótki powód odrzucenia lub problemu.');
       return;
     }
-    if (action === 'REPLY_ONLY' && !docPreview.isSigned) {
-      setDocPreviewError('Najpierw podpisz dokument lub odrzuć podpisanie, zanim wyślesz odpowiedź.');
-      return;
-    }
     if (action === 'REPLY_ONLY' && !reply) {
       setDocPreviewError('Wpisz odpowiedź na pytanie przed wysłaniem.');
       return;
@@ -621,12 +641,25 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
         if (docPreview.isSigned) {
           setDocPreviewOpen(false);
           setNoticeMsg('Wysłano wyjaśnienie.');
+          advanceAfterResolve(documentId);
         } else {
-          setNoticeMsg('Odpowiedź zapisana. Dokument możesz teraz podpisać osobnym przyciskiem.');
+          setNoticeMsg('Odpowiedź wysłana. Dokument możesz podpisać w dowolnej chwili.');
         }
         setTimeout(() => setNoticeMsg(null), 4000);
         window.dispatchEvent(new Event('pesam-messenger-updated'));
         return;
+      }
+
+      if (action === 'SIGN' && reply) {
+        await sendAutoLinkedReply({
+          documentId,
+          docNumber: docPreview.docNumber,
+          docType: docPreview.docType,
+          siteName: docPreview.siteName || thread?.siteName,
+          text: reply,
+          category: inheritedCat || 'GENERAL_NOTE',
+          kind: 'TEXT',
+        });
       }
 
       if (action === 'DISPUTE' && reply) {
@@ -662,18 +695,19 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
       if (action === 'SIGN') {
         setDocSignedOverrides((prev) => ({ ...prev, [documentId]: true }));
         setDocPreview((prev) => (prev ? { ...prev, isSigned: true } : prev));
-        // Jeśli zostało jeszcze otwarte pytanie, zostaw okno otwarte, żeby użytkownik mógł na nie spokojnie odpisać!
-        if (hasQuestion) {
+        if (hasQuestion && !reply) {
           setNoticeMsg('Dokument podpisany. Pamiętaj jeszcze odpowiedzieć na pytanie.');
         } else {
           setDocPreviewOpen(false);
           setPreviewReplyText('');
           setNoticeMsg('Dokument został podpisany.');
+          advanceAfterResolve(documentId);
         }
       } else {
         setDocPreviewOpen(false);
         setPreviewReplyText('');
         setNoticeMsg('Zgłoszono problem / odrzucenie dokumentu.');
+        advanceAfterResolve(documentId);
       }
       setTimeout(() => setNoticeMsg(null), 4000);
       window.dispatchEvent(new Event('pesam-acceptances-updated'));
@@ -682,6 +716,46 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
       setDocPreviewError(err instanceof Error ? err.message : 'Błąd zapisu decyzji.');
     } finally {
       setDocActionBusy(false);
+    }
+  };
+
+  const quickSignDocument = async (documentId: string) => {
+    if (!documentId || quickSigningDocId) return;
+    setQuickSigningDocId(documentId);
+    setErrorMsg(null);
+    try {
+      const token = getAuthToken ? await getAuthToken() : null;
+      const res = await fetch('/api/acceptances', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          action: 'SIGN',
+          collectionType: 'FINTABLE_DOC',
+          docId: documentId,
+        }),
+      });
+      const json = (await res.json()) as { success?: boolean; error?: string };
+      if (!res.ok || !json.success) {
+        throw new Error(json.error || 'Nie udało się podpisać dokumentu.');
+      }
+      setDocSignedOverrides((prev) => ({ ...prev, [documentId]: true }));
+      const thread = allCaseThreads.find((t) => t.documentId === documentId);
+      if (thread?.hasOpenQuestion) {
+        setNoticeMsg('Dokument podpisany. Możesz teraz odpowiedzieć na pytanie.');
+      } else {
+        setNoticeMsg('Dokument został podpisany.');
+        advanceAfterResolve(documentId);
+      }
+      setTimeout(() => setNoticeMsg(null), 4000);
+      window.dispatchEvent(new Event('pesam-acceptances-updated'));
+      window.dispatchEvent(new Event('pesam-messenger-updated'));
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Błąd podpisywania dokumentu.');
+    } finally {
+      setQuickSigningDocId(null);
     }
   };
 
@@ -695,11 +769,14 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   const threadEndRef = useRef<HTMLDivElement | null>(null);
 
   const loadData = useCallback(
-    async (withUid?: string | null) => {
-      setErrorMsg(null);
+    async (withUid?: string | null, opts?: { silent?: boolean; markDocId?: string | null }) => {
+      if (!opts?.silent) setErrorMsg(null);
       try {
         const token = getAuthToken ? await getAuthToken() : null;
-        const qs = withUid ? `?withUid=${encodeURIComponent(withUid)}` : '';
+        const params = new URLSearchParams();
+        if (opts?.markDocId) params.set('markDocId', opts.markDocId);
+        else if (withUid) params.set('withUid', withUid);
+        const qs = params.toString() ? `?${params.toString()}` : '';
         const res = await fetch(`/api/fintable/os/messenger${qs}`, {
           headers: token ? { Authorization: `Bearer ${token}` } : undefined,
           cache: 'no-store',
@@ -720,9 +797,11 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
         setMessages(Array.isArray(json.messages) ? json.messages : []);
         setActivePeerUid((prev) => prev || cList[0]?.uid || null);
       } catch (err) {
-        setErrorMsg(err instanceof Error ? err.message : 'Błąd ładowania komunikatora.');
+        if (!opts?.silent) {
+          setErrorMsg(err instanceof Error ? err.message : 'Błąd ładowania komunikatora.');
+        }
       } finally {
-        setLoading(false);
+        if (!opts?.silent) setLoading(false);
       }
     },
     [getAuthToken]
@@ -731,6 +810,32 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   useEffect(() => {
     void loadData(null);
   }, [loadData]);
+
+  // Auto-odświeżanie w tle (live feel) + reakcja na zdarzenia z innych zakładek / Centrum Akceptacji
+  useEffect(() => {
+    const onExternalUpdate = () => {
+      void loadData(null, { silent: true });
+    };
+    const onVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void loadData(null, { silent: true });
+      }
+    };
+    window.addEventListener('pesam-messenger-updated', onExternalUpdate);
+    window.addEventListener('pesam-acceptances-updated', onExternalUpdate);
+    document.addEventListener('visibilitychange', onVisibility);
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === 'visible' && !isRecording && !sending) {
+        void loadData(null, { silent: true });
+      }
+    }, 15000);
+    return () => {
+      window.removeEventListener('pesam-messenger-updated', onExternalUpdate);
+      window.removeEventListener('pesam-acceptances-updated', onExternalUpdate);
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.clearInterval(interval);
+    };
+  }, [loadData, isRecording, sending]);
 
   const activeContact = useMemo<OsMessengerContact | null>(() => {
     if (!activePeerUid) return null;
@@ -782,7 +887,11 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
     const grouped = new Map<string, OsMessengerMessage[]>();
 
     for (const m of messages) {
-      if (m.senderUid !== currentUserUid && m.recipientUid !== currentUserUid) continue;
+      const isParticipant =
+        m.senderUid === currentUserUid ||
+        m.recipientUid === currentUserUid ||
+        (Array.isArray(m.participantUids) && m.participantUids.includes(currentUserUid));
+      if (!isParticipant) continue;
       const peerUid = m.senderUid === currentUserUid ? m.recipientUid : m.senderUid;
       const docKey = m.context?.documentId || m.context?.documentNumber;
       const groupKey = docKey || `GENERAL:${peerUid}`;
@@ -793,11 +902,64 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
 
     const result: CaseThread[] = [];
     for (const [groupKey, threadMsgs] of grouped.entries()) {
-      const sorted = [...threadMsgs].sort((a, b) =>
+      const sortedRaw = [...threadMsgs].sort((a, b) =>
         String(a.createdAtIso || '').localeCompare(String(b.createdAtIso || ''))
       );
-      const lastMsg = sorted[sorted.length - 1];
       const isGeneral = groupKey.startsWith('GENERAL:');
+      const ctxMsg = [...sortedRaw]
+        .reverse()
+        .find((m) => Boolean(m.context?.documentId || m.context?.documentNumber));
+      const ctx = ctxMsg?.context ?? sortedRaw[sortedRaw.length - 1].context;
+      const documentId = ctx?.documentId;
+      const docRec = documentId ? recordsById.get(documentId) : undefined;
+
+      const obieg = (
+        docRec as unknown as { obiegPodpisow?: { status?: string; podpisalUid?: string } } | undefined
+      )?.obiegPodpisow;
+      const mgr = (
+        docRec as unknown as { manager_signature?: { is_signed?: boolean; signed_by_uid?: string } } | undefined
+      )?.manager_signature;
+      const disputeObj = (
+        docRec as unknown as { manager_dispute?: { status?: string } } | undefined
+      )?.manager_dispute;
+
+      let isSigned = false;
+      if (!isGeneral) {
+        if (documentId && Object.prototype.hasOwnProperty.call(docSignedOverrides, documentId)) {
+          isSigned = docSignedOverrides[documentId];
+        } else if (docRec) {
+          isSigned =
+            Boolean(mgr?.is_signed) ||
+            obieg?.status === 'PODPISANY' ||
+            obieg?.status === 'PODPISANY_AUTOMATYCZNIE' ||
+            obieg?.status === 'PODPISANY_RECZNIE' ||
+            obieg?.status === 'NIE_WYMAGA_PODPISU';
+        } else {
+          isSigned = inferStatusFromMessages(false, sortedRaw) === 'APPROVED';
+        }
+      }
+      const signedByUid = mgr?.signed_by_uid || obieg?.podpisalUid || undefined;
+      const isDisputed =
+        !isGeneral &&
+        !isSigned &&
+        (obieg?.status === 'ZAKWESTIONOWANY' || disputeObj?.status === 'OPEN');
+
+      // Jeśli drugi kierownik na tej samej budowie już podpisał / załatwił sprawę,
+      // ukryj ją z listy współ-kierownika (Biuro i autor podpisu nadal ją widzą).
+      if (
+        isCaseHiddenForCoManager({
+          isGeneral,
+          messages: sortedRaw,
+          currentUserUid,
+          docIsSigned: isSigned,
+          docSignedByUid: signedByUid,
+        })
+      ) {
+        continue;
+      }
+
+      const sorted = deduplicateBroadcastMessages(sortedRaw, currentUserUid);
+      const lastMsg = sorted[sorted.length - 1];
       const peerUid = lastMsg.senderUid === currentUserUid ? lastMsg.recipientUid : lastMsg.senderUid;
       const peerContact = contactsByUid.get(peerUid);
       const peerName =
@@ -805,13 +967,6 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
         (lastMsg.senderUid === currentUserUid ? lastMsg.recipientName : lastMsg.senderName) ||
         'Pracownik';
       const peerRole = peerContact?.roleName || 'Biuro';
-
-      const ctxMsg = [...sorted]
-        .reverse()
-        .find((m) => Boolean(m.context?.documentId || m.context?.documentNumber));
-      const ctx = ctxMsg?.context ?? lastMsg.context;
-      const documentId = ctx?.documentId;
-      const docRec = documentId ? recordsById.get(documentId) : undefined;
 
       const title = isGeneral
         ? peerName.toLowerCase().includes('biuro') || peerRole.toLowerCase().includes('biuro')
@@ -830,41 +985,19 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
         ? [peerName, peerRole].filter(Boolean).join(' • ')
         : [siteName, supplierName || docType].filter(Boolean).join(' • ') || peerName;
 
-      let status: ThreadDocStatus = 'GENERAL';
-      if (!isGeneral) {
-        if (documentId && Object.prototype.hasOwnProperty.call(docSignedOverrides, documentId)) {
-          status = docSignedOverrides[documentId] ? 'APPROVED' : 'PENDING_SIGNATURE';
-        } else if (docRec) {
-          const obieg = (docRec as unknown as { obiegPodpisow?: { status?: string } }).obiegPodpisow;
-          const mgr = (docRec as unknown as { manager_signature?: { is_signed?: boolean } }).manager_signature;
-          const signed =
-            Boolean(mgr?.is_signed) ||
-            obieg?.status === 'PODPISANY' ||
-            obieg?.status === 'PODPISANY_AUTOMATYCZNIE' ||
-            obieg?.status === 'PODPISANY_RECZNIE' ||
-            obieg?.status === 'NIE_WYMAGA_PODPISU';
-          status = signed ? 'APPROVED' : 'PENDING_SIGNATURE';
-        } else {
-          status = inferStatusFromMessages(false, sorted);
-        }
-      }
+      const wf = deriveCaseWorkflowState({
+        isGeneral,
+        isSigned,
+        isDisputed,
+        messages: sorted,
+        currentUserUid,
+      });
 
-      const categoryLabel =
-        [...sorted]
-          .reverse()
-          .map((m) => {
-            if (Array.isArray(m.categories) && m.categories.length > 0) {
-              return m.categories
-                .map((cat) => formatMessengerCategoryLabel(cat))
-                .filter(Boolean)
-                .join(' · ');
-            }
-            return (
-              formatMessengerCategoryLabel(m.category) ||
-              (m.kind === 'SIGN_REMINDER' ? 'Brakujący podpis WZ' : '')
-            );
-          })
-          .find(Boolean) || '';
+      const status: ThreadDocStatus = isGeneral
+        ? 'GENERAL'
+        : isSigned
+          ? 'APPROVED'
+          : 'PENDING_SIGNATURE';
 
       const lastSenderLabel =
         lastMsg.senderUid === currentUserUid
@@ -875,36 +1008,9 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
 
       const unreadCount = readThreadKeys.has(groupKey)
         ? 0
-        : sorted.filter((m) => m.recipientUid === currentUserUid && !m.readAtIso).length;
-
-      const latestQuestionMsg = [...sorted]
-        .reverse()
-        .find(
-          (m) =>
-            m.kind === 'DOC_QUESTION' ||
-            m.kind === 'SIGN_REMINDER' ||
-            Boolean(m.category) ||
-            Boolean(m.categories?.length)
-        );
-      const latestQuestionIdx = latestQuestionMsg
-        ? sorted.findIndex((m) => m.id === latestQuestionMsg.id)
-        : -1;
-      const hasFollowUpAfterQuestion =
-        latestQuestionIdx >= 0 &&
-        sorted.slice(latestQuestionIdx + 1).some((m) => m.kind === 'TEXT' && m.senderUid === currentUserUid);
-      const hasQuestionCategory = Boolean(
-        latestQuestionMsg &&
-          ((Array.isArray(latestQuestionMsg.categories) &&
-            latestQuestionMsg.categories.some((c) => c !== 'MISSING_SIGNATURE')) ||
-            (latestQuestionMsg.category && latestQuestionMsg.category !== 'MISSING_SIGNATURE'))
-      );
-      const hasOpenQuestion =
-        !isGeneral &&
-        Boolean(latestQuestionMsg) &&
-        !latestQuestionMsg?.resolvedAtIso &&
-        !hasFollowUpAfterQuestion &&
-        (latestQuestionMsg?.kind === 'DOC_QUESTION' ||
-          (latestQuestionMsg?.kind === 'SIGN_REMINDER' && hasQuestionCategory));
+        : sortedRaw.filter(
+            (m) => m.recipientUid === currentUserUid && !m.readAtIso && !m.resolvedAtIso
+          ).length;
 
       result.push({
         key: groupKey,
@@ -912,9 +1018,16 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
         title,
         subtitle,
         status,
-        hasOpenQuestion,
-        latestQuestionCategory: latestQuestionMsg?.category,
-        categoryLabel,
+        workflowStatus: wf.status,
+        bucket: wf.bucket,
+        isSigned,
+        isDisputed,
+        signedByUid,
+        resolvedByName: wf.resolvedByName,
+        resolvedAction: wf.resolvedAction,
+        hasOpenQuestion: wf.hasOpenQuestion,
+        latestQuestionCategory: wf.latestQuestionCategory,
+        categoryLabel: wf.displayCategoryLabel,
         lastSenderLabel,
         lastMessageText: String(lastMsg.text || '').replace(/\s+/g, ' ').trim(),
         lastMessageAtIso: lastMsg.createdAtIso,
@@ -924,20 +1037,62 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
         peerRole,
         documentId,
         documentNumber: ctx?.documentNumber || docRec?.dokument?.numer,
+        docType,
+        supplierName,
         siteName,
         messages: sorted,
       });
     }
 
     return result.sort((a, b) => {
+      if ((a.bucket === 'TODO') !== (b.bucket === 'TODO')) return a.bucket === 'TODO' ? -1 : 1;
       if ((a.unreadCount > 0) !== (b.unreadCount > 0)) return a.unreadCount > 0 ? -1 : 1;
       if (a.hasOpenQuestion !== b.hasOpenQuestion) return a.hasOpenQuestion ? -1 : 1;
-      if ((a.status === 'PENDING_SIGNATURE') !== (b.status === 'PENDING_SIGNATURE')) {
-        return a.status === 'PENDING_SIGNATURE' ? -1 : 1;
-      }
       return String(b.lastMessageAtIso || '').localeCompare(String(a.lastMessageAtIso || ''));
     });
   }, [currentUserUid, contacts, messages, recordsById, docSignedOverrides, readThreadKeys]);
+
+  const advanceAfterResolve = useCallback(
+    (resolvedDocId: string) => {
+      if (caseFilter !== 'TODO') return;
+      const nextTodo = allCaseThreads.find(
+        (t) => t.bucket === 'TODO' && t.documentId !== resolvedDocId && t.key !== resolvedDocId
+      );
+      setActiveThreadKey(nextTodo ? nextTodo.key : null);
+      if (nextTodo) {
+        setActivePeerUid(nextTodo.peerUid);
+        setActiveDocSession(nextTodo.key);
+        if (nextTodo.documentId) setAttachedDocId(nextTodo.documentId);
+      } else {
+        setAttachedDocId('');
+      }
+      void loadData(null, { silent: true });
+    },
+    [allCaseThreads, caseFilter, loadData]
+  );
+
+  // Po pierwszym załadowaniu: jeśli są sprawy w TODO, otwórz pierwszą; jeśli brak — pokaż czysty ekran Inbox Zero
+  useEffect(() => {
+    if (loading || initialFilterPickedRef.current) return;
+    if (pendingDraft) {
+      initialFilterPickedRef.current = true;
+      return;
+    }
+    initialFilterPickedRef.current = true;
+    const firstTodo = allCaseThreads.find((t) => t.bucket === 'TODO');
+    if (firstTodo) {
+      setCaseFilter('TODO');
+      setActiveThreadKey(firstTodo.key);
+      setActivePeerUid(firstTodo.peerUid);
+      setActiveDocSession(firstTodo.isGeneral ? 'GENERAL' : firstTodo.key);
+      if (firstTodo.documentId) setAttachedDocId(firstTodo.documentId);
+      if (firstTodo.siteName) setAttachedSiteName(firstTodo.siteName);
+    } else if (allCaseThreads.length > 0) {
+      setCaseFilter('TODO');
+      setActiveThreadKey(null);
+      setAttachedDocId('');
+    }
+  }, [loading, allCaseThreads, pendingDraft]);
 
   // Obsługa przejścia prosto z tabeli Dokumenty (Opcja B)
   useEffect(() => {
@@ -958,6 +1113,8 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
       assignedManagers[0] || activePeerUid || currentUserUid || contacts[0]?.uid || null;
 
     setMainTab('DOCS');
+    setCaseFilter('ALL');
+    setShowTopicPicker(true);
     setAttachedDocId(pendingDraft.documentId);
     setRecipientDeptFilter(assignedManagers.length > 0 ? 'ASSIGNED' : 'ALL');
     if (siteName) setAttachedSiteName(siteName);
@@ -998,9 +1155,9 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   const caseCounts = useMemo(
     () => ({
       all: allCaseThreads.length,
-      pending: allCaseThreads.filter((t) => t.status === 'PENDING_SIGNATURE').length,
-      approved: allCaseThreads.filter((t) => t.status === 'APPROVED').length,
-      general: allCaseThreads.filter((t) => t.isGeneral).length,
+      todo: allCaseThreads.filter((t) => t.bucket === 'TODO').length,
+      waiting: allCaseThreads.filter((t) => t.bucket === 'WAITING').length,
+      done: allCaseThreads.filter((t) => t.bucket === 'DONE').length,
     }),
     [allCaseThreads]
   );
@@ -1008,9 +1165,9 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   const filteredCaseThreads = useMemo(() => {
     const q = contactSearch.trim().toLowerCase();
     return allCaseThreads.filter((t) => {
-      if (caseFilter === 'NEEDS_SIGNATURE' && t.status !== 'PENDING_SIGNATURE') return false;
-      if (caseFilter === 'APPROVED' && t.status !== 'APPROVED') return false;
-      if (caseFilter === 'GENERAL' && !t.isGeneral) return false;
+      if (caseFilter === 'TODO' && t.bucket !== 'TODO') return false;
+      if (caseFilter === 'WAITING' && t.bucket !== 'WAITING') return false;
+      if (caseFilter === 'DONE' && t.bucket !== 'DONE') return false;
       if (!q) return true;
       return (
         t.title.toLowerCase().includes(q) ||
@@ -1068,7 +1225,7 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   }, [filteredContacts]);
 
   const totalDocsUnread = useMemo(
-    () => allCaseThreads.reduce((s, t) => s + t.unreadCount, 0),
+    () => allCaseThreads.filter((t) => t.bucket === 'TODO').length,
     [allCaseThreads]
   );
   const totalPeopleUnread = useMemo(
@@ -1147,6 +1304,9 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   }, [peerMessages]);
 
   const threadMessages = useMemo(() => {
+    if (mainTab === 'DOCS' && activeCaseThread) {
+      return activeCaseThread.messages;
+    }
     if (activeDocSession === 'ALL') return peerMessages;
     if (activeDocSession === 'GENERAL') {
       return peerMessages.filter((m) => !m.context?.documentId && !m.context?.documentNumber);
@@ -1154,7 +1314,7 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
     return peerMessages.filter(
       (m) => (m.context?.documentId || m.context?.documentNumber) === activeDocSession
     );
-  }, [peerMessages, activeDocSession]);
+  }, [mainTab, activeCaseThread, peerMessages, activeDocSession]);
 
   useEffect(() => {
     threadEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -1184,6 +1344,8 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
     setActiveThreadKey(t.key);
     setActivePeerUid(t.peerUid);
     setActiveDocSession(t.isGeneral ? 'GENERAL' : t.key);
+    setShowTopicPicker(false);
+    setSelectedCategories([]);
     if (!t.isGeneral && t.documentId) {
       setAttachedDocId(t.documentId);
     }
@@ -1196,11 +1358,10 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
         next.add(t.key);
         return next;
       });
-      const otherUnreadSamePeer = allCaseThreads.some(
-        (other) => other.key !== t.key && other.peerUid === t.peerUid && other.unreadCount > 0
-      );
-      if (!otherUnreadSamePeer) {
-        void loadData(t.peerUid);
+      if (!t.isGeneral) {
+        void loadData(null, { silent: true, markDocId: t.documentId || t.key });
+      } else {
+        void loadData(t.peerUid, { silent: true });
       }
     }
   };
@@ -1269,56 +1430,63 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
           ? 'DOC_QUESTION'
           : draftKind;
 
-      const sentMessages: OsMessengerMessage[] = [];
-      for (const target of recipientTargets) {
-        const res = await fetch('/api/fintable/os/messenger', {
-          method: 'POST',
-          headers: {
-            'Content-Type': 'application/json',
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          },
-          body: JSON.stringify({
-            action: 'SEND_MESSAGE',
-            recipientUid: target.uid,
-            recipientName: target.displayName,
-            recipientRole: target.roleName,
-            kind: effectiveKind,
-            ...(effectiveCategory ? { category: effectiveCategory } : {}),
-            ...(effectiveCategories.length > 0 ? { categories: effectiveCategories } : {}),
-            text: draftText.trim(),
-            transcribedFromVoice,
-            // Push i zapis do dokumentu / Księgi Budowy dzieją się automatycznie pod maską
-            sendPush: target.hasMobileApp,
-            linkToKnowledge: hasContext,
-            context: hasContext
-              ? {
-                  ...(effectiveSite ? { siteName: effectiveSite } : {}),
-                  ...(effectiveDocId
-                    ? {
-                        documentId: effectiveDocId,
-                        documentNumber: effectiveDocNumber || effectiveDocId,
-                        documentType: effectiveDocType,
-                      }
-                    : {}),
-                }
-              : undefined,
-          }),
-        });
-        const json = (await res.json()) as {
-          success?: boolean;
-          message?: OsMessengerMessage;
-          error?: string;
-        };
-        if (!res.ok || !json.success || !json.message) {
-          throw new Error(json.error || `Nie udało się wysłać wiadomości do ${target.displayName}.`);
-        }
-        sentMessages.push(json.message);
+      const res = await fetch('/api/fintable/os/messenger', {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({
+          action: 'SEND_MESSAGE',
+          recipientUid: recipientTargets[0].uid,
+          recipientName: recipientTargets[0].displayName,
+          recipientRole: recipientTargets[0].roleName,
+          recipientTargets: recipientTargets.map((t) => ({
+            uid: t.uid,
+            name: t.displayName,
+            role: t.roleName,
+          })),
+          kind: effectiveKind,
+          ...(effectiveCategory ? { category: effectiveCategory } : {}),
+          ...(effectiveCategories.length > 0 ? { categories: effectiveCategories } : {}),
+          text: draftText.trim(),
+          transcribedFromVoice,
+          // Push i zapis do dokumentu / Księgi Budowy dzieją się automatycznie pod maską
+          sendPush: recipientTargets.some((t) => t.hasMobileApp),
+          linkToKnowledge: hasContext,
+          context: hasContext
+            ? {
+                ...(effectiveSite ? { siteName: effectiveSite } : {}),
+                ...(effectiveDocId
+                  ? {
+                      documentId: effectiveDocId,
+                      documentNumber: effectiveDocNumber || effectiveDocId,
+                      documentType: effectiveDocType,
+                    }
+                  : {}),
+              }
+            : undefined,
+        }),
+      });
+      const json = (await res.json()) as {
+        success?: boolean;
+        message?: OsMessengerMessage;
+        messages?: OsMessengerMessage[];
+        error?: string;
+      };
+      if (!res.ok || !json.success || !json.message) {
+        throw new Error(json.error || 'Nie udało się wysłać wiadomości.');
       }
+      const sentMessages =
+        Array.isArray(json.messages) && json.messages.length > 0
+          ? json.messages
+          : [json.message];
 
       setMessages((prev) => [...prev, ...sentMessages]);
       setDraftText('');
       setDraftKind('TEXT');
       setSelectedCategories([]);
+      setShowTopicPicker(false);
       setTranscribedFromVoice(false);
 
       if (alsoSign && effectiveDocId) {
@@ -1338,6 +1506,7 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
         if (signRes.ok && signJson?.success) {
           setDocSignedOverrides((prev) => ({ ...prev, [effectiveDocId]: true }));
           setNoticeMsg('Wysłano odpowiedź i podpisano dokument.');
+          advanceAfterResolve(effectiveDocId);
         } else {
           setNoticeMsg('Wysłano odpowiedź (nie udało się automatycznie podpisać).');
         }
@@ -1348,6 +1517,14 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
             ? `Wysłano do ${sentMessages.length} odbiorców.`
             : 'Wysłano.'
         );
+        if (
+          activeCaseThread &&
+          activeCaseThread.isSigned &&
+          activeCaseThread.workflowStatus === 'NEEDS_REPLY' &&
+          activeCaseThread.documentId
+        ) {
+          advanceAfterResolve(activeCaseThread.documentId);
+        }
       }
       window.dispatchEvent(new Event('pesam-messenger-updated'));
       setTimeout(() => setNoticeMsg(null), 4000);
@@ -1455,15 +1632,41 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
   const hasContextAttached = Boolean(attachedSiteName || attachedDocId);
 
   return (
-    <div className="flex flex-col md:flex-row h-[calc(100dvh-260px)] min-h-[420px] max-h-[820px] min-w-0 bg-white overflow-hidden">
-      {/* LEWA KOLUMNA: Hybrydowy przełącznik (Sprawy & WZ / Osoby & Zespoły) */}
+    <div className="flex flex-col md:flex-row h-[calc(100dvh-215px)] min-h-[520px] max-h-[860px] min-w-0 bg-white overflow-hidden">
+      {/* LEWA KOLUMNA: Hybrydowy przełącznik (Sprawy & WZ / Osoby) */}
       <aside className="w-full md:w-[340px] border-b md:border-b-0 md:border-r border-slate-200 flex flex-col bg-slate-50/80 shrink-0 min-h-0 overflow-hidden max-h-64 md:max-h-none">
-        <div className="p-3 border-b border-slate-200 space-y-2.5 bg-white">
-          {/* Nagłówek + przycisk nowej konwersacji */}
-          <div className="flex items-center justify-between gap-2">
-            <div className="min-w-0">
-              <div className="text-xs font-black text-slate-900 truncate">Komunikator PESAM</div>
-              <div className="text-[10px] text-slate-500 truncate">Sprawy WZ/FV, Biuro &amp; Zespoły</div>
+        <div className="p-2.5 border-b border-slate-200 space-y-2 bg-white">
+          {/* 2 główne zakładki + przycisk nowej konwersacji */}
+          <div className="flex items-center gap-1.5">
+            <div className="flex-1 grid grid-cols-2 gap-1.5">
+              <button
+                type="button"
+                onClick={() => setMainTab('DOCS')}
+                className={`relative px-2 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer flex items-center justify-center gap-1 ${
+                  mainTab === 'DOCS'
+                    ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                <span className="truncate">📄 Sprawy &amp; WZ ({caseCounts.todo})</span>
+                {totalDocsUnread > 0 && mainTab !== 'DOCS' && (
+                  <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
+                )}
+              </button>
+              <button
+                type="button"
+                onClick={() => setMainTab('PEOPLE')}
+                className={`relative px-2 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer flex items-center justify-center gap-1 ${
+                  mainTab === 'PEOPLE'
+                    ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
+                    : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
+                }`}
+              >
+                <span className="truncate">💬 Osoby ({contacts.length})</span>
+                {totalPeopleUnread > 0 && mainTab !== 'PEOPLE' && (
+                  <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
+                )}
+              </button>
             </div>
             <button
               type="button"
@@ -1472,41 +1675,9 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                 setNewChatOpen(true);
               }}
               title="Nowa konwersacja"
-              className="w-7 h-7 rounded-full bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center shrink-0 cursor-pointer shadow-xs"
+              className="w-8 h-8 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white flex items-center justify-center shrink-0 cursor-pointer shadow-xs"
             >
               <Plus className="w-4 h-4" />
-            </button>
-          </div>
-
-          {/* 2 główne zakładki: Sprawy & WZ / Osoby & Zespoły */}
-          <div className="grid grid-cols-2 gap-1.5">
-            <button
-              type="button"
-              onClick={() => setMainTab('DOCS')}
-              className={`relative px-2 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer flex items-center justify-center gap-1 ${
-                mainTab === 'DOCS'
-                  ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
-                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-              }`}
-            >
-              <span className="truncate">📄 Sprawy &amp; WZ ({caseCounts.all})</span>
-              {totalDocsUnread > 0 && mainTab !== 'DOCS' && (
-                <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
-              )}
-            </button>
-            <button
-              type="button"
-              onClick={() => setMainTab('PEOPLE')}
-              className={`relative px-2 py-1.5 rounded-lg text-[11px] font-bold border transition cursor-pointer flex items-center justify-center gap-1 ${
-                mainTab === 'PEOPLE'
-                  ? 'bg-slate-900 text-white border-slate-900 shadow-xs'
-                  : 'bg-slate-50 text-slate-600 border-slate-200 hover:bg-slate-100'
-              }`}
-            >
-              <span className="truncate">💬 Osoby ({contacts.length})</span>
-              {totalPeopleUnread > 0 && mainTab !== 'PEOPLE' && (
-                <span className="w-2 h-2 rounded-full bg-rose-500 shrink-0" />
-              )}
             </button>
           </div>
 
@@ -1540,25 +1711,35 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
             <div className="flex flex-wrap gap-1">
               {(
                 [
-                  { id: 'ALL', label: `Wszystkie (${caseCounts.all})` },
-                  { id: 'NEEDS_SIGNATURE', label: `⚠️ Podpis (${caseCounts.pending})` },
-                  { id: 'APPROVED', label: `✅ OK (${caseCounts.approved})` },
-                  { id: 'GENERAL', label: `💬 Ogólne (${caseCounts.general})` },
-                ] as const
-              ).map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => setCaseFilter(f.id)}
-                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer ${
-                    caseFilter === f.id
-                      ? 'bg-indigo-700 text-white border-indigo-700'
-                      : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
-                  }`}
-                >
-                  {f.label}
-                </button>
-              ))}
+                  { id: 'TODO' as const, label: `🔥 Do załatwienia (${caseCounts.todo})`, show: true },
+                  {
+                    id: 'WAITING' as const,
+                    label: `⏳ W toku (${caseCounts.waiting})`,
+                    show: caseCounts.waiting > 0 || caseFilter === 'WAITING',
+                  },
+                  { id: 'DONE' as const, label: `✅ Załatwione (${caseCounts.done})`, show: true },
+                  { id: 'ALL' as const, label: `Wszystkie (${caseCounts.all})`, show: true },
+                ]
+              )
+                .filter((f) => f.show)
+                .map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setCaseFilter(f.id)}
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold border cursor-pointer transition ${
+                      caseFilter === f.id
+                        ? f.id === 'TODO'
+                          ? 'bg-rose-600 text-white border-rose-600'
+                          : f.id === 'WAITING'
+                            ? 'bg-amber-600 text-white border-amber-600'
+                            : 'bg-indigo-700 text-white border-indigo-700'
+                        : 'bg-white text-slate-600 border-slate-200 hover:bg-slate-100'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
             </div>
           ) : (
             <div className="flex flex-wrap gap-1">
@@ -1599,14 +1780,48 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
             </div>
           ) : mainTab === 'DOCS' ? (
             filteredCaseThreads.length === 0 ? (
-              <div className="p-6 text-center text-xs text-slate-500">
-                Brak wątków dokumentów spełniających filtr.
+              <div className="p-6 text-center space-y-2.5">
+                {caseFilter === 'TODO' && !contactSearch.trim() ? (
+                  <>
+                    <CheckCircle2 className="w-8 h-8 text-emerald-500 mx-auto" />
+                    <div className="text-xs font-extrabold text-slate-800">
+                      Wszystkie sprawy załatwione ✓
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      Nie masz żadnych niepodpisanych dokumentów ani otwartych pytań.
+                    </div>
+                    <div className="flex flex-wrap justify-center gap-1.5 pt-1">
+                      {caseCounts.waiting > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setCaseFilter('WAITING')}
+                          className="px-2.5 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-[10px] font-bold cursor-pointer hover:bg-amber-100"
+                        >
+                          W toku ({caseCounts.waiting})
+                        </button>
+                      )}
+                      {caseCounts.done > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => setCaseFilter('DONE')}
+                          className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-slate-700 text-[10px] font-bold cursor-pointer hover:bg-slate-100"
+                        >
+                          Zobacz załatwione ({caseCounts.done})
+                        </button>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <div className="text-xs text-slate-500">
+                    Brak wątków dokumentów spełniających filtr.
+                  </div>
+                )}
               </div>
             ) : (
               filteredCaseThreads.map((t) => {
                 const isActive = activeThreadKey === t.key;
-                const isPending = t.status === 'PENDING_SIGNATURE';
-                const isApproved = t.status === 'APPROVED';
+                const wf = t.workflowStatus;
+                const needsAction = wf === 'NEEDS_SIGNATURE' || wf === 'NEEDS_REPLY' || wf === 'DISPUTED';
                 return (
                   <button
                     key={t.key}
@@ -1615,9 +1830,11 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                     className={`w-full text-left rounded-xl p-3 bg-white border transition cursor-pointer space-y-1.5 ${
                       isActive
                         ? 'ring-2 ring-indigo-500 border-indigo-400 shadow-xs'
-                        : isPending
-                        ? 'border-rose-300 hover:border-rose-400'
-                        : 'border-slate-200 hover:border-slate-300'
+                        : wf === 'NEEDS_SIGNATURE' || wf === 'DISPUTED'
+                          ? 'border-rose-300 hover:border-rose-400'
+                          : wf === 'NEEDS_REPLY'
+                            ? 'border-amber-300 hover:border-amber-400'
+                            : 'border-slate-200 hover:border-slate-300'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -1627,7 +1844,13 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                         ) : (
                           <FileText
                             className={`w-4 h-4 shrink-0 ${
-                              isPending ? 'text-rose-600' : 'text-emerald-600'
+                              wf === 'NEEDS_SIGNATURE' || wf === 'DISPUTED'
+                                ? 'text-rose-600'
+                                : wf === 'NEEDS_REPLY'
+                                  ? 'text-amber-600'
+                                  : wf === 'WAITING_FOR_PEER'
+                                    ? 'text-blue-600'
+                                    : 'text-emerald-600'
                             }`}
                           />
                         )}
@@ -1644,19 +1867,41 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
 
                     {(!t.isGeneral || t.categoryLabel) && (
                       <div className="flex flex-wrap items-center gap-1">
-                        {isPending && (
+                        {wf === 'NEEDS_SIGNATURE' && (
                           <span className="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-700 text-[9px] font-black uppercase tracking-wide">
-                            OCZEKUJE NA PODPIS
+                            ✍️ DO PODPISU
                           </span>
                         )}
-                        {isApproved && (
-                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[9px] font-black uppercase tracking-wide">
-                            ZATWIERDZONO
-                          </span>
-                        )}
-                        {t.hasOpenQuestion && (
+                        {wf === 'NEEDS_SIGNATURE' && t.hasOpenQuestion && (
                           <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-800 text-[9px] font-black uppercase tracking-wide">
-                            DO WYJAŚNIENIA
+                            ❓ PYTANIE
+                          </span>
+                        )}
+                        {wf === 'NEEDS_REPLY' && (
+                          <>
+                            <span className="px-1.5 py-0.5 rounded bg-amber-50 border border-amber-300 text-amber-900 text-[9px] font-black uppercase tracking-wide">
+                              ❓ DO WYJAŚNIENIA
+                            </span>
+                            {t.isSigned && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[9px] font-bold">
+                                ✓ Podpisany
+                              </span>
+                            )}
+                          </>
+                        )}
+                        {wf === 'DISPUTED' && (
+                          <span className="px-1.5 py-0.5 rounded bg-orange-50 border border-orange-300 text-orange-800 text-[9px] font-black uppercase tracking-wide">
+                            ⚠️ ZGŁOSZONO PROBLEM
+                          </span>
+                        )}
+                        {wf === 'WAITING_FOR_PEER' && (
+                          <span className="px-1.5 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-700 text-[9px] font-black uppercase tracking-wide">
+                            ⏳ CZEKA NA {t.isSigned ? 'ODPOWIEDŹ' : 'PODPIS'}
+                          </span>
+                        )}
+                        {wf === 'RESOLVED' && (
+                          <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-700 text-[9px] font-black uppercase tracking-wide">
+                            ✅ ZAŁATWIONE{t.resolvedByName ? ` · ${t.resolvedByName.split(' ')[0]}` : ''}
                           </span>
                         )}
                         {t.categoryLabel && (
@@ -1670,7 +1915,7 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                     <div className="pt-1.5 border-t border-slate-100 flex items-center justify-between gap-2">
                       <span
                         className={`text-[11px] truncate ${
-                          t.unreadCount > 0 ? 'font-bold text-slate-900' : 'text-slate-600'
+                          t.unreadCount > 0 || needsAction ? 'font-bold text-slate-900' : 'text-slate-600'
                         }`}
                       >
                         {t.lastSenderLabel}: {t.lastMessageText}
@@ -1768,138 +2013,213 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
 
       {/* PRAWA KOLUMNA: Rozmowa i kompozytor */}
       <div className="flex-1 flex flex-col min-w-0 min-h-0 overflow-hidden">
-        {!activeContact ? (
+        {mainTab === 'DOCS' && !activeCaseThread && !attachedDocId ? (
+          <div className="flex-1 flex flex-col items-center justify-center text-slate-500 p-8 text-center space-y-3 bg-slate-50/40">
+            {caseCounts.todo === 0 ? (
+              <>
+                <div className="w-14 h-14 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-center justify-center">
+                  <CheckCircle2 className="w-7 h-7 text-emerald-600" />
+                </div>
+                <div className="text-base font-black text-slate-900">
+                  Wszystkie dokumenty i pytania są załatwione ✓
+                </div>
+                <div className="text-xs text-slate-500 max-w-sm">
+                  Nowe prośby o podpis lub pytania z Biura pojawią się tutaj automatycznie w ciągu kilkunastu sekund.
+                </div>
+                <div className="flex flex-wrap justify-center gap-2 pt-1">
+                  {caseCounts.waiting > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setCaseFilter('WAITING')}
+                      className="px-3.5 py-2 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold cursor-pointer hover:bg-amber-100"
+                    >
+                      Zobacz w toku ({caseCounts.waiting})
+                    </button>
+                  )}
+                  {caseCounts.done > 0 && (
+                    <button
+                      type="button"
+                      onClick={() => setCaseFilter('DONE')}
+                      className="px-3.5 py-2 rounded-xl bg-white border border-slate-200 text-slate-700 text-xs font-bold cursor-pointer hover:bg-slate-100"
+                    >
+                      Historia załatwionych ({caseCounts.done})
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setNewChatSearch('');
+                      setNewChatOpen(true);
+                    }}
+                    className="px-3.5 py-2 rounded-xl bg-indigo-700 hover:bg-indigo-800 text-white text-xs font-bold cursor-pointer"
+                  >
+                    + Nowa rozmowa
+                  </button>
+                </div>
+              </>
+            ) : (
+              <>
+                <FileText className="w-10 h-10 opacity-35" />
+                <div className="text-sm font-bold text-slate-700">
+                  Wybierz sprawę dokumentu z listy po lewej
+                </div>
+              </>
+            )}
+          </div>
+        ) : !activeContact && !activeCaseThread ? (
           <div className="flex-1 flex flex-col items-center justify-center text-slate-400 p-8 text-center space-y-2">
             <MessageSquare className="w-10 h-10 opacity-40" />
             <div className="text-sm font-bold text-slate-600">
               Wybierz osobę z listy po lewej
             </div>
             <div className="text-xs max-w-sm">
-              Wyślij ponaglenie o podpis na WZ, nagraj notatkę głosową (zamiana na tekst) i dopisz ustalenie do JSON-a dokumentu lub Łańcucha Wiedzy budowy.
+              Wyślij wiadomość, nagraj notatkę głosową lub podepnij dokument WZ/FV.
             </div>
           </div>
         ) : (
           <>
-            {/* Nagłówek rozmowy + pasek podpięcia kontekstu */}
-            <div className="px-4 py-2.5 border-b border-slate-200 bg-white space-y-2">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2.5 min-w-0">
-                  <div className="w-8 h-8 rounded-full bg-indigo-700 text-white text-xs font-black flex items-center justify-center shrink-0">
-                    {getInitials(activeContact.displayName)}
-                  </div>
-                  <div className="min-w-0">
-                    <div className="text-sm font-black text-slate-900 truncate">
-                      {activeContact.displayName}
-                    </div>
-                    <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
-                      <span>{activeContact.roleName}</span>
-                      <span>·</span>
-                      {activeContact.hasMobileApp ? (
-                        <span className="text-emerald-700 font-bold inline-flex items-center gap-0.5">
-                          <Smartphone className="w-3 h-3" />
-                          Push aktywny ({activeContact.deviceModel || `${activeContact.fcmTokenCount} urz.`})
-                        </span>
-                      ) : (
-                        <span className="text-amber-700 font-semibold">Brak tokenu aplikacji mobilnej (zostanie w skrzynce WWW)</span>
-                      )}
-                    </div>
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => void loadData(activeContact.uid)}
-                  className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-700 cursor-pointer"
-                >
-                  <RefreshCw className="w-3 h-3" />
-                  Odśwież
-                </button>
-              </div>
+            {/* Nagłówek prawego panelu: oddzielny, czysty dla Dokumentu vs dla Osoby */}
+            {(() => {
+              const isDocMode =
+                mainTab === 'DOCS' &&
+                Boolean((activeCaseThread && !activeCaseThread.isGeneral) || attachedDocId);
+              const pinnedDocId = activeCaseThread?.documentId || attachedDocId;
+              const pinnedRec = pinnedDocId ? recordsById.get(pinnedDocId) : undefined;
+              const pinnedTitle =
+                activeCaseThread?.title || pinnedRec?.dokument?.numer || pinnedDocId;
+              const pinnedSite =
+                activeCaseThread?.siteName ||
+                attachedSiteName ||
+                String(pinnedRec?.polaDodatkowe?.przypisanaBudowa || '').trim();
+              const pinnedSupplier =
+                activeCaseThread?.supplierName ||
+                String(pinnedRec?.dostawca?.nazwa || '').trim();
+              const wf = activeCaseThread?.workflowStatus;
+              const pinnedApproved = activeCaseThread
+                ? activeCaseThread.isSigned
+                : Boolean(pinnedDocId && docSignedOverrides[pinnedDocId]);
+              const hasQuestion = Boolean(activeCaseThread?.hasOpenQuestion);
 
-              {/* Przyklejony nagłówek aktywnej sprawy WZ/FV (lub wybranego dokumentu z zakładki Dokumenty) */}
-              {(() => {
-                const pinnedDocId = activeCaseThread?.documentId || attachedDocId;
-                if (!pinnedDocId || activeCaseThread?.isGeneral) return null;
-                const pinnedRec = recordsById.get(pinnedDocId);
-                const pinnedTitle =
-                  activeCaseThread?.title ||
-                  pinnedRec?.dokument?.numer ||
-                  pinnedDocId;
-                const pinnedSite =
-                  activeCaseThread?.siteName ||
-                  attachedSiteName ||
-                  String(pinnedRec?.polaDodatkowe?.przypisanaBudowa || '').trim();
-                const pinnedObieg = (
-                  pinnedRec as unknown as { obiegPodpisow?: { status?: string } } | undefined
-                )?.obiegPodpisow;
-                const pinnedMgr = (
-                  pinnedRec as unknown as { manager_signature?: { is_signed?: boolean } } | undefined
-                )?.manager_signature;
-                const isApproved =
-                  activeCaseThread
-                    ? activeCaseThread.status === 'APPROVED'
-                    : Boolean(docSignedOverrides[pinnedDocId]) ||
-                      Boolean(pinnedMgr?.is_signed) ||
-                      pinnedObieg?.status === 'PODPISANY' ||
-                      pinnedObieg?.status === 'PODPISANY_AUTOMATYCZNIE' ||
-                      pinnedObieg?.status === 'PODPISANY_RECZNIE' ||
-                      pinnedObieg?.status === 'NIE_WYMAGA_PODPISU';
-                const hasQuestion = Boolean(activeCaseThread?.hasOpenQuestion);
-
-                return (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2">
-                    <div className="flex flex-wrap items-center gap-2 min-w-0">
-                      <FileText
-                        className={`w-4 h-4 shrink-0 ${
-                          isApproved ? 'text-emerald-600' : 'text-rose-600'
-                        }`}
-                      />
-                      <span className="text-xs font-black text-slate-900 truncate">
-                        {pinnedTitle}
-                      </span>
-                      {isApproved ? (
-                        <span className="px-2 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[10px] font-black uppercase">
-                          PODPISANY
-                        </span>
-                      ) : (
-                        <span className="px-2 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-black uppercase">
-                          OCZEKUJE NA PODPIS
-                        </span>
-                      )}
-                      {hasQuestion && (
-                        <span className="px-2 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-black uppercase">
-                          DO WYJAŚNIENIA
-                        </span>
-                      )}
-                      {pinnedSite && (
-                        <span className="text-[11px] text-slate-500 truncate">
-                          • {pinnedSite}
-                        </span>
-                      )}
+              return (
+                <div className="px-4 py-2.5 border-b border-slate-200 bg-white space-y-2 shrink-0">
+                  {isDocMode && pinnedDocId ? (
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div
+                          className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                            wf === 'NEEDS_SIGNATURE' || wf === 'DISPUTED'
+                              ? 'bg-rose-50 text-rose-600 border border-rose-200'
+                              : wf === 'NEEDS_REPLY'
+                                ? 'bg-amber-50 text-amber-600 border border-amber-200'
+                                : wf === 'WAITING_FOR_PEER'
+                                  ? 'bg-blue-50 text-blue-600 border border-blue-200'
+                                  : 'bg-emerald-50 text-emerald-600 border border-emerald-200'
+                          }`}
+                        >
+                          <FileText className="w-4 h-4" />
+                        </div>
+                        <div className="min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="text-sm font-black text-slate-900 truncate">
+                              {pinnedTitle}
+                            </span>
+                            {pinnedApproved && !hasQuestion && (
+                              <span className="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-800 text-[9px] font-black uppercase">
+                                PODPISANY
+                              </span>
+                            )}
+                            {!pinnedApproved && wf === 'DISPUTED' && (
+                              <span className="px-1.5 py-0.5 rounded bg-orange-100 text-orange-900 text-[9px] font-black uppercase">
+                                ZGŁOSZONO PROBLEM
+                              </span>
+                            )}
+                            {!pinnedApproved && wf !== 'DISPUTED' && (
+                              <span className="px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[9px] font-black uppercase">
+                                {wf === 'WAITING_FOR_PEER' ? 'CZEKA NA PODPIS' : 'DO PODPISU'}
+                              </span>
+                            )}
+                            {hasQuestion && (
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[9px] font-black uppercase">
+                                DO WYJAŚNIENIA
+                              </span>
+                            )}
+                          </div>
+                          <div className="text-[11px] text-slate-500 flex flex-wrap items-center gap-x-1.5 gap-y-0.5 truncate">
+                            {pinnedSite && <span>📍 {pinnedSite}</span>}
+                            {pinnedSupplier && <span>· {pinnedSupplier}</span>}
+                            {activeContact && (
+                              <span className="inline-flex items-center gap-1">
+                                · Rozmowa z: <strong className="text-slate-700">{activeContact.displayName}</strong>
+                                {activeContact.hasMobileApp && (
+                                  <span
+                                    title={`Push aktywny (${activeContact.deviceModel || 'Android'})`}
+                                    className="inline-flex items-center text-emerald-600"
+                                  >
+                                    <Smartphone className="w-3 h-3" />
+                                  </span>
+                                )}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0">
+                        <button
+                          type="button"
+                          onClick={() => void openDocumentPreview(pinnedDocId)}
+                          className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-[11px] font-bold cursor-pointer transition ${
+                            pinnedApproved && !hasQuestion
+                              ? 'border border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                              : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
+                          }`}
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>{pinnedApproved && !hasQuestion ? 'Podgląd skanu' : 'Podgląd i podpis'}</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => void loadData(null, { silent: true })}
+                          title="Odśwież"
+                          className="p-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-600 cursor-pointer"
+                        >
+                          <RefreshCw className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => void openDocumentPreview(pinnedDocId)}
-                      className={`inline-flex items-center gap-1 rounded-lg px-3 py-1.5 text-[11px] font-bold cursor-pointer shrink-0 transition ${
-                        isApproved && !hasQuestion
-                          ? 'border border-emerald-300 bg-white text-emerald-700 hover:bg-emerald-50'
-                          : 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
-                      }`}
-                    >
-                      {isApproved && !hasQuestion ? (
-                        <>
-                          <CheckCircle2 className="w-3.5 h-3.5" />
-                          Podgląd
-                        </>
-                      ) : (
-                        <>
-                          <FileText className="w-3.5 h-3.5" />
-                          {isApproved ? 'Podgląd / Odpowiedz' : 'Podgląd / Podpisz'}
-                        </>
-                      )}
-                    </button>
-                  </div>
-                );
-              })()}
+                  ) : activeContact ? (
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2.5 min-w-0">
+                        <div className="w-8 h-8 rounded-full bg-indigo-700 text-white text-xs font-black flex items-center justify-center shrink-0">
+                          {getInitials(activeContact.displayName)}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-sm font-black text-slate-900 truncate">
+                            {activeContact.displayName}
+                          </div>
+                          <div className="text-[11px] text-slate-500 flex items-center gap-1.5">
+                            <span>{activeContact.roleName}</span>
+                            {activeContact.hasMobileApp && (
+                              <span
+                                title={`Aplikacja mobilna aktywna (${activeContact.deviceModel || 'Android'})`}
+                                className="text-emerald-700 font-semibold inline-flex items-center gap-0.5"
+                              >
+                                · <Smartphone className="w-3 h-3" /> Aplikacja
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void loadData(activeContact.uid, { silent: true })}
+                        title="Odśwież"
+                        className="inline-flex items-center gap-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 px-2.5 py-1 text-[11px] font-bold text-slate-700 cursor-pointer"
+                      >
+                        <RefreshCw className="w-3 h-3" />
+                        Odśwież
+                      </button>
+                    </div>
+                  ) : null}
 
               {/* Szybki wybór wielu odbiorców (multi-select z podziałem na działy + wysyłka do siebie) */}
               {!activeCaseThread && attachedDocId && (() => {
@@ -2098,7 +2418,7 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                 </div>
               )}
 
-              {docSessions.items.length > 0 && (
+              {mainTab === 'PEOPLE' && docSessions.items.length > 0 && (
                 <div className="flex flex-wrap items-center gap-1 pt-0.5">
                   <button
                     type="button"
@@ -2144,6 +2464,8 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                 </div>
               )}
             </div>
+              );
+            })()}
 
             {/* Pasek wiadomości / komunikatów */}
             {(noticeMsg || errorMsg) && (
@@ -2165,16 +2487,35 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
             <div className="flex-1 min-h-0 overflow-y-auto px-4 py-3 space-y-2.5 bg-slate-50/50">
               {threadMessages.length === 0 ? (
                 <div className="text-center py-10 text-xs text-slate-400">
-                  Brak wcześniejszych wiadomości z {activeContact.displayName}. Użyj szablonu ponaglenia poniżej lub nagraj notatkę głosową.
+                  Brak wcześniejszych wiadomości{activeContact ? ` z ${activeContact.displayName}` : ''}.
                 </div>
               ) : (
                 threadMessages.map((m) => {
                   const isMine = m.senderUid === currentUserUid;
+                  if (m.kind === 'SYSTEM_ACTION') {
+                    return (
+                      <div key={m.id} className="flex justify-center py-0.5">
+                        <div className="inline-flex items-center gap-1.5 rounded-full border border-slate-200 bg-white px-3 py-1 text-[11px] font-semibold text-slate-700 shadow-2xs max-w-[90%]">
+                          <span>{m.text}</span>
+                          <span className="text-[10px] text-slate-400 font-normal shrink-0">
+                            {fmtTime(m.createdAtIso)}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  }
+                  const hasMultipleRecipients =
+                    isMine && Array.isArray(m.recipientNames) && m.recipientNames.length > 1;
                   return (
                     <div
                       key={m.id}
                       className={`flex flex-col ${isMine ? 'items-end' : 'items-start'}`}
                     >
+                      {!isMine && mainTab === 'DOCS' && (
+                        <span className="text-[10px] font-bold text-slate-500 px-1.5 mb-0.5">
+                          {m.senderName}
+                        </span>
+                      )}
                       <div
                         className={`max-w-[82%] rounded-2xl px-3.5 py-2.5 text-xs shadow-2xs space-y-1 ${
                           isMine
@@ -2207,7 +2548,13 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                         )}
                         <div className="whitespace-pre-wrap leading-relaxed">{m.text}</div>
 
-                        {m.context && (m.context.siteName || m.context.documentNumber) && (
+                        {hasMultipleRecipients && (
+                          <div className="text-[10px] text-indigo-200 pt-0.5">
+                            Wysłano do: {m.recipientNames!.join(', ')}
+                          </div>
+                        )}
+
+                        {m.context && mainTab === 'PEOPLE' && (m.context.siteName || m.context.documentNumber) && (
                           <div
                             className={`flex flex-wrap gap-1 pt-1 text-[10px] font-mono ${
                               isMine ? 'text-indigo-100' : 'text-slate-600'
@@ -2316,142 +2663,233 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
               <div ref={threadEndRef} />
             </div>
 
-            {/* Pasek pigułek tematów (multi-select: można wybrać wiele wątków w jednej wiadomości!) oraz szybkich odpowiedzi */}
-            <div className="px-4 py-1.5 border-t border-slate-100 bg-white flex flex-wrap items-center gap-1.5">
-              {TOPIC_PILLS.map((pill) => {
-                const isSelected = selectedCategories.includes(pill.id);
-                return (
-                  <button
-                    key={pill.id}
-                    type="button"
-                    onClick={() => {
-                      setSelectedCategories((prev) => {
-                        const exists = prev.includes(pill.id);
-                        const next = exists ? prev.filter((id) => id !== pill.id) : [...prev, pill.id];
-                        // Aktualizuj pomocniczą podpowiedź tylko jeśli pole jest puste lub zawiera poprzedni auto-tekst
-                        const allAutoPrompts = new Set(TOPIC_PILLS.map((p) => p.placeholder));
-                        const isAutoText =
-                          !draftText.trim() ||
-                          allAutoPrompts.has(draftText.trim()) ||
-                          draftText
-                            .trim()
-                            .split('\n')
-                            .every((line) => allAutoPrompts.has(line.trim()));
-                        if (isAutoText) {
-                          const nextPrompts = TOPIC_PILLS.filter((p) => next.includes(p.id)).map(
-                            (p) => p.placeholder
-                          );
-                          setDraftText(nextPrompts.join('\n'));
-                        }
-                        return next;
-                      });
-                      setTranscribedFromVoice(false);
-                    }}
-                    className={`px-2.5 py-1 rounded-full border text-[10px] font-bold cursor-pointer transition ${
-                      isSelected
-                        ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
-                        : 'border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-300 text-slate-700'
-                    }`}
-                  >
-                    {pill.label}
-                  </button>
-                );
-              })}
-              {activeCaseThread && !activeCaseThread.isGeneral && (
-                <>
-                  <span className="text-slate-300 mx-0.5">|</span>
-                  {MANAGER_QUICK_REPLIES.map((qr) => (
-                    <button
-                      key={qr}
-                      type="button"
-                      onClick={() => {
-                        setDraftKind('TEXT');
-                        setDraftText(qr);
-                        setTranscribedFromVoice(false);
-                      }}
-                      className="px-2 py-0.5 rounded-full border border-emerald-200 bg-emerald-50/70 hover:bg-emerald-100 text-[10px] font-semibold text-emerald-800 cursor-pointer"
-                    >
-                      {qr}
-                    </button>
-                  ))}
-                </>
-              )}
-            </div>
+            {/* Kontekstowy dół ekranu: dopasowany do stanu dokumentu */}
+            {(() => {
+              const wf = activeCaseThread?.workflowStatus;
+              const docId = activeCaseThread?.documentId || attachedDocId;
+              const isNewMultiSend = !activeCaseThread && Boolean(attachedDocId);
+              const showUnsignedBar =
+                activeCaseThread &&
+                !activeCaseThread.isGeneral &&
+                !activeCaseThread.isSigned &&
+                wf !== 'WAITING_FOR_PEER' &&
+                Boolean(docId);
+              const showNeedsReplyBar =
+                activeCaseThread &&
+                !activeCaseThread.isGeneral &&
+                wf === 'NEEDS_REPLY';
+              const showTopicBar = isNewMultiSend || showTopicPicker;
 
-            {/* Kompozytor wiadomości + nagrywanie głosowe (zapis do dokumentu i Księgi Budowy odbywa się automatycznie) */}
-            <div className="p-3 border-t border-slate-200 bg-white space-y-1.5">
-              <div className="flex items-end gap-2">
-                <button
-                  type="button"
-                  disabled={transcribing}
-                  onClick={() => void handleToggleVoiceRecord()}
-                  title={isRecording ? 'Zatrzymaj i zamień na tekst' : 'Nagraj notatkę głosową (zamiana na tekst)'}
-                  className={`shrink-0 inline-flex items-center justify-center gap-1 rounded-xl px-3 py-2.5 text-xs font-bold border cursor-pointer transition disabled:opacity-50 ${
-                    isRecording
-                      ? 'bg-rose-600 text-white border-rose-600 animate-pulse'
-                      : 'bg-slate-50 hover:bg-indigo-50 text-slate-700 border-slate-300'
-                  }`}
-                >
-                  {transcribing ? (
-                    <Loader2 className="w-4 h-4 animate-spin" />
-                  ) : isRecording ? (
-                    <>
-                      <Square className="w-3.5 h-3.5 fill-current" />
-                      <span className="font-mono text-[11px]">{recordingSec}s</span>
-                    </>
-                  ) : (
-                    <Mic className="w-4 h-4" />
+              return (
+                <div className="border-t border-slate-200 bg-white shrink-0">
+                  {/* Stan A: Dokument czeka na podpis — czyste przyciski decyzji */}
+                  {showUnsignedBar && docId && (
+                    <div className="px-3.5 py-2 border-b border-rose-100 bg-rose-50/70 flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => void openDocumentPreview(docId)}
+                        className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white px-3 py-1.5 text-[11px] font-black cursor-pointer shadow-xs"
+                      >
+                        <Eye className="w-3.5 h-3.5" />
+                        Otwórz skan i podpisz
+                      </button>
+                      <button
+                        type="button"
+                        disabled={quickSigningDocId === docId}
+                        onClick={() => void quickSignDocument(docId)}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-300 bg-white hover:bg-emerald-50 text-emerald-800 px-3 py-1.5 text-[11px] font-bold cursor-pointer disabled:opacity-50"
+                      >
+                        {quickSigningDocId === docId ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <CheckCircle2 className="w-3.5 h-3.5" />
+                        )}
+                        Szybki podpis
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void openDocumentPreview(docId, { focusDispute: true })}
+                        className="inline-flex items-center gap-1.5 rounded-lg border border-rose-300 bg-white hover:bg-rose-50 text-rose-700 px-3 py-1.5 text-[11px] font-bold cursor-pointer"
+                      >
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        Zgłoś problem
+                      </button>
+                    </div>
                   )}
-                </button>
 
-                <textarea
-                  rows={2}
-                  value={draftText}
-                  onChange={(e) => setDraftText(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === 'Enter' && !e.shiftKey) {
-                      e.preventDefault();
-                      void handleSendMessage(false);
-                    }
-                  }}
-                  placeholder={
-                    transcribing
-                      ? 'Przetwarzam nagranie głosowe na tekst...'
-                      : activeCaseThread && !activeCaseThread.isGeneral
-                        ? 'Wpisz odpowiedź lub kolejne pytanie do tego dokumentu… (Enter = wyślij)'
-                        : `Napisz wiadomość do ${activeContact.displayName}… (Enter = wyślij)`
-                  }
-                  className="flex-1 resize-none rounded-xl border border-slate-300 px-3 py-2 text-xs outline-none focus:ring-2 focus:ring-indigo-500"
-                />
+                  {/* Stan B: Podpisany, ale przyszło nowe pytanie — szybkie odpowiedzi */}
+                  {showNeedsReplyBar && (
+                    <div className="px-3.5 py-2 border-b border-amber-200 bg-amber-50/70 space-y-1.5">
+                      <div className="text-[11px] font-bold text-amber-950 flex items-center gap-1.5">
+                        <Clock className="w-3.5 h-3.5 text-amber-700 shrink-0" />
+                        {activeCaseThread.isSigned
+                          ? 'Dokument jest już podpisany, ale czeka pytanie do wyjaśnienia:'
+                          : 'Nowa odpowiedź w sprawie — możesz odpisać lub otworzyć skan:'}
+                      </div>
+                      <div className="flex flex-wrap gap-1">
+                        {MANAGER_QUICK_REPLIES.map((qr) => (
+                          <button
+                            key={qr}
+                            type="button"
+                            onClick={() => {
+                              setDraftKind('TEXT');
+                              setDraftText(qr);
+                              setTranscribedFromVoice(false);
+                            }}
+                            className="px-2 py-0.5 rounded-full border border-emerald-200 bg-white hover:bg-emerald-50 text-[10px] font-semibold text-emerald-800 cursor-pointer"
+                          >
+                            {qr}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
-                <div className="flex items-center gap-1.5 shrink-0">
-                  <button
-                    type="button"
-                    disabled={
-                      sending ||
-                      !draftText.trim() ||
-                      transcribing ||
-                      (!activeCaseThread && Boolean(attachedDocId) && selectedRecipientUids.length === 0)
-                    }
-                    onClick={() => void handleSendMessage(false)}
-                    className="inline-flex items-center gap-1.5 rounded-xl bg-indigo-700 hover:bg-indigo-800 px-4 py-2.5 text-xs font-black text-white cursor-pointer disabled:opacity-40 whitespace-nowrap"
-                  >
-                    {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
-                    <span>
-                      {!activeCaseThread && attachedDocId && selectedRecipientUids.length > 1
-                        ? `Wyślij (${selectedRecipientUids.length})`
-                        : 'Wyślij'}
-                    </span>
-                  </button>
+                  {/* Stan D / rozwinięte tematy (dla Biura zakładającego nowe pytanie) */}
+                  {showTopicBar && (
+                    <div className="px-3.5 py-1.5 border-b border-slate-100 bg-slate-50/60 flex flex-wrap items-center gap-1.5">
+                      {TOPIC_PILLS.map((pill) => {
+                        const isSelected = selectedCategories.includes(pill.id);
+                        return (
+                          <button
+                            key={pill.id}
+                            type="button"
+                            onClick={() => {
+                              setSelectedCategories((prev) => {
+                                const exists = prev.includes(pill.id);
+                                const next = exists ? prev.filter((id) => id !== pill.id) : [...prev, pill.id];
+                                const allAutoPrompts = new Set(TOPIC_PILLS.map((p) => p.placeholder));
+                                const isAutoText =
+                                  !draftText.trim() ||
+                                  allAutoPrompts.has(draftText.trim()) ||
+                                  draftText
+                                    .trim()
+                                    .split('\n')
+                                    .every((line) => allAutoPrompts.has(line.trim()));
+                                if (isAutoText) {
+                                  const nextPrompts = TOPIC_PILLS.filter((p) => next.includes(p.id)).map(
+                                    (p) => p.placeholder
+                                  );
+                                  setDraftText(nextPrompts.join('\n'));
+                                }
+                                return next;
+                              });
+                              setTranscribedFromVoice(false);
+                            }}
+                            className={`px-2.5 py-1 rounded-full border text-[10px] font-bold cursor-pointer transition ${
+                              isSelected
+                                ? 'bg-indigo-600 text-white border-indigo-600 shadow-xs'
+                                : 'border-slate-200 bg-white hover:bg-indigo-50 hover:border-indigo-300 text-slate-700'
+                            }`}
+                          >
+                            {pill.label}
+                          </button>
+                        );
+                      })}
+                      {!isNewMultiSend && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowTopicPicker(false);
+                            setSelectedCategories([]);
+                          }}
+                          className="ml-auto text-[10px] font-semibold text-slate-500 hover:text-slate-800 cursor-pointer"
+                        >
+                          Ukryj tematy
+                        </button>
+                      )}
+                    </div>
+                  )}
+
+                  {/* Stan C / kompaktowe pole odpowiedzi + mikrofon + opcjonalny przycisk nowego pytania */}
+                  <div className="p-2.5 space-y-1">
+                    <div className="flex items-end gap-2">
+                      <button
+                        type="button"
+                        disabled={transcribing}
+                        onClick={() => void handleToggleVoiceRecord()}
+                        title={isRecording ? 'Zatrzymaj i zamień na tekst' : 'Nagraj notatkę głosową (zamiana na tekst)'}
+                        className={`shrink-0 inline-flex items-center justify-center gap-1 rounded-xl px-2.5 py-2 text-xs font-bold border cursor-pointer transition disabled:opacity-50 ${
+                          isRecording
+                            ? 'bg-rose-600 text-white border-rose-600 animate-pulse'
+                            : 'bg-slate-50 hover:bg-indigo-50 text-slate-700 border-slate-300'
+                        }`}
+                      >
+                        {transcribing ? (
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                        ) : isRecording ? (
+                          <>
+                            <Square className="w-3.5 h-3.5 fill-current" />
+                            <span className="font-mono text-[11px]">{recordingSec}s</span>
+                          </>
+                        ) : (
+                          <Mic className="w-4 h-4" />
+                        )}
+                      </button>
+
+                      {!isNewMultiSend && !showTopicPicker && activeCaseThread && !activeCaseThread.isGeneral && (
+                        <button
+                          type="button"
+                          onClick={() => setShowTopicPicker(true)}
+                          title="Otwórz nowe pytanie z tematem (np. cena, ilość, skan)"
+                          className="shrink-0 inline-flex items-center gap-1 rounded-xl border border-slate-200 bg-slate-50 hover:bg-indigo-50 hover:border-indigo-300 px-2.5 py-2 text-[11px] font-bold text-slate-700 cursor-pointer whitespace-nowrap"
+                        >
+                          <Plus className="w-3.5 h-3.5" />
+                          <span className="hidden sm:inline">Temat</span>
+                        </button>
+                      )}
+
+                      <textarea
+                        rows={1}
+                        value={draftText}
+                        onChange={(e) => setDraftText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter' && !e.shiftKey) {
+                            e.preventDefault();
+                            void handleSendMessage(false);
+                          }
+                        }}
+                        placeholder={
+                          transcribing
+                            ? 'Przetwarzam nagranie głosowe na tekst...'
+                            : showUnsignedBar
+                              ? 'Odpisz lub dopytaj bez podpisywania… (Enter = wyślij)'
+                              : activeCaseThread && !activeCaseThread.isGeneral
+                                ? 'Dopisz komentarz lub odpowiedź… (Enter = wyślij)'
+                                : `Napisz wiadomość${activeContact ? ` do ${activeContact.displayName}` : ''}… (Enter = wyślij)`
+                        }
+                        className="flex-1 resize-none rounded-xl border border-slate-300 px-3 py-2 text-xs outline-none focus:ring-2 focus:ring-indigo-500 max-h-28"
+                      />
+
+                      <button
+                        type="button"
+                        disabled={
+                          sending ||
+                          !draftText.trim() ||
+                          transcribing ||
+                          (!activeCaseThread && Boolean(attachedDocId) && selectedRecipientUids.length === 0)
+                        }
+                        onClick={() => void handleSendMessage(false)}
+                        className="shrink-0 inline-flex items-center gap-1.5 rounded-xl bg-indigo-700 hover:bg-indigo-800 px-3.5 py-2 text-xs font-black text-white cursor-pointer disabled:opacity-40 whitespace-nowrap"
+                      >
+                        {sending ? <Loader2 className="w-4 h-4 animate-spin" /> : <Send className="w-4 h-4" />}
+                        <span>
+                          {!activeCaseThread && attachedDocId && selectedRecipientUids.length > 1
+                            ? `Wyślij (${selectedRecipientUids.length})`
+                            : 'Wyślij'}
+                        </span>
+                      </button>
+                    </div>
+
+                    {transcribedFromVoice && (
+                      <div className="text-[10px] font-bold text-indigo-700 px-1">
+                        🎙️ Tekst z notatki głosowej — możesz poprawić przed wysłaniem
+                      </div>
+                    )}
+                  </div>
                 </div>
-              </div>
-
-              {transcribedFromVoice && (
-                <div className="text-[10px] font-bold text-indigo-700 px-1">
-                  🎙️ Tekst z notatki głosowej — możesz poprawić przed wysłaniem
-                </div>
-              )}
-            </div>
+              );
+            })()}
           </>
         )}
       </div>
@@ -2809,6 +3247,7 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                             </label>
                             <textarea
                               rows={3}
+                              autoFocus={focusReplyOnOpen}
                               value={previewReplyText}
                               onChange={(e) => setPreviewReplyText(e.target.value)}
                               placeholder={
@@ -2836,14 +3275,9 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                     ) : null}
                   </div>
 
-                  {/* Rozdzielone, jasne akcje: najpierw decyzja o podpisie/odrzuceniu, potem wysłanie odpowiedzi */}
+                  {/* Jasne, niezależne akcje: można odpowiedzieć przed podpisem albo podpisać razem z komentarzem */}
                   {docPreview && (!isSigned || hasOpenQuestion) && (
                     <div className="px-5 py-3 border-t border-slate-200 bg-slate-50 space-y-2 shrink-0">
-                      {!isSigned && hasOpenQuestion && (
-                        <div className="text-[11px] font-semibold text-amber-900">
-                          Najpierw podpisz dokument lub go odrzuć (np. jeśli to nie na Twoją budowę) — dopiero wtedy wyślesz odpowiedź.
-                        </div>
-                      )}
                       <div className="flex flex-wrap items-center justify-between gap-2.5">
                         <button
                           type="button"
@@ -2858,12 +3292,8 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                           {hasOpenQuestion && (
                             <button
                               type="button"
-                              disabled={docActionBusy || !isSigned || !previewReplyText.trim()}
-                              title={
-                                !isSigned
-                                  ? 'Najpierw podpisz dokument lub odrzuć podpisanie'
-                                  : 'Wyślij odpowiedź na pytanie'
-                              }
+                              disabled={docActionBusy || !previewReplyText.trim()}
+                              title="Wyślij odpowiedź na pytanie (nie wymaga wcześniejszego podpisu)"
                               onClick={() => void submitDocAcceptance('REPLY_ONLY', docPreview.documentId)}
                               className="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-black cursor-pointer disabled:opacity-40 shadow-sm"
                             >
@@ -2874,11 +3304,15 @@ export const OsMessengerWorkspace: React.FC<OsMessengerWorkspaceProps> = ({
                             <button
                               type="button"
                               disabled={docActionBusy}
-                              title="Podpisz dokument"
+                              title="Podpisz dokument (z ewentualnym komentarzem z pola wyżej)"
                               onClick={() => void submitDocAcceptance('SIGN', docPreview.documentId)}
                               className="px-5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black cursor-pointer disabled:opacity-40 shadow-sm"
                             >
-                              {docActionBusy ? 'Zapisuję...' : '✓ Podpisz dokument'}
+                              {docActionBusy
+                                ? 'Zapisuję...'
+                                : previewReplyText.trim()
+                                  ? '✓ Podpisz i wyślij'
+                                  : '✓ Podpisz dokument'}
                             </button>
                           )}
                         </div>

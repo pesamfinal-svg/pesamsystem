@@ -30,6 +30,7 @@ import {
   appendSiteKnowledgeBlockInFirestore,
   refreshSiteDossierInFirestore,
 } from '@/lib/fintable/server/siteDossierServer';
+import { cancelMessengerPushForRecipients } from '@/lib/fintable/server/messengerNotify';
 import type {
   DocumentMessengerNote,
   OsMessengerCategory,
@@ -197,6 +198,7 @@ export async function GET(req: Request) {
   try {
     const { searchParams } = new URL(req.url);
     const withUid = String(searchParams.get('withUid') || '').trim();
+    const markDocId = String(searchParams.get('markDocId') || '').trim();
     const filterLineIdsRaw = String(searchParams.get('settlementLineIds') || '').trim();
     const filterReportIdsRaw = String(searchParams.get('settlementReportIds') || '').trim();
     const filterLineIds = filterLineIdsRaw
@@ -206,11 +208,24 @@ export async function GET(req: Request) {
       ? new Set(filterReportIdsRaw.split(',').map((s) => s.trim()).filter(Boolean))
       : null;
 
-    const [usersSnap, rolesSnap, msgSnap] = await Promise.all([
+    // Równoległe zapytania po pojedynczych indeksach (brak composite indexu wymaganego przez Firestore)
+    // naprawiają krytyczny błąd obcinania historii do 350 najstarszych wiadomości w całej firmie.
+    const [usersSnap, rolesSnap, recentSnap, recSnap, sentSnap, partSnap] = await Promise.all([
       adminDb.collection('users').get(),
       adminDb.collection('roles').get(),
-      adminDb.collection(MESSAGES_COL).limit(350).get().catch(() => null),
+      adminDb.collection(MESSAGES_COL).orderBy('createdAtIso', 'desc').limit(500).get().catch(() => null),
+      adminDb.collection(MESSAGES_COL).where('recipientUid', '==', currentUserUid).limit(350).get().catch(() => null),
+      adminDb.collection(MESSAGES_COL).where('senderUid', '==', currentUserUid).limit(350).get().catch(() => null),
+      adminDb.collection(MESSAGES_COL).where('participantUids', 'array-contains', currentUserUid).limit(350).get().catch(() => null),
     ]);
+
+    const mergedMsgDocs = new Map<string, FirebaseFirestore.QueryDocumentSnapshot>();
+    for (const snap of [recentSnap, recSnap, sentSnap, partSnap]) {
+      if (!snap) continue;
+      for (const d of snap.docs) {
+        if (!mergedMsgDocs.has(d.id)) mergedMsgDocs.set(d.id, d);
+      }
+    }
 
     const rolesMap = new Map<string, { name: string; permissions: Record<string, boolean> }>();
     for (const d of rolesSnap.docs) {
@@ -230,37 +245,42 @@ export async function GET(req: Request) {
     const nowIso = new Date().toISOString();
     const toMarkRead: Array<FirebaseFirestore.DocumentReference> = [];
 
-    if (msgSnap) {
-      for (const d of msgSnap.docs) {
-        const m = { ...(d.data() as OsMessengerMessage), id: d.id };
-        const isParticipant = m.senderUid === currentUserUid || m.recipientUid === currentUserUid;
-        const matchesLineFilter =
-          (filterLineIds && m.context?.settlementLineId && filterLineIds.has(m.context.settlementLineId)) ||
-          (filterReportIds && m.context?.settlementReportId && filterReportIds.has(m.context.settlementReportId));
+    for (const d of mergedMsgDocs.values()) {
+      const m = { ...(d.data() as OsMessengerMessage), id: d.id };
+      const isParticipant =
+        m.senderUid === currentUserUid ||
+        m.recipientUid === currentUserUid ||
+        (Array.isArray(m.participantUids) && m.participantUids.includes(currentUserUid));
+      const matchesLineFilter =
+        (filterLineIds && m.context?.settlementLineId && filterLineIds.has(m.context.settlementLineId)) ||
+        (filterReportIds && m.context?.settlementReportId && filterReportIds.has(m.context.settlementReportId));
 
-        if (!isParticipant && !matchesLineFilter) continue;
-        if ((filterLineIds || filterReportIds) && !matchesLineFilter) continue;
+      if (!isParticipant && !matchesLineFilter) continue;
+      if ((filterLineIds || filterReportIds) && !matchesLineFilter) continue;
 
-        const peerUid = m.senderUid === currentUserUid ? m.recipientUid : m.senderUid;
-        if (m.recipientUid === currentUserUid && !m.readAtIso) {
-          if (withUid && m.senderUid === withUid) {
-            m.readAtIso = nowIso;
-            toMarkRead.push(d.ref);
-          } else {
-            unreadByPeer.set(peerUid, (unreadByPeer.get(peerUid) ?? 0) + 1);
-          }
+      const peerUid = m.senderUid === currentUserUid ? m.recipientUid : m.senderUid;
+      if (m.recipientUid === currentUserUid && !m.readAtIso && !m.resolvedAtIso) {
+        const matchesMarkDoc =
+          Boolean(markDocId) &&
+          (m.context?.documentId === markDocId || m.context?.documentNumber === markDocId);
+        const matchesMarkPeer = Boolean(withUid && !markDocId && m.senderUid === withUid);
+        if (matchesMarkDoc || matchesMarkPeer) {
+          m.readAtIso = nowIso;
+          toMarkRead.push(d.ref);
+        } else {
+          unreadByPeer.set(peerUid, (unreadByPeer.get(peerUid) ?? 0) + 1);
         }
-
-        const prevLast = lastByPeer.get(peerUid);
-        if (!prevLast || String(m.createdAtIso || '').localeCompare(prevLast.at) > 0) {
-          lastByPeer.set(peerUid, {
-            at: m.createdAtIso,
-            preview: String(m.text || '').slice(0, 70),
-          });
-        }
-
-        myMessages.push(m);
       }
+
+      const prevLast = lastByPeer.get(peerUid);
+      if (!prevLast || String(m.createdAtIso || '').localeCompare(prevLast.at) > 0) {
+        lastByPeer.set(peerUid, {
+          at: m.createdAtIso,
+          preview: String(m.text || '').slice(0, 70),
+        });
+      }
+
+      myMessages.push(m);
     }
 
     if (toMarkRead.length > 0) {
@@ -356,6 +376,7 @@ export async function POST(req: Request) {
       recipientUid?: string;
       recipientName?: string;
       recipientRole?: string;
+      recipientTargets?: Array<{ uid: string; name?: string; role?: string }>;
       kind?: OsMessengerMessageKind;
       category?: OsMessengerCategory;
       categories?: OsMessengerCategory[];
@@ -386,9 +407,32 @@ export async function POST(req: Request) {
       );
     }
 
-    const recipientUid = String(body.recipientUid || '').trim();
+    const rawTargets: Array<{ uid: string; name: string; role: string }> =
+      Array.isArray(body.recipientTargets) && body.recipientTargets.length > 0
+        ? Array.from(
+            new Map(
+              body.recipientTargets
+                .map((t) => ({
+                  uid: String(t?.uid || '').trim(),
+                  name: String(t?.name || 'Użytkownik').trim(),
+                  role: String(t?.role || 'Pracownik').trim(),
+                }))
+                .filter((t) => Boolean(t.uid))
+                .map((t) => [t.uid, t])
+            ).values()
+          ).slice(0, 15)
+        : body.recipientUid
+          ? [
+              {
+                uid: String(body.recipientUid).trim(),
+                name: String(body.recipientName || 'Użytkownik').trim(),
+                role: String(body.recipientRole || 'Pracownik').trim(),
+              },
+            ]
+          : [];
+
     const text = String(body.text || '').trim().slice(0, 2000);
-    if (!recipientUid || !text) {
+    if (rawTargets.length === 0 || !text) {
       return NextResponse.json(
         { success: false, error: 'Wymagany odbiorca oraz treść wiadomości.' },
         { status: 400, headers: NO_STORE_HEADERS }
@@ -417,12 +461,11 @@ export async function POST(req: Request) {
         : categories[0];
 
     const nowIso = new Date().toISOString();
-    const msgId = `msg_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-    const threadId = buildMessengerThreadId(currentUserUid, recipientUid);
-
-    const recipientSnap = await adminDb.collection('users').doc(recipientUid).get().catch(() => null);
-    const recipientData = (recipientSnap?.data() || {}) as Record<string, unknown>;
-    const recipientTokens = extractFcmTokens(recipientData.fcmTokens);
+    const broadcastGroupId =
+      rawTargets.length > 1
+        ? `bcast_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`
+        : undefined;
+    const allRecipientNames = Array.from(new Set(rawTargets.map((t) => t.name)));
 
     // Jeśli to odpowiedź na istniejącą wiadomość, dziedziczymy kontekst pozycji arkusza
     let mergedContext: OsMessengerMessage['context'] | undefined = body.context
@@ -449,6 +492,32 @@ export async function POST(req: Request) {
       }
     }
 
+    // Zbieramy wszystkich dotychczasowych uczestników wątku dokumentu (np. obaj kierownicy + Biuro),
+    // żeby odpowiedzi w sprawie były widoczne wspólnie w jednym pokoju sprawy.
+    let existingDocSnap: FirebaseFirestore.QuerySnapshot | null = null;
+    const participantSet = new Set<string>([currentUserUid, ...rawTargets.map((t) => t.uid)]);
+    if (mergedContext?.documentId) {
+      existingDocSnap = await adminDb
+        .collection(MESSAGES_COL)
+        .where('context.documentId', '==', String(mergedContext.documentId).slice(0, 120))
+        .limit(40)
+        .get()
+        .catch(() => null);
+      if (existingDocSnap) {
+        for (const sDoc of existingDocSnap.docs) {
+          const sData = sDoc.data() as OsMessengerMessage;
+          if (sData.senderUid && sData.senderUid !== 'system') participantSet.add(sData.senderUid);
+          if (sData.recipientUid && sData.recipientUid !== 'system') participantSet.add(sData.recipientUid);
+          if (Array.isArray(sData.participantUids)) {
+            for (const pUid of sData.participantUids) {
+              if (pUid && pUid !== 'system') participantSet.add(pUid);
+            }
+          }
+        }
+      }
+    }
+    const participantUids = Array.from(participantSet);
+
     const hasAnyContext = Boolean(
       mergedContext &&
         (mergedContext.siteName ||
@@ -459,150 +528,201 @@ export async function POST(req: Request) {
           mergedContext.lineQuestionId)
     );
 
-    const message: OsMessengerMessage = {
-      id: msgId,
-      threadId,
-      senderUid: currentUserUid,
-      senderName: String(auth.actor.name || auth.actor.email || 'Biuro').trim(),
-      senderRole: String(auth.actor.role || 'BIURO').trim(),
-      recipientUid,
-      recipientName: String(body.recipientName || 'Użytkownik').trim(),
-      recipientRole: String(body.recipientRole || 'Pracownik').trim(),
-      kind,
-      ...(category ? { category } : {}),
-      ...(categories.length > 0 ? { categories } : {}),
-      text,
-      ...(body.transcribedFromVoice ? { transcribedFromVoice: true } : {}),
-      ...(replyToMessageId ? { replyToMessageId } : {}),
-      ...(hasAnyContext && mergedContext
+    const contextPayload =
+      hasAnyContext && mergedContext
         ? {
-            context: {
-              ...(mergedContext.siteName ? { siteName: String(mergedContext.siteName).slice(0, 120) } : {}),
-              ...(mergedContext.documentId ? { documentId: String(mergedContext.documentId).slice(0, 120) } : {}),
-              ...(mergedContext.documentNumber ? { documentNumber: String(mergedContext.documentNumber).slice(0, 80) } : {}),
-              ...(mergedContext.documentType ? { documentType: String(mergedContext.documentType).slice(0, 40) } : {}),
-              ...(mergedContext.settlementReportId
-                ? { settlementReportId: String(mergedContext.settlementReportId).slice(0, 120) }
-                : {}),
-              ...(mergedContext.settlementLineId
-                ? { settlementLineId: String(mergedContext.settlementLineId).slice(0, 140) }
-                : {}),
-              ...(mergedContext.lineQuestionId
-                ? { lineQuestionId: String(mergedContext.lineQuestionId).slice(0, 140) }
-                : {}),
-              ...(mergedContext.productName
-                ? { productName: String(mergedContext.productName).slice(0, 160) }
-                : {}),
-            },
+            ...(mergedContext.siteName ? { siteName: String(mergedContext.siteName).slice(0, 120) } : {}),
+            ...(mergedContext.documentId ? { documentId: String(mergedContext.documentId).slice(0, 120) } : {}),
+            ...(mergedContext.documentNumber ? { documentNumber: String(mergedContext.documentNumber).slice(0, 80) } : {}),
+            ...(mergedContext.documentType ? { documentType: String(mergedContext.documentType).slice(0, 40) } : {}),
+            ...(mergedContext.settlementReportId
+              ? { settlementReportId: String(mergedContext.settlementReportId).slice(0, 120) }
+              : {}),
+            ...(mergedContext.settlementLineId
+              ? { settlementLineId: String(mergedContext.settlementLineId).slice(0, 140) }
+              : {}),
+            ...(mergedContext.lineQuestionId
+              ? { lineQuestionId: String(mergedContext.lineQuestionId).slice(0, 140) }
+              : {}),
+            ...(mergedContext.productName
+              ? { productName: String(mergedContext.productName).slice(0, 160) }
+              : {}),
           }
-        : {}),
-      readAtIso: null,
-      createdAtIso: nowIso,
-    };
+        : undefined;
 
-    // Wysyłka realnego powiadomienia Push FCM na telefon odbiorcy (fail-soft)
-    if (body.sendPush !== false) {
-      const uniqueTokens = Array.from(new Set(recipientTokens.map((t) => t.token.trim())));
-      if (uniqueTokens.length === 0) {
-        message.pushDelivery = {
-          requested: true,
-          attemptedTokens: 0,
-          sentCount: 0,
-          failedCount: 0,
-          error: 'Odbiorca nie ma aktywnego tokenu aplikacji mobilnej.',
-        };
-      } else {
-        try {
-          const pushRes = await adminMessaging.sendEachForMulticast({
-            tokens: uniqueTokens,
-            notification: {
-              title: `${message.senderName} · ${formatMessengerKindLabel(kind)}`,
-              body: text.slice(0, 180),
-            },
-            data: {
-              type: 'OS_MESSENGER',
-              threadId,
-              messageId: msgId,
-              kind,
-              senderName: message.senderName,
-              title: `${message.senderName} · ${formatMessengerKindLabel(kind)}`,
-              body: text.slice(0, 180),
-              ...(category ? { category } : {}),
-              ...(message.context?.documentId ? { documentId: message.context.documentId } : {}),
-              ...(message.context?.documentNumber ? { documentNumber: message.context.documentNumber } : {}),
-              ...(message.context?.siteName ? { siteName: message.context.siteName } : {}),
-            },
-          });
+    const senderName = String(auth.actor.name || auth.actor.email || 'Biuro').trim();
+    const senderRole = String(auth.actor.role || 'BIURO').trim();
+
+    const recipientSnaps = await Promise.all(
+      rawTargets.map((t) => adminDb.collection('users').doc(t.uid).get().catch(() => null))
+    );
+
+    const sentMessages: OsMessengerMessage[] = [];
+    for (let idx = 0; idx < rawTargets.length; idx += 1) {
+      const target = rawTargets[idx];
+      const recipientData = (recipientSnaps[idx]?.data() || {}) as Record<string, unknown>;
+      const recipientTokens = extractFcmTokens(recipientData.fcmTokens);
+      const msgId = `msg_${Date.now().toString(36)}_${idx.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+      const threadId = buildMessengerThreadId(currentUserUid, target.uid);
+
+      const message: OsMessengerMessage = {
+        id: msgId,
+        threadId,
+        ...(broadcastGroupId ? { broadcastGroupId } : {}),
+        participantUids,
+        senderUid: currentUserUid,
+        senderName,
+        senderRole,
+        recipientUid: target.uid,
+        recipientName: target.name,
+        ...(rawTargets.length > 1 ? { recipientNames: allRecipientNames } : {}),
+        recipientRole: target.role,
+        kind,
+        ...(category ? { category } : {}),
+        ...(categories.length > 0 ? { categories } : {}),
+        text,
+        ...(body.transcribedFromVoice ? { transcribedFromVoice: true } : {}),
+        ...(replyToMessageId ? { replyToMessageId } : {}),
+        ...(contextPayload ? { context: contextPayload } : {}),
+        readAtIso: null,
+        createdAtIso: nowIso,
+      };
+
+      // Wysyłka realnego powiadomienia Push FCM na telefon odbiorcy (fail-soft)
+      if (body.sendPush !== false) {
+        const uniqueTokens = Array.from(new Set(recipientTokens.map((t) => t.token.trim())));
+        if (uniqueTokens.length === 0) {
           message.pushDelivery = {
             requested: true,
-            attemptedTokens: uniqueTokens.length,
-            sentCount: pushRes.successCount,
-            failedCount: pushRes.failureCount,
-          };
-        } catch (pushErr) {
-          console.warn('[os/messenger] FCM push failed (fail-soft):', pushErr);
-          message.pushDelivery = {
-            requested: true,
-            attemptedTokens: uniqueTokens.length,
+            attemptedTokens: 0,
             sentCount: 0,
-            failedCount: uniqueTokens.length,
-            error: pushErr instanceof Error ? pushErr.message : 'Błąd wysyłki FCM',
+            failedCount: 0,
+            error: 'Odbiorca nie ma aktywnego tokenu aplikacji mobilnej.',
           };
+        } else {
+          try {
+            const pushRes = await adminMessaging.sendEachForMulticast({
+              tokens: uniqueTokens,
+              notification: {
+                title: `${message.senderName} · ${formatMessengerKindLabel(kind)}`,
+                body: text.slice(0, 180),
+              },
+              data: {
+                type: 'OS_MESSENGER',
+                threadId,
+                messageId: msgId,
+                kind,
+                senderName: message.senderName,
+                title: `${message.senderName} · ${formatMessengerKindLabel(kind)}`,
+                body: text.slice(0, 180),
+                ...(category ? { category } : {}),
+                ...(message.context?.documentId ? { documentId: message.context.documentId } : {}),
+                ...(message.context?.documentNumber ? { documentNumber: message.context.documentNumber } : {}),
+                ...(message.context?.siteName ? { siteName: message.context.siteName } : {}),
+              },
+            });
+            message.pushDelivery = {
+              requested: true,
+              attemptedTokens: uniqueTokens.length,
+              sentCount: pushRes.successCount,
+              failedCount: pushRes.failureCount,
+            };
+          } catch (pushErr) {
+            console.warn('[os/messenger] FCM push failed (fail-soft):', pushErr);
+            message.pushDelivery = {
+              requested: true,
+              attemptedTokens: uniqueTokens.length,
+              sentCount: 0,
+              failedCount: uniqueTokens.length,
+              error: pushErr instanceof Error ? pushErr.message : 'Błąd wysyłki FCM',
+            };
+          }
         }
       }
+
+      // Notatkę do JSON-a dokumentu i Księgi Budowy dopisujemy raz (dla pierwszej kopii z pełną listą odbiorców)
+      if (
+        idx === 0 &&
+        body.linkToKnowledge &&
+        message.context &&
+        (message.context.documentId || message.context.siteName)
+      ) {
+        const msgForAudit: OsMessengerMessage =
+          rawTargets.length > 1
+            ? { ...message, recipientName: allRecipientNames.join(', ') }
+            : message;
+        message.knowledgeLink = await linkMessageToDocumentAndSite(msgForAudit);
+      }
+
+      await adminDb.collection(MESSAGES_COL).doc(msgId).set(message);
+      sentMessages.push(message);
     }
 
-    if (body.linkToKnowledge && message.context && (message.context.documentId || message.context.siteName)) {
-      message.knowledgeLink = await linkMessageToDocumentAndSite(message);
-    }
+    const primaryMessage = sentMessages[0];
 
-    await adminDb.collection(MESSAGES_COL).doc(msgId).set(message);
-
-    // Jeśli jeden z kierowników odpowiedział (`TEXT`) na prośbę/pytanie dotyczące dokumentu,
-    // zamknij tę otwartą prośbę również u pozostałych kierowników, którzy dostali ten sam dokument.
+    // Jeśli jeden z kierowników odpowiedział (`TEXT`) na pytanie (`DOC_QUESTION`),
+    // zamknij wyłącznie otwarte `DOC_QUESTION` u pozostałych kierowników.
+    // Prośby o podpis (`SIGN_REMINDER`) zamyka dopiero faktyczny podpis (`SIGN`) lub odrzucenie (`DISPUTE`)!
     if (
       kind === 'TEXT' &&
-      message.context?.documentId &&
-      message.senderUid
+      primaryMessage.context?.documentId &&
+      primaryMessage.senderUid &&
+      existingDocSnap &&
+      !existingDocSnap.empty
     ) {
       try {
-        const siblingSnap = await adminDb
-          .collection(MESSAGES_COL)
-          .where('context.documentId', '==', message.context.documentId)
-          .limit(50)
-          .get();
-        if (!siblingSnap.empty) {
-          const batch = adminDb.batch();
-          let touched = 0;
-          for (const sDoc of siblingSnap.docs) {
-            if (sDoc.id === msgId) continue;
-            const sData = sDoc.data() as OsMessengerMessage;
-            if (
-              (sData.kind === 'SIGN_REMINDER' || sData.kind === 'DOC_QUESTION') &&
-              !sData.resolvedAtIso
-            ) {
-              batch.set(
-                sDoc.ref,
-                {
-                  readAtIso: sData.readAtIso || nowIso,
-                  resolvedByUid: currentUserUid,
-                  resolvedByName: message.senderName,
-                  resolvedAction: 'REPLIED',
-                  resolvedAtIso: nowIso,
-                },
-                { merge: true }
-              );
-              touched += 1;
+        const sentIds = new Set(sentMessages.map((m) => m.id));
+        const batch = adminDb.batch();
+        let touched = 0;
+        const resolvedOtherUids = new Set<string>();
+        const resolvedMsgIds: string[] = [];
+        let hasPendingSignReminder = false;
+
+        for (const sDoc of existingDocSnap.docs) {
+          if (sentIds.has(sDoc.id)) continue;
+          const sData = sDoc.data() as OsMessengerMessage;
+          if (sData.kind === 'SIGN_REMINDER' && !sData.resolvedAtIso) {
+            hasPendingSignReminder = true;
+          }
+          if (sData.kind === 'DOC_QUESTION' && !sData.resolvedAtIso && sData.senderUid !== currentUserUid) {
+            batch.set(
+              sDoc.ref,
+              {
+                readAtIso: sData.readAtIso || nowIso,
+                resolvedByUid: currentUserUid,
+                resolvedByName: primaryMessage.senderName,
+                resolvedAction: 'REPLIED',
+                resolvedAtIso: nowIso,
+              },
+              { merge: true }
+            );
+            touched += 1;
+            if (sData.recipientUid && sData.recipientUid !== currentUserUid) {
+              resolvedOtherUids.add(sData.recipientUid);
+              resolvedMsgIds.push(sDoc.id);
             }
           }
-          if (touched > 0) await batch.commit();
+        }
+        if (touched > 0) await batch.commit();
+
+        if (resolvedOtherUids.size > 0 && !hasPendingSignReminder) {
+          await cancelMessengerPushForRecipients({
+            recipientUids: Array.from(resolvedOtherUids),
+            documentId: primaryMessage.context.documentId,
+            messageIds: resolvedMsgIds,
+            reason: 'REPLIED',
+            resolvedByName: primaryMessage.senderName,
+          });
         }
       } catch (resolveErr) {
         console.warn('[API /api/fintable/os/messenger POST] sibling auto-resolve warning:', resolveErr);
       }
     }
 
-    return NextResponse.json({ success: true, message }, { headers: NO_STORE_HEADERS });
+    return NextResponse.json(
+      { success: true, message: primaryMessage, messages: sentMessages },
+      { headers: NO_STORE_HEADERS }
+    );
   } catch (err) {
     console.error('[API /api/fintable/os/messenger POST] Error:', err);
     return NextResponse.json(

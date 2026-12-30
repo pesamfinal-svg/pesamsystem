@@ -160,8 +160,12 @@ export async function GET(req: Request) {
           currency: String(dokument.waluta || podsumowanie.waluta || 'PLN'),
           items,
           isSigned,
+          isDisputed:
+            obiegPodpisow.status === 'ZAKWESTIONOWANY' ||
+            Boolean((d.manager_dispute as { status?: string } | undefined)?.status === 'OPEN'),
           signatureStatus: String(obiegPodpisow.status || (isSigned ? 'PODPISANY' : 'OCZEKUJE')),
           signedBy: String(managerSig.signed_by || obiegPodpisow.podpisal || ''),
+          signedByUid: String(managerSig.signed_by_uid || obiegPodpisow.podpisalUid || ''),
           signedAt: String(managerSig.signed_at || obiegPodpisow.dataPodpisu || ''),
           driveFileId,
           storagePath,

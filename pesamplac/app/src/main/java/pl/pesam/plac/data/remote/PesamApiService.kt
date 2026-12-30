@@ -134,8 +134,16 @@ interface PesamApiService {
 
     @GET("api/fintable/os/messenger")
     suspend fun getMessengerMessages(
-        @Query("withUid") withUid: String? = null
+        @Query("withUid") withUid: String? = null,
+        @Query("markDocId") markDocId: String? = null
     ): Response<OsMessengerResponse>
+
+    @retrofit2.http.Streaming
+    @GET("api/shared/document-preview")
+    suspend fun downloadDocumentPreview(
+        @Query("path") storagePath: String? = null,
+        @Query("driveFileId") driveFileId: String? = null
+    ): Response<ResponseBody>
 
     @POST("api/fintable/os/messenger")
     suspend fun sendMessengerMessage(
@@ -179,8 +187,10 @@ data class OsMessengerDocPreviewDto(
     val currency: String = "PLN",
     val items: List<OsMessengerDocItemDto> = emptyList(),
     val isSigned: Boolean = false,
+    val isDisputed: Boolean = false,
     val signatureStatus: String = "OCZEKUJE",
     val signedBy: String = "",
+    val signedByUid: String = "",
     val signedAt: String = "",
     val driveFileId: String = "",
     val storagePath: String = "",
@@ -225,10 +235,13 @@ data class OsMessengerContactDto(
 data class OsMessengerMessageDto(
     val id: String = "",
     val threadId: String = "",
+    val broadcastGroupId: String? = null,
+    val participantUids: List<String>? = null,
     val senderUid: String = "",
     val senderName: String = "",
     val recipientUid: String = "",
     val recipientName: String = "",
+    val recipientNames: List<String>? = null,
     val kind: String = "TEXT",
     val category: String? = null,
     val categories: List<String>? = null,

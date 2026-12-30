@@ -9,9 +9,10 @@
 
 import { NextResponse } from 'next/server';
 import crypto from 'crypto';
-import { adminDb } from '@/lib/firebase/admin';
+import { adminDb, adminMessaging } from '@/lib/firebase/admin';
 import { verifyApiRequestAuth } from '@/lib/auth/api-auth';
 import { hasPermission } from '@/lib/auth/permissions';
+import { cancelMessengerPushForRecipients } from '@/lib/fintable/server/messengerNotify';
 import type {
   ReconciledDelivery,
   KSeFMatchResult,
@@ -1077,112 +1078,128 @@ export async function POST(req: Request) {
       await docRef.set(updates, { merge: true });
 
       // Jeśli dokument wysłano wcześniej do kilku kierowników przez Messenger,
-      // zamknij otwarte prośby u pozostałych kierowników, żeby nikt drugi nie dostawał już tego samego zadania.
-      if (collectionType === 'FINTABLE_DOC') {
-        try {
-          const msgSnap = await adminDb
-            .collection('os_messenger_messages')
-            .where('context.documentId', '==', docId)
-            .limit(50)
-            .get();
-          if (!msgSnap.empty) {
-            const batch = adminDb.batch();
-            let touched = 0;
-            const requesters = new Map<
-              string,
-              { name: string; role: string; siteName?: string; docNumber?: string; docType?: string }
-            >();
-            for (const mDoc of msgSnap.docs) {
-              const mData = mDoc.data() as {
-                kind?: string;
-                category?: string;
-                categories?: string[];
-                readAtIso?: string | null;
-                resolvedAtIso?: string;
-                senderUid?: string;
-                senderName?: string;
-                senderRole?: string;
-                context?: {
-                  siteName?: string;
-                  documentNumber?: string;
-                  documentType?: string;
-                };
+      // zamknij otwarte prośby u pozostałych kierowników i zdejmij Push z ich telefonów.
+      try {
+        const msgSnap = await adminDb
+          .collection('os_messenger_messages')
+          .where('context.documentId', '==', docId)
+          .limit(50)
+          .get();
+        if (!msgSnap.empty) {
+          const batch = adminDb.batch();
+          let touched = 0;
+          const otherManagerUids = new Set<string>();
+          const cancelledMsgIds: string[] = [];
+          const requesters = new Map<
+            string,
+            { name: string; role: string; siteName?: string; docNumber?: string; docType?: string }
+          >();
+          for (const mDoc of msgSnap.docs) {
+            const mData = mDoc.data() as {
+              kind?: string;
+              category?: string;
+              categories?: string[];
+              readAtIso?: string | null;
+              resolvedAtIso?: string;
+              senderUid?: string;
+              senderName?: string;
+              senderRole?: string;
+              recipientUid?: string;
+              context?: {
+                siteName?: string;
+                documentNumber?: string;
+                documentType?: string;
               };
-              const hasExtraQuestion =
-                mData.kind === 'DOC_QUESTION' ||
-                (Array.isArray(mData.categories) &&
-                  mData.categories.some((c) => c !== 'MISSING_SIGNATURE')) ||
-                Boolean(mData.category && mData.category !== 'MISSING_SIGNATURE');
-              if (
-                (mData.kind === 'SIGN_REMINDER' || mData.kind === 'DOC_QUESTION') &&
-                mData.senderUid &&
-                mData.senderUid !== 'system'
-              ) {
-                requesters.set(mData.senderUid, {
-                  name: mData.senderName || 'Biuro',
-                  role: mData.senderRole || 'BIURO',
-                  siteName: mData.context?.siteName,
-                  docNumber: mData.context?.documentNumber,
-                  docType: mData.context?.documentType,
-                });
-              }
-              // Zamykaj przy podpisie tylko czyste prośby o podpis; jeśli wiadomość zawiera też pytanie,
-              // zostaw ją otwartą jako DO WYJAŚNIENIA dopóki ktoś nie odpowie!
-              if (!hasExtraQuestion && (mData.kind === 'SIGN_REMINDER' || !mData.readAtIso)) {
-                batch.set(
-                  mDoc.ref,
-                  {
-                    readAtIso: mData.readAtIso || nowIso,
-                    resolvedByUid: actor.uid,
-                    resolvedByName: actor.fullName,
-                    resolvedAction: 'SIGNED',
-                    resolvedAtIso: nowIso,
-                  },
-                  { merge: true }
-                );
-                touched += 1;
-              }
-            }
-            const docMeta = (docData.dokument as Record<string, unknown> | undefined) || {};
-            const fallbackDocNum = String(docMeta.numer || docId).trim();
-            const fallbackDocType = String(docMeta.typ || 'WZ').trim();
-            const fallbackSite = String(
-              (docData.polaDodatkowe as Record<string, unknown> | undefined)?.przypisanaBudowa || ''
-            ).trim();
-            for (const [reqUid, reqMeta] of requesters.entries()) {
-              const sysId = `msg_sys_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-              const threadId = [actor.uid, reqUid].sort((a, b) => a.localeCompare(b)).join('__');
-              const dNum = reqMeta.docNumber || fallbackDocNum;
-              batch.set(adminDb.collection('os_messenger_messages').doc(sysId), {
-                id: sysId,
-                threadId,
-                senderUid: actor.uid,
-                senderName: actor.fullName,
-                senderRole: 'KIEROWNIK',
-                recipientUid: reqUid,
-                recipientName: reqMeta.name,
-                recipientRole: reqMeta.role,
-                kind: 'SYSTEM_ACTION',
-                category: 'MISSING_SIGNATURE',
-                text: `✅ ${actor.fullName} podpisał(a) dokument ${dNum}.`,
-                context: {
-                  documentId: docId,
-                  documentNumber: dNum,
-                  documentType: reqMeta.docType || fallbackDocType,
-                  ...(reqMeta.siteName || fallbackSite
-                    ? { siteName: reqMeta.siteName || fallbackSite }
-                    : {}),
-                },
-                readAtIso: reqUid === actor.uid ? nowIso : null,
-                createdAtIso: nowIso,
+            };
+            const hasExtraQuestion =
+              mData.kind === 'DOC_QUESTION' ||
+              (Array.isArray(mData.categories) &&
+                mData.categories.some((c) => c !== 'MISSING_SIGNATURE')) ||
+              Boolean(mData.category && mData.category !== 'MISSING_SIGNATURE');
+            if (
+              (mData.kind === 'SIGN_REMINDER' || mData.kind === 'DOC_QUESTION') &&
+              mData.senderUid &&
+              mData.senderUid !== 'system'
+            ) {
+              requesters.set(mData.senderUid, {
+                name: mData.senderName || 'Biuro',
+                role: mData.senderRole || 'BIURO',
+                siteName: mData.context?.siteName,
+                docNumber: mData.context?.documentNumber,
+                docType: mData.context?.documentType,
               });
-              touched += 1;
             }
-            if (touched > 0) await batch.commit();
+            // Zamykaj przy podpisie tylko czyste prośby o podpis; jeśli wiadomość zawiera też pytanie,
+            // zostaw ją otwartą jako DO WYJAŚNIENIA dopóki ktoś nie odpowie!
+            if (!hasExtraQuestion && (mData.kind === 'SIGN_REMINDER' || !mData.readAtIso)) {
+              batch.set(
+                mDoc.ref,
+                {
+                  readAtIso: mData.readAtIso || nowIso,
+                  resolvedByUid: actor.uid,
+                  resolvedByName: actor.fullName,
+                  resolvedAction: 'SIGNED',
+                  resolvedAtIso: nowIso,
+                },
+                { merge: true }
+              );
+              touched += 1;
+              if (mData.recipientUid && mData.recipientUid !== actor.uid) {
+                otherManagerUids.add(mData.recipientUid);
+                cancelledMsgIds.push(mDoc.id);
+              }
+            }
           }
-        } catch (resolveErr) {
-          console.warn('[acceptances SIGN] messenger auto-resolve warning:', resolveErr);
+          const docMeta = (docData.dokument as Record<string, unknown> | undefined) || {};
+          const fallbackDocNum = String(docMeta.numer || docId).trim();
+          const fallbackDocType = String(docMeta.typ || collectionType || 'WZ').trim();
+          const fallbackSite = String(
+            (docData.polaDodatkowe as Record<string, unknown> | undefined)?.przypisanaBudowa || ''
+          ).trim();
+          for (const [reqUid, reqMeta] of requesters.entries()) {
+            const sysId = `msg_sys_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+            const threadId = [actor.uid, reqUid].sort((a, b) => a.localeCompare(b)).join('__');
+            const dNum = reqMeta.docNumber || fallbackDocNum;
+            batch.set(adminDb.collection('os_messenger_messages').doc(sysId), {
+              id: sysId,
+              threadId,
+              participantUids: Array.from(new Set([actor.uid, reqUid])),
+              senderUid: actor.uid,
+              senderName: actor.fullName,
+              senderRole: 'KIEROWNIK',
+              recipientUid: reqUid,
+              recipientName: reqMeta.name,
+              recipientRole: reqMeta.role,
+              kind: 'SYSTEM_ACTION',
+              category: 'MISSING_SIGNATURE',
+              text: `✅ ${actor.fullName} podpisał(a) dokument ${dNum}.`,
+              context: {
+                documentId: docId,
+                documentNumber: dNum,
+                documentType: reqMeta.docType || fallbackDocType,
+                ...(reqMeta.siteName || fallbackSite
+                  ? { siteName: reqMeta.siteName || fallbackSite }
+                  : {}),
+              },
+              readAtIso: reqUid === actor.uid ? nowIso : null,
+              createdAtIso: nowIso,
+            });
+            touched += 1;
+          }
+          if (touched > 0) await batch.commit();
+
+          if (otherManagerUids.size > 0) {
+            await cancelMessengerPushForRecipients({
+              recipientUids: Array.from(otherManagerUids),
+              documentId: docId,
+              messageIds: cancelledMsgIds,
+              reason: 'SIGNED',
+              resolvedByName: actor.fullName,
+            });
+          }
         }
+      } catch (resolveErr) {
+        console.warn('[acceptances SIGN] messenger auto-resolve warning:', resolveErr);
       }
 
       return NextResponse.json({ success: true }, { headers: NO_STORE_HEADERS });
@@ -1234,101 +1251,117 @@ export async function POST(req: Request) {
       }
       await docRef.set(disputeUpdates, { merge: true });
 
-      if (collectionType === 'FINTABLE_DOC') {
-        try {
-          const msgSnap = await adminDb
-            .collection('os_messenger_messages')
-            .where('context.documentId', '==', docId)
-            .limit(50)
-            .get();
-          if (!msgSnap.empty) {
-            const batch = adminDb.batch();
-            let touched = 0;
-            const requesters = new Map<
-              string,
-              { name: string; role: string; siteName?: string; docNumber?: string; docType?: string }
-            >();
-            for (const mDoc of msgSnap.docs) {
-              const mData = mDoc.data() as {
-                kind?: string;
-                readAtIso?: string | null;
-                senderUid?: string;
-                senderName?: string;
-                senderRole?: string;
-                context?: {
-                  siteName?: string;
-                  documentNumber?: string;
-                  documentType?: string;
-                };
+      try {
+        const msgSnap = await adminDb
+          .collection('os_messenger_messages')
+          .where('context.documentId', '==', docId)
+          .limit(50)
+          .get();
+        if (!msgSnap.empty) {
+          const batch = adminDb.batch();
+          let touched = 0;
+          const otherManagerUids = new Set<string>();
+          const cancelledMsgIds: string[] = [];
+          const requesters = new Map<
+            string,
+            { name: string; role: string; siteName?: string; docNumber?: string; docType?: string }
+          >();
+          for (const mDoc of msgSnap.docs) {
+            const mData = mDoc.data() as {
+              kind?: string;
+              readAtIso?: string | null;
+              senderUid?: string;
+              senderName?: string;
+              senderRole?: string;
+              recipientUid?: string;
+              context?: {
+                siteName?: string;
+                documentNumber?: string;
+                documentType?: string;
               };
-              if (
-                (mData.kind === 'SIGN_REMINDER' || mData.kind === 'DOC_QUESTION') &&
-                mData.senderUid &&
-                mData.senderUid !== 'system'
-              ) {
-                requesters.set(mData.senderUid, {
-                  name: mData.senderName || 'Biuro',
-                  role: mData.senderRole || 'BIURO',
-                  siteName: mData.context?.siteName,
-                  docNumber: mData.context?.documentNumber,
-                  docType: mData.context?.documentType,
-                });
-              }
-              if (mData.kind === 'SIGN_REMINDER' || mData.kind === 'DOC_QUESTION' || !mData.readAtIso) {
-                batch.set(
-                  mDoc.ref,
-                  {
-                    readAtIso: mData.readAtIso || nowIso,
-                    resolvedByUid: actor.uid,
-                    resolvedByName: actor.fullName,
-                    resolvedAction: 'DISPUTED',
-                    resolvedAtIso: nowIso,
-                  },
-                  { merge: true }
-                );
-                touched += 1;
-              }
-            }
-            const docMeta = (docData.dokument as Record<string, unknown> | undefined) || {};
-            const fallbackDocNum = String(docMeta.numer || docId).trim();
-            const fallbackDocType = String(docMeta.typ || 'WZ').trim();
-            const fallbackSite = String(
-              (docData.polaDodatkowe as Record<string, unknown> | undefined)?.przypisanaBudowa || ''
-            ).trim();
-            for (const [reqUid, reqMeta] of requesters.entries()) {
-              const sysId = `msg_sys_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
-              const threadId = [actor.uid, reqUid].sort((a, b) => a.localeCompare(b)).join('__');
-              const dNum = reqMeta.docNumber || fallbackDocNum;
-              batch.set(adminDb.collection('os_messenger_messages').doc(sysId), {
-                id: sysId,
-                threadId,
-                senderUid: actor.uid,
-                senderName: actor.fullName,
-                senderRole: 'KIEROWNIK',
-                recipientUid: reqUid,
-                recipientName: reqMeta.name,
-                recipientRole: reqMeta.role,
-                kind: 'SYSTEM_ACTION',
-                category: 'QTY_ITEMS_CHECK',
-                text: `⚠️ ${actor.fullName} zgłosił(a) uwagę / odrzucił(a) dokument ${dNum}: ${trimmedComment}`,
-                context: {
-                  documentId: docId,
-                  documentNumber: dNum,
-                  documentType: reqMeta.docType || fallbackDocType,
-                  ...(reqMeta.siteName || fallbackSite
-                    ? { siteName: reqMeta.siteName || fallbackSite }
-                    : {}),
-                },
-                readAtIso: reqUid === actor.uid ? nowIso : null,
-                createdAtIso: nowIso,
+            };
+            if (
+              (mData.kind === 'SIGN_REMINDER' || mData.kind === 'DOC_QUESTION') &&
+              mData.senderUid &&
+              mData.senderUid !== 'system'
+            ) {
+              requesters.set(mData.senderUid, {
+                name: mData.senderName || 'Biuro',
+                role: mData.senderRole || 'BIURO',
+                siteName: mData.context?.siteName,
+                docNumber: mData.context?.documentNumber,
+                docType: mData.context?.documentType,
               });
-              touched += 1;
             }
-            if (touched > 0) await batch.commit();
+            if (mData.kind === 'SIGN_REMINDER' || mData.kind === 'DOC_QUESTION' || !mData.readAtIso) {
+              batch.set(
+                mDoc.ref,
+                {
+                  readAtIso: mData.readAtIso || nowIso,
+                  resolvedByUid: actor.uid,
+                  resolvedByName: actor.fullName,
+                  resolvedAction: 'DISPUTED',
+                  resolvedAtIso: nowIso,
+                },
+                { merge: true }
+              );
+              touched += 1;
+              if (mData.recipientUid && mData.recipientUid !== actor.uid) {
+                otherManagerUids.add(mData.recipientUid);
+                cancelledMsgIds.push(mDoc.id);
+              }
+            }
           }
-        } catch (resolveErr) {
-          console.warn('[acceptances DISPUTE] messenger auto-resolve warning:', resolveErr);
+          const docMeta = (docData.dokument as Record<string, unknown> | undefined) || {};
+          const fallbackDocNum = String(docMeta.numer || docId).trim();
+          const fallbackDocType = String(docMeta.typ || collectionType || 'WZ').trim();
+          const fallbackSite = String(
+            (docData.polaDodatkowe as Record<string, unknown> | undefined)?.przypisanaBudowa || ''
+          ).trim();
+          for (const [reqUid, reqMeta] of requesters.entries()) {
+            const sysId = `msg_sys_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+            const threadId = [actor.uid, reqUid].sort((a, b) => a.localeCompare(b)).join('__');
+            const dNum = reqMeta.docNumber || fallbackDocNum;
+            batch.set(adminDb.collection('os_messenger_messages').doc(sysId), {
+              id: sysId,
+              threadId,
+              participantUids: Array.from(new Set([actor.uid, reqUid])),
+              senderUid: actor.uid,
+              senderName: actor.fullName,
+              senderRole: 'KIEROWNIK',
+              recipientUid: reqUid,
+              recipientName: reqMeta.name,
+              recipientRole: reqMeta.role,
+              kind: 'SYSTEM_ACTION',
+              category: 'QTY_ITEMS_CHECK',
+              text: `⚠️ ${actor.fullName} zgłosił(a) uwagę / odrzucił(a) dokument ${dNum}: ${trimmedComment}`,
+              context: {
+                documentId: docId,
+                documentNumber: dNum,
+                documentType: reqMeta.docType || fallbackDocType,
+                ...(reqMeta.siteName || fallbackSite
+                  ? { siteName: reqMeta.siteName || fallbackSite }
+                  : {}),
+              },
+              readAtIso: reqUid === actor.uid ? nowIso : null,
+              createdAtIso: nowIso,
+            });
+            touched += 1;
+          }
+          if (touched > 0) await batch.commit();
+
+          if (otherManagerUids.size > 0) {
+            await cancelMessengerPushForRecipients({
+              recipientUids: Array.from(otherManagerUids),
+              documentId: docId,
+              messageIds: cancelledMsgIds,
+              reason: 'DISPUTED',
+              resolvedByName: actor.fullName,
+            });
+          }
         }
+      } catch (resolveErr) {
+        console.warn('[acceptances DISPUTE] messenger auto-resolve warning:', resolveErr);
       }
 
       return NextResponse.json({ success: true }, { headers: NO_STORE_HEADERS });
@@ -1382,6 +1415,152 @@ export async function POST(req: Request) {
       },
       { merge: true }
     );
+
+    // Most Centrum Akceptacji → Messenger + Push FCM:
+    // gdy Biuro odpowiada kierownikowi (lub zamyka uwagę), wyślij wpis do Messengera i Push na telefon.
+    try {
+      let targetUid = existingDispute?.opened_by_uid || '';
+      let targetName = existingDispute?.opened_by || 'Kierownik Budowy';
+      if (actor.isBiuroOrBoss && !targetUid && siteId) {
+        const mgrSnap = await adminDb
+          .collection('users')
+          .where('managedSiteIds', 'array-contains', siteId)
+          .limit(1)
+          .get()
+          .catch(() => null);
+        if (mgrSnap && !mgrSnap.empty) {
+          const m = mgrSnap.docs[0].data() as Record<string, unknown>;
+          targetUid = mgrSnap.docs[0].id;
+          const fn = typeof m.firstName === 'string' ? m.firstName.trim() : '';
+          const ln = typeof m.lastName === 'string' ? m.lastName.trim() : '';
+          targetName = [fn, ln].filter(Boolean).join(' ').trim() || String(m.email || 'Kierownik Budowy');
+        }
+      }
+
+      const docMeta = (docData.dokument as Record<string, unknown> | undefined) || {};
+      const docNum =
+        String(
+          docMeta.numer ||
+            (docData.metadata as { source_wz_id?: string } | undefined)?.source_wz_id ||
+            docData.invoice_number ||
+            docData.linked_doc_no ||
+            docId
+        ).trim();
+      const docTypeLabel = String(docMeta.typ || collectionType || 'WZ').trim();
+      const siteName = String(
+        (docData.polaDodatkowe as Record<string, unknown> | undefined)?.przypisanaBudowa ||
+          (docData.parties as { target_site?: string } | undefined)?.target_site ||
+          docData.target_site ||
+          docData.siteName ||
+          ''
+      ).trim();
+
+      if (actor.isBiuroOrBoss && targetUid) {
+        const replyMsgId = `msg_rep_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+        const threadId = [actor.uid, targetUid].sort((a, b) => a.localeCompare(b)).join('__');
+        const replyText = trimmedComment || 'Biuro zamknęło zgłoszoną uwagę do dokumentu.';
+        const kind = closeCase ? 'SYSTEM_ACTION' : 'DOC_QUESTION';
+
+        await adminDb.collection('os_messenger_messages').doc(replyMsgId).set({
+          id: replyMsgId,
+          threadId,
+          participantUids: Array.from(new Set([actor.uid, targetUid])),
+          senderUid: actor.uid,
+          senderName: actor.fullName,
+          senderRole: 'BIURO',
+          recipientUid: targetUid,
+          recipientName: targetName,
+          recipientRole: 'KIEROWNIK',
+          kind,
+          category: 'QTY_ITEMS_CHECK',
+          text: replyText,
+          context: {
+            documentId: docId,
+            documentNumber: docNum,
+            documentType: docTypeLabel,
+            ...(siteName ? { siteName } : {}),
+          },
+          readAtIso: targetUid === actor.uid ? nowIso : null,
+          createdAtIso: nowIso,
+        });
+
+        // Push FCM na telefon kierownika (fail-soft)
+        const targetUserSnap = await adminDb.collection('users').doc(targetUid).get().catch(() => null);
+        const rawTokens = (targetUserSnap?.data() as { fcmTokens?: unknown } | undefined)?.fcmTokens;
+        const tokens = Array.isArray(rawTokens)
+          ? Array.from(
+              new Set(
+                rawTokens
+                  .map((t) =>
+                    typeof t === 'string'
+                      ? t.trim()
+                      : t && typeof t === 'object' && typeof (t as { token?: unknown }).token === 'string'
+                        ? (t as { token: string }).token.trim()
+                        : ''
+                  )
+                  .filter((t) => t.length >= 20)
+              )
+            )
+          : [];
+        if (tokens.length > 0 && targetUid !== actor.uid) {
+          await adminMessaging
+            .sendEachForMulticast({
+              tokens,
+              notification: {
+                title: `${actor.fullName} · Odpowiedź (${docNum})`,
+                body: replyText.slice(0, 180),
+              },
+              data: {
+                type: 'OS_MESSENGER',
+                threadId,
+                messageId: replyMsgId,
+                kind,
+                category: 'QTY_ITEMS_CHECK',
+                senderName: actor.fullName,
+                title: `${actor.fullName} · Odpowiedź (${docNum})`,
+                body: replyText.slice(0, 180),
+                documentId: docId,
+                documentNumber: docNum,
+                ...(siteName ? { siteName } : {}),
+              },
+            })
+            .catch(() => {});
+        }
+      }
+
+      if (closeCase) {
+        const openSnap = await adminDb
+          .collection('os_messenger_messages')
+          .where('context.documentId', '==', docId)
+          .limit(50)
+          .get()
+          .catch(() => null);
+        if (openSnap && !openSnap.empty) {
+          const batch = adminDb.batch();
+          let touched = 0;
+          for (const mDoc of openSnap.docs) {
+            const mData = mDoc.data() as { resolvedAtIso?: string; kind?: string };
+            if (!mData.resolvedAtIso && (mData.kind === 'DOC_QUESTION' || mData.kind === 'SYSTEM_ACTION')) {
+              batch.set(
+                mDoc.ref,
+                {
+                  resolvedAtIso: nowIso,
+                  resolvedByUid: actor.uid,
+                  resolvedByName: actor.fullName,
+                  resolvedAction: 'REPLIED',
+                },
+                { merge: true }
+              );
+              touched += 1;
+            }
+          }
+          if (touched > 0) await batch.commit();
+        }
+      }
+    } catch (bridgeErr) {
+      console.warn('[acceptances REPLY_DISPUTE] messenger bridge warning:', bridgeErr);
+    }
+
     return NextResponse.json({ success: true }, { headers: NO_STORE_HEADERS });
   } catch (err) {
     console.error('[API /api/biuro/acceptances POST] Error:', err);

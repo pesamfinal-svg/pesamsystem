@@ -1,8 +1,27 @@
 package pl.pesam.plac.ui.screens
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.pdf.PdfRenderer
+import android.os.ParcelFileDescriptor
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.rememberTransformableState
+import androidx.compose.foundation.gestures.transformable
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.io.FileOutputStream
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -129,15 +148,16 @@ private enum class MessengerMainTab {
     PEOPLE
 }
 
-private enum class MessengerThreadFilter(val label: String) {
-    ALL("Wszystkie Sprawy"),
-    NEEDS_SIGNATURE("⚠️ Wymagają Podpisu"),
-    APPROVED("✅ Zatwierdzone"),
-    GENERAL("💬 Sprawy Ogólne")
+private enum class MessengerCaseFilter(val label: String) {
+    TODO("Do załatwienia"),
+    DONE("Załatwione"),
+    ALL("Wszystkie")
 }
 
 private enum class ThreadDocStatus {
     PENDING_SIGNATURE,
+    NEEDS_REPLY,
+    DISPUTED,
     APPROVED,
     GENERAL
 }
@@ -154,6 +174,8 @@ private enum class ContactDepartment(val title: String, val sortOrder: Int) {
 private data class MessengerCaseThread(
     val key: String,
     val isGeneral: Boolean,
+    val isSigned: Boolean,
+    val hasOpenQuestion: Boolean,
     val title: String,
     val subtitle: String,
     val status: ThreadDocStatus,
@@ -284,6 +306,87 @@ private fun inferStatusFromMessages(
     }
 }
 
+private fun hasNonSignatureQuestion(msg: OsMessengerMessageDto): Boolean {
+    if (msg.kind == "DOC_QUESTION") return true
+    if (msg.kind == "SIGN_REMINDER") {
+        if (msg.categories?.any { it != "MISSING_SIGNATURE" } == true) return true
+        if (!msg.category.isNullOrBlank() && msg.category != "MISSING_SIGNATURE") return true
+    }
+    return false
+}
+
+private fun deduplicateBroadcastMessages(
+    msgs: List<OsMessengerMessageDto>,
+    preferredRecipientUid: String
+): List<OsMessengerMessageDto> {
+    if (msgs.size <= 1) return msgs
+    val groups = LinkedHashMap<String, MutableList<OsMessengerMessageDto>>()
+    for (m in msgs) {
+        val canGroup = !m.broadcastGroupId.isNullOrBlank() ||
+            (m.kind != "TEXT" && m.kind != "SYSTEM_ACTION" && !resolveDocKey(m.context).isNullOrBlank())
+        val key = if (canGroup) {
+            if (!m.broadcastGroupId.isNullOrBlank()) {
+                "bcast::${m.broadcastGroupId}"
+            } else {
+                val docKey = resolveDocKey(m.context).orEmpty()
+                val minute = m.createdAtIso.take(16)
+                "legacy::${m.senderUid}::$docKey::${m.kind}::$minute::${m.text.trim()}"
+            }
+        } else {
+            "single::${m.id}"
+        }
+        groups.getOrPut(key) { mutableListOf() }.add(m)
+    }
+    return groups.values.map { list ->
+        if (list.size == 1) {
+            list[0]
+        } else {
+            val base = list.firstOrNull { it.recipientUid == preferredRecipientUid } ?: list[0]
+            val names = list.flatMap { m ->
+                m.recipientNames?.takeIf { it.isNotEmpty() } ?: listOf(m.recipientName)
+            }.map { it.trim() }.filter { it.isNotBlank() }.distinct()
+            val resolvedCopy = list.firstOrNull { !it.resolvedAtIso.isNullOrBlank() }
+            base.copy(
+                recipientNames = names,
+                recipientName = names.joinToString(", ").ifBlank { base.recipientName },
+                resolvedByUid = resolvedCopy?.resolvedByUid ?: base.resolvedByUid,
+                resolvedByName = resolvedCopy?.resolvedByName ?: base.resolvedByName,
+                resolvedAction = resolvedCopy?.resolvedAction ?: base.resolvedAction,
+                resolvedAtIso = resolvedCopy?.resolvedAtIso ?: base.resolvedAtIso
+            )
+        }
+    }
+}
+
+private fun isCaseHiddenForCoManager(
+    isGeneral: Boolean,
+    threadMsgs: List<OsMessengerMessageDto>,
+    currentUserUid: String,
+    docMeta: OsMessengerDocPreviewDto?
+): Boolean {
+    if (isGeneral || currentUserUid.isBlank() || threadMsgs.isEmpty()) return false
+    if (threadMsgs.any { it.senderUid == currentUserUid }) return false
+    if (docMeta != null && docMeta.signedByUid == currentUserUid) return false
+
+    val directedToMe = threadMsgs.filter { it.recipientUid == currentUserUid }
+    if (directedToMe.isEmpty()) return false
+
+    if (directedToMe.any { it.resolvedAtIso.isNullOrBlank() && hasNonSignatureQuestion(it) }) {
+        return false
+    }
+
+    val actionable = directedToMe.filter { it.kind == "SIGN_REMINDER" || it.kind == "DOC_QUESTION" }
+    val allResolvedByOther = actionable.isNotEmpty() && actionable.all {
+        !it.resolvedAtIso.isNullOrBlank() && !it.resolvedByUid.isNullOrBlank() && it.resolvedByUid != currentUserUid
+    }
+    if (allResolvedByOther) return true
+
+    if (docMeta?.isSigned == true && docMeta.signedByUid.isNotBlank() && docMeta.signedByUid != currentUserUid) {
+        return true
+    }
+    return false
+}
+
 private fun buildCaseThreads(
     messages: List<OsMessengerMessageDto>,
     contacts: List<OsMessengerContactDto>,
@@ -297,29 +400,39 @@ private fun buildCaseThreads(
     val grouped = LinkedHashMap<String, MutableList<OsMessengerMessageDto>>()
 
     for (msg in messages) {
-        if (msg.senderUid != currentUserUid && msg.recipientUid != currentUserUid) continue
+        val isParticipant =
+            msg.senderUid == currentUserUid ||
+                msg.recipientUid == currentUserUid ||
+                (msg.participantUids?.contains(currentUserUid) == true)
+        if (!isParticipant) continue
         val peerUid = if (msg.senderUid == currentUserUid) msg.recipientUid else msg.senderUid
         val docKey = resolveDocKey(msg.context)
         val groupKey = docKey ?: "GENERAL:$peerUid"
         grouped.getOrPut(groupKey) { mutableListOf() }.add(msg)
     }
 
-    val threads = grouped.map { (groupKey, threadMsgs) ->
-        val sortedMsgs = threadMsgs.sortedBy { it.createdAtIso }
-        val lastMsg = sortedMsgs.last()
+    val threads = grouped.mapNotNull { (groupKey, threadMsgs) ->
+        val sortedRaw = threadMsgs.sortedBy { it.createdAtIso }
         val isGeneral = groupKey.startsWith("GENERAL:")
+        val contextWithDoc = sortedRaw.lastOrNull {
+            !it.context?.documentId.isNullOrBlank() || !it.context?.documentNumber.isNullOrBlank()
+        }?.context ?: sortedRaw.last().context
+
+        val documentId = contextWithDoc?.documentId?.takeIf { it.isNotBlank() }
+        val docMeta = documentId?.let { docMetaMap[it] }
+
+        // Jeśli drugi kierownik na tej samej budowie już podpisał / załatwił sprawę, ukryj ją
+        if (isCaseHiddenForCoManager(isGeneral, sortedRaw, currentUserUid, docMeta)) {
+            return@mapNotNull null
+        }
+
+        val sortedMsgs = deduplicateBroadcastMessages(sortedRaw, currentUserUid)
+        val lastMsg = sortedMsgs.last()
         val peerUid = if (lastMsg.senderUid == currentUserUid) lastMsg.recipientUid else lastMsg.senderUid
         val peerContact = contactsByUid[peerUid]
         val peerName = peerContact?.displayName?.takeIf { it.isNotBlank() }
             ?: if (lastMsg.senderUid == currentUserUid) lastMsg.recipientName else lastMsg.senderName
         val peerRole = peerContact?.roleName?.takeIf { it.isNotBlank() } ?: "Biuro"
-
-        val contextWithDoc = sortedMsgs.lastOrNull {
-            !it.context?.documentId.isNullOrBlank() || !it.context?.documentNumber.isNullOrBlank()
-        }?.context ?: lastMsg.context
-
-        val documentId = contextWithDoc?.documentId?.takeIf { it.isNotBlank() }
-        val docMeta = documentId?.let { docMetaMap[it] }
 
         val title = if (isGeneral) {
             if (peerName.contains("biuro", ignoreCase = true) || peerRole.contains("biuro", ignoreCase = true)) {
@@ -353,35 +466,57 @@ private fun buildCaseThreads(
                 .ifBlank { peerName.ifBlank { "Dokument" } }
         }
 
-        val status = when {
-            isGeneral -> ThreadDocStatus.GENERAL
-            docMeta != null -> if (docMeta.isSigned) ThreadDocStatus.APPROVED else ThreadDocStatus.PENDING_SIGNATURE
-            else -> inferStatusFromMessages(isGeneral = false, threadMessages = sortedMsgs)
-        }
-
         val latestResolved = sortedMsgs
             .asReversed()
             .firstOrNull { !it.resolvedAtIso.isNullOrBlank() && !it.resolvedByName.isNullOrBlank() }
+
+        val isSigned = when {
+            isGeneral -> false
+            docMeta != null -> docMeta.isSigned
+            latestResolved?.resolvedAction == "SIGNED" -> true
+            else -> inferStatusFromMessages(isGeneral = false, threadMessages = sortedMsgs) == ThreadDocStatus.APPROVED
+        }
+        val isDisputed = !isGeneral && !isSigned && (docMeta?.isDisputed == true || latestResolved?.resolvedAction == "DISPUTED")
+
+        val latestQuestionMsg = sortedMsgs.asReversed().firstOrNull {
+            it.kind == "DOC_QUESTION" || (it.kind == "SIGN_REMINDER" && hasNonSignatureQuestion(it))
+        }
+        val latestQuestionIdx = latestQuestionMsg?.let { q -> sortedMsgs.indexOfFirst { it.id == q.id } } ?: -1
+        val hasFollowUp = latestQuestionIdx >= 0 && sortedMsgs.drop(latestQuestionIdx + 1).any {
+            (it.kind == "TEXT" || it.kind == "VOICE_NOTE") && it.senderUid != latestQuestionMsg?.senderUid
+        }
+        val hasOpenQuestion = !isGeneral &&
+            latestQuestionMsg != null &&
+            latestQuestionMsg.resolvedAtIso.isNullOrBlank() &&
+            !hasFollowUp &&
+            latestQuestionMsg.senderUid != currentUserUid
+
+        val resolvedStatus = when {
+            isGeneral -> ThreadDocStatus.GENERAL
+            isDisputed -> ThreadDocStatus.DISPUTED
+            !isSigned -> ThreadDocStatus.PENDING_SIGNATURE
+            hasOpenQuestion -> ThreadDocStatus.NEEDS_REPLY
+            else -> ThreadDocStatus.APPROVED
+        }
 
         val latestTagged = sortedMsgs
             .asReversed()
             .firstOrNull { !it.categories.isNullOrEmpty() || !it.category.isNullOrBlank() }
 
-        val categoryLabel = sortedMsgs
-            .asReversed()
-            .firstNotNullOfOrNull { m ->
-                val multi = m.categories?.mapNotNull { categoryLabelPl(it).takeIf { lbl -> lbl.isNotBlank() } }
-                if (!multi.isNullOrEmpty()) {
-                    multi.joinToString(" · ")
-                } else {
-                    categoryLabelPl(m.category).takeIf { it.isNotBlank() }
-                        ?: if (m.kind == "SIGN_REMINDER") "Brakujący podpis WZ" else null
-                }
-            }
-            .orEmpty()
+        val rawCategories = latestTagged?.categories?.takeIf { it.isNotEmpty() }
+            ?: listOfNotNull(latestTagged?.category)
+        val filteredCats = rawCategories.distinct().filter { cat ->
+            if (isSigned && cat == "MISSING_SIGNATURE") false
+            else if (resolvedStatus == ThreadDocStatus.PENDING_SIGNATURE && cat == "MISSING_SIGNATURE") false
+            else if (resolvedStatus == ThreadDocStatus.APPROVED && cat == "MISSING_SIGNATURE") false
+            else true
+        }
+        val categoryLabel = filteredCats
+            .mapNotNull { categoryLabelPl(it).takeIf { lbl -> lbl.isNotBlank() } }
+            .joinToString(" · ")
 
         val lastSenderLabel = when {
-            lastMsg.senderUid == currentUserUid -> "Kierownik"
+            lastMsg.senderUid == currentUserUid -> "Ty"
             peerRole.contains("biuro", ignoreCase = true) || lastMsg.senderName.contains("biuro", ignoreCase = true) -> "Biuro"
             else -> lastMsg.senderName.substringBefore(" ").ifBlank { "Biuro" }
         }
@@ -389,22 +524,18 @@ private fun buildCaseThreads(
         val unreadCount = if (readThreadKeys.contains(groupKey)) {
             0
         } else {
-            sortedMsgs.count {
+            sortedRaw.count {
                 it.recipientUid == currentUserUid &&
                     it.readAtIso.isNullOrBlank() &&
                     it.resolvedAtIso.isNullOrBlank()
             }
         }
 
-        val resolvedStatus = when {
-            isGeneral -> ThreadDocStatus.GENERAL
-            latestResolved?.resolvedAction == "SIGNED" -> ThreadDocStatus.APPROVED
-            else -> status
-        }
-
         MessengerCaseThread(
             key = groupKey,
             isGeneral = isGeneral,
+            isSigned = isSigned,
+            hasOpenQuestion = hasOpenQuestion,
             title = title,
             subtitle = subtitle,
             status = resolvedStatus,
@@ -427,8 +558,12 @@ private fun buildCaseThreads(
     }
 
     return threads.sortedWith(
-        compareByDescending<MessengerCaseThread> { it.unreadCount > 0 }
-            .thenByDescending { it.status == ThreadDocStatus.PENDING_SIGNATURE }
+        compareByDescending<MessengerCaseThread> {
+            it.status == ThreadDocStatus.PENDING_SIGNATURE ||
+                it.status == ThreadDocStatus.NEEDS_REPLY ||
+                it.status == ThreadDocStatus.DISPUTED
+        }
+            .thenByDescending { it.unreadCount > 0 }
             .thenByDescending { it.lastMessageAtIso }
     )
 }
@@ -651,7 +786,39 @@ private fun StatusPill(status: ThreadDocStatus) {
                 border = BorderStroke(1.dp, StatusError.copy(alpha = 0.5f))
             ) {
                 Text(
-                    text = "OCZEKUJE NA PODPIS",
+                    text = "DO PODPISU",
+                    color = StatusPendingText,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.4.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+        ThreadDocStatus.NEEDS_REPLY -> {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = AccentZwrotBez.copy(alpha = 0.2f),
+                border = BorderStroke(1.dp, AccentZwrotBez.copy(alpha = 0.55f))
+            ) {
+                Text(
+                    text = "PYTANIE DO WYJAŚNIENIA",
+                    color = AccentZwrotBez,
+                    fontSize = 10.sp,
+                    fontWeight = FontWeight.Bold,
+                    letterSpacing = 0.4.sp,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                )
+            }
+        }
+        ThreadDocStatus.DISPUTED -> {
+            Surface(
+                shape = RoundedCornerShape(6.dp),
+                color = StatusError.copy(alpha = 0.22f),
+                border = BorderStroke(1.dp, StatusError.copy(alpha = 0.65f))
+            ) {
+                Text(
+                    text = "ZGŁOSZONO PROBLEM",
                     color = StatusPendingText,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
@@ -667,7 +834,7 @@ private fun StatusPill(status: ThreadDocStatus) {
                 border = BorderStroke(1.dp, StatusOnline.copy(alpha = 0.45f))
             ) {
                 Text(
-                    text = "ZATWIERDZONO",
+                    text = "ZAŁATWIONE",
                     color = StatusApprovedText,
                     fontSize = 10.sp,
                     fontWeight = FontWeight.Bold,
@@ -685,19 +852,22 @@ private fun CaseThreadCard(
     thread: MessengerCaseThread,
     onClick: () -> Unit
 ) {
-    val isPending = thread.status == ThreadDocStatus.PENDING_SIGNATURE
+    val isPending = thread.status == ThreadDocStatus.PENDING_SIGNATURE || thread.status == ThreadDocStatus.DISPUTED
+    val isNeedsReply = thread.status == ThreadDocStatus.NEEDS_REPLY
     val isApproved = thread.status == ThreadDocStatus.APPROVED
 
     val borderColor = when {
         isPending && thread.unreadCount > 0 -> StatusError.copy(alpha = 0.85f)
         isPending -> StatusError.copy(alpha = 0.55f)
+        isNeedsReply -> AccentZwrotBez.copy(alpha = 0.75f)
         isApproved && thread.unreadCount > 0 -> StatusOnline.copy(alpha = 0.7f)
         thread.unreadCount > 0 -> AccentZwrotBez.copy(alpha = 0.7f)
         else -> Slate800
     }
 
     val iconTint = when (thread.status) {
-        ThreadDocStatus.PENDING_SIGNATURE -> StatusError
+        ThreadDocStatus.PENDING_SIGNATURE, ThreadDocStatus.DISPUTED -> StatusError
+        ThreadDocStatus.NEEDS_REPLY -> AccentZwrotBez
         ThreadDocStatus.APPROVED -> StatusOnline
         ThreadDocStatus.GENERAL -> AccentZamowienia
     }
@@ -954,9 +1124,13 @@ fun MessengerScreen(
     apiService: PesamApiService,
     serverUrl: String,
     isOnline: Boolean,
+    initialDocumentId: String? = null,
+    initialThreadId: String? = null,
+    onConsumeInitialTarget: () -> Unit = {},
     onUnreadChanged: (Int) -> Unit = {},
     onBack: () -> Unit
 ) {
+    val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val keyboardController = LocalSoftwareKeyboardController.current
     val focusManager = LocalFocusManager.current
@@ -971,9 +1145,9 @@ fun MessengerScreen(
     var readThreadKeys by remember { mutableStateOf<Set<String>>(emptySet()) }
     var readDirectPeerUids by remember { mutableStateOf<Set<String>>(emptySet()) }
 
-    // Nawigacja uproszczona: 2 zakładki + filtr "Tylko do podpisu" + wyszukiwarka + FAB "Napisz"
+    // Nawigacja zadaniowa: Do załatwienia / Załatwione / Wszystkie + wyszukiwarka + FAB "Napisz"
     var selectedTab by remember { mutableStateOf(MessengerMainTab.DOCS) }
-    var onlyPendingSignature by remember { mutableStateOf(false) }
+    var caseFilter by remember { mutableStateOf(MessengerCaseFilter.TODO) }
     var searchOpen by remember { mutableStateOf(false) }
     var searchQuery by remember { mutableStateOf("") }
     var newChatDialogOpen by remember { mutableStateOf(false) }
@@ -984,7 +1158,7 @@ fun MessengerScreen(
     var selectedDirectPeerUid by remember { mutableStateOf<String?>(null) }
     var draftText by remember { mutableStateOf("") }
 
-    // Document preview & sign dialog state
+    // Document preview & sign dialog state + podgląd oryginału skanu / PDF
     var docPreviewLoading by remember { mutableStateOf(false) }
     var docPreviewError by remember { mutableStateOf<String?>(null) }
     var docPreview by remember { mutableStateOf<OsMessengerDocPreviewDto?>(null) }
@@ -992,25 +1166,33 @@ fun MessengerScreen(
     var docActionBusy by remember { mutableStateOf(false) }
     var disputeComment by remember { mutableStateOf("") }
     var showDisputeInput by remember { mutableStateOf(false) }
+    var scanBitmap by remember { mutableStateOf<Bitmap?>(null) }
+    var scanLoading by remember { mutableStateOf(false) }
+    var scanError by remember { mutableStateOf<String?>(null) }
+    var fullScreenScanOpen by remember { mutableStateOf(false) }
 
-    fun load(withUid: String? = null) {
+    fun load(withUid: String? = null, markDocId: String? = null, silent: Boolean = false) {
         scope.launch {
-            loading = true
-            errorMsg = null
+            if (!silent) {
+                loading = true
+                errorMsg = null
+            }
             try {
-                val res = apiService.getMessengerMessages(withUid = withUid)
+                val res = apiService.getMessengerMessages(withUid = withUid, markDocId = markDocId)
                 val body = res.body()
                 if (res.isSuccessful && body?.success == true) {
                     currentUserUid = body.currentUserUid
                     contacts = body.contacts
                     messages = body.messages
-                } else {
+                } else if (!silent) {
                     errorMsg = body?.error ?: "Nie udało się pobrać wiadomości (${res.code()})."
                 }
             } catch (e: Exception) {
-                errorMsg = e.message ?: "Brak połączenia z serwerem."
+                if (!silent) {
+                    errorMsg = e.message ?: "Brak połączenia z serwerem."
+                }
             } finally {
-                loading = false
+                if (!silent) loading = false
             }
         }
     }
@@ -1115,6 +1297,87 @@ fun MessengerScreen(
         load()
     }
 
+    // Ciche auto-odświeżanie w tle co 20 s (gdy jest internet)
+    LaunchedEffect(isOnline) {
+        if (!isOnline) return@LaunchedEffect
+        while (true) {
+            delay(20_000L)
+            if (!sending && !docActionBusy) {
+                load(silent = true)
+            }
+        }
+    }
+
+    // Ładowanie oryginału skanu / strony 1 PDF w podglądzie dokumentu
+    LaunchedEffect(docDialogOpen, docPreview?.documentId, docPreview?.storagePath, docPreview?.driveFileId) {
+        val doc = docPreview
+        if (!docDialogOpen || doc == null || (doc.storagePath.isBlank() && doc.driveFileId.isBlank())) {
+            scanBitmap = null
+            scanError = null
+            scanLoading = false
+            return@LaunchedEffect
+        }
+        scanLoading = true
+        scanError = null
+        scanBitmap = null
+        val loaded = withContext(Dispatchers.IO) {
+            try {
+                val resp = apiService.downloadDocumentPreview(
+                    storagePath = doc.storagePath.takeIf { it.isNotBlank() },
+                    driveFileId = doc.driveFileId.takeIf { it.isNotBlank() }
+                )
+                if (!resp.isSuccessful) return@withContext Result.failure<Bitmap>(Exception("HTTP ${resp.code()}"))
+                val body = resp.body() ?: return@withContext Result.failure<Bitmap>(Exception("Pusty plik"))
+                val contentType = body.contentType()?.toString()?.lowercase().orEmpty()
+                val bytes = body.bytes()
+                val isPdf = contentType.contains("pdf") || doc.storagePath.lowercase().endsWith(".pdf")
+                if (isPdf) {
+                    val tmpFile = File.createTempFile("pesam_preview_", ".pdf", context.cacheDir)
+                    try {
+                        FileOutputStream(tmpFile).use { it.write(bytes) }
+                        ParcelFileDescriptor.open(tmpFile, ParcelFileDescriptor.MODE_READ_ONLY).use { pfd ->
+                            PdfRenderer(pfd).use { renderer ->
+                                if (renderer.pageCount <= 0) throw Exception("PDF bez stron")
+                                renderer.openPage(0).use { page ->
+                                    val maxDim = 1600
+                                    val scale = minOf(
+                                        maxDim.toFloat() / page.width.coerceAtLeast(1),
+                                        maxDim.toFloat() / page.height.coerceAtLeast(1),
+                                        2f
+                                    )
+                                    val w = (page.width * scale).toInt().coerceAtLeast(1)
+                                    val h = (page.height * scale).toInt().coerceAtLeast(1)
+                                    val bmp = Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888)
+                                    bmp.eraseColor(android.graphics.Color.WHITE)
+                                    page.render(bmp, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                    Result.success(bmp)
+                                }
+                            }
+                        }
+                    } finally {
+                        tmpFile.delete()
+                    }
+                } else {
+                    val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+                    var sample = 1
+                    val maxSide = 1600
+                    while (bounds.outWidth / sample > maxSide || bounds.outHeight / sample > maxSide) {
+                        sample *= 2
+                    }
+                    val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+                    val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                        ?: throw Exception("Nie można odczytać obrazu")
+                    Result.success(bmp)
+                }
+            } catch (e: Exception) {
+                Result.failure<Bitmap>(e)
+            }
+        }
+        loaded.onSuccess { scanBitmap = it }.onFailure { scanError = it.message ?: "Błąd ładowania skanu" }
+        scanLoading = false
+    }
+
     val allThreads = remember(messages, contacts, currentUserUid, docMetaMap, readThreadKeys) {
         buildCaseThreads(
             messages = messages,
@@ -1153,13 +1416,30 @@ fun MessengerScreen(
     }
 
     val countAll = allThreads.size
-    val countPending = remember(allThreads) { allThreads.count { it.status == ThreadDocStatus.PENDING_SIGNATURE } }
+    val countTodo = remember(allThreads) {
+        allThreads.count {
+            it.status == ThreadDocStatus.PENDING_SIGNATURE ||
+                it.status == ThreadDocStatus.NEEDS_REPLY ||
+                it.status == ThreadDocStatus.DISPUTED
+        }
+    }
+    val countDone = remember(allThreads) {
+        allThreads.count { it.status == ThreadDocStatus.APPROVED || it.status == ThreadDocStatus.GENERAL }
+    }
 
     val normalizedQuery = searchQuery.trim().lowercase(PolishLocale)
 
-    val filteredThreads = remember(allThreads, onlyPendingSignature, normalizedQuery) {
+    val filteredThreads = remember(allThreads, caseFilter, normalizedQuery) {
         allThreads.filter { t ->
-            val filterMatch = !onlyPendingSignature || t.status == ThreadDocStatus.PENDING_SIGNATURE
+            val filterMatch = when (caseFilter) {
+                MessengerCaseFilter.TODO ->
+                    t.status == ThreadDocStatus.PENDING_SIGNATURE ||
+                        t.status == ThreadDocStatus.NEEDS_REPLY ||
+                        t.status == ThreadDocStatus.DISPUTED
+                MessengerCaseFilter.DONE ->
+                    t.status == ThreadDocStatus.APPROVED || t.status == ThreadDocStatus.GENERAL
+                MessengerCaseFilter.ALL -> true
+            }
             val queryMatch = normalizedQuery.isBlank() ||
                 t.title.lowercase(PolishLocale).contains(normalizedQuery) ||
                 t.subtitle.lowercase(PolishLocale).contains(normalizedQuery) ||
@@ -1216,19 +1496,38 @@ fun MessengerScreen(
         selectedThreadKey = thread.key
         if (thread.unreadCount > 0) {
             readThreadKeys = readThreadKeys + thread.key
-            val otherUnreadForSamePeer = allThreads.any {
-                it.key != thread.key && it.peerUid == thread.peerUid && it.unreadCount > 0
-            }
-            if (!otherUnreadForSamePeer) {
-                readDirectPeerUids = readDirectPeerUids + thread.peerUid
-                scope.launch {
-                    try {
+            scope.launch {
+                try {
+                    if (!thread.isGeneral) {
+                        apiService.getMessengerMessages(markDocId = thread.documentId ?: thread.key)
+                    } else {
+                        readDirectPeerUids = readDirectPeerUids + thread.peerUid
                         apiService.getMessengerMessages(withUid = thread.peerUid)
-                    } catch (_: Exception) {
-                        // Lokalnie już oznaczone jako przeczytane
                     }
+                } catch (_: Exception) {
+                    // Lokalnie już oznaczone jako przeczytane
                 }
             }
+        }
+    }
+
+    // Deep-link z klikniętego powiadomienia Push (otwiera konkretną sprawę dokumentu)
+    LaunchedEffect(initialDocumentId, initialThreadId, allThreads.size, loading) {
+        if (loading) return@LaunchedEffect
+        val docId = initialDocumentId?.takeIf { it.isNotBlank() }
+        val tId = initialThreadId?.takeIf { it.isNotBlank() }
+        if (docId == null && tId == null) return@LaunchedEffect
+        val matched = when {
+            docId != null -> allThreads.firstOrNull { it.documentId == docId || it.key == docId }
+            tId != null -> allThreads.firstOrNull { it.messages.any { m -> m.threadId == tId } }
+            else -> null
+        }
+        if (matched != null) {
+            selectedTab = MessengerMainTab.DOCS
+            openCaseThread(matched)
+            onConsumeInitialTarget()
+        } else if (allThreads.isNotEmpty() || messages.isNotEmpty()) {
+            onConsumeInitialTarget()
         }
     }
 
@@ -1253,10 +1552,6 @@ fun MessengerScreen(
     fun sendReply() {
         val text = draftText.trim()
         if (text.isBlank() || sending) return
-        if (activeThread != null && !activeThread.isGeneral && activeThread.status == ThreadDocStatus.PENDING_SIGNATURE) {
-            errorMsg = "Najpierw podpisz dokument lub odrzuć podpisanie, zanim wyślesz odpowiedź."
-            return
-        }
 
         val req = when {
             activeThread != null -> OsMessengerSendRequest(
@@ -1485,41 +1780,49 @@ fun MessengerScreen(
                 }
 
                 if (selectedTab == MessengerMainTab.DOCS) {
-                    // Jeden prosty przełącznik zamiast 4 zakładek — widoczny tylko gdy coś czeka na podpis
-                    if (countPending > 0 || onlyPendingSignature) {
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .background(Slate900)
-                                .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
+                    LazyRow(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Slate900)
+                            .padding(start = 16.dp, end = 16.dp, bottom = 10.dp),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        items(MessengerCaseFilter.entries) { filter ->
+                            val cnt = when (filter) {
+                                MessengerCaseFilter.TODO -> countTodo
+                                MessengerCaseFilter.DONE -> countDone
+                                MessengerCaseFilter.ALL -> countAll
+                            }
+                            val selected = caseFilter == filter
                             FilterChip(
-                                selected = onlyPendingSignature,
-                                onClick = { onlyPendingSignature = !onlyPendingSignature },
+                                selected = selected,
+                                onClick = { caseFilter = filter },
                                 label = {
                                     Text(
-                                        text = if (onlyPendingSignature) {
-                                            "✓ Tylko do podpisu ($countPending) — pokaż wszystkie"
-                                        } else {
-                                            "⚠️ Tylko do podpisu ($countPending)"
-                                        },
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
+                                        text = "${filter.label} ($cnt)",
+                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
+                                        maxLines = 1
                                     )
                                 },
                                 colors = FilterChipDefaults.filterChipColors(
-                                    containerColor = StatusError.copy(alpha = 0.14f),
-                                    labelColor = StatusPendingText,
-                                    selectedContainerColor = StatusError.copy(alpha = 0.28f),
+                                    containerColor = Slate950,
+                                    labelColor = Slate300,
+                                    selectedContainerColor = if (filter == MessengerCaseFilter.TODO) {
+                                        StatusError.copy(alpha = 0.28f)
+                                    } else {
+                                        AccentMeldunek.copy(alpha = 0.24f)
+                                    },
                                     selectedLabelColor = Slate50
                                 ),
                                 border = FilterChipDefaults.filterChipBorder(
                                     enabled = true,
-                                    selected = onlyPendingSignature,
-                                    borderColor = StatusError.copy(alpha = 0.45f),
-                                    selectedBorderColor = StatusError
+                                    selected = selected,
+                                    borderColor = Slate700,
+                                    selectedBorderColor = if (filter == MessengerCaseFilter.TODO) {
+                                        StatusError
+                                    } else {
+                                        AccentMeldunek
+                                    }
                                 ),
                                 shape = RoundedCornerShape(10.dp)
                             )
@@ -1534,21 +1837,28 @@ fun MessengerScreen(
                                 modifier = Modifier.padding(24.dp)
                             ) {
                                 Icon(
-                                    Icons.Default.Description,
+                                    if (caseFilter == MessengerCaseFilter.TODO) Icons.Default.CheckCircle else Icons.Default.Description,
                                     contentDescription = null,
-                                    tint = Slate400,
-                                    modifier = Modifier.size(40.dp)
+                                    tint = if (caseFilter == MessengerCaseFilter.TODO) StatusOnline else Slate400,
+                                    modifier = Modifier.size(44.dp)
                                 )
-                                Spacer(Modifier.height(8.dp))
+                                Spacer(Modifier.height(10.dp))
                                 Text(
                                     text = when {
                                         normalizedQuery.isNotBlank() -> "Brak spraw pasujących do wyszukiwania."
-                                        onlyPendingSignature -> "Brak dokumentów oczekujących na podpis."
-                                        else -> "Brak wątków dokumentów."
+                                        caseFilter == MessengerCaseFilter.TODO -> "Wszystkie sprawy załatwione ✓"
+                                        else -> "Brak wątków w tej zakładce."
                                     },
-                                    color = Slate400,
+                                    color = if (caseFilter == MessengerCaseFilter.TODO) Slate100 else Slate400,
+                                    fontWeight = FontWeight.SemiBold,
                                     style = MaterialTheme.typography.bodyMedium
                                 )
+                                if (caseFilter == MessengerCaseFilter.TODO && countDone > 0 && normalizedQuery.isBlank()) {
+                                    Spacer(Modifier.height(12.dp))
+                                    OutlinedButton(onClick = { caseFilter = MessengerCaseFilter.DONE }) {
+                                        Text("Zobacz załatwione ($countDone)", color = Slate100)
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -1783,87 +2093,69 @@ fun MessengerScreen(
                     }
                 }
 
-                // Pole odpowiedzi w stylu WhatsApp — zawsze nad klawiaturą
-                val signatureRequiredBeforeReply =
-                    activeThread != null &&
-                        !activeThread.isGeneral &&
-                        activeThread.status == ThreadDocStatus.PENDING_SIGNATURE
-
+                // Pole odpowiedzi w stylu WhatsApp — zawsze odblokowane (można dopytać przed podpisem)
                 Surface(
                     color = Slate900,
                     tonalElevation = 4.dp,
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Column(modifier = Modifier.fillMaxWidth()) {
-                        if (signatureRequiredBeforeReply) {
-                            Text(
-                                text = "Najpierw podpisz dokument lub go odrzuć (np. jeśli to nie na Twoją budowę) — dopiero wtedy wyślesz odpowiedź.",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = AccentZwrotBez,
-                                modifier = Modifier.padding(start = 12.dp, end = 12.dp, top = 8.dp)
-                            )
-                        }
-                        Row(
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .padding(horizontal = 10.dp, vertical = 8.dp),
-                            verticalAlignment = Alignment.Bottom,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            OutlinedTextField(
-                                value = draftText,
-                                onValueChange = { draftText = it },
-                                modifier = Modifier.weight(1f),
-                                placeholder = {
-                                    val hint = when {
-                                        signatureRequiredBeforeReply ->
-                                            "Najpierw podpisz lub odrzuć dokument..."
-                                        activeThread != null && !activeThread.isGeneral ->
-                                            "Odpisz w sprawie ${activeThread.title}..."
-                                        activeDirectPeer != null ->
-                                            "Napisz do ${activeDirectPeer.displayName.substringBefore(" ")}..."
-                                        else -> "Napisz wiadomość..."
-                                    }
-                                    Text(hint, color = Slate400, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                                },
-                                shape = RoundedCornerShape(24.dp),
-                                maxLines = 4,
-                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
-                                keyboardActions = KeyboardActions(onSend = { sendReply() }),
-                                colors = OutlinedTextFieldDefaults.colors(
-                                    focusedTextColor = Slate50,
-                                    unfocusedTextColor = Slate50,
-                                    focusedContainerColor = Slate950,
-                                    unfocusedContainerColor = Slate950,
-                                    focusedBorderColor = AccentMeldunek,
-                                    unfocusedBorderColor = Slate700
-                                )
-                            )
-                            val canSend = !sending && draftText.trim().isNotBlank() && isOnline && !signatureRequiredBeforeReply
-                            Box(
-                                modifier = Modifier
-                                    .padding(bottom = 4.dp)
-                                    .size(48.dp)
-                                    .clip(CircleShape)
-                                    .background(if (canSend) AccentMeldunek else Slate800)
-                                    .clickable(enabled = canSend) { sendReply() },
-                                contentAlignment = Alignment.Center
-                            ) {
-                                if (sending) {
-                                    CircularProgressIndicator(
-                                        modifier = Modifier.size(20.dp),
-                                        color = Slate950,
-                                        strokeWidth = 2.dp
-                                    )
-                                } else {
-                                    Icon(
-                                        Icons.AutoMirrored.Filled.Send,
-                                        contentDescription = "Wyślij",
-                                        tint = if (canSend) Slate950 else Slate400,
-                                        modifier = Modifier.size(22.dp)
-                                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalAlignment = Alignment.Bottom,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedTextField(
+                            value = draftText,
+                            onValueChange = { draftText = it },
+                            modifier = Modifier.weight(1f),
+                            placeholder = {
+                                val hint = when {
+                                    activeThread != null && !activeThread.isGeneral ->
+                                        "Odpisz w sprawie ${activeThread.title}..."
+                                    activeDirectPeer != null ->
+                                        "Napisz do ${activeDirectPeer.displayName.substringBefore(" ")}..."
+                                    else -> "Napisz wiadomość..."
                                 }
+                                Text(hint, color = Slate400, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            },
+                            shape = RoundedCornerShape(24.dp),
+                            maxLines = 4,
+                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Default),
+                            keyboardActions = KeyboardActions(onSend = { sendReply() }),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedTextColor = Slate50,
+                                unfocusedTextColor = Slate50,
+                                focusedContainerColor = Slate950,
+                                unfocusedContainerColor = Slate950,
+                                focusedBorderColor = AccentMeldunek,
+                                unfocusedBorderColor = Slate700
+                            )
+                        )
+                        val canSend = !sending && draftText.trim().isNotBlank() && isOnline
+                        Box(
+                            modifier = Modifier
+                                .padding(bottom = 4.dp)
+                                .size(48.dp)
+                                .clip(CircleShape)
+                                .background(if (canSend) AccentMeldunek else Slate800)
+                                .clickable(enabled = canSend) { sendReply() },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            if (sending) {
+                                CircularProgressIndicator(
+                                    modifier = Modifier.size(20.dp),
+                                    color = Slate950,
+                                    strokeWidth = 2.dp
+                                )
+                            } else {
+                                Icon(
+                                    Icons.AutoMirrored.Filled.Send,
+                                    contentDescription = "Wyślij",
+                                    tint = if (canSend) Slate950 else Slate400,
+                                    modifier = Modifier.size(22.dp)
+                                )
                             }
                         }
                     }
@@ -2019,6 +2311,46 @@ fun MessengerScreen(
                         if (doc.issueDate.isNotBlank()) {
                             Text("Data: ${doc.issueDate}", color = Slate300, style = MaterialTheme.typography.bodySmall)
                         }
+                        if (doc.storagePath.isNotBlank() || doc.driveFileId.isNotBlank()) {
+                            HorizontalDivider(color = Slate700)
+                            Text("Oryginał dokumentu (skan):", color = Slate300, fontWeight = FontWeight.Bold, style = MaterialTheme.typography.labelMedium)
+                            when {
+                                scanLoading -> {
+                                    Box(
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(140.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Slate950),
+                                        contentAlignment = Alignment.Center
+                                    ) {
+                                        CircularProgressIndicator(color = AccentMeldunek, modifier = Modifier.size(28.dp))
+                                    }
+                                }
+                                scanBitmap != null -> {
+                                    Image(
+                                        bitmap = scanBitmap!!.asImageBitmap(),
+                                        contentDescription = "Podgląd oryginału dokumentu",
+                                        contentScale = ContentScale.Fit,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .heightIn(max = 220.dp)
+                                            .clip(RoundedCornerShape(10.dp))
+                                            .background(Color.White)
+                                            .clickable { fullScreenScanOpen = true }
+                                    )
+                                    OutlinedButton(
+                                        onClick = { fullScreenScanOpen = true },
+                                        modifier = Modifier.fillMaxWidth()
+                                    ) {
+                                        Text("Powiększ oryginał dokumentu", color = AccentMeldunek)
+                                    }
+                                }
+                                !scanError.isNullOrBlank() -> {
+                                    Text("Nie udało się pobrać skanu: $scanError", color = Slate400, style = MaterialTheme.typography.labelSmall)
+                                }
+                            }
+                        }
                         HorizontalDivider(color = Slate700)
                         Row(
                             modifier = Modifier.fillMaxWidth(),
@@ -2125,5 +2457,49 @@ fun MessengerScreen(
                 }
             }
         )
+    }
+
+    if (fullScreenScanOpen && scanBitmap != null) {
+        Dialog(
+            onDismissRequest = { fullScreenScanOpen = false },
+            properties = DialogProperties(usePlatformDefaultWidth = false)
+        ) {
+            var scale by remember { mutableStateOf(1f) }
+            var offset by remember { mutableStateOf(Offset.Zero) }
+            val transformState = rememberTransformableState { zoomChange, panChange, _ ->
+                scale = (scale * zoomChange).coerceIn(1f, 5f)
+                offset = if (scale > 1f) offset + panChange else Offset.Zero
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(Color.Black)
+            ) {
+                Image(
+                    bitmap = scanBitmap!!.asImageBitmap(),
+                    contentDescription = "Pełny skan dokumentu",
+                    contentScale = ContentScale.Fit,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .graphicsLayer(
+                            scaleX = scale,
+                            scaleY = scale,
+                            translationX = offset.x,
+                            translationY = offset.y
+                        )
+                        .transformable(state = transformState)
+                )
+                IconButton(
+                    onClick = { fullScreenScanOpen = false },
+                    modifier = Modifier
+                        .align(Alignment.TopEnd)
+                        .padding(16.dp)
+                        .clip(CircleShape)
+                        .background(Slate900.copy(alpha = 0.8f))
+                ) {
+                    Icon(Icons.Default.Close, contentDescription = "Zamknij", tint = Slate50)
+                }
+            }
+        }
     }
 }
