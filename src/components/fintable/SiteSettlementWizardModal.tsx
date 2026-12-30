@@ -1847,7 +1847,11 @@ export function SiteSettlementWizardModal({
                             Baza tej firmy ({supContracts.length > 0 ? 'Umowa' : 'WZ'})
                           </div>
                           <div className="text-sm font-mono font-black text-slate-900 mt-0.5">
-                            {supHasPricedBase ? fmtPln(supSum.totalWzMatchedNet) : 'brak wyceny'}
+                            {supHasPricedBase
+                              ? fmtPln(supSum.totalWzMatchedNet)
+                              : supContracts.length > 0
+                                ? 'brak wyceny'
+                                : 'brak spięcia'}
                           </div>
                           <div className="text-[10px] text-slate-500">
                             {supContracts.length > 0
@@ -1888,7 +1892,11 @@ export function SiteSettlementWizardModal({
                           </div>
                           <div className="text-[10px] text-slate-600">
                             {!supHasPricedBase
-                              ? 'Uzupełnij stawki w umowie'
+                              ? supContracts.length > 0
+                                ? 'Uzupełnij stawki w umowie'
+                                : activeSup.supportingDocs.length > 0
+                                  ? 'Brak spiętych WZ — sprawdź schemat łączenia'
+                                  : 'Brak dokumentów bazowych (WZ / umowy)'
                               : supDiff <= 0
                                 ? 'FV tańsza lub równa bazie'
                                 : 'FV droższa od bazy'}

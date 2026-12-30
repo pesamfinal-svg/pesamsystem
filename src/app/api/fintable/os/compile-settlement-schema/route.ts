@@ -1379,7 +1379,8 @@ ${userPrompt || '(Przeanalizuj dokładnie strukturę wszystkich dokumentów na t
 
 ZADANIE:
 Zacznij od MANIFESTU i reprezentatywnych próbek powyżej (po 1 na serię/typ). Jeśli układ jest prosty i \`simulate_settlement_schema\` (0 zł JS) spina wszystko w 100%, nie dociągaj zbędnych dokumentów — zakończ od razu. Gdy widzisz wiele serii, niesparowane pozycje, >2 umowy/protokoły, ręczne powiązania (\`manualLinks > 0\`) lub potrzebujesz historii budowy, sam wywołaj odpowiednie narzędzia:
-- \`simulate_settlement_schema\` — ZALECANE: przetestuj schemat w JS (0 zł).
+- \`simulate_settlement_schema\` — OBOWIĄZKOWE przed zakończeniem, gdy firma ma WZ/Rezerwacje/Umowy: przetestuj proponowany schemat w JS (0 zł) i upewnij się, że realnie spina pozycje.
+- KRYTYCZNA ZASADA ŁĄCZENIA (\`documentLinking\`): Jeśli \`Wykryte automatycznie numery WZ w JSON-ach faktur\` to pusta lista \`[]\`, NIE WOLNO ustawiać \`"documentLinking": "BY_EXPLICIT_WZ_NUMBERS"\` ani \`"linkingMode": "BY_EXPLICIT_REFS"\` — użyj \`"BY_SITE_POOL"\` albo \`"HYBRID"\`. Sam prefiks serii WZ (np. \`WZP\`, \`WZT\`) NIE oznacza, że faktura zawiera numery WZ.
 - \`list_documents_manifest\` — pobierz pełny spis dokumentów (ID, serie, kwoty, powiązania) i wybierz te odstające.
 - \`get_full_document_json\` — użyj, aby dociągnąć pełny JSON konkretnego dokumentu (np. >8 poz. lub inna seria).
 - \`get_context_document_json\` — pobierz pełną umowę/aneks/protokół (etapy, \`protocolPolicy\`, kaucję, gwarancję, kary, puste pola).
@@ -1515,9 +1516,10 @@ Gdy zakończysz sprawdzanie, zwróć WYŁĄCZNIE poprawny obiekt JSON:
       }
 
       // Deterministic 0 zł self-test on the final proposedSchema:
-      // never return an untested AI wzRefPatterns regex that triggers false missingWzAlerts
+      // 1) never allow AI to lock BY_EXPLICIT_WZ_NUMBERS when invoices have 0 WZ refs or pool/hybrid matches more lines
+      // 2) never return an untested AI wzRefPatterns regex that triggers false missingWzAlerts
       if (invoices.length > 0 && (wzDocs.length > 0 || commercialDocs.length > 0 || contextDocs.length > 0)) {
-        const finalRun = runDeterministicSettlement({
+        let finalRun = runDeterministicSettlement({
           siteName,
           supplierNip,
           supplierName,
@@ -1529,6 +1531,63 @@ Gdy zakończysz sprawdzanie, zwróć WYŁĄCZNIE poprawny obiekt JSON:
           supplierTemplates,
           executorModel: 'JS Final Guard (0 zł)',
         });
+
+        if (
+          wzDocs.length > 0 &&
+          proposedSchema.documentLinking === 'BY_EXPLICIT_WZ_NUMBERS' &&
+          (detectedWzRefsOnInvoices.length === 0 || finalRun.summary.matchedLinesCount === 0)
+        ) {
+          const saferLinking: SettlementSchema['documentLinking'] =
+            detectedWzRefsOnInvoices.length === 0 ? 'BY_SITE_POOL' : 'HYBRID';
+          const saferStreamLinking =
+            saferLinking === 'BY_SITE_POOL' ? ('BY_SITE_POOL' as const) : ('HYBRID' as const);
+          const saferCandidate: SettlementSchema = {
+            ...proposedSchema,
+            documentLinking: saferLinking,
+            ...(proposedSchema.streams?.length
+              ? {
+                  streams: proposedSchema.streams.map((st) =>
+                    st.kind === 'WZ_DELIVERY' && st.linkingMode === 'BY_EXPLICIT_REFS'
+                      ? { ...st, linkingMode: saferStreamLinking }
+                      : st
+                  ),
+                }
+              : {}),
+          };
+          const saferRun = runDeterministicSettlement({
+            siteName,
+            supplierNip,
+            supplierName,
+            schema: saferCandidate,
+            invoices,
+            wzDocs,
+            commercialDocs,
+            contractDocs: contextDocs,
+            supplierTemplates,
+            executorModel: 'JS Final Guard (0 zł)',
+          });
+          if (
+            saferRun.summary.matchedLinesCount > finalRun.summary.matchedLinesCount ||
+            (detectedWzRefsOnInvoices.length === 0 &&
+              saferRun.summary.matchedLinesCount >= finalRun.summary.matchedLinesCount)
+          ) {
+            const prevMatched = finalRun.summary.matchedLinesCount;
+            proposedSchema.documentLinking = saferCandidate.documentLinking;
+            if (saferCandidate.streams) proposedSchema.streams = saferCandidate.streams;
+            finalRun = saferRun;
+            emitStep({
+              id: 'verify_final_schema_linking_guard',
+              tool: 'runDeterministicSettlement',
+              category: 'JS_ENGINE',
+              title: 'Auto-weryfikacja łączenia WZ (poprawiono tryb z numerów na pulę budowy)',
+              detail: `Propozycja AI po samych numerach WZ spinała ${prevMatched} poz. (wykrytych referencji WZ na FV: ${detectedWzRefsOnInvoices.length}) — przełączono na bezpieczne łączenie (${saferLinking}), które spina ${saferRun.summary.matchedLinesCount} poz.`,
+              status: 'done',
+              durationMs: 1,
+              timestampIso: new Date().toISOString(),
+            });
+          }
+        }
+
         if (finalRun.missingWzAlerts.length > 0 && (proposedSchema.wzRefPatterns?.length ?? 0) > 0) {
           const schemaWithDefaultPatterns: SettlementSchema = {
             ...proposedSchema,
