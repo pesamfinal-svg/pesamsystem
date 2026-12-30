@@ -189,7 +189,11 @@ export function DocumentExplorerWorkspace({
   const [sidebarOpen, setSidebarOpen] = useState(true);
   const [sidebarTab, setSidebarTab] = useState<'folders' | 'sites' | 'contractors'>('folders');
   const [sidebarSearch, setSidebarSearch] = useState('');
-  const [workspaceMode, setWorkspaceMode] = useState<'documents' | 'materials' | 'signatures' | 'contracts' | 'knowledge'>('documents');
+  const [workspaceMode, setWorkspaceMode] = useState<'all' | 'documents' | 'materials' | 'signatures' | 'contracts' | 'knowledge'>(
+    initialFolder === 'ALL' ? 'all' : 'documents'
+  );
+  const [allDrawerFilter, setAllDrawerFilter] = useState<'ALL' | 'S1' | 'S2' | 'S3'>('ALL');
+  const [allSearch, setAllSearch] = useState('');
   const [siteDossiers, setSiteDossiers] = useState<SiteDossierRecord[]>([]);
   const [loadingDossiers, setLoadingDossiers] = useState(false);
   const [knowledgeSearch, setKnowledgeSearch] = useState('');
@@ -979,8 +983,7 @@ export function DocumentExplorerWorkspace({
     dot: string;
     droppable?: boolean;
   }> = [
-    { id: 'ALL', label: 'Wszystkie dokumenty', count: folderCounts.ALL, dot: 'bg-slate-400' },
-    { id: 'UNSETTLED', label: 'Aktualne / niespięte', count: folderCounts.UNSETTLED, dot: 'bg-orange-500' },
+    { id: 'UNSETTLED', label: 'Do obróbki / niespięte', count: folderCounts.UNSETTLED, dot: 'bg-orange-500' },
     { id: 'SETTLED', label: 'Rozliczone / spięte', count: folderCounts.SETTLED, dot: 'bg-emerald-600' },
     {
       id: 'BIURO_REVIEW',
@@ -988,26 +991,6 @@ export function DocumentExplorerWorkspace({
       count: folderCounts.BIURO_REVIEW,
       dot: 'bg-amber-500',
       droppable: permissions.canSendToAccountingReview,
-    },
-    {
-      id: 'DRIVER_WAITING_MANAGER',
-      label: 'Od kierowcy → Kierownik',
-      count: folderCounts.DRIVER_WAITING_MANAGER,
-      dot: 'bg-sky-500',
-    },
-    {
-      id: 'AUTO_SIGNED_MANAGER',
-      label: 'Auto-podpis kierownika',
-      count: folderCounts.AUTO_SIGNED_MANAGER,
-      dot: 'bg-emerald-500',
-    },
-    { id: 'DISPUTES', label: 'Uwagi i spory', count: folderCounts.DISPUTES, dot: 'bg-rose-500' },
-    { id: 'OPEN_WZ', label: 'Otwarte WZ bez FV', count: folderCounts.OPEN_WZ, dot: 'bg-indigo-500' },
-    {
-      id: 'COMMERCIAL_OPEN',
-      label: 'Rezerwacje, proformy i inne',
-      count: folderCounts.COMMERCIAL_OPEN,
-      dot: 'bg-teal-500',
     },
   ];
 
@@ -1161,60 +1144,99 @@ export function DocumentExplorerWorkspace({
           {/* Active sidebar tab body — fills remaining sidebar height cleanly */}
           <div className="flex-1 min-h-0 overflow-y-auto p-2 text-xs">
             {sidebarTab === 'folders' && (
-              <div className="space-y-0.5">
-                {queueFolders.map((f) => {
-                  const isActive =
-                    workspaceMode !== 'contracts' &&
-                    workspaceMode !== 'knowledge' &&
-                    activeFolder === f.id &&
-                    selectedSite === 'ALL' &&
-                    selectedContractorKey === 'ALL';
-                  const isDropOver = f.droppable && dragOverTarget === `folder:${f.id}`;
-                  return (
-                    <button
-                      key={f.id}
-                      type="button"
-                      onClick={() => {
-                        setWorkspaceMode('documents');
-                        setActiveFolder(f.id);
-                        setQuickChip('ALL');
-                        setSelectedSite('ALL');
-                        setSelectedContractorKey('ALL');
-                      }}
-                      onDragOver={
-                        f.droppable
-                          ? (e) => {
-                              e.preventDefault();
-                              setDragOverTarget(`folder:${f.id}`);
-                            }
-                          : undefined
-                      }
-                      onDragLeave={f.droppable ? () => setDragOverTarget(null) : undefined}
-                      onDrop={f.droppable ? handleDropOnAccounting : undefined}
-                      className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 transition cursor-pointer ${
-                        isDropOver
-                          ? 'bg-amber-100 ring-2 ring-amber-500 text-amber-950 font-bold'
-                          : isActive
-                            ? 'bg-blue-600 text-white font-semibold'
-                            : 'text-slate-700 hover:bg-slate-200/60'
+              <div className="space-y-3">
+                {/* Wspólny przegląd wszystkich 3 szuflad */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setWorkspaceMode('all');
+                    setAllDrawerFilter('ALL');
+                    setSelectedSite('ALL');
+                    setSelectedContractorKey('ALL');
+                    void loadSiteDossiers();
+                  }}
+                  className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 transition cursor-pointer ${
+                    workspaceMode === 'all' && selectedSite === 'ALL' && selectedContractorKey === 'ALL'
+                      ? 'bg-slate-900 text-white font-bold shadow-xs'
+                      : 'bg-white border border-slate-200 text-slate-800 hover:bg-slate-100 font-semibold'
+                  }`}
+                >
+                  <span className="flex items-center gap-2 min-w-0 truncate">
+                    <span
+                      className={`w-2 h-2 rounded-full shrink-0 ${
+                        workspaceMode === 'all' ? 'bg-white' : 'bg-slate-500'
                       }`}
-                    >
-                      <span className="flex items-center gap-2 min-w-0 truncate">
-                        <span
-                          className={`w-2 h-2 rounded-full shrink-0 ${
-                            isActive && !isDropOver ? 'bg-white' : f.dot
-                          }`}
-                        />
-                        <span className="truncate">{f.label}</span>
-                      </span>
-                      <span className="font-mono text-[11px] tabular-nums opacity-85 shrink-0">
-                        {f.count}
-                      </span>
-                    </button>
-                  );
-                })}
+                    />
+                    <span className="truncate">Wszystkie</span>
+                  </span>
+                  <span className="font-mono text-[11px] tabular-nums opacity-85 shrink-0">
+                    {folderCounts.ALL + groupedContracts.length + knowledgeEntries.length}
+                  </span>
+                </button>
 
-                <div className="pt-2 mt-2 border-t border-slate-200/80 space-y-1.5">
+                {/* SZUFLADA 1 — Koszty i rozliczenia */}
+                <div className="space-y-0.5">
+                  <div className="px-2 pb-1 text-[10px] font-black uppercase tracking-wider text-blue-800/80 flex items-center justify-between">
+                    <span>Szuflada 1 · Koszty</span>
+                    <span className="font-mono text-blue-700">{folderCounts.ALL}</span>
+                  </div>
+                  {queueFolders.map((f) => {
+                    const isActive =
+                      workspaceMode === 'documents' &&
+                      activeFolder === f.id &&
+                      selectedSite === 'ALL' &&
+                      selectedContractorKey === 'ALL';
+                    const isDropOver = f.droppable && dragOverTarget === `folder:${f.id}`;
+                    return (
+                      <button
+                        key={f.id}
+                        type="button"
+                        onClick={() => {
+                          setWorkspaceMode('documents');
+                          setActiveFolder(f.id);
+                          setQuickChip('ALL');
+                          setSelectedSite('ALL');
+                          setSelectedContractorKey('ALL');
+                        }}
+                        onDragOver={
+                          f.droppable
+                            ? (e) => {
+                                e.preventDefault();
+                                setDragOverTarget(`folder:${f.id}`);
+                              }
+                            : undefined
+                        }
+                        onDragLeave={f.droppable ? () => setDragOverTarget(null) : undefined}
+                        onDrop={f.droppable ? handleDropOnAccounting : undefined}
+                        className={`w-full px-2.5 py-2 rounded-lg flex items-center justify-between gap-2 transition cursor-pointer ${
+                          isDropOver
+                            ? 'bg-amber-100 ring-2 ring-amber-500 text-amber-950 font-bold'
+                            : isActive
+                              ? 'bg-blue-600 text-white font-semibold'
+                              : 'text-slate-700 hover:bg-slate-200/60'
+                        }`}
+                      >
+                        <span className="flex items-center gap-2 min-w-0 truncate">
+                          <span
+                            className={`w-2 h-2 rounded-full shrink-0 ${
+                              isActive && !isDropOver ? 'bg-white' : f.dot
+                            }`}
+                          />
+                          <span className="truncate">{f.label}</span>
+                        </span>
+                        <span className="font-mono text-[11px] tabular-nums opacity-85 shrink-0">
+                          {f.count}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {/* SZUFLADA 2 — Umowy i protokoły */}
+                <div className="space-y-1 pt-1 border-t border-slate-200/80">
+                  <div className="px-2 pb-0.5 text-[10px] font-black uppercase tracking-wider text-amber-800/80">
+                    Szuflada 2 · Umowy
+                  </div>
                   <button
                     type="button"
                     onClick={() => {
@@ -1246,7 +1268,13 @@ export function DocumentExplorerWorkspace({
                       {groupedContracts.length}
                     </span>
                   </button>
+                </div>
 
+                {/* SZUFLADA 3 — Wiedza i notatki */}
+                <div className="space-y-1 pt-1 border-t border-slate-200/80">
+                  <div className="px-2 pb-0.5 text-[10px] font-black uppercase tracking-wider text-emerald-800/80">
+                    Szuflada 3 · Wiedza
+                  </div>
                   <button
                     type="button"
                     onClick={() => {
@@ -2066,7 +2094,7 @@ export function DocumentExplorerWorkspace({
                             </div>
                             <div className="text-sm font-black text-slate-900">{entry.title}</div>
                             <div className="text-[11px] text-slate-500">
-                              {dateLabel} · {entry.createdBy || entry.source} · dokument niekosztowy (`ksiegujJakoKoszt: false`)
+                              {dateLabel} · {entry.createdBy || entry.source} · dokument niekosztowy
                             </div>
                           </div>
                         </div>
@@ -2165,6 +2193,312 @@ export function DocumentExplorerWorkspace({
         {workspaceMode === 'signatures' && renderSignaturesPanel && (
           <div className="flex-1 min-h-0 overflow-y-auto p-3">{renderSignaturesPanel()}</div>
         )}
+
+        {workspaceMode === 'all' && (() => {
+          const q = allSearch.trim().toLowerCase();
+          type UnifiedRow =
+            | {
+                kind: 'S1';
+                id: string;
+                sortDate: string;
+                item: (typeof enrichedRecords)[number];
+              }
+            | {
+                kind: 'S2';
+                id: string;
+                sortDate: string;
+                dossier: GroupedContractDossier;
+              }
+            | {
+                kind: 'S3';
+                id: string;
+                sortDate: string;
+                knowledge: (typeof knowledgeEntries)[number];
+              };
+
+          const allRows: UnifiedRow[] = [];
+          if (allDrawerFilter === 'ALL' || allDrawerFilter === 'S1') {
+            for (const it of enrichedRecords) {
+              if (q) {
+                const hay = `${it.rec.dokument.numer} ${it.rec.dostawca.nazwa} ${it.siteLabel} ${it.summary} ${it.rec.dokument.typ}`.toLowerCase();
+                if (!hay.includes(q)) continue;
+              }
+              allRows.push({
+                kind: 'S1',
+                id: `s1_${it.rec.meta.documentId}`,
+                sortDate: String(it.rec.dokument.dataWystawienia || it.rec.meta.processedAtIso || ''),
+                item: it,
+              });
+            }
+          }
+          if (allDrawerFilter === 'ALL' || allDrawerFilter === 'S2') {
+            for (const dos of groupedContracts) {
+              const ctx = dos.primary;
+              if (q) {
+                const hay = `${ctx.dokument.numer} ${ctx.dostawca.nazwa} ${ctx.budowa.przypisanaBudowa || ''} ${ctx.dokument.typ}`.toLowerCase();
+                if (!hay.includes(q)) continue;
+              }
+              allRows.push({
+                kind: 'S2',
+                id: `s2_${dos.groupKey}`,
+                sortDate: String(ctx.dokument.dataWystawienia || ctx.meta.processedAtIso || ''),
+                dossier: dos,
+              });
+            }
+          }
+          if (allDrawerFilter === 'ALL' || allDrawerFilter === 'S3') {
+            for (const k of knowledgeEntries) {
+              if (q) {
+                const hay = `${k.siteName} ${k.sectionLabel} ${k.entry.title} ${k.entry.summary} ${k.entry.klasyfikacjaBramkarza?.categoryLabel || ''}`.toLowerCase();
+                if (!hay.includes(q)) continue;
+              }
+              allRows.push({
+                kind: 'S3',
+                id: `s3_${k.siteName}_${k.taxonomyKey}_${k.entry.id}`,
+                sortDate: String(k.entry.createdAtIso || ''),
+                knowledge: k,
+              });
+            }
+          }
+          allRows.sort((a, b) => b.sortDate.localeCompare(a.sortDate));
+
+          return (
+            <div className="flex-1 min-h-0 flex flex-col overflow-hidden">
+              <div className="shrink-0 px-3 py-2 border-b border-slate-200 bg-white flex flex-wrap items-center gap-2">
+                <div className="relative flex-1 min-w-[200px]">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2" />
+                  <input
+                    type="text"
+                    value={allSearch}
+                    onChange={(e) => setAllSearch(e.target.value)}
+                    placeholder="Szukaj we wszystkich 3 szufladach (faktury, WZ, umowy, reklamacje, maile)..."
+                    className="w-full pl-8 pr-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 focus:bg-white text-xs text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-600/20"
+                  />
+                </div>
+                <div className="flex items-center gap-1 flex-wrap">
+                  {(
+                    [
+                      { id: 'ALL', label: `Wszystkie (${folderCounts.ALL + groupedContracts.length + knowledgeEntries.length})`, active: 'bg-slate-900 text-white border-slate-900' },
+                      { id: 'S1', label: `S1 Koszty (${folderCounts.ALL})`, active: 'bg-blue-600 text-white border-blue-600' },
+                      { id: 'S2', label: `S2 Umowy (${groupedContracts.length})`, active: 'bg-amber-500 text-white border-amber-500' },
+                      { id: 'S3', label: `S3 Wiedza (${knowledgeEntries.length})`, active: 'bg-emerald-600 text-white border-emerald-600' },
+                    ] as const
+                  ).map((chip) => (
+                    <button
+                      key={chip.id}
+                      type="button"
+                      onClick={() => setAllDrawerFilter(chip.id)}
+                      className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition cursor-pointer ${
+                        allDrawerFilter === chip.id
+                          ? chip.active
+                          : 'bg-white text-slate-700 border-slate-200 hover:bg-slate-50'
+                      }`}
+                    >
+                      {chip.label}
+                    </button>
+                  ))}
+                </div>
+              </div>
+
+              <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100 bg-white">
+                {allRows.length === 0 ? (
+                  <div className="p-12 text-center text-xs text-slate-500">
+                    Brak dokumentów spełniających wybrane kryteria.
+                  </div>
+                ) : (
+                  allRows.map((row) => {
+                    if (row.kind === 'S1') {
+                      const it = row.item;
+                      const docId = it.rec.meta.documentId;
+                      return (
+                        <div
+                          key={row.id}
+                          onClick={() => {
+                            setFocusedDocId(docId);
+                            setDrawerDocId(docId);
+                          }}
+                          className="px-3 py-2.5 grid grid-cols-1 md:grid-cols-12 gap-2 items-center hover:bg-blue-50/40 cursor-pointer transition"
+                        >
+                          <div className="md:col-span-5 min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="px-1.5 py-0.5 rounded bg-blue-600 text-white text-[9px] font-black">
+                                S1
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-slate-900 text-white text-[10px] font-bold">
+                                {it.rec.dokument.typ === 'FAKTURA_VAT' ? 'FV' : it.rec.dokument.typ}
+                              </span>
+                              <span className="text-xs font-extrabold text-slate-900 truncate">
+                                {it.rec.dokument.numer}
+                              </span>
+                              {it.series && (
+                                <span className="px-1 py-0.2 rounded bg-slate-100 border border-slate-200 font-mono text-[9px] font-semibold text-slate-600">
+                                  {it.series}
+                                </span>
+                              )}
+                              {it.rec.meta.klasyfikacjaBramkarza && (
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setGatekeeperInfoRecord(it.rec);
+                                  }}
+                                  className={`px-1.5 py-0.2 rounded font-mono text-[9px] font-bold border cursor-pointer ${
+                                    it.rec.meta.klasyfikacjaBramkarza.confidence >= 80
+                                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                      : 'bg-amber-50 border-amber-300 text-amber-800'
+                                  }`}
+                                >
+                                  Bramkarz {Math.round(it.rec.meta.klasyfikacjaBramkarza.confidence)}%
+                                </button>
+                              )}
+                            </div>
+                            <div className="text-[11px] text-slate-600 truncate mt-0.5">
+                              {it.rec.dostawca.nazwa}
+                            </div>
+                          </div>
+                          <div className="md:col-span-2 min-w-0">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 text-[11px] font-medium max-w-full truncate">
+                              <HardHat className="w-3 h-3 text-slate-400 shrink-0" />
+                              <span className="truncate">{it.siteLabel}</span>
+                            </span>
+                          </div>
+                          <div className="md:col-span-2 md:text-right">
+                            <div className="text-xs font-mono font-bold tabular-nums text-slate-900">
+                              {fmtMoney(it.rec.podsumowanie.razemBrutto ?? 0)} zł
+                            </div>
+                            <div className="text-[10px] font-mono text-slate-500">
+                              {it.rec.dokument.dataWystawienia || '—'}
+                            </div>
+                          </div>
+                          <div className="md:col-span-3 flex flex-wrap items-center md:justify-end gap-1">
+                            <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${it.origin.badgeClass}`}>
+                              {it.origin.shortLabel}
+                            </span>
+                            <span
+                              className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
+                                it.mathVerified
+                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
+                                  : 'bg-amber-50 text-amber-800 border border-amber-200'
+                              }`}
+                            >
+                              {it.mathVerified ? 'Mat. 100%' : 'Sprawdź OCR'}
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    }
+                    if (row.kind === 'S2') {
+                      const ctx = row.dossier.primary;
+                      return (
+                        <div
+                          key={row.id}
+                          onClick={() => setActiveComparatorDossier(row.dossier)}
+                          className="px-3 py-2.5 grid grid-cols-1 md:grid-cols-12 gap-2 items-center hover:bg-amber-50/50 cursor-pointer transition"
+                        >
+                          <div className="md:col-span-5 min-w-0">
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              <span className="px-1.5 py-0.5 rounded bg-amber-500 text-white text-[9px] font-black">
+                                S2
+                              </span>
+                              <span className="px-1.5 py-0.5 rounded bg-amber-100 text-amber-950 border border-amber-300 text-[10px] font-bold">
+                                {ctx.dokument.typ}
+                              </span>
+                              <span className="text-xs font-extrabold text-slate-900 truncate">
+                                {ctx.dokument.numer}
+                              </span>
+                            </div>
+                            <div className="text-[11px] text-slate-600 truncate mt-0.5">
+                              {ctx.dostawca.nazwa}
+                            </div>
+                          </div>
+                          <div className="md:col-span-2 min-w-0">
+                            <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 text-amber-900 border border-amber-200 text-[11px] font-medium max-w-full truncate">
+                              <HardHat className="w-3 h-3 text-amber-500 shrink-0" />
+                              <span className="truncate">{ctx.budowa.przypisanaBudowa || 'Brak budowy'}</span>
+                            </span>
+                          </div>
+                          <div className="md:col-span-2 md:text-right">
+                            <div className="text-[10px] font-semibold text-amber-800">Niekosztowy</div>
+                            <div className="text-[10px] font-mono text-slate-500">
+                              {ctx.dokument.dataWystawienia || '—'}
+                            </div>
+                          </div>
+                          <div className="md:col-span-3 flex flex-wrap items-center md:justify-end gap-1">
+                            <span className="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[10px] font-semibold">
+                              Otwórz w Umowach →
+                            </span>
+                          </div>
+                        </div>
+                      );
+                    }
+                    const k = row.knowledge;
+                    const gk = k.entry.klasyfikacjaBramkarza;
+                    return (
+                      <div
+                        key={row.id}
+                        onClick={() => {
+                          setWorkspaceMode('knowledge');
+                          setKnowledgeSiteFilter(k.siteName);
+                        }}
+                        className="px-3 py-2.5 grid grid-cols-1 md:grid-cols-12 gap-2 items-center hover:bg-emerald-50/50 cursor-pointer transition"
+                      >
+                        <div className="md:col-span-5 min-w-0">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[9px] font-black">
+                              S3
+                            </span>
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-900 border border-emerald-200 text-[10px] font-bold">
+                              {gk?.categoryLabel || k.sectionLabel}
+                            </span>
+                            {gk && (
+                              <button
+                                type="button"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setKnowledgeConfidenceModal({
+                                    documentNumber: k.entry.title,
+                                    classification: gk,
+                                  });
+                                }}
+                                className={`px-1.5 py-0.2 rounded font-mono text-[9px] font-bold border cursor-pointer ${
+                                  gk.confidence >= 80
+                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                                    : 'bg-amber-50 border-amber-300 text-amber-800'
+                                }`}
+                              >
+                                Bramkarz {Math.round(gk.confidence)}%
+                              </button>
+                            )}
+                          </div>
+                          <div className="text-[11px] font-semibold text-slate-800 truncate mt-0.5">
+                            {k.entry.title}
+                          </div>
+                        </div>
+                        <div className="md:col-span-2 min-w-0">
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-emerald-50 text-emerald-900 border border-emerald-200 text-[11px] font-medium max-w-full truncate">
+                            <HardHat className="w-3 h-3 text-emerald-600 shrink-0" />
+                            <span className="truncate">{k.siteName}</span>
+                          </span>
+                        </div>
+                        <div className="md:col-span-2 md:text-right">
+                          <div className="text-[10px] font-semibold text-emerald-800">Niekosztowy</div>
+                          <div className="text-[10px] font-mono text-slate-500">
+                            {k.entry.createdAtIso ? k.entry.createdAtIso.slice(0, 10) : '—'}
+                          </div>
+                        </div>
+                        <div className="md:col-span-3 flex flex-wrap items-center md:justify-end gap-1">
+                          <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-900 text-[10px] font-semibold">
+                            W Teczce Budowy →
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          );
+        })()}
 
         {workspaceMode === 'documents' && (
         <>
@@ -2842,7 +3176,7 @@ export function DocumentExplorerWorkspace({
                                     }`}
                                   >
                                     {item.rec.meta.klasyfikacjaBramkarza.confidence < 80 ? '⚠ ' : ''}
-                                    {item.rec.meta.klasyfikacjaBramkarza.confidence}%
+                                    Bramkarz {Math.round(item.rec.meta.klasyfikacjaBramkarza.confidence)}%
                                   </button>
                                 )}
                                 {!opts?.isTreeChild && totalChildren > 0 && (
@@ -2908,7 +3242,7 @@ export function DocumentExplorerWorkspace({
                               ) : (
                                 <ShieldAlert className="w-3 h-3" />
                               )}
-                              {item.mathVerified ? '100%' : 'OCR'}
+                              {item.mathVerified ? 'Mat. 100%' : 'OCR'}
                             </span>
                             <DocumentNotesBadge record={item.rec} />
                             {item.shortage.hasShortage && (
