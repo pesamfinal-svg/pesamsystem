@@ -1052,3 +1052,62 @@ test('auditContractCommercialTerms and auditSiteRulesAndHistoricalPrices detect 
   assert.ok(hWarns.some((w) => w.kind === 'SITE_RULE_VIOLATION'));
   assert.ok(hWarns.some((w) => w.kind === 'HISTORICAL_PRICE_INCREASE'));
 });
+
+test('Ogrodnik: skrócona nazwa z wydruku WZ (prefiks) spina się 100% z pełną nazwą na FV', () => {
+  const schema = buildDefaultPresetSchema({
+    supplierNip: '8722386467',
+    supplierName: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    preset: 'OGRODNIK_SITE_POOL',
+  });
+
+  const wz1 = makeDoc({
+    id: 'wz_ogr_1646',
+    typ: 'WZ',
+    numer: 'WZP/1646/2026/D',
+    data: '2026-11-24',
+    supplierNip: '8722386467',
+    supplierName: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    siteName: 'MAGAZYN',
+    items: [
+      { lp: 1, code: '89038', name: 'WORKI NA ŚMIECI STYROPIAN B', qty: 1, unit: 'szt.', unitNet: 20.78, net: 20.78 },
+      { lp: 2, code: '72276', name: 'CHLOREK MAGNEZU 25KG', qty: 1, unit: 'szt.', unitNet: 61.72, net: 61.72 },
+    ],
+  });
+
+  const fv = makeDoc({
+    id: 'fv_ogr_3063',
+    typ: 'FAKTURA_VAT',
+    numer: 'FA/3063/2026/D',
+    data: '2026-11-30',
+    supplierNip: '8722386467',
+    supplierName: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    siteName: 'MAGAZYN',
+    items: [
+      {
+        lp: 1,
+        code: '5903418304638',
+        name: 'WORKI NA ŚMIECI STYROPIAN BARDZO MOCNE 380L 10SZT TRANSPARENTNE G71269-1',
+        qty: 1,
+        unit: 'szt.',
+        unitNet: 20.78,
+        net: 20.78,
+      },
+      { lp: 2, code: '4260051751146', name: 'CHLOREK MAGNEZU 25KG', qty: 1, unit: 'szt.', unitNet: 61.72, net: 61.72 },
+    ],
+  });
+
+  const res = runDeterministicSettlement({
+    siteName: 'MAGAZYN',
+    supplierNip: '8722386467',
+    supplierName: 'Ogrodnik Ruciak i Wspólnicy Sp.J.',
+    invoices: [fv],
+    wzDocs: [wz1],
+    schema,
+  });
+
+  assert.equal(res.summary.matchedLinesCount, 2);
+  assert.equal(res.missingWzAlerts.length, 0);
+  assert.equal(res.lineMatches.every((m) => m.status === 'MATCHED_OK'), true);
+  assert.equal(res.summary.totalInvoiceNet, 82.5);
+  assert.equal(res.summary.totalWzMatchedNet, 82.5);
+});

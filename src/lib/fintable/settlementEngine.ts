@@ -484,6 +484,28 @@ function tokenJaccardSimilarity(aTokens: string[], bTokens: string[]): number {
   return union > 0 ? inter / union : 0;
 }
 
+/**
+ * Handles dot-matrix / fixed-width WZ printouts that truncate long product names
+ * (e.g. WZ: "WORKI NA ŚMIECI STYROPIAN B" vs FV: "WORKI NA ŚMIECI STYROPIAN BARDZO MOCNE 380L 10SZT...").
+ */
+function truncatedNamePrefixSimilarity(
+  aNorm: string,
+  bNorm: string,
+  aTokens: string[],
+  bTokens: string[]
+): number {
+  const a = aNorm.replace(/\.+$/, '').trim();
+  const b = bNorm.replace(/\.+$/, '').trim();
+  if (!a || !b) return 0;
+  const shorter = a.length <= b.length ? a : b;
+  const longer = a.length <= b.length ? b : a;
+  const minTokens = Math.min(aTokens.length, bTokens.length);
+  if (shorter.length >= 12 && minTokens >= 2 && longer.startsWith(shorter)) {
+    return 0.9;
+  }
+  return 0;
+}
+
 function isTransportOrPalletLine(name: string, schema: SettlementSchema): boolean {
   if (!schema.completenessPolicy.separateTransportAndPallets) return false;
   const norm = normalizeSettlementText(name);
@@ -1051,13 +1073,33 @@ export function runDeterministicSettlement(params: {
               unitMultiplier: 1,
             });
           } else {
-            const sim = tokenJaccardSimilarity(invLine.tokens, w.tokens);
+            const jaccardSim = tokenJaccardSimilarity(invLine.tokens, w.tokens);
+            const prefixSim = truncatedNamePrefixSimilarity(
+              invLine.normalizedName,
+              w.normalizedName,
+              invLine.tokens,
+              w.tokens
+            );
+            const sim = Math.max(jaccardSim, prefixSim);
             if (sim >= 0.55) {
+              const sameUnitPrice =
+                invLine.unitNetPrice !== null &&
+                w.unitNetPrice !== null &&
+                Math.abs(invLine.unitNetPrice - w.unitNetPrice) <= tolPln;
+              const sameNet =
+                invLine.netValue !== null &&
+                w.netValue !== null &&
+                Math.abs(invLine.netValue - w.netValue) <= tolPln;
+              const boosted =
+                prefixSim >= 0.9 && (sameUnitPrice || sameNet) ? Math.min(0.95, sim + 0.04) : sim;
               candidates.push({
                 wzLine: w,
                 method: 'NAME_TOKENS',
-                confidence: round2(sim),
+                confidence: round2(boosted),
                 unitMultiplier: 1,
+                ...(prefixSim >= 0.9 && jaccardSim < 0.55
+                  ? { reasonPl: 'Dopasowano skróconą nazwę z wydruku WZ (prefiks)' }
+                  : {}),
               });
             }
           }
@@ -1977,7 +2019,10 @@ export function probeSupplierSettlementSample(
         break;
       }
 
-      const sim = tokenJaccardSimilarity(invL.tokens, wzL.tokens);
+      const sim = Math.max(
+        tokenJaccardSimilarity(invL.tokens, wzL.tokens),
+        truncatedNamePrefixSimilarity(invL.normalizedName, wzL.normalizedName, invL.tokens, wzL.tokens)
+      );
       if (sim > bestScore) {
         bestScore = sim;
         bestWz = wzL;
@@ -2262,7 +2307,10 @@ export function probeSupplierDocumentLandscape(
               bestReason = 'zgodny kod towaru';
               break;
             }
-            const sim = tokenJaccardSimilarity(invL.tokens, bL.tokens);
+            const sim = Math.max(
+              tokenJaccardSimilarity(invL.tokens, bL.tokens),
+              truncatedNamePrefixSimilarity(invL.normalizedName, bL.normalizedName, invL.tokens, bL.tokens)
+            );
             const qtyEq = Math.abs(invL.quantity - bL.quantity) < 0.01;
             const netClose =
               invL.netValue !== null &&
