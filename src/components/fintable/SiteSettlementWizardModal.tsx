@@ -162,6 +162,7 @@ export function SiteSettlementWizardModal({
     total: number;
     supplierName: string;
   } | null>(null);
+  const [matchingAiUnpaired, setMatchingAiUnpaired] = useState(false);
   const [protocolOverrides, setProtocolOverrides] = useState<
     Record<string, ContractProtocolPolicy>
   >({});
@@ -251,6 +252,100 @@ export function SiteSettlementWizardModal({
     () => batch.suppliers.filter((s) => s.isAutoBuiltSchema && !compiledSchemas[s.supplierKey]),
     [batch.suppliers, compiledSchemas]
   );
+
+  const semanticMatchCandidates = useMemo(
+    () =>
+      batch.suppliers.filter((s) => {
+        if (excludedSupplierKeys.has(s.supplierKey)) return false;
+        const unmatchedFv = (s.runResult.lineMatches ?? []).filter(
+          (m) => m.status === 'EXTRA_ON_INVOICE_NO_WZ'
+        ).length;
+        const openWz = (s.runResult.openWzRemainders ?? []).length;
+        return unmatchedFv > 0 && openWz > 0;
+      }),
+    [batch.suppliers, excludedSupplierKeys]
+  );
+
+  const handleSemanticMatchUnpaired = async () => {
+    if (matchingAiUnpaired || semanticMatchCandidates.length === 0) return;
+    setMatchingAiUnpaired(true);
+    setErrorMsg(null);
+    let totalNewAliases = 0;
+    try {
+      const token = await getAuthToken();
+      for (const s of semanticMatchCandidates) {
+        setSubmitStatus(
+          `🤖 Doparowuję semantycznie niesparowane pozycje: ${s.supplierName}...`
+        );
+        const res = await fetch('/api/fintable/os/execute-settlement', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          body: JSON.stringify({
+            stream: false,
+            siteName,
+            supplierNip: s.supplierNip,
+            supplierName: s.supplierName,
+            invoices: s.invoices,
+            wzDocs: s.supportingDocs.filter((d) => d.dokument.typ === 'WZ'),
+            commercialDocs: s.supportingDocs.filter((d) => d.dokument.typ !== 'WZ'),
+            contractDocs: s.contractDocs,
+            supplierTemplates: templates.filter(
+              (t) =>
+                String(t.contractorNip || '').replace(/\D/g, '') ===
+                String(s.supplierNip || '').replace(/\D/g, '')
+            ),
+            schema: s.schemaUsed,
+          }),
+        });
+        const json = (await res.json().catch(() => null)) as {
+          success?: boolean;
+          suggestedAliases?: SettlementSchema['learnedItemAliases'];
+          error?: string;
+        } | null;
+        if (!res.ok || !json?.success) {
+          throw new Error(json?.error || `Błąd doparowania AI dla ${s.supplierName}.`);
+        }
+        const incoming = Array.isArray(json.suggestedAliases) ? json.suggestedAliases : [];
+        if (incoming.length > 0) {
+          const existing = s.schemaUsed.learnedItemAliases ?? [];
+          const seen = new Set(
+            existing.map((a) => `${a.invoiceNameNormalized}::${a.wzNameNormalized}`)
+          );
+          const merged = [...existing];
+          for (const al of incoming) {
+            const key = `${al.invoiceNameNormalized}::${al.wzNameNormalized}`;
+            if (!seen.has(key)) {
+              seen.add(key);
+              merged.push(al);
+              totalNewAliases += 1;
+            }
+          }
+          const updated: SettlementSchema = {
+            ...s.schemaUsed,
+            learnedItemAliases: merged,
+            updatedAtIso: new Date().toISOString(),
+          };
+          setCompiledSchemas((prev) => ({ ...prev, [s.supplierKey]: updated }));
+          onSaveSchema?.(updated);
+        }
+      }
+      setSubmitStatus(
+        totalNewAliases > 0
+          ? `✅ AI doparowało i zapisało ${totalNewAliases} nowych aliasów nazw — od następnego miesiąca zepną się automatycznie (0 zł).`
+          : 'ℹ️ AI sprawdziło niesparowane pozycje, ale nie znalazło dodatkowych pewnych dopasowań.'
+      );
+      setTimeout(() => setSubmitStatus(null), 6000);
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error ? err.message : 'Nie udało się doparować niesparowanych pozycji.'
+      );
+    } finally {
+      setMatchingAiUnpaired(false);
+    }
+  };
 
   const compileSchemaForSupplier = async (s: SiteBatchSupplierItem, userPromptOverride?: string) => {
     const token = await getAuthToken();
@@ -921,6 +1016,36 @@ export function SiteSettlementWizardModal({
                     {buildingSchemas
                       ? 'Tworzę schematy…'
                       : `Utwórz schematy AI dla nowych (${newSchemaSuppliers.length})`}
+                  </button>
+                </div>
+              )}
+
+              {semanticMatchCandidates.length > 0 && (
+                <div className="rounded-xl border border-indigo-200 bg-indigo-50/80 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-[11px] text-indigo-950">
+                  <div className="space-y-0.5 min-w-0">
+                    <div className="font-extrabold flex items-center gap-1.5">
+                      <Sparkles className="w-3.5 h-3.5 text-indigo-700 shrink-0" />
+                      {semanticMatchCandidates.length}{' '}
+                      {semanticMatchCandidates.length === 1 ? 'firma ma' : 'firmy mają'} niesparowane pozycje FV przy wolnych WZ (np. skrócone lub inne nazwy)
+                    </div>
+                    <div className="text-indigo-800">
+                      Mały model AI porówna kontekstowo tylko resztki (nazwa + ilość + cena) i zapisze stałe aliasy na kolejne miesiące.
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    disabled={matchingAiUnpaired || buildingSchemas || submitting}
+                    onClick={() => void handleSemanticMatchUnpaired()}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white font-bold cursor-pointer shrink-0"
+                  >
+                    {matchingAiUnpaired ? (
+                      <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Sparkles className="w-3.5 h-3.5" />
+                    )}
+                    {matchingAiUnpaired
+                      ? 'Doparowuję...'
+                      : `Doparuj AI (${semanticMatchCandidates.length})`}
                   </button>
                 </div>
               )}

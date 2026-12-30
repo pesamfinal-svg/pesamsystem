@@ -143,6 +143,19 @@ const HIGHLIGHT_CLS: Record<string, string> = {
   indigo: 'bg-indigo-100/60',
 };
 
+const INVOICE_STRIPE_COLORS = [
+  { bar: 'border-l-4 border-l-indigo-500', pill: 'bg-indigo-100 text-indigo-800 border-indigo-200', headerBg: 'bg-indigo-50/70' },
+  { bar: 'border-l-4 border-l-teal-500', pill: 'bg-teal-100 text-teal-800 border-teal-200', headerBg: 'bg-teal-50/70' },
+  { bar: 'border-l-4 border-l-violet-500', pill: 'bg-violet-100 text-violet-800 border-violet-200', headerBg: 'bg-violet-50/70' },
+  { bar: 'border-l-4 border-l-sky-500', pill: 'bg-sky-100 text-sky-800 border-sky-200', headerBg: 'bg-sky-50/70' },
+  { bar: 'border-l-4 border-l-slate-500', pill: 'bg-slate-200 text-slate-800 border-slate-300', headerBg: 'bg-slate-100/80' },
+  { bar: 'border-l-4 border-l-emerald-500', pill: 'bg-emerald-100 text-emerald-800 border-emerald-200', headerBg: 'bg-emerald-50/70' },
+] as const;
+
+function getInvoiceGroupKey(r: DirectorSheetRow): string {
+  return r.sourceId || r.invoiceNumber || r.documentId || 'bez-fv';
+}
+
 export function DirectorSpreadsheetGrid({
   rows,
   siteOptions,
@@ -183,6 +196,9 @@ export function DirectorSpreadsheetGrid({
   const [dragOverColId, setDragOverColId] = useState<string | null>(null);
   const [openMenuRowKey, setOpenMenuRowKey] = useState<string | null>(null);
   const [expandedGroups, setExpandedGroups] = useState<Record<string, boolean>>({});
+  const [groupByInvoice, setGroupByInvoice] = useState(true);
+  const [collapsedInvoiceKeys, setCollapsedInvoiceKeys] = useState<Record<string, boolean>>({});
+  const [hoveredInvoiceKey, setHoveredInvoiceKey] = useState<string | null>(null);
   const [showAddColModal, setShowAddColModal] = useState(false);
   const [newColLabel, setNewColLabel] = useState('');
   const [newColType, setNewColType] = useState<DirectorCustomColumnDef['type']>('text');
@@ -1324,6 +1340,30 @@ export function DirectorSpreadsheetGrid({
           ))}
 
           {/* Density */}
+          {/* Grouping toggle: by invoice vs flat list */}
+          <div className="inline-flex rounded-lg border border-slate-300 bg-white overflow-hidden text-[10px] font-bold">
+            <button
+              type="button"
+              onClick={() => setGroupByInvoice(true)}
+              title="Grupuj wiersze według faktury z paskiem koloru"
+              className={`px-2 py-1 cursor-pointer ${
+                groupByInvoice ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              Po FV
+            </button>
+            <button
+              type="button"
+              onClick={() => setGroupByInvoice(false)}
+              title="Płaska lista (swobodne sortowanie wszystkich pozycji)"
+              className={`px-2 py-1 cursor-pointer border-l border-slate-300 ${
+                !groupByInvoice ? 'bg-slate-900 text-white' : 'text-slate-600 hover:bg-slate-100'
+              }`}
+            >
+              Płaska
+            </button>
+          </div>
+
           <select
             value={density}
             onChange={(e) =>
@@ -1711,42 +1751,158 @@ export function DirectorSpreadsheetGrid({
               ))}
             </thead>
             <tbody>
-              {table.getRowModel().rows.map((row) => {
-                const r = row.original;
-                const rowBg = r.highlightColor
-                  ? HIGHLIGHT_CLS[r.highlightColor]
-                  : r.isEdited
-                    ? 'bg-indigo-50/30'
-                    : Math.abs(r.diff) > 0.005
-                      ? 'bg-amber-50/25'
-                      : 'bg-white';
-                return (
-                  <tr
-                    key={row.id}
-                    className={`${rowBg} hover:bg-slate-50/90`}
-                  >
-                    {row.getVisibleCells().map((cell) => {
-                      const colId = cell.column.id;
-                      const sepCls =
-                        colId === 'quantity'
-                          ? 'border-l border-l-slate-300/80'
-                          : colId === 'diff'
-                            ? 'border-r-slate-300/80'
-                            : '';
-                      const wzBgCls =
-                        colId === 'wzQuantity' || colId === 'wzNet' ? 'bg-slate-50/55' : '';
-                      return (
+              {(() => {
+                const allRows = table.getRowModel().rows;
+                const colSpan = Math.max(1, table.getVisibleLeafColumns().length);
+                const invoiceColorMap = new Map<string, (typeof INVOICE_STRIPE_COLORS)[number]>();
+                let nextColorIdx = 0;
+                for (const row of allRows) {
+                  const key = getInvoiceGroupKey(row.original);
+                  if (!invoiceColorMap.has(key)) {
+                    invoiceColorMap.set(
+                      key,
+                      INVOICE_STRIPE_COLORS[nextColorIdx % INVOICE_STRIPE_COLORS.length]
+                    );
+                    nextColorIdx += 1;
+                  }
+                }
+
+                const renderDataRow = (row: (typeof allRows)[number], invKey: string) => {
+                  const r = row.original;
+                  const stripe =
+                    invoiceColorMap.get(invKey) ?? INVOICE_STRIPE_COLORS[0];
+                  const isHoveredGroup = hoveredInvoiceKey === invKey && invoiceColorMap.size > 1;
+                  const rowBg = r.highlightColor
+                    ? HIGHLIGHT_CLS[r.highlightColor]
+                    : isHoveredGroup
+                      ? 'bg-indigo-50/45'
+                      : r.isEdited
+                        ? 'bg-indigo-50/30'
+                        : Math.abs(r.diff) > 0.005
+                          ? 'bg-amber-50/25'
+                          : 'bg-white';
+                  return (
+                    <tr
+                      key={row.id}
+                      onMouseEnter={() => setHoveredInvoiceKey(invKey)}
+                      onMouseLeave={() => setHoveredInvoiceKey(null)}
+                      className={`${rowBg} hover:bg-slate-50/90`}
+                    >
+                      {row.getVisibleCells().map((cell, cellIdx) => {
+                        const colId = cell.column.id;
+                        const sepCls =
+                          colId === 'quantity'
+                            ? 'border-l border-l-slate-300/80'
+                            : colId === 'diff'
+                              ? 'border-r-slate-300/80'
+                              : '';
+                        const wzBgCls =
+                          colId === 'wzQuantity' || colId === 'wzNet' ? 'bg-slate-50/55' : '';
+                        const stripeCls = cellIdx === 0 ? stripe.bar : '';
+                        return (
+                          <td
+                            key={cell.id}
+                            className={`${cellPad} align-middle border-b border-r border-slate-200/65 last:border-r-0 ${stripeCls} ${sepCls} ${wzBgCls}`}
+                          >
+                            {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                          </td>
+                        );
+                      })}
+                    </tr>
+                  );
+                };
+
+                if (!groupByInvoice || allRows.length === 0) {
+                  return allRows.map((row) => renderDataRow(row, getInvoiceGroupKey(row.original)));
+                }
+
+                const groups: Array<{
+                  key: string;
+                  rows: typeof allRows;
+                  invoiceNumber: string;
+                  supplierName: string;
+                  wzNumbers: string[];
+                  totalNet: number;
+                }> = [];
+                const groupMap = new Map<string, (typeof groups)[number]>();
+                for (const row of allRows) {
+                  const r = row.original;
+                  const key = getInvoiceGroupKey(r);
+                  let g = groupMap.get(key);
+                  if (!g) {
+                    g = {
+                      key,
+                      rows: [],
+                      invoiceNumber: r.invoiceNumber || 'Bez numeru FV',
+                      supplierName: r.supplierName || '',
+                      wzNumbers: [],
+                      totalNet: 0,
+                    };
+                    groupMap.set(key, g);
+                    groups.push(g);
+                  }
+                  g.rows.push(row);
+                  g.totalNet += Number(r.fvNet ?? 0);
+                  for (const wn of r.wzNumbers ?? []) {
+                    if (wn && !g.wzNumbers.includes(wn)) g.wzNumbers.push(wn);
+                  }
+                }
+
+                return groups.map((g) => {
+                  const stripe =
+                    invoiceColorMap.get(g.key) ?? INVOICE_STRIPE_COLORS[0];
+                  const isCollapsed = Boolean(collapsedInvoiceKeys[g.key]);
+                  const wzPreview =
+                    g.wzNumbers.length > 0
+                      ? `${g.wzNumbers.length} WZ: ${g.wzNumbers.slice(0, 3).join(', ')}${g.wzNumbers.length > 3 ? ` +${g.wzNumbers.length - 3}` : ''}`
+                      : 'brak WZ';
+                  return (
+                    <React.Fragment key={`grp_${g.key}`}>
+                      <tr
+                        onClick={() =>
+                          setCollapsedInvoiceKeys((prev) => ({ ...prev, [g.key]: !prev[g.key] }))
+                        }
+                        onMouseEnter={() => setHoveredInvoiceKey(g.key)}
+                        onMouseLeave={() => setHoveredInvoiceKey(null)}
+                        className={`${stripe.headerBg} hover:brightness-95 cursor-pointer select-none`}
+                      >
                         <td
-                          key={cell.id}
-                          className={`${cellPad} align-middle border-b border-r border-slate-200/65 last:border-r-0 ${sepCls} ${wzBgCls}`}
+                          colSpan={colSpan}
+                          className={`px-2.5 py-1.5 border-b border-t border-slate-200/90 ${stripe.bar}`}
                         >
-                          {flexRender(cell.column.columnDef.cell, cell.getContext())}
+                          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px]">
+                            <div className="flex flex-wrap items-center gap-2 min-w-0">
+                              {isCollapsed ? (
+                                <ChevronRight className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                              ) : (
+                                <ChevronDown className="w-3.5 h-3.5 text-slate-600 shrink-0" />
+                              )}
+                              <span
+                                className={`px-1.5 py-0.5 rounded-md border font-mono font-extrabold text-[10px] ${stripe.pill}`}
+                              >
+                                {g.invoiceNumber}
+                              </span>
+                              {g.supplierName && (
+                                <span className="font-bold text-slate-800 truncate max-w-[240px]">
+                                  {g.supplierName}
+                                </span>
+                              )}
+                              <span className="text-[10px] font-medium text-slate-600 font-mono">
+                                {wzPreview}
+                              </span>
+                            </div>
+                            <div className="flex items-center gap-2 shrink-0 font-mono text-[10px]">
+                              <span className="text-slate-500">{g.rows.length} poz.</span>
+                              <span className="font-black text-slate-900">{fmtPln(g.totalNet)}</span>
+                            </div>
+                          </div>
                         </td>
-                      );
-                    })}
-                  </tr>
-                );
-              })}
+                      </tr>
+                      {!isCollapsed && g.rows.map((row) => renderDataRow(row, g.key))}
+                    </React.Fragment>
+                  );
+                });
+              })()}
               {table.getRowModel().rows.length === 0 && (
                 <tr>
                   <td
