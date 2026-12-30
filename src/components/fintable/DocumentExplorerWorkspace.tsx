@@ -2,17 +2,21 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpen,
   Building2,
+  Calculator,
   Check,
   ChevronDown,
   ChevronRight,
   Download,
+  Dumbbell,
   Eye,
   FileText,
   FolderKanban,
   GripVertical,
   HardHat,
+  Link2,
   Loader2,
   MoreHorizontal,
   PackageSearch,
@@ -327,6 +331,117 @@ export function DocumentExplorerWorkspace({
       String(b.entry.createdAtIso || '').localeCompare(String(a.entry.createdAtIso || ''))
     );
   }, [siteDossiers]);
+
+  // Compact dashboard-style status indicator lights for each document row
+  const renderStatusIcons = (opts: {
+    gatekeeper?: SiteDossierCustomEntry['klasyfikacjaBramkarza'] | null;
+    onClickGatekeeper?: () => void;
+    mathVerified?: boolean | null;
+    mathTitle?: string;
+    signatureState?: 'SIGNED' | 'MISSING' | 'NOT_REQUIRED' | 'NA';
+    signatureTitle?: string;
+    linkState?: 'LINKED' | 'OPEN_WZ' | 'NA';
+    linkTitle?: string;
+    alertTitle?: string | null;
+  }) => {
+    const gk = opts.gatekeeper;
+    const gkCls = !gk
+      ? 'bg-slate-100 text-slate-400 border-slate-200'
+      : gk.confidence >= 80
+        ? 'bg-emerald-100 text-emerald-700 border-emerald-300 shadow-[0_0_0_1px_rgba(16,185,129,0.18)]'
+        : gk.confidence >= 50
+          ? 'bg-amber-100 text-amber-800 border-amber-300'
+          : 'bg-rose-100 text-rose-700 border-rose-300';
+    const gkTitle = gk
+      ? `Bramkarz: ${gk.categoryLabel} (${Math.round(gk.confidence)}%) — kliknij, aby zobaczyć szczegóły`
+      : 'Bramkarz: brak danych (starszy dokument)';
+
+    const mathCls =
+      opts.mathVerified === null || opts.mathVerified === undefined
+        ? 'bg-slate-100 text-slate-400 border-slate-200'
+        : opts.mathVerified
+          ? 'bg-emerald-100 text-emerald-700 border-emerald-300'
+          : 'bg-rose-100 text-rose-700 border-rose-300';
+    const mathTitle =
+      opts.mathVerified === null || opts.mathVerified === undefined
+        ? 'Matematyka / OCR: nie dotyczy'
+        : opts.mathTitle || (opts.mathVerified ? 'Matematyka: spójny 100% (big.js)' : 'Matematyka: rozbieżność / sprawdź OCR');
+
+    const sigCls =
+      opts.signatureState === 'SIGNED'
+        ? 'bg-emerald-100 text-emerald-700 border-emerald-300'
+        : opts.signatureState === 'MISSING'
+          ? 'bg-rose-100 text-rose-700 border-rose-300'
+          : 'bg-slate-100 text-slate-400 border-slate-200';
+    const sigTitle =
+      opts.signatureTitle ||
+      (opts.signatureState === 'SIGNED'
+        ? 'Kierownik: podpisano / zatwierdzono'
+        : opts.signatureState === 'MISSING'
+          ? 'Kierownik: brak wymaganego podpisu'
+          : 'Podpis kierownika: niewymagany / nie dotyczy');
+
+    const linkCls =
+      opts.linkState === 'LINKED'
+        ? 'bg-emerald-100 text-emerald-700 border-emerald-300'
+        : opts.linkState === 'OPEN_WZ'
+          ? 'bg-amber-100 text-amber-800 border-amber-300'
+          : 'bg-slate-100 text-slate-400 border-slate-200';
+    const linkTitle =
+      opts.linkTitle ||
+      (opts.linkState === 'LINKED'
+        ? 'Parowanie: spięty / rozliczony'
+        : opts.linkState === 'OPEN_WZ'
+          ? 'Parowanie: otwarte WZ bez FV'
+          : 'Parowanie: nie dotyczy / brak powiązań');
+
+    return (
+      <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+        <button
+          type="button"
+          onClick={opts.onClickGatekeeper}
+          disabled={!gk || !opts.onClickGatekeeper}
+          title={gkTitle}
+          aria-label={gkTitle}
+          className={`w-6 h-6 rounded-md border inline-flex items-center justify-center transition ${gkCls} ${
+            gk && opts.onClickGatekeeper ? 'cursor-pointer hover:brightness-95' : 'cursor-default'
+          }`}
+        >
+          <Dumbbell className="w-3.5 h-3.5" />
+        </button>
+        <span
+          title={mathTitle}
+          aria-label={mathTitle}
+          className={`w-6 h-6 rounded-md border inline-flex items-center justify-center ${mathCls}`}
+        >
+          <Calculator className="w-3.5 h-3.5" />
+        </span>
+        <span
+          title={sigTitle}
+          aria-label={sigTitle}
+          className={`w-6 h-6 rounded-md border inline-flex items-center justify-center ${sigCls}`}
+        >
+          <HardHat className="w-3.5 h-3.5" />
+        </span>
+        <span
+          title={linkTitle}
+          aria-label={linkTitle}
+          className={`w-6 h-6 rounded-md border inline-flex items-center justify-center ${linkCls}`}
+        >
+          <Link2 className="w-3.5 h-3.5" />
+        </span>
+        {opts.alertTitle && (
+          <span
+            title={opts.alertTitle}
+            aria-label={opts.alertTitle}
+            className="w-6 h-6 rounded-md border inline-flex items-center justify-center bg-rose-600 text-white border-rose-700"
+          >
+            <AlertTriangle className="w-3.5 h-3.5" />
+          </span>
+        )}
+      </div>
+    );
+  };
 
   const openSendToManagerModal = useCallback(
     (rec: IncomingDocumentRecord) => {
@@ -2335,22 +2450,6 @@ export function DocumentExplorerWorkspace({
                                   {it.series}
                                 </span>
                               )}
-                              {it.rec.meta.klasyfikacjaBramkarza && (
-                                <button
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    setGatekeeperInfoRecord(it.rec);
-                                  }}
-                                  className={`px-1.5 py-0.2 rounded font-mono text-[9px] font-bold border cursor-pointer ${
-                                    it.rec.meta.klasyfikacjaBramkarza.confidence >= 80
-                                      ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                                      : 'bg-amber-50 border-amber-300 text-amber-800'
-                                  }`}
-                                >
-                                  Bramkarz {Math.round(it.rec.meta.klasyfikacjaBramkarza.confidence)}%
-                                </button>
-                              )}
                             </div>
                             <div className="text-[11px] text-slate-600 truncate mt-0.5">
                               {it.rec.dostawca.nazwa}
@@ -2370,19 +2469,33 @@ export function DocumentExplorerWorkspace({
                               {it.rec.dokument.dataWystawienia || '—'}
                             </div>
                           </div>
-                          <div className="md:col-span-3 flex flex-wrap items-center md:justify-end gap-1">
-                            <span className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${it.origin.badgeClass}`}>
-                              {it.origin.shortLabel}
-                            </span>
-                            <span
-                              className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                                it.mathVerified
-                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                  : 'bg-amber-50 text-amber-800 border border-amber-200'
-                              }`}
-                            >
-                              {it.mathVerified ? 'Mat. 100%' : 'Sprawdź OCR'}
-                            </span>
+                          <div className="md:col-span-3 flex flex-wrap items-center md:justify-end gap-1.5">
+                            {renderStatusIcons({
+                              gatekeeper: it.rec.meta.klasyfikacjaBramkarza ?? null,
+                              onClickGatekeeper: it.rec.meta.klasyfikacjaBramkarza
+                                ? () => setGatekeeperInfoRecord(it.rec)
+                                : undefined,
+                              mathVerified: it.mathVerified,
+                              mathTitle: it.rec.audytMatematyczny.podsumowanie,
+                              signatureState: it.origin.isSigned
+                                ? 'SIGNED'
+                                : it.sigStatus.status === 'REQUIRED_MISSING'
+                                  ? 'MISSING'
+                                  : 'NOT_REQUIRED',
+                              signatureTitle: `Podpis: ${it.origin.shortLabel}`,
+                              linkState:
+                                it.rec.stanRozliczenia?.status === 'ROZLICZONA' ||
+                                (it.rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0
+                                  ? 'LINKED'
+                                  : it.rec.dokument.typ === 'WZ'
+                                    ? 'OPEN_WZ'
+                                    : 'NA',
+                              alertTitle: it.hasOpenDispute
+                                ? 'Otwarty spór / uwaga'
+                                : it.shortage.hasShortage
+                                  ? 'Wykryto brak ilościowy'
+                                  : null,
+                            })}
                           </div>
                         </div>
                       );
@@ -2423,10 +2536,20 @@ export function DocumentExplorerWorkspace({
                               {ctx.dokument.dataWystawienia || '—'}
                             </div>
                           </div>
-                          <div className="md:col-span-3 flex flex-wrap items-center md:justify-end gap-1">
-                            <span className="px-2 py-0.5 rounded bg-amber-50 border border-amber-200 text-amber-900 text-[10px] font-semibold">
-                              Otwórz w Umowach →
-                            </span>
+                          <div className="md:col-span-3 flex flex-wrap items-center md:justify-end gap-1.5">
+                            {renderStatusIcons({
+                              gatekeeper: ctx.meta.klasyfikacjaBramkarza ?? null,
+                              onClickGatekeeper: ctx.meta.klasyfikacjaBramkarza
+                                ? () =>
+                                    setKnowledgeConfidenceModal({
+                                      documentNumber: ctx.dokument.numer,
+                                      classification: ctx.meta.klasyfikacjaBramkarza!,
+                                    })
+                                : undefined,
+                              mathVerified: null,
+                              signatureState: 'NA',
+                              linkState: 'NA',
+                            })}
                           </div>
                         </div>
                       );
@@ -2486,10 +2609,20 @@ export function DocumentExplorerWorkspace({
                             {k.entry.createdAtIso ? k.entry.createdAtIso.slice(0, 10) : '—'}
                           </div>
                         </div>
-                        <div className="md:col-span-3 flex flex-wrap items-center md:justify-end gap-1">
-                          <span className="px-2 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-900 text-[10px] font-semibold">
-                            W Teczce Budowy →
-                          </span>
+                        <div className="md:col-span-3 flex flex-wrap items-center md:justify-end gap-1.5">
+                          {renderStatusIcons({
+                            gatekeeper: gk ?? null,
+                            onClickGatekeeper: gk
+                              ? () =>
+                                  setKnowledgeConfidenceModal({
+                                    documentNumber: k.entry.title,
+                                    classification: gk,
+                                  })
+                              : undefined,
+                            mathVerified: null,
+                            signatureState: 'NA',
+                            linkState: 'NA',
+                          })}
                         </div>
                       </div>
                     );
@@ -3161,24 +3294,6 @@ export function DocumentExplorerWorkspace({
                                     {item.series}
                                   </span>
                                 )}
-                                {item.rec.meta.klasyfikacjaBramkarza && (
-                                  <button
-                                    type="button"
-                                    onClick={(e) => {
-                                      e.stopPropagation();
-                                      setGatekeeperInfoRecord(item.rec);
-                                    }}
-                                    title={`Bramkarz: ${item.rec.meta.klasyfikacjaBramkarza.categoryLabel} (${item.rec.meta.klasyfikacjaBramkarza.confidence}%) — kliknij, aby zobaczyć szczegóły`}
-                                    className={`inline-flex items-center gap-0.5 px-1.5 py-0.2 rounded font-mono text-[9px] font-bold border transition cursor-pointer ${
-                                      item.rec.meta.klasyfikacjaBramkarza.confidence >= 80
-                                        ? 'bg-emerald-50 border-emerald-200 text-emerald-700 hover:bg-emerald-100'
-                                        : 'bg-amber-50 border-amber-300 text-amber-800 hover:bg-amber-100'
-                                    }`}
-                                  >
-                                    {item.rec.meta.klasyfikacjaBramkarza.confidence < 80 ? '⚠ ' : ''}
-                                    Bramkarz {Math.round(item.rec.meta.klasyfikacjaBramkarza.confidence)}%
-                                  </button>
-                                )}
                                 {!opts?.isTreeChild && totalChildren > 0 && (
                                   <span className="px-1.5 py-0.2 rounded bg-indigo-50 border border-indigo-200 text-[9px] font-bold text-indigo-700">
                                     {childDocs.length > 0 ? `${childDocs.length} WZ` : ''}
@@ -3222,57 +3337,36 @@ export function DocumentExplorerWorkspace({
                             </div>
                           </div>
 
-                          {/* Col 9-10: Status & OCR consistency */}
+                          {/* Col 9-10: Status Indicator Lights (dashboard icons) */}
                           <div className="md:col-span-2 flex flex-wrap items-center gap-1">
-                            <span
-                              className={`px-1.5 py-0.5 rounded border text-[10px] font-semibold ${item.origin.badgeClass}`}
-                            >
-                              {item.origin.shortLabel}
-                            </span>
-                            <span
-                              className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded text-[10px] font-semibold ${
-                                item.mathVerified
-                                  ? 'bg-emerald-50 text-emerald-700 border border-emerald-200'
-                                  : 'bg-amber-50 text-amber-800 border border-amber-200'
-                              }`}
-                              title={item.rec.audytMatematyczny.podsumowanie}
-                            >
-                              {item.mathVerified ? (
-                                <ShieldCheck className="w-3 h-3" />
-                              ) : (
-                                <ShieldAlert className="w-3 h-3" />
-                              )}
-                              {item.mathVerified ? 'Mat. 100%' : 'OCR'}
-                            </span>
+                            {renderStatusIcons({
+                              gatekeeper: item.rec.meta.klasyfikacjaBramkarza ?? null,
+                              onClickGatekeeper: item.rec.meta.klasyfikacjaBramkarza
+                                ? () => setGatekeeperInfoRecord(item.rec)
+                                : undefined,
+                              mathVerified: item.mathVerified,
+                              mathTitle: item.rec.audytMatematyczny.podsumowanie,
+                              signatureState: item.origin.isSigned
+                                ? 'SIGNED'
+                                : item.sigStatus.status === 'REQUIRED_MISSING'
+                                  ? 'MISSING'
+                                  : 'NOT_REQUIRED',
+                              signatureTitle: `Podpis: ${item.origin.shortLabel}`,
+                              linkState:
+                                item.rec.stanRozliczenia?.status === 'ROZLICZONA' ||
+                                (item.rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0 ||
+                                linkedContracts.length > 0
+                                  ? 'LINKED'
+                                  : item.rec.dokument.typ === 'WZ'
+                                    ? 'OPEN_WZ'
+                                    : 'NA',
+                              alertTitle: item.hasOpenDispute
+                                ? 'Otwarty spór / uwaga'
+                                : item.shortage.hasShortage
+                                  ? 'Wykryto brak ilościowy'
+                                  : null,
+                            })}
                             <DocumentNotesBadge record={item.rec} />
-                            {item.shortage.hasShortage && (
-                              <span className="px-1.5 py-0.5 rounded bg-rose-50 border border-rose-200 text-rose-800 text-[10px] font-bold">
-                                Brak
-                              </span>
-                            )}
-                            {item.hasOpenDispute && (
-                              <span className="px-1.5 py-0.5 rounded bg-rose-600 text-white text-[10px] font-bold">
-                                Spór
-                              </span>
-                            )}
-                            {item.rec.weryfikacjaPodpisuFizycznego?.status === 'DOPASOWANO_DO_PRACOWNIKA' && (
-                              <span className="px-1.5 py-0.5 rounded bg-emerald-50 border border-emerald-200 text-emerald-800 text-[10px] font-semibold">
-                                Podpis: {item.rec.weryfikacjaPodpisuFizycznego.pracownikNazwa || 'OK'} (
-                                {Math.round(item.rec.weryfikacjaPodpisuFizycznego.score * 100)}%)
-                              </span>
-                            )}
-                            {(item.rec.stanRozliczenia?.status === 'ROZLICZONA' ||
-                              (item.rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0 ||
-                              linkedContracts.length > 0) && (
-                              <span className="px-1.5 py-0.5 rounded bg-indigo-50 border border-indigo-200 text-indigo-800 text-[10px] font-semibold">
-                                Spięty
-                                {totalChildren > 0
-                                  ? ` (${totalChildren})`
-                                  : (item.rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0
-                                    ? ` (${item.rec.stanRozliczenia!.powiazaneDokumenty!.length})`
-                                    : ''}
-                              </span>
-                            )}
                           </div>
 
                           {/* Col 11-12: Hover Quick Actions + Context Menu Trigger */}
