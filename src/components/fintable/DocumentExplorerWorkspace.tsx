@@ -2331,6 +2331,13 @@ export function DocumentExplorerWorkspace({
                 knowledge: (typeof knowledgeEntries)[number];
               };
 
+          const normalizeSortDate = (raw?: string | null): string => {
+            const key = resolveDocumentDateKey(raw || '');
+            if (key) return key;
+            const s = String(raw || '').trim();
+            if (/^\d{4}-\d{2}-\d{2}/.test(s)) return s.slice(0, 10);
+            return '';
+          };
           const allRows: UnifiedRow[] = [];
           if (allDrawerFilter === 'ALL' || allDrawerFilter === 'S1') {
             for (const it of enrichedRecords) {
@@ -2341,7 +2348,7 @@ export function DocumentExplorerWorkspace({
               allRows.push({
                 kind: 'S1',
                 id: `s1_${it.rec.meta.documentId}`,
-                sortDate: String(it.rec.dokument.dataWystawienia || it.rec.meta.processedAtIso || ''),
+                sortDate: normalizeSortDate(it.rec.dokument.dataWystawienia) || normalizeSortDate(it.rec.meta.processedAtIso),
                 item: it,
               });
             }
@@ -2356,7 +2363,7 @@ export function DocumentExplorerWorkspace({
               allRows.push({
                 kind: 'S2',
                 id: `s2_${dos.groupKey}`,
-                sortDate: String(ctx.dokument.dataWystawienia || ctx.meta.processedAtIso || ''),
+                sortDate: normalizeSortDate(ctx.dokument.dataWystawienia) || normalizeSortDate(ctx.meta.processedAtIso),
                 dossier: dos,
               });
             }
@@ -2370,7 +2377,7 @@ export function DocumentExplorerWorkspace({
               allRows.push({
                 kind: 'S3',
                 id: `s3_${k.siteName}_${k.taxonomyKey}_${k.entry.id}`,
-                sortDate: String(k.entry.createdAtIso || ''),
+                sortDate: normalizeSortDate(k.entry.createdAtIso),
                 knowledge: k,
               });
             }
@@ -2415,6 +2422,15 @@ export function DocumentExplorerWorkspace({
                 </div>
               </div>
 
+              {/* Column header matching Szuflada 1 table */}
+              <div className="shrink-0 px-3 py-1.5 border-b border-slate-200 bg-slate-50 grid grid-cols-1 md:grid-cols-12 gap-2 items-center text-[10px] font-bold uppercase tracking-wider text-slate-500">
+                <div className="md:col-span-4">Dokument i dostawca</div>
+                <div className="md:col-span-2">Budowa</div>
+                <div className="md:col-span-2 md:text-right">Kwota i data</div>
+                <div className="md:col-span-2">Obieg i kontrolki</div>
+                <div className="md:col-span-2 md:text-right">Szybkie akcje</div>
+              </div>
+
               <div className="flex-1 min-h-0 overflow-y-auto divide-y divide-slate-100 bg-white">
                 {allRows.length === 0 ? (
                   <div className="p-12 text-center text-xs text-slate-500">
@@ -2434,7 +2450,7 @@ export function DocumentExplorerWorkspace({
                           }}
                           className="px-3 py-2.5 grid grid-cols-1 md:grid-cols-12 gap-2 items-center hover:bg-blue-50/40 cursor-pointer transition"
                         >
-                          <div className="md:col-span-5 min-w-0">
+                          <div className="md:col-span-4 min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="px-1.5 py-0.5 rounded bg-blue-600 text-white text-[9px] font-black">
                                 S1
@@ -2466,10 +2482,10 @@ export function DocumentExplorerWorkspace({
                               {fmtMoney(it.rec.podsumowanie.razemBrutto ?? 0)} zł
                             </div>
                             <div className="text-[10px] font-mono text-slate-500">
-                              {it.rec.dokument.dataWystawienia || '—'}
+                              {row.sortDate || it.rec.dokument.dataWystawienia || '—'}
                             </div>
                           </div>
-                          <div className="md:col-span-3 flex flex-wrap items-center md:justify-end gap-1.5">
+                          <div className="md:col-span-2 flex flex-wrap items-center gap-1">
                             {renderStatusIcons({
                               gatekeeper: it.rec.meta.klasyfikacjaBramkarza ?? null,
                               onClickGatekeeper: it.rec.meta.klasyfikacjaBramkarza
@@ -2497,6 +2513,37 @@ export function DocumentExplorerWorkspace({
                                   : null,
                             })}
                           </div>
+                          <div
+                            className="md:col-span-2 flex items-center md:justify-end gap-1"
+                            onClick={(e) => e.stopPropagation()}
+                          >
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setFocusedDocId(docId);
+                                setQuickLookDocId(docId);
+                              }}
+                              className="p-1.5 rounded-lg border border-slate-200 bg-white hover:bg-slate-100 text-slate-600 hover:text-slate-900 cursor-pointer"
+                              title="Szybki podgląd skanu"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                            </button>
+                            {!it.origin.isSigned &&
+                              it.sigStatus.status === 'REQUIRED_MISSING' &&
+                              permissions.canSignDocuments && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    onSignDocument(docId, activeOperator.name);
+                                    showToast(`Podpisano dokument ${it.rec.dokument.numer}`);
+                                  }}
+                                  className="px-2 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white text-[10px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                                >
+                                  <Check className="w-3 h-3" />
+                                  Podpisz
+                                </button>
+                              )}
+                          </div>
                         </div>
                       );
                     }
@@ -2508,7 +2555,7 @@ export function DocumentExplorerWorkspace({
                           onClick={() => setActiveComparatorDossier(row.dossier)}
                           className="px-3 py-2.5 grid grid-cols-1 md:grid-cols-12 gap-2 items-center hover:bg-amber-50/50 cursor-pointer transition"
                         >
-                          <div className="md:col-span-5 min-w-0">
+                          <div className="md:col-span-4 min-w-0">
                             <div className="flex flex-wrap items-center gap-1.5">
                               <span className="px-1.5 py-0.5 rounded bg-amber-500 text-white text-[9px] font-black">
                                 S2
@@ -2533,10 +2580,10 @@ export function DocumentExplorerWorkspace({
                           <div className="md:col-span-2 md:text-right">
                             <div className="text-[10px] font-semibold text-amber-800">Niekosztowy</div>
                             <div className="text-[10px] font-mono text-slate-500">
-                              {ctx.dokument.dataWystawienia || '—'}
+                              {row.sortDate || ctx.dokument.dataWystawienia || '—'}
                             </div>
                           </div>
-                          <div className="md:col-span-3 flex flex-wrap items-center md:justify-end gap-1.5">
+                          <div className="md:col-span-2 flex flex-wrap items-center gap-1">
                             {renderStatusIcons({
                               gatekeeper: ctx.meta.klasyfikacjaBramkarza ?? null,
                               onClickGatekeeper: ctx.meta.klasyfikacjaBramkarza
@@ -2550,6 +2597,11 @@ export function DocumentExplorerWorkspace({
                               signatureState: 'NA',
                               linkState: 'NA',
                             })}
+                          </div>
+                          <div className="md:col-span-2 flex items-center md:justify-end">
+                            <span className="px-2 py-1 rounded-lg bg-amber-50 border border-amber-200 text-amber-900 text-[10px] font-bold">
+                              Otwórz →
+                            </span>
                           </div>
                         </div>
                       );
@@ -2565,33 +2617,14 @@ export function DocumentExplorerWorkspace({
                         }}
                         className="px-3 py-2.5 grid grid-cols-1 md:grid-cols-12 gap-2 items-center hover:bg-emerald-50/50 cursor-pointer transition"
                       >
-                        <div className="md:col-span-5 min-w-0">
+                        <div className="md:col-span-4 min-w-0">
                           <div className="flex flex-wrap items-center gap-1.5">
                             <span className="px-1.5 py-0.5 rounded bg-emerald-600 text-white text-[9px] font-black">
                               S3
                             </span>
-                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-900 border border-emerald-200 text-[10px] font-bold">
+                            <span className="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-900 border border-emerald-200 text-[10px] font-bold truncate max-w-[210px]">
                               {gk?.categoryLabel || k.sectionLabel}
                             </span>
-                            {gk && (
-                              <button
-                                type="button"
-                                onClick={(e) => {
-                                  e.stopPropagation();
-                                  setKnowledgeConfidenceModal({
-                                    documentNumber: k.entry.title,
-                                    classification: gk,
-                                  });
-                                }}
-                                className={`px-1.5 py-0.2 rounded font-mono text-[9px] font-bold border cursor-pointer ${
-                                  gk.confidence >= 80
-                                    ? 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                                    : 'bg-amber-50 border-amber-300 text-amber-800'
-                                }`}
-                              >
-                                Bramkarz {Math.round(gk.confidence)}%
-                              </button>
-                            )}
                           </div>
                           <div className="text-[11px] font-semibold text-slate-800 truncate mt-0.5">
                             {k.entry.title}
@@ -2606,10 +2639,10 @@ export function DocumentExplorerWorkspace({
                         <div className="md:col-span-2 md:text-right">
                           <div className="text-[10px] font-semibold text-emerald-800">Niekosztowy</div>
                           <div className="text-[10px] font-mono text-slate-500">
-                            {k.entry.createdAtIso ? k.entry.createdAtIso.slice(0, 10) : '—'}
+                            {row.sortDate || '—'}
                           </div>
                         </div>
-                        <div className="md:col-span-3 flex flex-wrap items-center md:justify-end gap-1.5">
+                        <div className="md:col-span-2 flex flex-wrap items-center gap-1">
                           {renderStatusIcons({
                             gatekeeper: gk ?? null,
                             onClickGatekeeper: gk
@@ -2623,6 +2656,11 @@ export function DocumentExplorerWorkspace({
                             signatureState: 'NA',
                             linkState: 'NA',
                           })}
+                        </div>
+                        <div className="md:col-span-2 flex items-center md:justify-end">
+                          <span className="px-2 py-1 rounded-lg bg-emerald-50 border border-emerald-200 text-emerald-900 text-[10px] font-bold">
+                            Teczka →
+                          </span>
                         </div>
                       </div>
                     );
