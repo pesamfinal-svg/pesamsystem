@@ -12,6 +12,7 @@ import {
   Download,
   Dumbbell,
   Eye,
+  Feather,
   FileText,
   FolderKanban,
   GripVertical,
@@ -74,6 +75,7 @@ import type {
   IncomingDocumentRecord,
   OperatorPermissions,
   OperatorProfile,
+  SettlementReportRecord,
   SiteDossierCustomEntry,
   SiteDossierRecord,
 } from '@/lib/fintable/types';
@@ -332,6 +334,126 @@ export function DocumentExplorerWorkspace({
     );
   }, [siteDossiers]);
 
+  // Load settlement reports to display Biuro / Dyrekcja / Prezes approval pills on document rows
+  const [settlementReports, setSettlementReports] = useState<SettlementReportRecord[]>([]);
+  useEffect(() => {
+    let cancelled = false;
+    const loadReports = async () => {
+      try {
+        const token = getAuthToken ? await getAuthToken() : null;
+        const res = await fetch('/api/fintable/os/settlement-reports', {
+          headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+        });
+        if (!res.ok || cancelled) return;
+        const json = (await res.json().catch(() => null)) as {
+          success?: boolean;
+          reports?: SettlementReportRecord[];
+        } | null;
+        if (!cancelled && json?.success && Array.isArray(json.reports)) {
+          setSettlementReports(json.reports);
+        }
+      } catch {
+        // fail-soft
+      }
+    };
+    void loadReports();
+    const handler = () => void loadReports();
+    if (typeof window !== 'undefined') {
+      window.addEventListener('pesam-acceptances-updated', handler);
+    }
+    return () => {
+      cancelled = true;
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('pesam-acceptances-updated', handler);
+      }
+    };
+  }, [getAuthToken]);
+
+  type DocApprovalState = {
+    rank: number;
+    biuro: 'SIGNED' | 'DRAFT' | 'NONE';
+    biuroTitle: string;
+    dyrekcja: 'SIGNED' | 'WAITING' | 'NONE';
+    dyrekcjaTitle: string;
+    prezes: 'SIGNED' | 'WAITING' | 'NONE';
+    prezesTitle: string;
+  };
+
+  const docApprovalMap = useMemo(() => {
+    const map = new Map<string, DocApprovalState>();
+    const stageRank = (etap?: SettlementReportRecord['obiegAkceptacji']['etap']) => {
+      switch (etap) {
+        case 'ZATWIERDZONE_PREZES':
+          return 4;
+        case 'PODPISANE_DYREKTOR_DO_PREZESA':
+          return 3;
+        case 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA':
+          return 2;
+        case 'ROBOCZE':
+        case 'DO_AKCEPTACJI_BIURA':
+          return 1;
+        default:
+          return 0;
+      }
+    };
+
+    for (const rep of settlementReports) {
+      const etap = rep.obiegAkceptacji?.etap;
+      const rank = stageRank(etap);
+      if (rank === 0) continue;
+      const stamps = rep.obiegAkceptacji?.pieczatki ?? [];
+      const biuroStamp = [...stamps].reverse().find((s) => s.rola === 'BIURO' && s.decyzja === 'ZAAKCEPTOWANO');
+      const dyrekcjaStamp = [...stamps].reverse().find((s) => s.rola === 'DYREKTOR' && s.decyzja === 'ZAAKCEPTOWANO');
+      const prezesStamp = [...stamps].reverse().find((s) => s.rola === 'PREZES' && s.decyzja === 'ZAAKCEPTOWANO');
+
+      const biuro: DocApprovalState['biuro'] =
+        rank >= 2 || biuroStamp ? 'SIGNED' : 'DRAFT';
+      const dyrekcja: DocApprovalState['dyrekcja'] =
+        rank >= 3 || dyrekcjaStamp ? 'SIGNED' : rank === 2 ? 'WAITING' : 'NONE';
+      const prezes: DocApprovalState['prezes'] =
+        rank >= 4 || prezesStamp ? 'SIGNED' : rank === 3 ? 'WAITING' : 'NONE';
+
+      const fmtStamp = (s?: { osoba: string; czasIso: string }) =>
+        s ? `${s.osoba} (${String(s.czasIso || '').slice(0, 10)})` : '';
+
+      const state: DocApprovalState = {
+        rank,
+        biuro,
+        biuroTitle:
+          biuro === 'SIGNED'
+            ? `Biuro: podpisano${biuroStamp ? ` — ${fmtStamp(biuroStamp)}` : ''}`
+            : 'Biuro: szkic roboczy (jeszcze nie wysłano do Dyrekcji)',
+        dyrekcja,
+        dyrekcjaTitle:
+          dyrekcja === 'SIGNED'
+            ? `Dyrekcja: podpisano${dyrekcjaStamp ? ` — ${fmtStamp(dyrekcjaStamp)}` : ''}`
+            : dyrekcja === 'WAITING'
+              ? 'Dyrekcja: czeka na podpis'
+              : 'Dyrekcja: jeszcze nie trafiło do podpisu',
+        prezes,
+        prezesTitle:
+          prezes === 'SIGNED'
+            ? `Prezes: zatwierdzono${prezesStamp ? ` — ${fmtStamp(prezesStamp)}` : ''}`
+            : prezes === 'WAITING'
+              ? 'Prezes: czeka na podpis'
+              : 'Prezes: jeszcze nie trafiło do podpisu',
+      };
+
+      const docIds = [
+        ...(rep.meta?.invoiceIds ?? []),
+        ...(rep.meta?.wzIdsMatched ?? []),
+      ];
+      for (const docId of docIds) {
+        if (!docId) continue;
+        const prev = map.get(docId);
+        if (!prev || state.rank >= prev.rank) {
+          map.set(docId, state);
+        }
+      }
+    }
+    return map;
+  }, [settlementReports]);
+
   // Compact dashboard-style status indicator lights for each document row
   const renderStatusIcons = (opts: {
     gatekeeper?: SiteDossierCustomEntry['klasyfikacjaBramkarza'] | null;
@@ -343,6 +465,7 @@ export function DocumentExplorerWorkspace({
     linkState?: 'LINKED' | 'OPEN_WZ' | 'NA';
     linkTitle?: string;
     alertTitle?: string | null;
+    approval?: DocApprovalState | null;
   }) => {
     const gk = opts.gatekeeper;
     const gkCls = !gk
@@ -395,49 +518,102 @@ export function DocumentExplorerWorkspace({
           ? 'Parowanie: otwarte WZ bez FV'
           : 'Parowanie: nie dotyczy / brak powiązań');
 
+    const ap = opts.approval ?? null;
+    const biuroCls =
+      ap?.biuro === 'SIGNED'
+        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+        : ap?.biuro === 'DRAFT'
+          ? 'bg-amber-100 text-amber-900 border-amber-300'
+          : 'bg-slate-100 text-slate-400 border-slate-200';
+    const dyrekcjaCls =
+      ap?.dyrekcja === 'SIGNED'
+        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+        : ap?.dyrekcja === 'WAITING'
+          ? 'bg-amber-100 text-amber-900 border-amber-300'
+          : 'bg-slate-100 text-slate-400 border-slate-200';
+    const prezesCls =
+      ap?.prezes === 'SIGNED'
+        ? 'bg-emerald-100 text-emerald-800 border-emerald-300'
+        : ap?.prezes === 'WAITING'
+          ? 'bg-amber-100 text-amber-900 border-amber-300'
+          : 'bg-slate-100 text-slate-400 border-slate-200';
+
     return (
-      <div className="inline-flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-        <button
-          type="button"
-          onClick={opts.onClickGatekeeper}
-          disabled={!gk || !opts.onClickGatekeeper}
-          title={gkTitle}
-          aria-label={gkTitle}
-          className={`w-6 h-6 rounded-md border inline-flex items-center justify-center transition ${gkCls} ${
-            gk && opts.onClickGatekeeper ? 'cursor-pointer hover:brightness-95' : 'cursor-default'
-          }`}
-        >
-          <Dumbbell className="w-3.5 h-3.5" />
-        </button>
-        <span
-          title={mathTitle}
-          aria-label={mathTitle}
-          className={`w-6 h-6 rounded-md border inline-flex items-center justify-center ${mathCls}`}
-        >
-          <Calculator className="w-3.5 h-3.5" />
-        </span>
-        <span
-          title={sigTitle}
-          aria-label={sigTitle}
-          className={`w-6 h-6 rounded-md border inline-flex items-center justify-center ${sigCls}`}
-        >
-          <HardHat className="w-3.5 h-3.5" />
-        </span>
-        <span
-          title={linkTitle}
-          aria-label={linkTitle}
-          className={`w-6 h-6 rounded-md border inline-flex items-center justify-center ${linkCls}`}
-        >
-          <Link2 className="w-3.5 h-3.5" />
-        </span>
-        {opts.alertTitle && (
-          <span
-            title={opts.alertTitle}
-            aria-label={opts.alertTitle}
-            className="w-6 h-6 rounded-md border inline-flex items-center justify-center bg-rose-600 text-white border-rose-700"
+      <div className="inline-flex flex-col items-start gap-1" onClick={(e) => e.stopPropagation()}>
+        <div className="inline-flex items-center gap-1">
+          <button
+            type="button"
+            onClick={opts.onClickGatekeeper}
+            disabled={!gk || !opts.onClickGatekeeper}
+            title={gkTitle}
+            aria-label={gkTitle}
+            className={`w-6 h-6 rounded-md border inline-flex items-center justify-center transition ${gkCls} ${
+              gk && opts.onClickGatekeeper ? 'cursor-pointer hover:brightness-95' : 'cursor-default'
+            }`}
           >
-            <AlertTriangle className="w-3.5 h-3.5" />
+            <Dumbbell className="w-3.5 h-3.5" />
+          </button>
+          <span
+            title={mathTitle}
+            aria-label={mathTitle}
+            className={`w-6 h-6 rounded-md border inline-flex items-center justify-center ${mathCls}`}
+          >
+            <Calculator className="w-3.5 h-3.5" />
           </span>
+          <span
+            title={sigTitle}
+            aria-label={sigTitle}
+            className={`w-6 h-6 rounded-md border inline-flex items-center justify-center ${sigCls}`}
+          >
+            <HardHat className="w-3.5 h-3.5" />
+          </span>
+          <span
+            title={linkTitle}
+            aria-label={linkTitle}
+            className={`w-6 h-6 rounded-md border inline-flex items-center justify-center ${linkCls}`}
+          >
+            <Link2 className="w-3.5 h-3.5" />
+          </span>
+          {opts.alertTitle && (
+            <span
+              title={opts.alertTitle}
+              aria-label={opts.alertTitle}
+              className="w-6 h-6 rounded-md border inline-flex items-center justify-center bg-rose-600 text-white border-rose-700"
+            >
+              <AlertTriangle className="w-3.5 h-3.5" />
+            </span>
+          )}
+        </div>
+        {opts.approval !== undefined && opts.signatureState !== 'NA' && (
+          <div className="inline-flex flex-wrap items-center gap-1">
+            <span
+              title={ap?.biuroTitle || 'Biuro: jeszcze nie rozliczono'}
+              aria-label={ap?.biuroTitle || 'Biuro: jeszcze nie rozliczono'}
+              className={`h-5 px-1.5 rounded-md border inline-flex items-center gap-1 text-[9px] font-bold leading-none whitespace-nowrap ${biuroCls}`}
+            >
+              <Building2 className="w-2.5 h-2.5 shrink-0" />
+              <span>Biuro</span>
+              {ap?.biuro === 'SIGNED' && <Check className="w-2.5 h-2.5 shrink-0" />}
+            </span>
+            <span
+              title={ap?.dyrekcjaTitle || 'Dyrekcja: jeszcze nie trafiło do podpisu'}
+              aria-label={ap?.dyrekcjaTitle || 'Dyrekcja: jeszcze nie trafiło do podpisu'}
+              className={`h-5 px-1.5 rounded-md border inline-flex items-center gap-1 text-[9px] font-bold leading-none whitespace-nowrap ${dyrekcjaCls}`}
+            >
+              <PenTool className="w-2.5 h-2.5 shrink-0" />
+              <span>Dyrekcja</span>
+              {ap?.dyrekcja === 'SIGNED' && <Check className="w-2.5 h-2.5 shrink-0" />}
+            </span>
+            <span
+              title={ap?.prezesTitle || 'Prezes: jeszcze nie trafiło do podpisu'}
+              aria-label={ap?.prezesTitle || 'Prezes: jeszcze nie trafiło do podpisu'}
+              className={`h-5 px-1.5 rounded-md border inline-flex items-center gap-1 text-[9px] font-bold leading-none whitespace-nowrap ${prezesCls}`}
+            >
+              <Feather className="w-2.5 h-2.5 shrink-0" />
+              <span>Prezes</span>
+              {ap?.prezes === 'SIGNED' && <Check className="w-2.5 h-2.5 shrink-0" />}
+            </span>
+          </div>
         )}
       </div>
     );
@@ -2511,6 +2687,7 @@ export function DocumentExplorerWorkspace({
                                 : it.shortage.hasShortage
                                   ? 'Wykryto brak ilościowy'
                                   : null,
+                              approval: docApprovalMap.get(it.rec.meta.documentId) ?? null,
                             })}
                           </div>
                           <div
@@ -3403,6 +3580,7 @@ export function DocumentExplorerWorkspace({
                                 : item.shortage.hasShortage
                                   ? 'Wykryto brak ilościowy'
                                   : null,
+                              approval: docApprovalMap.get(item.rec.meta.documentId) ?? null,
                             })}
                             <DocumentNotesBadge record={item.rec} />
                           </div>

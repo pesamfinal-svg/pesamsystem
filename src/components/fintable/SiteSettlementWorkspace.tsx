@@ -724,6 +724,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   );
 
   const [savedSiteReports, setSavedSiteReports] = useState<SettlementReportRecord[]>([]);
+  const [savedExecutiveReports, setSavedExecutiveReports] = useState<GeneratedExecutiveReport[]>([]);
   const [loadingSavedReports, setLoadingSavedReports] = useState(false);
   const [activeSavedPackageId, setActiveSavedPackageId] = useState<string | null>(null);
   const [activeSavedTabReportId, setActiveSavedTabReportId] = useState<string | null>(null);
@@ -735,14 +736,17 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
   const fetchSavedSiteReports = useCallback(async () => {
     if (!activeSiteBucket?.siteName) {
       setSavedSiteReports([]);
+      setSavedExecutiveReports([]);
       return;
     }
     setLoadingSavedReports(true);
     try {
       const token = await getAuthToken();
-      const res = await fetch('/api/fintable/os/settlement-reports', {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
-      });
+      const headers = token ? { Authorization: `Bearer ${token}` } : undefined;
+      const [res, execRes] = await Promise.all([
+        fetch('/api/fintable/os/settlement-reports', { headers }),
+        fetch('/api/fintable/os/report-agent', { headers }).catch(() => null),
+      ]);
       const json = (await res.json().catch(() => null)) as {
         success?: boolean;
         reports?: SettlementReportRecord[];
@@ -754,6 +758,15 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
             (r) => String(r.meta?.siteName || '').trim().toLowerCase() === targetNorm
           )
         );
+      }
+      if (execRes && execRes.ok) {
+        const execJson = (await execRes.json().catch(() => null)) as {
+          success?: boolean;
+          reports?: GeneratedExecutiveReport[];
+        } | null;
+        if (execJson?.success && Array.isArray(execJson.reports)) {
+          setSavedExecutiveReports(execJson.reports);
+        }
       }
     } catch {
       // ignore fail-soft
@@ -781,6 +794,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
         siteName: string;
         monthKey: string;
         isDraft: boolean;
+        executiveReport: GeneratedExecutiveReport | null;
         reports: SettlementReportRecord[];
         totalInvoiceNet: number;
         totalInvoiceCount: number;
@@ -805,6 +819,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
           siteName: rep.meta?.siteName || activeSiteBucket?.siteName || '',
           monthKey: rep.meta?.monthKey || '—',
           isDraft: isDraftRep,
+          executiveReport: null,
           reports: [rep],
           totalInvoiceNet: rep.bilans?.sumaFakturNetto ?? 0,
           totalInvoiceCount: rep.meta?.invoiceIds?.length ?? 0,
@@ -812,8 +827,37 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
         });
       }
     }
-    return Array.from(map.values());
-  }, [savedSiteReports, activeSiteBucket?.siteName]);
+    const list = Array.from(map.values());
+    for (const pkg of list) {
+      const pkgIds = new Set(pkg.reports.map((r) => r.id));
+      pkg.executiveReport =
+        savedExecutiveReports.find((er) =>
+          (er.reportIds ?? []).some((id) => pkgIds.has(id))
+        ) ?? null;
+    }
+    return list;
+  }, [savedSiteReports, savedExecutiveReports, activeSiteBucket?.siteName]);
+
+  const getSupplierSavedPackage = useCallback(
+    (supplierNip: string, supplierName: string) => {
+      const nipNorm = normalizeNip(supplierNip);
+      const nameNorm = supplierName.trim().toLowerCase();
+      const matching = savedPackages.filter((pkg) =>
+        pkg.reports.some((r) => {
+          const rNip = normalizeNip(r.meta?.supplierNip || '');
+          const rName = String(r.meta?.supplierName || '').trim().toLowerCase();
+          return (nipNorm && rNip && rNip === nipNorm) || (nameNorm && rName === nameNorm);
+        })
+      );
+      if (matching.length === 0) return null;
+      return (
+        matching.find((p) => p.isDraft && p.executiveReport) ??
+        matching.find((p) => p.isDraft) ??
+        matching[0]
+      );
+    },
+    [savedPackages]
+  );
 
   const activeSavedPackage = useMemo(
     () => savedPackages.find((p) => p.packageId === activeSavedPackageId) ?? null,
@@ -2093,6 +2137,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                                   (normNip && normalizeNip(s.supplierNip) === normNip) ||
                                   s.supplierName.trim().toLowerCase() === g.supplierName.trim().toLowerCase()
                               );
+                              const supPkg = getSupplierSavedPackage(g.supplierNip, g.supplierName);
                               return (
                                 <button
                                   key={g.supplierKey}
@@ -2103,7 +2148,25 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                                     : 'bg-white text-slate-800 border-slate-200 hover:border-slate-400'
                                     }`}
                                 >
-                                  <div className="font-bold truncate">{g.supplierName}</div>
+                                  <div className="flex items-center justify-between gap-1.5">
+                                    <span className="font-bold truncate">{g.supplierName}</span>
+                                    {supPkg && (
+                                      <span
+                                        className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold shrink-0 ${!supPkg.isDraft
+                                          ? 'bg-emerald-500/20 text-emerald-700'
+                                          : supPkg.executiveReport
+                                            ? 'bg-indigo-500/20 text-indigo-700'
+                                            : 'bg-amber-500/20 text-amber-800'
+                                          }`}
+                                      >
+                                        {!supPkg.isDraft
+                                          ? 'WYSŁANY'
+                                          : supPkg.executiveReport
+                                            ? 'RAPORT AI'
+                                            : 'ROBOCZY'}
+                                      </span>
+                                    )}
+                                  </div>
                                   <div
                                     className={`text-[10px] mt-1 flex flex-wrap items-center gap-1.5 ${active ? 'text-slate-300' : 'text-slate-500'
                                       }`}
@@ -2180,12 +2243,18 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                               <div className="flex items-center justify-between gap-1.5">
                                 <span className="font-bold truncate">{title}</span>
                                 <span
-                                  className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold shrink-0 ${pkg.isDraft
-                                    ? 'bg-amber-100 text-amber-900 border border-amber-300'
-                                    : 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-extrabold shrink-0 ${!pkg.isDraft
+                                    ? 'bg-emerald-100 text-emerald-900 border border-emerald-300'
+                                    : pkg.executiveReport
+                                      ? 'bg-indigo-100 text-indigo-900 border border-indigo-300'
+                                      : 'bg-amber-100 text-amber-900 border border-amber-300'
                                     }`}
                                 >
-                                  {pkg.isDraft ? 'ROBOCZY' : 'WYSŁANY'}
+                                  {!pkg.isDraft
+                                    ? 'WYSŁANY'
+                                    : pkg.executiveReport
+                                      ? 'RAPORT AI'
+                                      : 'ROBOCZY'}
                                 </span>
                               </div>
                               {pkg.reports.length > 1 && (
@@ -2399,19 +2468,89 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                             {activeSupplier.supplierName}
                           </h3>
                           <p className="text-xs text-slate-500">
-                            {activeSupplier.openInvoices.length === 0 &&
-                              activeSupplier.openWzDocs.length === 0 &&
-                              activeSupplier.openCommercialDocs.length === 0 ? (
-                              <>
-                                Brak otwartych dokumentów — wszystko dla tej firmy zostało już rozliczone. (Historię znajdziesz w{' '}
-                                <strong>Rozliczenia → Historia rozliczeń</strong> lub na pulpicie <strong>DYREKCJA</strong>.)
-                              </>
-                            ) : (
-                              <>
-                                Dokumenty są jeszcze <strong>OTWARTE</strong> — nic nie zostało jeszcze rozliczone ani wysłane.
-                              </>
-                            )}
+                            {(() => {
+                              const supPkg = getSupplierSavedPackage(
+                                activeSupplier.supplierNip,
+                                activeSupplier.supplierName
+                              );
+                              if (
+                                activeSupplier.openInvoices.length === 0 &&
+                                activeSupplier.openWzDocs.length === 0 &&
+                                activeSupplier.openCommercialDocs.length === 0
+                              ) {
+                                return (
+                                  <>
+                                    Brak otwartych dokumentów — wszystko dla tej firmy zostało już rozliczone. (Historię znajdziesz w{' '}
+                                    <strong>Rozliczenia → Historia rozliczeń</strong> lub na pulpicie <strong>DYREKCJA</strong>.)
+                                  </>
+                                );
+                              }
+                              if (supPkg && !supPkg.isDraft) {
+                                return (
+                                  <>
+                                    Rozliczenie dla tej firmy zostało już <strong>WYSŁANE do Dyrekcji</strong>.
+                                  </>
+                                );
+                              }
+                              if (supPkg && supPkg.isDraft && supPkg.executiveReport) {
+                                return (
+                                  <>
+                                    Istnieje zapisana paczka robocza z <strong>gotowym raportem AI</strong> — czeka tylko na Twoją wysyłkę do Dyrekcji (nie musisz generować raportu ponownie).
+                                  </>
+                                );
+                              }
+                              if (supPkg && supPkg.isDraft) {
+                                return (
+                                  <>
+                                    Istnieje zapisana paczka <strong>ROBOCZA</strong> w sekcji „3. Zapisane rozliczenia / Stół” — czeka na podpis i wysyłkę do Dyrekcji.
+                                  </>
+                                );
+                              }
+                              return (
+                                <>
+                                  Dokumenty są jeszcze <strong>OTWARTE</strong> — nic nie zostało jeszcze rozliczone ani wysłane.
+                                </>
+                              );
+                            })()}
                           </p>
+                          {(() => {
+                            const supPkg = getSupplierSavedPackage(
+                              activeSupplier.supplierNip,
+                              activeSupplier.supplierName
+                            );
+                            if (!supPkg) return null;
+                            return (
+                              <div
+                                className={`mt-2 rounded-xl border px-3.5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs ${!supPkg.isDraft
+                                  ? 'bg-emerald-50 border-emerald-200 text-emerald-950'
+                                  : supPkg.executiveReport
+                                    ? 'bg-indigo-50 border-indigo-200 text-indigo-950'
+                                    : 'bg-amber-50 border-amber-200 text-amber-950'
+                                  }`}
+                              >
+                                <div className="font-bold">
+                                  {!supPkg.isDraft
+                                    ? `✓ Wysłane do Dyrekcji (${supPkg.monthKey})`
+                                    : supPkg.executiveReport
+                                      ? `📄 Gotowy raport AI (${supPkg.monthKey}) — nie wysłano jeszcze do Dyrekcji`
+                                      : `📝 Zapisana paczka robocza (${supPkg.monthKey})`}
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setActiveSavedPackageId(supPkg.packageId);
+                                    setActiveSavedTabReportId(supPkg.reports[0]?.id ?? null);
+                                    setSavedReportFocusPrompt('');
+                                    setSavedPkgSignConfirmed(false);
+                                    void loadRecipients();
+                                  }}
+                                  className="px-3 py-1 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold cursor-pointer shrink-0"
+                                >
+                                  Otwórz zapisaną paczkę
+                                </button>
+                              </div>
+                            );
+                          })()}
                         </div>
 
                         <div className="flex flex-wrap gap-2">
@@ -3643,14 +3782,18 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     {activeSavedPackage.reports.length === 1 ? 'firma' : 'firm'})
                   </span>
                   <span
-                    className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${activeSavedPackage.isDraft
-                      ? 'bg-amber-400 text-slate-950'
-                      : 'bg-emerald-500 text-white'
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-extrabold ${!activeSavedPackage.isDraft
+                      ? 'bg-emerald-500 text-white'
+                      : activeSavedPackage.executiveReport
+                        ? 'bg-indigo-500 text-white'
+                        : 'bg-amber-400 text-slate-950'
                       }`}
                   >
-                    {activeSavedPackage.isDraft
-                      ? 'ROBOCZY — do przeglądu, podpisu i wysyłki'
-                      : 'ZATWIERDZONY / WYSŁANY DO DYREKCJI'}
+                    {!activeSavedPackage.isDraft
+                      ? 'ZATWIERDZONY / WYSŁANY DO DYREKCJI'
+                      : activeSavedPackage.executiveReport
+                        ? 'RAPORT AI GOTOWY — czeka na wysyłkę do Dyrekcji'
+                        : 'ROBOCZY — do przeglądu, podpisu i wysyłki'}
                   </span>
                 </div>
                 <div className="text-[11px] text-slate-300 mt-0.5">
@@ -3671,6 +3814,83 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
             {/* Pasek akcji: dla ROBOCZEGO formularz wysyłki; dla WYSŁANEGO wyłącznie podgląd już wysłanego raportu (0 zł AI) */}
             {activeSavedPackage.isDraft ? (
               <div className="px-4 py-3 bg-indigo-50/80 border-b border-indigo-200 space-y-2.5 shrink-0">
+                {activeSavedPackage.executiveReport && (
+                  <div className="rounded-xl border border-emerald-300 bg-emerald-50 px-3.5 py-2 flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-xs font-bold text-emerald-950 flex items-center gap-1.5">
+                      <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                      <span>
+                        Raport AI dla tej paczki jest już wygenerowany — nie musisz generować go ponownie.
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const pkg = activeSavedPackage;
+                        const existingExec = pkg.executiveReport;
+                        if (!existingExec) return;
+                        const focusText = savedReportFocusPrompt.trim();
+                        const recipient =
+                          recipientUsers.find((u) => u.uid === savedPkgRecipientUid) ?? null;
+                        const nowIso = new Date().toISOString();
+                        const stampedReports = pkg.reports.map((r) => ({
+                          ...r,
+                          obiegAkceptacji: {
+                            ...r.obiegAkceptacji,
+                            etap: 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA' as const,
+                            pieczatki: [
+                              ...(r.obiegAkceptacji?.pieczatki ?? []),
+                              {
+                                rola: 'BIURO' as const,
+                                osoba: activeOperator.name,
+                                czasIso: nowIso,
+                                decyzja: 'ZAAKCEPTOWANO' as const,
+                                ...(focusText ? { komentarz: focusText } : {}),
+                              },
+                            ],
+                          },
+                        }));
+                        setActiveSavedPackageId(null);
+                        setReportAgentModal({
+                          fullscreen: false,
+                          tab: 'report',
+                          status: 'done',
+                          siteName: pkg.siteName,
+                          supplierName:
+                            pkg.reports.length > 1
+                              ? `Cała budowa (${pkg.reports.length} firm)`
+                              : pkg.reports[0].meta.supplierName,
+                          focusPrompt:
+                            existingExec.title || `Zbiorczy raport budowy ${pkg.siteName}`,
+                          settlementReport: pkg.reports[0],
+                          settlementReports: pkg.reports,
+                          activeDeskReportId: pkg.reports[0].id,
+                          report: existingExec,
+                          errorMsg: null,
+                          pendingSendPayload: {
+                            siteName: pkg.siteName,
+                            monthKey: pkg.monthKey,
+                            reports: stampedReports,
+                            updatedDocuments: [],
+                            updatedContextDocs: [],
+                            updatedSchemas: [],
+                            assignedToUid: recipient?.uid,
+                            assignedToName: recipient?.displayName,
+                            assignedToRole:
+                              recipient?.roleName || recipient?.operatorRole || 'DYREKTOR',
+                            assignedToEmail: recipient?.email,
+                            operatorName: activeOperator.name,
+                            note: focusText || undefined,
+                          },
+                          sentToDirector: false,
+                        });
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-extrabold cursor-pointer shrink-0"
+                    >
+                      <Eye className="w-3.5 h-3.5" />
+                      Otwórz gotowy raport AI i wyślij →
+                    </button>
+                  </div>
+                )}
                 <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
                   <select
                     value={savedPkgRecipientUid}
@@ -3816,7 +4036,9 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                     ) : (
                       <Sparkles className="w-3.5 h-3.5" />
                     )}
-                    Wygeneruj raport AI do podglądu →
+                    {activeSavedPackage.executiveReport
+                      ? 'Wygeneruj raport AI ponownie'
+                      : 'Wygeneruj raport AI do podglądu →'}
                   </button>
                 </div>
               </div>
@@ -3925,6 +4147,7 @@ export const SiteSettlementWorkspace: React.FC<SiteSettlementWorkspaceProps> = (
                 contextDocs={effectiveContextDocs}
                 getAuthToken={getAuthToken}
                 onOpenOriginalModal={onOpenOriginalModal}
+                initialAbacusMode
                 renderDualScanPane={({
                   leftDoc,
                   rightDoc,

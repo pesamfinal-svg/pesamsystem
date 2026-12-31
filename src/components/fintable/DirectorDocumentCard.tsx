@@ -105,6 +105,8 @@ function stageBadge(stage: SettlementReportRecord['obiegAkceptacji']['etap']): {
   cls: string;
 } {
   switch (stage) {
+    case 'ROBOCZE':
+      return { label: 'Szkic (roboczy)', cls: 'bg-slate-100 text-slate-700 border-slate-300' };
     case 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA':
       return { label: 'Do podpisu', cls: 'bg-amber-50 text-amber-900 border-amber-300' };
     case 'PODPISANE_DYREKTOR_DO_PREZESA':

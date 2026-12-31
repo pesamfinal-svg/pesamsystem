@@ -553,6 +553,7 @@ export function DirectorDeskWorkspace({
     if (typeFilter === 'NO_DOCS') return [];
     return reports.filter((r) => {
       const stage = r.obiegAkceptacji?.etap;
+      if (stage === 'ROBOCZE') return false;
       if (queueFilter === 'TO_DIRECTOR' && stage !== 'ZAAKCEPTOWANE_BIURO_DO_DYREKTORA') return false;
       if (queueFilter === 'ROUTED_TO_ME' && r.obiegAkceptacji?.routing?.assignedToUid !== activeOperator.id) return false;
       if (
@@ -606,6 +607,7 @@ export function DirectorDeskWorkspace({
 
   const counts = useMemo(() => {
     const scopeReports = reports.filter((r) => {
+      if (r.obiegAkceptacji?.etap === 'ROBOCZE') return false;
       if (siteFilter !== 'ALL' && r.meta?.siteName !== siteFilter) return false;
       if (monthFilter !== 'ALL' && r.meta?.monthKey !== monthFilter) return false;
       return true;
