@@ -2322,10 +2322,10 @@ export function SiteSettlementWizardModal({
                 />
                 <div className="text-[11px] text-emerald-950 space-y-0.5">
                   <div className="font-extrabold">
-                    Podpisuję i zatwierdzam rozliczenie całej budowy jako {activeOperator.name} (BIURO)
+                    Potwierdzam gotowość paczki do podglądu raportu AI jako {activeOperator.name} (BIURO)
                   </div>
                   <div className="text-emerald-800">
-                    Po zaznaczeniu wygenerujemy <strong>podgląd zbiorczego raportu AI</strong> — będziesz mógł go przejrzeć, dopisać uwagi/komentarze i dopiero kliknąć <strong>„Wyślij do Dyrekcji i zakończ”</strong>.
+                    Zaznaczenie odblokowuje przycisk podglądu raportu AI. Faktyczny podpis i wysyłka do Dyrekcji nastąpi dopiero po kliknięciu <strong>„Wyślij do Dyrekcji i zakończ”</strong> w oknie podglądu raportu.
                   </div>
                 </div>
               </label>
@@ -2409,21 +2409,29 @@ export function SiteSettlementWizardModal({
                   type="button"
                   disabled={submitting || includedSuppliers.length === 0}
                   onClick={() => void handleSubmit(true)}
-                  className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs cursor-pointer"
+                  className={
+                    signConfirmed
+                      ? 'inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-300 bg-white hover:bg-slate-100 disabled:opacity-50 text-slate-700 text-xs font-bold cursor-pointer'
+                      : 'inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-extrabold shadow-xs cursor-pointer'
+                  }
                 >
                   {submitting ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
                   ) : (
                     <Save className="w-3.5 h-3.5" />
                   )}
-                  Zapisz i przejdź do stołu dokumentów
+                  Zapisz roboczo (bez wysyłki)
                 </button>
                 <button
                   type="button"
                   disabled={submitting || includedSuppliers.length === 0 || !signConfirmed}
                   onClick={() => void handleSubmit(false)}
-                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-45 text-emerald-900 text-xs font-bold cursor-pointer"
-                  title="Wymaga zaznaczenia podpisu Biura powyżej"
+                  className={
+                    signConfirmed
+                      ? 'inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-45 text-white text-xs font-extrabold shadow-xs cursor-pointer'
+                      : 'inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 disabled:opacity-45 text-emerald-900 text-xs font-bold cursor-pointer'
+                  }
+                  title="Wymaga zaznaczenia potwierdzenia powyżej"
                 >
                   {submitting ? (
                     <Loader2 className="w-3.5 h-3.5 animate-spin" />
