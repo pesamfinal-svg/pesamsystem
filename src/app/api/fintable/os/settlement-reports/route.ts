@@ -572,14 +572,74 @@ export async function POST(req: Request) {
         savedIds.push(repId);
       }
 
-      if (!isDraft && Array.isArray(body.updatedDocuments)) {
-        for (const u of body.updatedDocuments.slice(0, 300)) {
-          if (!u?.documentId || !u.stanRozliczenia) continue;
-          writes.push({
-            ref: adminDb.collection('fintable_documents').doc(sanitizeId(u.documentId)),
-            data: stripUndef({ stanRozliczenia: u.stanRozliczenia }) as Record<string, unknown>,
-            merge: true,
-          });
+      if (!isDraft) {
+        const updatedDocIds = new Set<string>();
+        if (Array.isArray(body.updatedDocuments)) {
+          for (const u of body.updatedDocuments.slice(0, 300)) {
+            if (!u?.documentId || !u.stanRozliczenia) continue;
+            const safeDocId = sanitizeId(u.documentId);
+            updatedDocIds.add(safeDocId);
+            writes.push({
+              ref: adminDb.collection('fintable_documents').doc(safeDocId),
+              data: stripUndef({ stanRozliczenia: u.stanRozliczenia }) as Record<string, unknown>,
+              merge: true,
+            });
+          }
+        }
+        // Fallback: when approving a previously saved draft package from the desk (without updatedDocuments),
+        // derive stanRozliczenia directly from each approved report's invoiceIds & wzIdsMatched.
+        if (updatedDocIds.size === 0) {
+          const approverName = String(body.operatorName || auth.actor?.name || 'Biuro').trim();
+          for (const incoming of body.reports.slice(0, 60)) {
+            const invIds = Array.isArray(incoming.meta?.invoiceIds) ? incoming.meta.invoiceIds : [];
+            const wzIds = Array.isArray(incoming.meta?.wzIdsMatched) ? incoming.meta.wzIdsMatched : [];
+            const invNumbers = Array.isArray(incoming.meta?.invoiceNumbers) ? incoming.meta.invoiceNumbers : [];
+            const wzNumbers = Array.isArray(incoming.meta?.wzNumbersMatched) ? incoming.meta.wzNumbersMatched : [];
+            const schemaId = incoming.meta?.schemaId || incoming.schematMatematyczny?.schema?.id || '';
+            const totalDiscount = incoming.bilans?.zaoszczedzonyRabatNetto ?? 0;
+
+            for (const invId of invIds) {
+              if (!invId) continue;
+              const safeId = sanitizeId(invId);
+              if (updatedDocIds.has(safeId)) continue;
+              updatedDocIds.add(safeId);
+              writes.push({
+                ref: adminDb.collection('fintable_documents').doc(safeId),
+                data: stripUndef({
+                  stanRozliczenia: {
+                    status: 'ROZLICZONA',
+                    powiazaneDokumenty: wzNumbers,
+                    powiazaneDokumentyIds: wzIds,
+                    rozliczonoIso: nowIso,
+                    rozliczylOperator: approverName,
+                    ...(schemaId ? { zastosowanySchematId: schemaId } : {}),
+                    ...(totalDiscount > 0 ? { sumaRabatuNetto: totalDiscount } : {}),
+                  },
+                }) as Record<string, unknown>,
+                merge: true,
+              });
+            }
+            for (const wzId of wzIds) {
+              if (!wzId) continue;
+              const safeId = sanitizeId(wzId);
+              if (updatedDocIds.has(safeId)) continue;
+              updatedDocIds.add(safeId);
+              writes.push({
+                ref: adminDb.collection('fintable_documents').doc(safeId),
+                data: stripUndef({
+                  stanRozliczenia: {
+                    status: 'ROZLICZONA',
+                    powiazaneDokumenty: invNumbers,
+                    powiazaneDokumentyIds: invIds,
+                    rozliczonoIso: nowIso,
+                    rozliczylOperator: approverName,
+                    ...(schemaId ? { zastosowanySchematId: schemaId } : {}),
+                  },
+                }) as Record<string, unknown>,
+                merge: true,
+              });
+            }
+          }
         }
       }
 

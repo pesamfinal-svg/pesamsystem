@@ -830,7 +830,8 @@ export function DocumentExplorerWorkspace({
 
   const isSettledOrPaired = (rec: IncomingDocumentRecord): boolean =>
     rec.stanRozliczenia?.status === 'ROZLICZONA' ||
-    (rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0;
+    (rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0 ||
+    docApprovalMap.get(rec.meta.documentId)?.biuro === 'SIGNED';
 
   const folderCounts = useMemo(() => {
     return {
@@ -850,7 +851,7 @@ export function DocumentExplorerWorkspace({
       UNSIGNED: enrichedRecords.filter((x) => x.sigStatus.status === 'REQUIRED_MISSING').length,
       OCR_CHECK: enrichedRecords.filter((x) => !x.mathVerified).length,
     };
-  }, [enrichedRecords]);
+  }, [enrichedRecords, docApprovalMap]);
 
   const filteredList = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
@@ -2677,7 +2678,8 @@ export function DocumentExplorerWorkspace({
                               signatureTitle: `Podpis: ${it.origin.shortLabel}`,
                               linkState:
                                 it.rec.stanRozliczenia?.status === 'ROZLICZONA' ||
-                                (it.rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0
+                                (it.rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0 ||
+                                docApprovalMap.get(it.rec.meta.documentId)?.biuro === 'SIGNED'
                                   ? 'LINKED'
                                   : it.rec.dokument.typ === 'WZ'
                                     ? 'OPEN_WZ'
@@ -3570,7 +3572,8 @@ export function DocumentExplorerWorkspace({
                               linkState:
                                 item.rec.stanRozliczenia?.status === 'ROZLICZONA' ||
                                 (item.rec.stanRozliczenia?.powiazaneDokumenty?.length ?? 0) > 0 ||
-                                linkedContracts.length > 0
+                                linkedContracts.length > 0 ||
+                                docApprovalMap.get(item.rec.meta.documentId)?.biuro === 'SIGNED'
                                   ? 'LINKED'
                                   : item.rec.dokument.typ === 'WZ'
                                     ? 'OPEN_WZ'
