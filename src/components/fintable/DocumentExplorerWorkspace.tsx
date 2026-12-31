@@ -3304,6 +3304,14 @@ export function DocumentExplorerWorkspace({
                     const digitsOnly = (v?: string | null) => String(v || '').replace(/\D+/g, '');
 
                     const byId = new Map(group.items.map((it) => [it.rec.meta.documentId, it]));
+                    const idsByDocNum = new Map<string, string[]>();
+                    for (const it of group.items) {
+                      const numKey = String(it.rec.dokument.numer || '').trim().toUpperCase();
+                      if (!numKey) continue;
+                      const list = idsByDocNum.get(numKey) ?? [];
+                      list.push(it.rec.meta.documentId);
+                      idsByDocNum.set(numKey, list);
+                    }
                     const fvItems = group.items.filter((it) => it.rec.dokument.typ === 'FAKTURA_VAT');
                     const fvIds = new Set(fvItems.map((it) => it.rec.meta.documentId));
 
@@ -3319,10 +3327,28 @@ export function DocumentExplorerWorkspace({
                       }
                     };
 
+                    // 1) Powiązania z zatwierdzonych i roboczych raportów rozliczeniowych (FV ↔ WZ)
+                    for (const rep of settlementReports) {
+                      const repInvIds = (rep.meta?.invoiceIds ?? []).filter((id) => fvIds.has(id));
+                      const repWzIds = (rep.meta?.wzIdsMatched ?? []).filter((id) => byId.has(id));
+                      if (repInvIds.length === 0 || repWzIds.length === 0) continue;
+                      const primaryFvId = repInvIds[0];
+                      for (const wzId of repWzIds) {
+                        addChild(primaryFvId, wzId);
+                      }
+                    }
+
                     for (const fv of fvItems) {
                       const fvId = fv.rec.meta.documentId;
-                      for (const refId of fv.rec.stanRozliczenia?.powiazaneDokumenty ?? []) {
+                      for (const refId of fv.rec.stanRozliczenia?.powiazaneDokumentyIds ?? []) {
                         addChild(fvId, refId);
+                      }
+                      for (const ref of fv.rec.stanRozliczenia?.powiazaneDokumenty ?? []) {
+                        addChild(fvId, ref);
+                        const numKey = String(ref || '').trim().toUpperCase();
+                        for (const matchedId of idsByDocNum.get(numKey) ?? []) {
+                          addChild(fvId, matchedId);
+                        }
                       }
                       // Dopinaj też WZ wymienione wprost na fakturze (powiazaneWz / doclingMarkdown) tego samego dostawcy
                       const fvNip = digitsOnly(fv.rec.dostawca?.nip);
@@ -3350,9 +3376,22 @@ export function DocumentExplorerWorkspace({
                     for (const it of group.items) {
                       const id = it.rec.meta.documentId;
                       if (fvIds.has(id) || nestedDocIds.has(id)) continue;
-                      for (const refId of it.rec.stanRozliczenia?.powiazaneDokumenty ?? []) {
+                      for (const refId of it.rec.stanRozliczenia?.powiazaneDokumentyIds ?? []) {
                         if (fvIds.has(refId)) {
                           addChild(refId, id);
+                          break;
+                        }
+                      }
+                      if (nestedDocIds.has(id)) continue;
+                      for (const ref of it.rec.stanRozliczenia?.powiazaneDokumenty ?? []) {
+                        if (fvIds.has(ref)) {
+                          addChild(ref, id);
+                          break;
+                        }
+                        const numKey = String(ref || '').trim().toUpperCase();
+                        const matchedFvId = (idsByDocNum.get(numKey) ?? []).find((cid) => fvIds.has(cid));
+                        if (matchedFvId) {
+                          addChild(matchedFvId, id);
                           break;
                         }
                       }
